@@ -220,9 +220,42 @@ data class AttentionDigestDocument(
         get() = items.count { !it.checked }
 }
 
+/**
+ * A pending `browser_help_request` surfaced inside `AttentionInboxScreen` & `BubbleActivity`
+ * (`PA-412`, mirroring iOS PA-400) so the user can jump straight into `NativeBrowserScreen`.
+ */
+data class AttentionBrowserHelpItem(
+    val browserId: String,
+    val helpId: String? = null,
+    val chatId: String? = null,
+    val chatTitle: String,
+    val reason: String,
+    val label: String,
+    val hostId: String? = null,
+    val hostLabel: String? = null,
+    val pendingCount: Int = 1,
+) {
+    val id: String = "${hostId ?: "local"}:$browserId:${helpId ?: "pending"}"
+    val safePendingCount: Int = maxOf(1, pendingCount)
+    val route: String = FastPathRouteBuilder.browserHash(browserId = browserId, hostId = hostId)
+
+    val openRequest: NativeBrowserOpenRequest
+        get() = NativeBrowserOpenRequest(
+            browserId = browserId,
+            hostId = hostId,
+            hostLabel = hostLabel,
+            label = label,
+            initialHelpId = helpId,
+            initialHelpReason = reason,
+            initialChatId = chatId,
+            initialChatTitle = chatTitle,
+        )
+}
+
 /** Aggregated strictly in-memory snapshot returned by [AttentionInboxService]. */
 data class AttentionInboxSnapshot(
     val approvals: List<AttentionApprovalItem> = emptyList(),
+    val browserHelps: List<AttentionBrowserHelpItem> = emptyList(),
     val ciFailures: List<AttentionCIFailureItem> = emptyList(),
     val dueReviews: List<AttentionDueReviewItem> = emptyList(),
     val digest: AttentionDigestDocument? = null,
@@ -886,7 +919,7 @@ class AttentionInboxClient(
             )
         }
 
-        val (approvals, approvalsErr) = approvalsDeferred.await()
+        val (approvals, browserHelps, approvalsErr) = approvalsDeferred.await()
         val (ciFailures, ciErr) = ciDeferred.await()
         val (dueReviews, digest, knowledgeWarnings) = knowledgeDeferred.await()
 
@@ -896,6 +929,7 @@ class AttentionInboxClient(
 
         AttentionInboxSnapshot(
             approvals = approvals,
+            browserHelps = browserHelps,
             ciFailures = ciFailures,
             dueReviews = dueReviews,
             digest = digest,
@@ -1087,7 +1121,7 @@ class AttentionInboxClient(
         cookieHeader: String,
         hubHosts: List<HubAgentSummaryHostDto>,
         standaloneSummary: AgentStatusSummaryDto?,
-    ): Pair<List<AttentionApprovalItem>, String?> {
+    ): Triple<List<AttentionApprovalItem>, List<AttentionBrowserHelpItem>, String?> {
         val targets = ArrayList<ApprovalFetchTarget>()
         if (profile.kind == ServerKind.HUB) {
             for (host in hubHosts) {
@@ -1125,6 +1159,8 @@ class AttentionInboxClient(
         }
 
         val items = ArrayList<AttentionApprovalItem>()
+        val browserHelps = ArrayList<AttentionBrowserHelpItem>()
+        val seenBrowserKeys = HashSet<String>()
         var firstError: String? = null
 
         for (target in targets) {
@@ -1211,10 +1247,61 @@ class AttentionInboxClient(
                             if (decoded != null) {
                                 for (chat in decoded.chats) {
                                     if (chat.awaitingApproval != true) continue
-                                    val label = AttentionDigestParser.sanitizeDisplayText(
+                                    val displayTitle = AttentionDigestParser.sanitizeDisplayText(
                                         chat.title ?: "Pocket Agent",
                                         maxCodePoints = 100,
+                                    ).ifEmpty { "Pocket Agent" }
+                                    val route = AttentionInboxRequestBuilder.buildSessionHashRoute(
+                                        agentKind = NativeApprovalAgentKind.POCKET,
+                                        sessionId = chat.id,
+                                        hostId = target.hostId,
                                     )
+                                    // Pocket Agent `browser_help_request` sets `awaitingApproval == true`
+                                    // with `pendingApprovalId == null`. Inspect `/history` to surface an
+                                    // actionable native browser takeover card (PA-412).
+                                    if (chat.pendingApprovalId == null) {
+                                        val histReq = NativeChatRequestBuilder.plannerHistoryRequest(
+                                            baseUrlString = profile.urlString,
+                                            hostId = target.hostId,
+                                            chatId = chat.id,
+                                            cookieHeader = cookieHeader,
+                                        )
+                                        if (histReq != null) {
+                                            val help = try {
+                                                val histResp = transport.execute(histReq)
+                                                if (histResp.statusCode in 200..299) {
+                                                    val events = NativeChatEventParser.parseHistoryResponse(
+                                                        histResp.body.toString(Charsets.UTF_8),
+                                                    )
+                                                    findPendingBrowserHelpEvent(events)
+                                                } else {
+                                                    null
+                                                }
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (_: Exception) {
+                                                null
+                                            }
+                                            if (help != null) {
+                                                val key = "${target.hostId ?: "local"}:${help.browserId}"
+                                                seenBrowserKeys.add(key)
+                                                browserHelps.add(
+                                                    AttentionBrowserHelpItem(
+                                                        browserId = help.browserId,
+                                                        helpId = help.id,
+                                                        chatId = chat.id,
+                                                        chatTitle = displayTitle,
+                                                        reason = help.reason,
+                                                        label = displayTitle,
+                                                        hostId = target.hostId,
+                                                        hostLabel = target.hostLabel,
+                                                        pendingCount = 1,
+                                                    ),
+                                                )
+                                                continue
+                                            }
+                                        }
+                                    }
                                     items.add(
                                         AttentionApprovalItem(
                                             approvalId = chat.pendingApprovalId,
@@ -1222,12 +1309,8 @@ class AttentionInboxClient(
                                             hostId = target.hostId,
                                             hostLabel = target.hostLabel,
                                             agentKind = NativeApprovalAgentKind.POCKET,
-                                            title = label.ifEmpty { "Pocket Agent" },
-                                            route = AttentionInboxRequestBuilder.buildSessionHashRoute(
-                                                agentKind = NativeApprovalAgentKind.POCKET,
-                                                sessionId = chat.id,
-                                                hostId = target.hostId,
-                                            ),
+                                            title = displayTitle,
+                                            route = route,
                                             pendingCount = 1,
                                         ),
                                     )
@@ -1247,10 +1330,48 @@ class AttentionInboxClient(
                         firstError = firstError ?: "Could not load Pocket Agent approvals."
                     }
                 }
+
+                val browsersReq = NativeBrowserRequestBuilder.listBrowsersRequest(
+                    baseUrlString = profile.urlString,
+                    hostId = target.hostId,
+                    cookieHeader = cookieHeader,
+                )
+                if (browsersReq != null) {
+                    try {
+                        val bResp = transport.execute(browsersReq)
+                        if (bResp.statusCode in 200..299) {
+                            val bList = NativeBrowserJsonDecoder.parseListResponse(
+                                bResp.body.toString(Charsets.UTF_8),
+                            )
+                            for (browser in bList?.browsers.orEmpty()) {
+                                if (browser.safePendingHelp <= 0) continue
+                                val key = "${target.hostId ?: "local"}:${browser.id}"
+                                if (!seenBrowserKeys.add(key)) continue
+                                browserHelps.add(
+                                    AttentionBrowserHelpItem(
+                                        browserId = browser.id,
+                                        helpId = null,
+                                        chatId = null,
+                                        chatTitle = browser.label,
+                                        reason = "An agent is waiting for you to complete an action in this shared browser.",
+                                        label = browser.label,
+                                        hostId = target.hostId,
+                                        hostLabel = target.hostLabel,
+                                        pendingCount = browser.safePendingHelp,
+                                    ),
+                                )
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        // Best-effort fallback; do not override primary approvals error.
+                    }
+                }
             }
         }
 
-        return items to firstError
+        return Triple(items, browserHelps, firstError)
     }
 
     private suspend fun fetchCIFailures(

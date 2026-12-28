@@ -200,7 +200,8 @@ class CommandPaletteStore(
             isMultiWindowSupported: Boolean,
             hasOfflineNotes: Boolean,
         ): List<CommandPaletteItem> {
-            val actions = ArrayList<CommandPaletteBuiltInAction>(5).apply {
+            val actions = ArrayList<CommandPaletteBuiltInAction>(6).apply {
+                add(CommandPaletteBuiltInAction.GLOBAL_SEARCH)
                 add(CommandPaletteBuiltInAction.QUICK_CAPTURE)
                 add(CommandPaletteBuiltInAction.OPEN_APPROVALS)
                 add(CommandPaletteBuiltInAction.SWITCH_SERVER)

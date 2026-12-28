@@ -546,6 +546,31 @@ data class SequencedNativeChatEvent(
     val event: NativeChatEvent,
 )
 
+/**
+ * Optional server-side history window parameters for `GET [/h/<hostId>]/api/sessions/:id/history`
+ * and `GET [/h/<hostId>]/api/conversations/:id/history` (`apps/server/src/transcript-search/chunker.ts`).
+ */
+data class NativeChatHistoryWindow(
+    val aroundEventId: String? = null,
+    val aroundTurnIndex: Int? = null,
+) {
+    val normalizedEventId: String?
+        get() = aroundEventId?.trim()?.takeIf { id ->
+            id.isNotEmpty() && id.none { Character.isISOControl(it) }
+        }
+
+    val normalizedTurnIndex: Int?
+        get() = aroundTurnIndex?.takeIf { it >= 0 }
+
+    val hasParams: Boolean
+        get() = normalizedEventId != null || normalizedTurnIndex != null
+}
+
+/** Server-verified metadata for an opened chat/session target (strictly memory-only). */
+data class NativeChatTargetMetadata(
+    val skipApprovalsEnabled: Boolean,
+)
+
 /** Decoded `ServerMessage` frames from `GET [/h/<hostId>]/api/ws?v=21` (`packages/protocol/src/ws.ts`). */
 sealed class NativeStructuredWSFrame {
     data class Attached(
@@ -555,6 +580,7 @@ sealed class NativeStructuredWSFrame {
         val replayEvents: List<SequencedNativeChatEvent>,
         val pendingPermissions: List<NativeChatApprovalRequest>,
         val replayTruncated: Boolean = false,
+        val skipPermissionsEnabled: Boolean? = null,
     ) : NativeStructuredWSFrame()
 
     data class AgentEvent(val seq: Int, val event: NativeChatEvent) : NativeStructuredWSFrame()
@@ -590,6 +616,7 @@ sealed class NativeStructuredWSFrame {
                     val status = (session?.get("status") as? JsonPrimitive)?.contentOrNull ?: "running"
                     val busy = (session?.get("busy") as? JsonPrimitive)?.booleanOrNull ?: false
                     val epoch = (session?.get("epoch") as? JsonPrimitive)?.contentOrNull
+                    val skipPermissionsEnabled = (session?.get("skipPermissionsEnabled") as? JsonPrimitive)?.booleanOrNull
 
                     val replayEvents = mutableListOf<SequencedNativeChatEvent>()
                     var replayTruncated = false
@@ -623,6 +650,7 @@ sealed class NativeStructuredWSFrame {
                         replayEvents = replayEvents,
                         pendingPermissions = pending,
                         replayTruncated = replayTruncated,
+                        skipPermissionsEnabled = skipPermissionsEnabled,
                     )
                 }
 
@@ -829,7 +857,19 @@ object NativeChatRequestBuilder {
         )
     }
 
-    fun sessionHistoryRequest(
+    fun historyWindowQueryString(historyWindow: NativeChatHistoryWindow?): String {
+        if (historyWindow == null) return ""
+        val params = ArrayList<String>(2)
+        historyWindow.normalizedEventId?.let { id ->
+            params.add("aroundEventId=${AttentionInboxRequestBuilder.encodeQueryValue(id)}")
+        }
+        historyWindow.normalizedTurnIndex?.let { idx ->
+            params.add("aroundTurnIndex=$idx")
+        }
+        return if (params.isEmpty()) "" else "?${params.joinToString("&")}"
+    }
+
+    fun sessionDetailsRequest(
         baseUrlString: String,
         hostId: String?,
         sessionId: String,
@@ -838,7 +878,21 @@ object NativeChatRequestBuilder {
         if (!NativeChromeValidator.isValidOpaqueId(sessionId)) return null
         val prefix = FastPathRouteBuilder.hostPrefix(hostId)
         val enc = FastPathRouteBuilder.encodeSegment(sessionId)
-        return makeGet(baseUrlString, "$prefix/api/sessions/$enc/history", "application/json", cookieHeader)
+        return makeGet(baseUrlString, "$prefix/api/sessions/$enc", "application/json", cookieHeader)
+    }
+
+    fun sessionHistoryRequest(
+        baseUrlString: String,
+        hostId: String?,
+        sessionId: String,
+        cookieHeader: String,
+        historyWindow: NativeChatHistoryWindow? = null,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(sessionId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(sessionId)
+        val query = historyWindowQueryString(historyWindow)
+        return makeGet(baseUrlString, "$prefix/api/sessions/$enc/history$query", "application/json", cookieHeader)
     }
 
     fun sessionPermissionsRequest(
@@ -858,13 +912,15 @@ object NativeChatRequestBuilder {
         hostId: String?,
         conversationId: String,
         cookieHeader: String,
+        historyWindow: NativeChatHistoryWindow? = null,
     ): HttpRequest? {
         if (conversationId.isBlank() || conversationId.contains('/') || conversationId.contains("..")) {
             return null
         }
         val prefix = FastPathRouteBuilder.hostPrefix(hostId)
         val enc = FastPathRouteBuilder.encodeSegment(conversationId)
-        return makeGet(baseUrlString, "$prefix/api/conversations/$enc/history", "application/json", cookieHeader)
+        val query = historyWindowQueryString(historyWindow)
+        return makeGet(baseUrlString, "$prefix/api/conversations/$enc/history$query", "application/json", cookieHeader)
     }
 
     fun sessionPermissionRequest(
@@ -1093,6 +1149,17 @@ interface NativeChatService {
         target: FastPathTargetSelection,
     ): List<NativeChatEvent>
 
+    suspend fun fetchHistory(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        historyWindow: NativeChatHistoryWindow?,
+    ): List<NativeChatEvent> = fetchHistory(profile, target)
+
+    suspend fun fetchTargetMetadata(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+    ): NativeChatTargetMetadata? = null
+
     suspend fun subscribePlannerEvents(
         profile: ServerProfile,
         chatId: String,
@@ -1224,6 +1291,12 @@ class NativeChatClient(
     override suspend fun fetchHistory(
         profile: ServerProfile,
         target: FastPathTargetSelection,
+    ): List<NativeChatEvent> = fetchHistory(profile = profile, target = target, historyWindow = null)
+
+    override suspend fun fetchHistory(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        historyWindow: NativeChatHistoryWindow?,
     ): List<NativeChatEvent> {
         val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
         val req = when (target) {
@@ -1239,6 +1312,7 @@ class NativeChatClient(
                 hostId = target.hostId,
                 sessionId = target.sessionId,
                 cookieHeader = cookieHeader,
+                historyWindow = historyWindow,
             )
 
             is FastPathTargetSelection.Conversation -> NativeChatRequestBuilder.conversationHistoryRequest(
@@ -1246,15 +1320,76 @@ class NativeChatClient(
                 hostId = target.hostId,
                 conversationId = target.conversationId,
                 cookieHeader = cookieHeader,
+                historyWindow = historyWindow,
             )
 
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> null
         } ?: throw NativeChatError.NotConfigured
 
         val resp = performData(req, originGuard)
         return NativeChatEventParser.parseHistoryResponse(resp.body.toString(Charsets.UTF_8))
+    }
+
+    override suspend fun fetchTargetMetadata(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+    ): NativeChatTargetMetadata? {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = when (target) {
+            is FastPathTargetSelection.CodingSession -> NativeChatRequestBuilder.sessionDetailsRequest(
+                baseUrlString = normalized,
+                hostId = target.hostId,
+                sessionId = target.sessionId,
+                cookieHeader = cookieHeader,
+            )
+
+            is FastPathTargetSelection.PlannerChat -> NativeChatRequestBuilder.plannerChatDetailsRequest(
+                baseUrlString = normalized,
+                hostId = target.hostId,
+                chatId = target.chatId,
+                cookieHeader = cookieHeader,
+            )
+
+            else -> return null
+        } ?: return null
+
+        val resp = try {
+            performData(req, originGuard)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeChatError) {
+            when (err) {
+                NativeChatError.Unauthorized,
+                NativeChatError.CrossOriginRedirectRefused,
+                -> throw err
+                else -> return null
+            }
+        } catch (_: Exception) {
+            return null
+        }
+
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        val skipFlag = when (target) {
+            is FastPathTargetSelection.CodingSession -> {
+                val sessionObj = (root["session"] as? JsonObject) ?: root
+                (sessionObj["skipPermissionsEnabled"] as? JsonPrimitive)?.booleanOrNull
+            }
+
+            is FastPathTargetSelection.PlannerChat -> {
+                val chatObj = (root["chat"] as? JsonObject) ?: root
+                (chatObj["skipToolApprovalsEnabled"] as? JsonPrimitive)?.booleanOrNull
+            }
+        } ?: return null
+
+        return NativeChatTargetMetadata(skipApprovalsEnabled = skipFlag)
     }
 
     override suspend fun subscribePlannerEvents(
@@ -1518,6 +1653,7 @@ class NativeChatClient(
             is FastPathTargetSelection.CodingSession -> "session" to target.sessionId
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> return
         }

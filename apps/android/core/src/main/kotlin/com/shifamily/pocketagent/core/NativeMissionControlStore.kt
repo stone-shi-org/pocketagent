@@ -78,6 +78,9 @@ data class MissionControlCard(
     val awaitingApproval: Boolean = false,
     val pendingApprovalsCount: Int = 0,
     val pendingApprovalId: String? = null,
+    val pendingBrowserHelpId: String? = null,
+    val pendingBrowserId: String? = null,
+    val pendingBrowserHelpReason: String? = null,
     val approvalToolName: String? = null,
     val approvalInputPreview: String? = null,
     /**
@@ -124,6 +127,24 @@ data class MissionControlCard(
 
     val canDecideDirectly: Boolean
         get() = effectiveAwaitingApproval && !pendingApprovalId.isNullOrBlank()
+
+    val isBrowserHelpPending: Boolean
+        get() = pendingBrowserId != null && NativeBrowserIdValidator.isValid(pendingBrowserId)
+
+    val browserOpenRequest: NativeBrowserOpenRequest?
+        get() {
+            val bid = pendingBrowserId?.takeIf { NativeBrowserIdValidator.isValid(it) } ?: return null
+            return NativeBrowserOpenRequest(
+                browserId = bid,
+                hostId = hostId,
+                hostLabel = hostLabel,
+                label = displayTitle,
+                initialHelpId = pendingBrowserHelpId,
+                initialHelpReason = pendingBrowserHelpReason,
+                initialChatId = if (kind == MissionControlCardKind.POCKET_AGENT) itemId else null,
+                initialChatTitle = displayTitle,
+            )
+        }
 
     /**
      * Stable key binding UI expansion and approval decisions to the exact
@@ -908,7 +929,40 @@ class NativeMissionControlClient(
             val card = result[idx]
             if (!card.effectiveAwaitingApproval || card.isApprovalPreviewLoaded) continue
             val expectedApprovalId = card.pendingApprovalId?.trim().orEmpty()
-            if (expectedApprovalId.isEmpty()) continue
+            // Pocket Agent `browser_help_request` sets `awaitingApproval == true` with
+            // `pendingApprovalId == null`. Enrich from `/history` so Mission Control shows
+            // an inline native browser takeover card (PA-412).
+            if (expectedApprovalId.isEmpty()) {
+                if (card.kind != MissionControlCardKind.POCKET_AGENT || card.pendingBrowserId != null) continue
+                budget -= 1
+                val histReq = NativeChatRequestBuilder.plannerHistoryRequest(
+                    baseUrlString = baseUrlString,
+                    hostId = card.hostId,
+                    chatId = card.itemId,
+                    cookieHeader = cookieHeader,
+                )
+                if (histReq != null) {
+                    val help = try {
+                        val resp = perform(histReq, originGuard)
+                        val events = NativeChatEventParser.parseHistoryResponse(
+                            resp.body.toString(Charsets.UTF_8),
+                        )
+                        findPendingBrowserHelpEvent(events)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (help != null) {
+                        result[idx] = card.copy(
+                            pendingBrowserHelpId = help.id,
+                            pendingBrowserId = help.browserId,
+                            pendingBrowserHelpReason = help.reason,
+                        )
+                    }
+                }
+                continue
+            }
             budget -= 1
 
             val matched: NativeChatApprovalRequest? = when (card.kind) {

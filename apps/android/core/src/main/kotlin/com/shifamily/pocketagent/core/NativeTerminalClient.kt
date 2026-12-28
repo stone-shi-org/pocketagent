@@ -973,6 +973,30 @@ class NativeTerminalStore(
         }
     }
 
+    /**
+     * Best-effort cleanup of a newly launched terminal session whose attach was cancelled
+     * before binding (e.g. session/host/server switch mid-launch in the workspace inspector).
+     * Strictly refused while App Lock is active.
+     */
+    suspend fun stopOrphanedSession(
+        profile: ServerProfile,
+        hostId: String?,
+        sessionId: String,
+    ) {
+        val allowed = synchronized(stateLock) {
+            !isLockedInternal &&
+                AppLockPolicy.allowsNativeTerminalNetworkActivity(isLocked = isLockedInternal)
+        }
+        if (!allowed) return
+        try {
+            service.stopSession(profile = profile, hostId = hostId, sessionId = sessionId)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            // Best-effort cleanup; ignore network errors for already-discarded sessions.
+        }
+    }
+
     suspend fun stopActiveSession(): Boolean {
         val (profile, sessionId, hostId, gen) = synchronized(stateLock) {
             val cur = _state.value

@@ -14,9 +14,51 @@ import com.shifamily.pocketagent.core.InMemoryFastPathPreferenceStore
 import com.shifamily.pocketagent.core.MissionControlCard
 import com.shifamily.pocketagent.core.MissionControlCardKind
 import com.shifamily.pocketagent.core.MissionControlSnapshot
+import com.shifamily.pocketagent.core.NativeAnnotationsClient
+import com.shifamily.pocketagent.core.NativeAnnotationsStore
+import com.shifamily.pocketagent.core.NativeBrowserClient
+import com.shifamily.pocketagent.core.NativeBrowserStore
+import com.shifamily.pocketagent.core.NativeBrowserWebSocketFactory
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeCiLogStore
+import com.shifamily.pocketagent.core.NativeDeviceApprovalService
+import com.shifamily.pocketagent.core.NativeGlobalSearchAgentFilter
+import com.shifamily.pocketagent.core.NativeGlobalSearchClient
+import com.shifamily.pocketagent.core.NativeGlobalSearchDateWindow
+import com.shifamily.pocketagent.core.NativeGlobalSearchScope
+import com.shifamily.pocketagent.core.NativeGlobalSearchStore
+import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
+import com.shifamily.pocketagent.core.NativeDocWorkspacesClient
+import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
+import com.shifamily.pocketagent.core.NativeFleetAdminService
+import com.shifamily.pocketagent.core.NativeFleetAdminStore
+import com.shifamily.pocketagent.core.NativeImportTriageClient
+import com.shifamily.pocketagent.core.NativeImportTriageStore
+import com.shifamily.pocketagent.core.NativeNoteEditorClient
+import com.shifamily.pocketagent.core.NativeNoteEditorStore
+import com.shifamily.pocketagent.core.DeviceAuthPendingRequestDto
+import com.shifamily.pocketagent.core.DeviceApprovalConfirmationToken
+import com.shifamily.pocketagent.core.DeviceAuthApproveResponseDto
+import com.shifamily.pocketagent.core.DeviceAuthDenyResponseDto
+import com.shifamily.pocketagent.core.AuthSessionSummaryDto
+import com.shifamily.pocketagent.core.RevokeAuthSessionResponseDto
+import com.shifamily.pocketagent.core.FleetAdminHostSummary
+import com.shifamily.pocketagent.core.FleetDrainStateDto
+import com.shifamily.pocketagent.core.FleetHostCompatibility
+import com.shifamily.pocketagent.core.FleetHostRestartPhase
+import com.shifamily.pocketagent.core.FleetHostVersionStatus
+import com.shifamily.pocketagent.core.FleetRestartAcceptedDto
+import com.shifamily.pocketagent.core.FleetRestartConfirmationToken
+import com.shifamily.pocketagent.core.FleetVersionDrift
+import com.shifamily.pocketagent.core.FleetVersionDriftState
+import com.shifamily.pocketagent.core.HealthPayload
+import com.shifamily.pocketagent.core.ProtocolRange
+import com.shifamily.pocketagent.core.AgentCliStatusItem
+import com.shifamily.pocketagent.core.InstallableAgentCliId
+import com.shifamily.pocketagent.core.AgentInstallAction
+import com.shifamily.pocketagent.core.AgentInstallProgressEvent
+import com.shifamily.pocketagent.core.ProvidersAndMcpHealthSnapshot
 import com.shifamily.pocketagent.core.NativeCodingSessionLaunchDraft
 import com.shifamily.pocketagent.core.NativeFileBrowserClient
 import com.shifamily.pocketagent.core.NativeFileBrowserStore
@@ -54,6 +96,11 @@ import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.NativeUsageWindow
 import com.shifamily.pocketagent.core.NativeVaultTreeEntry
 import com.shifamily.pocketagent.core.NativeVaultTreeSnapshot
+import com.shifamily.pocketagent.core.NativeWorktreeClient
+import com.shifamily.pocketagent.core.NativeWorktreeManagerStore
+import com.shifamily.pocketagent.core.WorkspaceInspectorStoreRegistry
+import com.shifamily.pocketagent.core.WorkspaceInspectorTab
+import com.shifamily.pocketagent.core.WorkspacePairedTerminalBinding
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.QueuedMasteryUpdate
 import com.shifamily.pocketagent.core.ServerKind
@@ -109,6 +156,10 @@ class PocketAgentLogoutWipeTest {
 
     private val noopTerminalWs = NativeTerminalWebSocketFactory { _, _, _, _, _, _, _, _, _, _, _ ->
         error("Unexpected terminal WebSocket call")
+    }
+
+    private val noopBrowserWs = NativeBrowserWebSocketFactory { _, _, _, _, _ ->
+        error("Unexpected browser WebSocket call")
     }
 
     private val fakeNotesService = object : NativeNotesService {
@@ -296,6 +347,162 @@ class PocketAgentLogoutWipeTest {
         assertTrue(usageStore.currentState.hasLoadedOnce)
 
         val opsService = NativeOpsClient(transport = noopHttp, cookieHeaderProvider = noCookies)
+        val deviceApprovalStore = NativeDeviceApprovalStore(
+            service = object : NativeDeviceApprovalService {
+                override suspend fun lookupDevice(profile: ServerProfile, userCode: String) =
+                    DeviceAuthPendingRequestDto("ABCD-2345", "iPad", "10.0.0.2", 1000L, 9000L)
+                override suspend fun approveDevice(profile: ServerProfile, confirmation: DeviceApprovalConfirmationToken) =
+                    DeviceAuthApproveResponseDto(true, null, "10.0.0.2", 1000L, 9000L)
+                override suspend fun denyDevice(profile: ServerProfile, confirmation: DeviceApprovalConfirmationToken) =
+                    DeviceAuthDenyResponseDto(true)
+                override suspend fun fetchActiveSessions(profile: ServerProfile) =
+                    listOf(AuthSessionSummaryDto("s1", "abcd1234", "iPad", 1000L, 2000L, 9000L, true))
+                override suspend fun revokeSession(profile: ServerProfile, sessionPublicId: String) =
+                    RevokeAuthSessionResponseDto(true, false)
+            },
+            initialLocked = false,
+        )
+        deviceApprovalStore.lookup(profile, "ABCD-2345")
+        deviceApprovalStore.loadActiveSessions(profile)
+        assertNotNull(deviceApprovalStore.currentState.pendingRequest)
+        assertEquals(1, deviceApprovalStore.currentState.activeSessions.size)
+
+        val fleetAdminStore = NativeFleetAdminStore(
+            service = object : NativeFleetAdminService {
+                override suspend fun fetchFleetHosts(profile: ServerProfile) = listOf(
+                    FleetAdminHostSummary(
+                        id = "h1", hubHostId = null, label = "Test", baseUrl = profile.urlString,
+                        online = true, version = "1.0.0", protocolRange = ProtocolRange(21, 21),
+                        compatibility = FleetHostCompatibility(true, null, 21, ProtocolRange(21, 21)),
+                        drift = FleetVersionDrift(FleetVersionDriftState.CURRENT, "1.0.0", "1.0.0"),
+                        versionStatus = FleetHostVersionStatus.OK,
+                    ),
+                )
+                override suspend fun fetchDrainState(profile: ServerProfile, hostId: String?) = FleetDrainStateDto(true)
+                override suspend fun probeHealth(profile: ServerProfile, hostId: String?) =
+                    HealthPayload("ok", "1.0.0", ProtocolRange(21, 21), 10.0)
+                override suspend fun restartHost(profile: ServerProfile, confirmation: FleetRestartConfirmationToken) =
+                    FleetRestartAcceptedDto(true, false, emptyList(), 75)
+                override suspend fun fetchAgentCliStatuses(profile: ServerProfile, hostId: String?) =
+                    listOf(AgentCliStatusItem(InstallableAgentCliId.CLAUDE, "Claude", "official-script", ""))
+                override suspend fun refreshAgentClis(profile: ServerProfile, hostId: String?) = emptyList<AgentCliStatusItem>()
+                override suspend fun installOrUpdateAgentCli(
+                    profile: ServerProfile,
+                    hostId: String?,
+                    cliId: InstallableAgentCliId,
+                    action: AgentInstallAction,
+                    onEvent: (AgentInstallProgressEvent) -> Unit,
+                ) = Unit
+                override suspend fun fetchProvidersAndMcpHealth(profile: ServerProfile, hostId: String?) =
+                    ProvidersAndMcpHealthSnapshot(partialWarnings = listOf("warn"))
+            },
+            initialLocked = false,
+        )
+        fleetAdminStore.refreshHosts(profile)
+        fleetAdminStore.refreshAgentClis(profile, null)
+        fleetAdminStore.refreshProvidersAndMcp(profile, null)
+        assertFalse(fleetAdminStore.currentState.hosts.isEmpty())
+        assertFalse(fleetAdminStore.currentState.cliStatuses.isEmpty())
+        assertNotNull(fleetAdminStore.currentState.providersHealth)
+
+        val noteEditorStore = NativeNoteEditorStore(
+            service = NativeNoteEditorClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        val sampleNote = com.shifamily.pocketagent.core.NativeNoteDocument.fromRaw(
+            vaultId = "v1",
+            path = "notes/secret.md",
+            content = "initial",
+            version = "12345678abcd",
+        )
+        noteEditorStore.beginEditing(sampleNote)
+        noteEditorStore.updateDraftText("dirty logout draft")
+        val annotationsStore = NativeAnnotationsStore(
+            service = NativeAnnotationsClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        val importTriageStore = NativeImportTriageStore(
+            service = NativeImportTriageClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        val docWorkspacesStore = NativeDocWorkspacesStore(
+            service = NativeDocWorkspacesClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        docWorkspacesStore.updateSearchQuery("confidential")
+        importTriageStore.setSearchQuery("secret clip")
+
+        val workspaceInspectorRegistry = WorkspaceInspectorStoreRegistry(
+            fileBrowserStoreFactory = { locked ->
+                NativeFileBrowserStore(
+                    service = NativeFileBrowserClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                    initialLocked = locked,
+                )
+            },
+            pairedTerminalStoreFactory = { locked ->
+                NativeTerminalStore(
+                    service = NativeTerminalClient(
+                        transport = noopHeadless,
+                        webSocketFactory = noopTerminalWs,
+                        cookieHeaderProvider = noCookies,
+                    ),
+                    initialLocked = locked,
+                )
+            },
+            initialLocked = false,
+        )
+        val inspectorHandle = workspaceInspectorRegistry.acquireHandle("win-logout-1")
+        inspectorHandle.inspectorStore.openInspector(WorkspaceInspectorTab.TERMINAL)
+        inspectorHandle.inspectorStore.bindPairedTerminal(
+            WorkspacePairedTerminalBinding(
+                sessionId = "sh-secret",
+                hostId = null,
+                cwd = "/srv/secret-repo",
+                title = "Secret Shell",
+            ),
+        )
+        val worktreeStore = NativeWorktreeManagerStore(
+            service = NativeWorktreeClient(transport = noopHeadless, cookieHeaderProvider = noCookies),
+            initialLocked = false,
+        )
+        worktreeStore.requestDeleteConfirmation(
+            com.shifamily.pocketagent.core.WorktreeEntryItem(
+                cwd = "/srv/repo/.worktrees/feat",
+                name = "feat",
+                workspaceLabel = "repo/.worktrees/feat",
+                mainRepoCwd = "/srv/repo",
+                isMainCheckout = false,
+                gitBranch = "feature/secret",
+            ),
+        )
+
+        val browserStore = NativeBrowserStore(
+            service = NativeBrowserClient(
+                transport = noopHeadless,
+                webSocketFactory = noopBrowserWs,
+                cookieHeaderProvider = noCookies,
+            ),
+            initialLocked = false,
+        )
+        browserStore.applyZoomAndPan(
+            scale = 2.5,
+            pan = com.shifamily.pocketagent.core.NativeBrowserPoint(40.0, 20.0),
+            viewportSize = com.shifamily.pocketagent.core.NativeBrowserSize(400.0, 800.0),
+        )
+
+        val globalSearchStore = NativeGlobalSearchStore(
+            service = NativeGlobalSearchClient(
+                transport = noopHeadless,
+                cookieHeaderProvider = noCookies,
+            ),
+            initialLocked = false,
+        )
+        globalSearchStore.seedKnownVaultNames(listOf("Private Vault"))
+        globalSearchStore.setQuery("secret deployment token")
+        globalSearchStore.setScope(NativeGlobalSearchScope.CHATS)
+        globalSearchStore.setAgentFilter(NativeGlobalSearchAgentFilter.CLAUDE)
+        globalSearchStore.setDateWindow(NativeGlobalSearchDateWindow.DAYS_7)
+
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -329,17 +536,27 @@ class PocketAgentLogoutWipeTest {
                 ),
                 initialLocked = false,
             ),
+            nativeBrowserStore = browserStore,
+            nativeGlobalSearchStore = globalSearchStore,
             nativeNotesStore = notesStore,
             nativeStudyDeckStore = studyStore,
+            nativeNoteEditorStore = noteEditorStore,
+            nativeAnnotationsStore = annotationsStore,
+            nativeImportTriageStore = importTriageStore,
+            nativeDocWorkspacesStore = docWorkspacesStore,
             nativeFileBrowserStore = NativeFileBrowserStore(
                 service = NativeFileBrowserClient(transport = noopHttp, cookieHeaderProvider = noCookies),
                 initialLocked = false,
             ),
             nativeCiLogStore = NativeCiLogStore(service = opsService, initialLocked = false),
             nativeOpsConsoleStore = NativeOpsConsoleStore(service = opsService, initialLocked = false),
+            nativeDeviceApprovalStore = deviceApprovalStore,
+            nativeFleetAdminStore = fleetAdminStore,
             nativeSessionLauncherStore = launcherStore,
             nativeMissionControlStore = missionControlStore,
             nativeUsageStore = usageStore,
+            workspaceInspectorRegistry = workspaceInspectorRegistry,
+            nativeWorktreeManagerStore = worktreeStore,
             onDeviceSummaryManager = null,
         )
 
@@ -373,5 +590,49 @@ class PocketAgentLogoutWipeTest {
         assertTrue(usageStore.currentState.partialWarnings.isEmpty())
         assertFalse(usageStore.currentState.hasLoadedOnce)
         assertNull(usageStore.currentState.lastRefreshedAtMs)
+
+        assertEquals("", deviceApprovalStore.currentState.codeInput)
+        assertNull(deviceApprovalStore.currentState.pendingRequest)
+        assertTrue(deviceApprovalStore.currentState.activeSessions.isEmpty())
+
+        assertTrue(fleetAdminStore.currentState.hosts.isEmpty())
+        assertNull(fleetAdminStore.currentState.selectedHostId)
+        assertTrue(fleetAdminStore.currentState.cliStatuses.isEmpty())
+        assertTrue(fleetAdminStore.currentState.installJobsByHostKey.isEmpty())
+        assertNull(fleetAdminStore.currentState.providersHealth)
+        assertEquals(FleetHostRestartPhase.Idle, fleetAdminStore.currentState.restartPhase)
+
+        assertFalse(noteEditorStore.currentState.isEditing)
+        assertEquals("", noteEditorStore.currentState.draftText)
+        assertFalse(noteEditorStore.currentState.isAuthenticated)
+        assertTrue(annotationsStore.currentState.annotations.isEmpty())
+        assertFalse(annotationsStore.currentState.isAuthenticated)
+        assertEquals("", importTriageStore.currentState.searchQuery)
+        assertFalse(importTriageStore.currentState.isAuthenticated)
+        assertEquals("", docWorkspacesStore.currentState.searchQuery)
+        assertFalse(docWorkspacesStore.currentState.isAuthenticated)
+
+        assertFalse(inspectorHandle.inspectorStore.currentState.isAuthenticated)
+        assertFalse(inspectorHandle.inspectorStore.currentState.isInspectorOpen)
+        assertNull(inspectorHandle.inspectorStore.currentState.pairedTerminal)
+        assertTrue(inspectorHandle.inspectorStore.currentState.wipedBySecurityBoundary)
+        assertFalse(worktreeStore.currentState.isAuthenticated)
+        assertNull(worktreeStore.currentState.entryPendingDeleteConfirmation)
+        assertNull(worktreeStore.currentState.pendingRemoteBranchOffer)
+        assertTrue(worktreeStore.currentState.repositories.isEmpty())
+
+        assertTrue(browserStore.currentState.requiresWebLogin)
+        assertFalse(browserStore.currentState.hasFrame)
+        assertFalse(browserStore.hasActiveFrameBuffer)
+        assertEquals(1.0, browserStore.currentState.zoomScale, 0.0001)
+
+        assertTrue(globalSearchStore.currentState.requiresWebLogin)
+        assertEquals("", globalSearchStore.currentState.query)
+        assertEquals(NativeGlobalSearchScope.ALL, globalSearchStore.currentState.scope)
+        assertEquals(NativeGlobalSearchAgentFilter.ALL, globalSearchStore.currentState.agentFilter)
+        assertEquals(NativeGlobalSearchDateWindow.ANY, globalSearchStore.currentState.dateWindow)
+        assertTrue(globalSearchStore.currentState.discoveredVaultNames.isEmpty())
+        assertTrue(globalSearchStore.currentState.transcriptHits.isEmpty())
+        assertTrue(globalSearchStore.currentState.noteHits.isEmpty())
     }
 }

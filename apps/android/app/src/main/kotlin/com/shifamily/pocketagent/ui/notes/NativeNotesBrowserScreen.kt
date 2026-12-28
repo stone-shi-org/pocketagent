@@ -35,12 +35,14 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Style
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,6 +55,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -74,7 +77,12 @@ import androidx.compose.ui.unit.dp
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
+import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.NativeNoteDocument
+import com.shifamily.pocketagent.core.NativeNoteEditorStore
+import com.shifamily.pocketagent.core.NativeNoteEditorUiState
+import com.shifamily.pocketagent.core.NativeNoteSaveOutcome
 import com.shifamily.pocketagent.core.NativeNoteSearchResult
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
@@ -121,17 +129,28 @@ fun NativeNotesBrowserScreen(
     onShareRouteQr: ((hashRoute: String) -> Unit)? = null,
     showSummarizeAction: Boolean = false,
     onSummarizeNote: ((text: String, sourceTitle: String) -> Unit)? = null,
+    editorStore: NativeNoteEditorStore? = null,
+    annotationsStore: NativeAnnotationsStore? = null,
+    onOpenImportTriage: ((vaultId: String, vaultName: String, hostId: String?) -> Unit)? = null,
+    onAskVaultAI: ((vaultId: String, promptText: String, hostId: String?) -> Unit)? = null,
+    onResumeDraftTarget: ((vaultId: String, vaultName: String, hostId: String?, notePath: String) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     if (isLocked) return
 
     val uiState by notesStore.state.collectAsState()
+    val editorStateState = editorStore?.state?.collectAsState()
+    val editorState = editorStateState?.value
+    val annotationsStateState = annotationsStore?.state?.collectAsState()
+    val annotationsState = annotationsStateState?.value
     val scope = rememberCoroutineScope()
     var expandedDirs by remember(vaultId, hostId) { mutableStateOf<Set<String>>(emptySet()) }
+    var pendingDiscardAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
-    LaunchedEffect(profile.id, vaultId, hostId, initialNotePath, isLocked) {
+    LaunchedEffect(profile.id, vaultId, hostId, initialNotePath, isLocked, uiState.openNoteRequestNonce) {
         if (!isLocked) {
+            editorStore?.handleVaultScopeChanged(vaultId = vaultId, hostId = hostId)
             notesStore.openVault(
                 profile = profile,
                 vaultId = vaultId,
@@ -143,6 +162,121 @@ fun NativeNotesBrowserScreen(
             if (!initialNotePath.isNullOrBlank()) {
                 expandedDirs = expandedDirs + ancestorDirs(initialNotePath)
             }
+        }
+    }
+
+    // Load personal annotations sidecar whenever the active online Markdown note changes.
+    val activeDocForAnnotations = uiState.activeDocument
+    LaunchedEffect(profile.id, activeDocForAnnotations?.id, isOnline, isLocked) {
+        val annStore = annotationsStore ?: return@LaunchedEffect
+        val doc = activeDocForAnnotations
+        if (isLocked || doc == null || doc.isOfflineFallback || !isOnline || !NativeNotesPathPolicy.isMarkdownPath(doc.path)) {
+            annStore.clearAll()
+        } else {
+            annStore.load(profile = profile, vaultId = doc.vaultId, path = doc.path, hostId = doc.hostId)
+        }
+    }
+
+    fun guardUnsavedDraft(targetPath: String?, action: () -> Unit) {
+        val ed = editorState
+        if (ed != null && ed.hasUnsavedChanges) {
+            val sameNote = targetPath != null && ed.matches(vaultId, hostId, targetPath)
+            if (!sameNote) {
+                pendingDiscardAction = {
+                    editorStore.clearAll()
+                    action()
+                }
+                return
+            }
+        }
+        action()
+    }
+
+    fun startQuickEdit(doc: NativeNoteDocument) {
+        val store = editorStore ?: return
+        val started = store.beginEditing(doc, discardExistingDirtyDraft = false)
+        if (!started && store.currentState.hasUnsavedChanges && !store.currentState.matches(doc)) {
+            pendingDiscardAction = {
+                store.beginEditing(doc, discardExistingDirtyDraft = true)
+            }
+        }
+    }
+
+    fun saveQuickEdit() {
+        val store = editorStore ?: return
+        scope.launch {
+            when (val outcome = store.save(profile)) {
+                is NativeNoteSaveOutcome.Saved -> {
+                    val snap = outcome.snapshot
+                    notesStore.applyQuickEditorSave(
+                        vaultId = snap.vaultId,
+                        hostId = snap.hostId,
+                        path = snap.path,
+                        content = snap.content,
+                        version = snap.version,
+                        size = snap.size,
+                        mtimeMs = snap.mtimeMs,
+                        profile = profile,
+                    )
+                    onHaptic(NativeHapticStyle.SUCCESS)
+                }
+                is NativeNoteSaveOutcome.VersionConflict -> onHaptic(NativeHapticStyle.WARNING)
+                else -> Unit
+            }
+        }
+    }
+
+    fun reloadConflict() {
+        val store = editorStore ?: return
+        scope.launch {
+            val latest = store.resolveConflictReloadServer(profile)
+            if (latest != null) {
+                notesStore.applyQuickEditorSave(
+                    vaultId = latest.vaultId,
+                    hostId = latest.hostId,
+                    path = latest.path,
+                    content = latest.content,
+                    version = latest.version,
+                    size = latest.size,
+                    mtimeMs = latest.mtimeMs,
+                    profile = profile,
+                )
+            }
+        }
+    }
+
+    fun keepMineConflict() {
+        val store = editorStore ?: return
+        scope.launch {
+            val outcome = store.resolveConflictKeepMine(profile, explicitConfirmation = true)
+            if (outcome is NativeNoteSaveOutcome.Saved) {
+                val snap = outcome.snapshot
+                notesStore.applyQuickEditorSave(
+                    vaultId = snap.vaultId,
+                    hostId = snap.hostId,
+                    path = snap.path,
+                    content = snap.content,
+                    version = snap.version,
+                    size = snap.size,
+                    mtimeMs = snap.mtimeMs,
+                    profile = profile,
+                )
+                onHaptic(NativeHapticStyle.SUCCESS)
+            }
+        }
+    }
+
+    fun resumeUnsavedDraft() {
+        val ed = editorState ?: return
+        val dVault = ed.vaultId ?: return
+        val dPath = ed.notePath ?: return
+        val dName = ed.vaultName?.ifBlank { dVault } ?: dVault
+        if (dVault == vaultId && ed.hostId == hostId) {
+            scope.launch {
+                notesStore.openNote(profile = profile, path = dPath, pushHistory = false, isOnline = isOnline)
+            }
+        } else {
+            onResumeDraftTarget?.invoke(dVault, dName, ed.hostId, dPath)
         }
     }
 
@@ -163,8 +297,13 @@ fun NativeNotesBrowserScreen(
                 FastPathRouteBuilder.notesDocumentHash(vaultId = vaultId, notePath = path, hostId = hostId),
             )
         } else {
-            scope.launch {
-                notesStore.openNote(profile = profile, path = path, pushHistory = false, isOnline = isOnline)
+            guardUnsavedDraft(targetPath = path) {
+                if (editorState != null && editorState.isEditing && !editorState.hasUnsavedChanges && !editorState.matches(vaultId, hostId, path)) {
+                    editorStore.exitEditMode()
+                }
+                scope.launch {
+                    notesStore.openNote(profile = profile, path = path, pushHistory = false, isOnline = isOnline)
+                }
             }
         }
     }
@@ -253,6 +392,24 @@ fun NativeNotesBrowserScreen(
                 onQuickAppendDraftChange = { notesStore.updateQuickAppendDraft(it) },
                 onSubmitQuickAppend = ::submitQuickAppend,
                 onDismissBanners = { notesStore.dismissBanners() },
+                editorState = editorState,
+                annotationsState = annotationsState,
+                vaultEntries = uiState.entries,
+                aliasesByPath = uiState.aliasesByPath,
+                onStartQuickEdit = editorStore?.let { { startQuickEdit(activeDoc) } },
+                onEditorDraftChange = editorStore?.let { s -> { txt: String -> s.updateDraftText(txt) } },
+                onEditorSave = editorStore?.let { ::saveQuickEdit },
+                onEditorReloadConflict = editorStore?.let { ::reloadConflict },
+                onEditorKeepMineConflict = editorStore?.let { ::keepMineConflict },
+                onEditorExit = editorStore?.let { s -> { s.exitEditMode() } },
+                onEditorDismissMessages = editorStore?.let { s -> { s.dismissMessages() } },
+                onResumeUnsavedDraft = ::resumeUnsavedDraft,
+                onDiscardUnsavedDraft = editorStore?.let { s -> { s.clearAll() } },
+                onCreateAnnotation = annotationsStore?.let { s -> { d -> scope.launch { s.createAnnotation(d, profile) } } },
+                onUpdateAnnotation = annotationsStore?.let { s -> { id, d -> scope.launch { s.updateAnnotation(id, d, profile) } } },
+                onDeleteAnnotation = annotationsStore?.let { s -> { id -> scope.launch { s.deleteAnnotation(id, profile) } } },
+                onRefreshAnnotations = annotationsStore?.let { s -> { scope.launch { s.load(profile, activeDoc.vaultId, activeDoc.path, activeDoc.hostId) } } },
+                onAskVaultAI = onAskVaultAI?.let { cb -> { prompt -> cb(activeDoc.vaultId, prompt, activeDoc.hostId) } },
                 onHaptic = onHaptic,
             )
             return@BoxWithConstraints
@@ -289,6 +446,15 @@ fun NativeNotesBrowserScreen(
                     onHaptic(NativeHapticStyle.LIGHT)
                     onStartFlashcardStudy(vaultId, activeVaultName, hostId, activeDoc?.path)
                 },
+                onOpenImportTriage = onOpenImportTriage?.let { cb ->
+                    {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        cb(vaultId, activeVaultName, hostId)
+                    }
+                },
+                outsideDraftEditorState = editorState?.takeIf { it.hasUnsavedDraftOutside(vaultId, hostId) },
+                onResumeOutsideDraft = ::resumeUnsavedDraft,
+                onDiscardOutsideDraft = { editorStore?.clearAll() },
                 onSearchChange = { q ->
                     notesStore.updateSearchQuery(q)
                     notesStore.scheduleOnlineSearch(profile = profile, isOnline = isOnline, coroutineScope = scope)
@@ -356,6 +522,24 @@ fun NativeNotesBrowserScreen(
                             onQuickAppendDraftChange = { notesStore.updateQuickAppendDraft(it) },
                             onSubmitQuickAppend = ::submitQuickAppend,
                             onDismissBanners = { notesStore.dismissBanners() },
+                            editorState = editorState,
+                            annotationsState = annotationsState,
+                            vaultEntries = uiState.entries,
+                            aliasesByPath = uiState.aliasesByPath,
+                            onStartQuickEdit = editorStore?.let { { startQuickEdit(activeDoc) } },
+                            onEditorDraftChange = editorStore?.let { s -> { txt: String -> s.updateDraftText(txt) } },
+                            onEditorSave = editorStore?.let { ::saveQuickEdit },
+                            onEditorReloadConflict = editorStore?.let { ::reloadConflict },
+                            onEditorKeepMineConflict = editorStore?.let { ::keepMineConflict },
+                            onEditorExit = editorStore?.let { s -> { s.exitEditMode() } },
+                            onEditorDismissMessages = editorStore?.let { s -> { s.dismissMessages() } },
+                            onResumeUnsavedDraft = ::resumeUnsavedDraft,
+                            onDiscardUnsavedDraft = editorStore?.let { s -> { s.clearAll() } },
+                            onCreateAnnotation = annotationsStore?.let { s -> { d -> scope.launch { s.createAnnotation(d, profile) } } },
+                            onUpdateAnnotation = annotationsStore?.let { s -> { id, d -> scope.launch { s.updateAnnotation(id, d, profile) } } },
+                            onDeleteAnnotation = annotationsStore?.let { s -> { id -> scope.launch { s.deleteAnnotation(id, profile) } } },
+                            onRefreshAnnotations = annotationsStore?.let { s -> { scope.launch { s.load(profile, activeDoc.vaultId, activeDoc.path, activeDoc.hostId) } } },
+                            onAskVaultAI = onAskVaultAI?.let { cb -> { prompt -> cb(activeDoc.vaultId, prompt, activeDoc.hostId) } },
                             onHaptic = onHaptic,
                         )
                     } else {
@@ -375,6 +559,28 @@ fun NativeNotesBrowserScreen(
             }
         }
     }
+
+    pendingDiscardAction?.let { proceed ->
+        val summary = editorState?.unsavedDraftSummary ?: "your current draft"
+        AlertDialog(
+            onDismissRequest = { pendingDiscardAction = null },
+            title = { Text("Discard unsaved edits?") },
+            text = { Text("You have unsaved edits in \"$summary\". Discard them to open this note?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDiscardAction = null
+                        proceed()
+                    },
+                ) {
+                    Text("Discard", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDiscardAction = null }) { Text("Cancel") }
+            },
+        )
+    }
 }
 
 @Composable
@@ -391,6 +597,10 @@ private fun NotesTreeSidebarPane(
     onRefresh: () -> Unit,
     onOpenFullWeb: () -> Unit,
     onStartFlashcardStudy: () -> Unit,
+    onOpenImportTriage: (() -> Unit)? = null,
+    outsideDraftEditorState: NativeNoteEditorUiState? = null,
+    onResumeOutsideDraft: (() -> Unit)? = null,
+    onDiscardOutsideDraft: (() -> Unit)? = null,
     onSearchChange: (String) -> Unit,
     onToggleDir: (String) -> Unit,
     onSelectPath: (String) -> Unit,
@@ -447,6 +657,18 @@ private fun NotesTreeSidebarPane(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (onOpenImportTriage != null) {
+                IconButton(
+                    onClick = onOpenImportTriage,
+                    modifier = Modifier.testTag("notesBrowser.importTriageButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Inbox,
+                        contentDescription = "Import Triage Queue",
+                        tint = PocketColors.Text,
+                    )
+                }
+            }
             IconButton(
                 onClick = onStartFlashcardStudy,
                 modifier = Modifier.testTag("notesBrowser.studyButton"),
@@ -479,6 +701,15 @@ private fun NotesTreeSidebarPane(
             }
         }
         HorizontalDivider(color = PocketColors.Border)
+
+        if (outsideDraftEditorState != null && onResumeOutsideDraft != null && onDiscardOutsideDraft != null) {
+            NativeUnsavedDraftBanner(
+                editorState = outsideDraftEditorState,
+                onResume = onResumeOutsideDraft,
+                onDiscardConfirmed = onDiscardOutsideDraft,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            )
+        }
 
         // ---- Search Bar ----
         OutlinedTextField(
@@ -782,6 +1013,10 @@ private fun SearchResultRow(
 private fun EmptyNoteReaderPlaceholder(
     vaultName: String,
     onStartFlashcardStudy: () -> Unit,
+    onOpenImportTriage: (() -> Unit)? = null,
+    outsideDraftEditorState: NativeNoteEditorUiState? = null,
+    onResumeOutsideDraft: (() -> Unit)? = null,
+    onDiscardOutsideDraft: (() -> Unit)? = null,
     onOpenFullWeb: () -> Unit,
 ) {
     Column(

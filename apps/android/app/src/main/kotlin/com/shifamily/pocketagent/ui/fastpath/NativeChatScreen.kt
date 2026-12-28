@@ -13,8 +13,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
@@ -128,6 +131,7 @@ import com.shifamily.pocketagent.core.FileBrowserOpenRequest
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatApprovalChoice
+import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
 import com.shifamily.pocketagent.core.NativeChatApprovalRequest
 import com.shifamily.pocketagent.core.NativeChatComposerAttachment
 import com.shifamily.pocketagent.core.NativeChatEntryRole
@@ -148,6 +152,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.SharePayloadExtractor
 import com.shifamily.pocketagent.scanner.rememberDocumentScannerLauncher
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
+import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.code.FileBrowserToolbarButton
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -184,9 +189,13 @@ fun NativeChatScreen(
     onOpenFullWebView: (hashRoute: String) -> Unit,
     onOpenDiffViewer: (DiffViewerOpenRequest) -> Unit,
     onOpenFileBrowser: ((FileBrowserOpenRequest) -> Unit)? = null,
+    onOpenBrowser: ((NativeBrowserOpenRequest) -> Unit)? = null,
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcr: () -> Unit,
     onShareRouteQr: (() -> Unit)? = null,
+    isInspectorOpen: Boolean = false,
+    onToggleInspector: (() -> Unit)? = null,
+    onTurnCompleted: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -202,6 +211,14 @@ fun NativeChatScreen(
     var pendingCameraAfterPermission by remember { mutableStateOf(false) }
     var pendingDictationAfterPermission by remember { mutableStateOf(false) }
     var dictationBaseDraft by remember { mutableStateOf("") }
+    var wasStreaming by remember(target.id) { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.isStreaming, isLocked, target.id) {
+        if (!isLocked && wasStreaming && !uiState.isStreaming) {
+            onTurnCompleted?.invoke()
+        }
+        wasStreaming = !isLocked && uiState.isStreaming
+    }
 
     val colorBadge = remember(profile, target.hostId) {
         HostColorTagResolver.resolveBadge(profile = profile, hostId = target.hostId)
@@ -398,8 +415,19 @@ fun NativeChatScreen(
         }
     }
 
-    // Auto-scroll smoothly to latest streaming message when near bottom.
-    LaunchedEffect(uiState.streamTick, uiState.timeline.size) {
+    // Clear jump-to-turn highlight as soon as the user manually scrolls the timeline so
+    // near-bottom auto-scroll resumes naturally.
+    LaunchedEffect(listState.interactionSource) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                chatStore.clearJumpHighlight()
+            }
+        }
+    }
+
+    // Auto-scroll smoothly to latest streaming message when near bottom (unless a search jump is active).
+    LaunchedEffect(uiState.streamTick, uiState.timeline.size, uiState.highlightedTimelineItemId) {
+        if (uiState.highlightedTimelineItemId != null) return@LaunchedEffect
         val total = uiState.timeline.size
         if (total > 0) {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -410,10 +438,23 @@ fun NativeChatScreen(
         }
     }
 
-    val skipApprovalsDisclosed = when (target) {
-        is FastPathTargetSelection.CodingSession -> target.skipPermissionsEnabled
-        is FastPathTargetSelection.PlannerChat -> target.skipToolApprovalsEnabled
-        else -> false
+    // Scroll straight to a matched turn jumped to from Global Search (PA-411).
+    LaunchedEffect(uiState.jumpScrollTick, uiState.highlightedTimelineItemId, uiState.timeline.size) {
+        val jumpId = uiState.highlightedTimelineItemId ?: return@LaunchedEffect
+        val idx = uiState.timeline.indexOfFirst { it.stableId == jumpId }
+        if (idx >= 0) {
+            listState.animateScrollToItem(idx)
+        }
+    }
+
+    val skipApprovalsDisclosed = if (uiState.target?.id == target.id) {
+        uiState.skipApprovalsEnabled
+    } else {
+        when (target) {
+            is FastPathTargetSelection.CodingSession -> target.skipPermissionsEnabled
+            is FastPathTargetSelection.PlannerChat -> target.skipToolApprovalsEnabled
+            else -> false
+        }
     }
 
     Column(
@@ -483,7 +524,7 @@ fun NativeChatScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         val dotColor = when {
-                            uiState.pendingApprovals.isNotEmpty() -> PocketColors.Warn
+                            uiState.pendingApprovals.isNotEmpty() || uiState.pendingBrowserHelps.isNotEmpty() -> PocketColors.Warn
                             uiState.isReconnecting -> PocketColors.Warn
                             uiState.isConnectedStream -> PocketColors.Ok
                             !uiState.sessionIsLive -> PocketColors.TextDim
@@ -495,6 +536,7 @@ fun NativeChatScreen(
                                 .background(dotColor, CircleShape),
                         )
                         val statusSuffix = when {
+                            uiState.pendingBrowserHelps.isNotEmpty() -> " · Browser help needed"
                             uiState.pendingApprovals.isNotEmpty() -> " · Approval needed"
                             uiState.isReconnecting -> " · Reconnecting…"
                             uiState.isStreaming -> " · Streaming…"
@@ -572,6 +614,30 @@ fun NativeChatScreen(
                             imageVector = Icons.Rounded.Difference,
                             contentDescription = if (target.isPlannerChat) "Artifacts" else "Diff",
                             tint = PocketColors.Text,
+                        )
+                    }
+                }
+
+                if (onToggleInspector != null && !isLocked) {
+                    IconButton(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.SELECTION)
+                            onToggleInspector()
+                        },
+                        modifier = Modifier
+                            .testTag("fastpath.chat.inspectorButton")
+                            .semantics {
+                                contentDescription = if (isInspectorOpen) {
+                                    "Close Workspace Inspector"
+                                } else {
+                                    "Open Workspace Inspector"
+                                }
+                            },
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
+                            contentDescription = "Inspector",
+                            tint = if (isInspectorOpen) PocketColors.Accent else PocketColors.Text,
                         )
                     }
                 }
@@ -698,6 +764,23 @@ fun NativeChatScreen(
                         items = uiState.timeline,
                         key = { it.stableId },
                     ) { item ->
+                        val isJumpHighlighted = uiState.highlightedTimelineItemId == item.stableId
+                        val rowModifier = if (isJumpHighlighted) {
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(PocketColors.Accent.copy(alpha = 0.11f))
+                                .border(
+                                    width = 1.5.dp,
+                                    color = PocketColors.Accent.copy(alpha = 0.65f),
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                .padding(6.dp)
+                                .testTag("fastpath.chat.highlightedItem")
+                        } else {
+                            Modifier.fillMaxWidth()
+                        }
+                        Box(modifier = rowModifier) {
                         when (item) {
                             is NativeChatTimelineItem.Message -> ChatMessageRow(
                                 item = item,
@@ -711,9 +794,42 @@ fun NativeChatScreen(
 
                             is NativeChatTimelineItem.ToolCall -> CollapsibleToolCallPill(tool = item.tool)
 
+                            is NativeChatTimelineItem.BrowserHelp -> {
+                                val helpReq = item.request
+                                val openReq = NativeBrowserOpenRequest(
+                                    browserId = helpReq.browserId,
+                                    hostId = target.hostId,
+                                    label = target.displayTitle,
+                                    initialHelpId = helpReq.id,
+                                    initialHelpReason = helpReq.reason,
+                                    initialChatId = (target as? FastPathTargetSelection.PlannerChat)?.chatId,
+                                    initialChatTitle = target.displayTitle,
+                                )
+                                NativeBrowserHelpInlineCard(
+                                    title = "Browser help needed",
+                                    reason = helpReq.reason,
+                                    hostBadge = colorBadge,
+                                    resolvedOutcome = helpReq.resolvedOutcome,
+                                    onOpenBrowser = {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        if (onOpenBrowser != null) {
+                                            onOpenBrowser(openReq)
+                                        } else {
+                                            onOpenFullWebView(openReq.fullWebHashRoute)
+                                        }
+                                    },
+                                    onOpenFullWeb = {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        onOpenFullWebView(openReq.fullWebHashRoute)
+                                    },
+                                    testTagPrefix = "nativeChat.browserHelp.${helpReq.id}",
+                                )
+                            }
+
                             is NativeChatTimelineItem.Notice -> NoticePillRow(item = item)
 
                             is NativeChatTimelineItem.TurnFooter -> TurnFooterRow(item = item)
+                        }
                         }
                     }
                 }

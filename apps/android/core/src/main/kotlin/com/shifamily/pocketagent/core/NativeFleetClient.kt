@@ -101,9 +101,30 @@ data class FleetPendingApprovalItem(
     val isInputTruncated: Boolean = false,
     val inputTotalChars: Int? = null,
     val hasQuestions: Boolean = false,
+    val browserId: String? = null,
+    val browserHelpId: String? = null,
+    val browserHelpReason: String? = null,
 ) {
-    val id: String = "${hostId ?: "local"}:${agentKind.wireValue}:$sessionId:${approvalId ?: "prompt"}"
+    val id: String = "${hostId ?: "local"}:${agentKind.wireValue}:$sessionId:${approvalId ?: browserHelpId ?: "prompt"}"
     val safePendingCount: Int = maxOf(1, pendingCount)
+
+    val isBrowserHelp: Boolean
+        get() = browserId != null && NativeBrowserIdValidator.isValid(browserId)
+
+    val browserOpenRequest: NativeBrowserOpenRequest?
+        get() {
+            val bid = browserId?.takeIf { NativeBrowserIdValidator.isValid(it) } ?: return null
+            return NativeBrowserOpenRequest(
+                browserId = bid,
+                hostId = hostId,
+                hostLabel = hostLabel,
+                label = title,
+                initialHelpId = browserHelpId,
+                initialHelpReason = browserHelpReason,
+                initialChatId = if (agentKind == NativeApprovalAgentKind.POCKET) sessionId else null,
+                initialChatTitle = title,
+            )
+        }
 
     val canDecideDirectly: Boolean
         get() = approvalId != null
@@ -391,6 +412,7 @@ data class FleetProjectItem(
     val gitBranch: String? = null,
     val gitStatus: String? = null,
     val isWorkspace: Boolean = true,
+    val browserId: String? = null,
     val chats: List<FleetProjectChatRef> = emptyList(),
     val worktrees: List<FleetProjectItem> = emptyList(),
 ) {
@@ -428,6 +450,7 @@ data class NativeFleetSnapshot(
     val plannerChats: List<FleetPlannerChatItem> = emptyList(),
     val projects: List<FleetProjectItem> = emptyList(),
     val vaults: List<FleetVaultItem> = emptyList(),
+    val browsers: List<NativeBrowserTreeEntry> = emptyList(),
     val partialWarnings: List<String> = emptyList(),
 )
 
@@ -669,7 +692,16 @@ private data class FleetHubAgentsSummaryResponseDto(
 private data class FleetProjectsResponseDto(
     val projects: List<ProjectDto> = emptyList(),
     val shells: List<ShellDto>? = null,
+    val browsers: List<BrowserTreeEntryDto>? = null,
 ) {
+    @Serializable
+    data class BrowserTreeEntryDto(
+        val id: String,
+        val kind: String,
+        val label: String,
+        val state: String,
+        val pendingHelp: Int? = null,
+    )
     @Serializable
     data class ChatDto(
         val id: String,
@@ -719,6 +751,7 @@ private data class FleetProjectsResponseDto(
         val gitStatus: String? = null,
         val hidden: Boolean? = null,
         val isWorkspace: Boolean? = null,
+        val browserId: String? = null,
         val chats: List<ChatDto>? = null,
         val worktrees: List<ProjectDto>? = null,
     )
@@ -1076,6 +1109,21 @@ class NativeFleetClient(
             )
         }
 
+        val mappedBrowsers = projectsOutcome.first?.browsers.orEmpty().mapNotNull { row ->
+            if (!NativeBrowserIdValidator.isValid(row.id)) return@mapNotNull null
+            val kind = NativeBrowserScopeKind.fromWire(row.kind) ?: return@mapNotNull null
+            val state = NativeBrowserState.fromWire(row.state) ?: return@mapNotNull null
+            NativeBrowserTreeEntry(
+                id = row.id,
+                kind = kind,
+                label = row.label,
+                state = state,
+                pendingHelp = row.pendingHelp ?: 0,
+                hostId = resolvedHostId,
+                hostLabel = resolvedHostLabel,
+            )
+        }
+
         return NativeFleetSnapshot(
             hosts = hosts,
             selectedHostId = resolvedHostId,
@@ -1085,6 +1133,7 @@ class NativeFleetClient(
             plannerChats = sortPlannerChats(plannerChats),
             projects = mappedProjects,
             vaults = mappedVaults,
+            browsers = mappedBrowsers,
             partialWarnings = warnings,
         )
     }
@@ -1454,6 +1503,21 @@ class NativeFleetClient(
                             val events = NativeChatEventParser.parseHistoryResponse(
                                 resp.body.toString(Charsets.UTF_8),
                             )
+                            if (item.approvalId == null) {
+                                val help = findPendingBrowserHelpEvent(events)
+                                if (help != null) {
+                                    enriched[idx] = item.copy(
+                                        route = FastPathRouteBuilder.browserHash(
+                                            browserId = help.browserId,
+                                            hostId = item.hostId,
+                                        ),
+                                        browserId = help.browserId,
+                                        browserHelpId = help.id,
+                                        browserHelpReason = help.reason,
+                                    )
+                                    continue
+                                }
+                            }
                             findPendingApproval(events, item.approvalId)
                         } catch (_: Exception) {
                             null
@@ -1549,6 +1613,7 @@ class NativeFleetClient(
             gitBranch = dto.gitBranch,
             gitStatus = dto.gitStatus,
             isWorkspace = dto.isWorkspace ?: true,
+            browserId = dto.browserId?.takeIf { NativeBrowserIdValidator.isValid(it) },
             chats = chats,
             worktrees = worktrees,
         )

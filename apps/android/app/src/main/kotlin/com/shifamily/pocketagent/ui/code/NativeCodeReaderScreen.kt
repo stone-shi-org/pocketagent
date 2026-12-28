@@ -70,10 +70,12 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -222,6 +224,8 @@ fun NativeCodeReaderScreen(
     onAskAgentDelivered: () -> Unit = {},
     onRequestSignIn: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
+    isEmbeddedInInspector: Boolean = false,
+    onSearchFocusChanged: ((Boolean) -> Unit)? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -243,7 +247,12 @@ fun NativeCodeReaderScreen(
         onDismiss()
     }
 
-    BackHandler(enabled = true) {
+    BackHandler(
+        enabled = !isEmbeddedInInspector ||
+            isShowingCodePaneOnCompact ||
+            uiState.searchQuery.isNotBlank() ||
+            uiState.currentDirPath.isNotEmpty(),
+    ) {
         when {
             isShowingCodePaneOnCompact -> {
                 fileBrowserStore.clearActiveFile()
@@ -267,8 +276,13 @@ fun NativeCodeReaderScreen(
 
     LaunchedEffect(isLocked) {
         if (isLocked) {
+            onSearchFocusChanged?.invoke(false)
             fileBrowserStore.setLocked(true)
-            cleanupAndDismiss()
+            if (isEmbeddedInInspector) {
+                fileBrowserStore.clearAll()
+            } else {
+                cleanupAndDismiss()
+            }
         }
     }
 
@@ -316,6 +330,7 @@ fun NativeCodeReaderScreen(
 
     DisposableEffect(request.id) {
         onDispose {
+            onSearchFocusChanged?.invoke(false)
             fileBrowserStore.clearAll()
         }
     }
@@ -361,9 +376,14 @@ fun NativeCodeReaderScreen(
             DiffViewerAskAgentDeliveryOutcome.DispatchedToWebView,
             -> {
                 onHaptic(NativeHapticStyle.SUCCESS)
-                fileBrowserStore.clearAll()
                 onAskAgentDelivered()
-                onDismiss()
+                if (isEmbeddedInInspector) {
+                    selectedLine = null
+                    feedback = CodeReaderFeedback.Info("Pre-filled prompt composer (not sent).")
+                } else {
+                    fileBrowserStore.clearAll()
+                    onDismiss()
+                }
             }
 
             is DiffViewerAskAgentDeliveryOutcome.Unavailable -> {
@@ -393,9 +413,16 @@ fun NativeCodeReaderScreen(
         color = PocketColors.Elevated,
         modifier = modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .testTag("codeReader.sheet"),
+            .then(
+                if (isEmbeddedInInspector) {
+                    Modifier
+                } else {
+                    Modifier
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                },
+            )
+            .testTag(if (isEmbeddedInInspector) "codeReader.embedded" else "codeReader.sheet"),
     ) {
         if (isLocked) {
             LockedPlaceholder("Unlock PocketAgent to browse workspace files.")
@@ -553,15 +580,17 @@ fun NativeCodeReaderScreen(
                                     )
                                 }
                             }
-                            TextButton(
-                                onClick = { cleanupAndDismiss() },
-                                modifier = Modifier.testTag("codeReader.doneButton"),
-                            ) {
-                                Text(
-                                    text = "Done",
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Accent,
-                                )
+                            if (!isEmbeddedInInspector) {
+                                TextButton(
+                                    onClick = { cleanupAndDismiss() },
+                                    modifier = Modifier.testTag("codeReader.doneButton"),
+                                ) {
+                                    Text(
+                                        text = "Done",
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = PocketColors.Accent,
+                                    )
+                                }
                             }
                         }
                     }
@@ -637,6 +666,7 @@ fun NativeCodeReaderScreen(
                                 }
                             },
                             onRequestSignIn = onRequestSignIn,
+                            onSearchFocusChanged = onSearchFocusChanged,
                             modifier = Modifier
                                 .widthIn(min = 260.dp, max = 340.dp)
                                 .fillMaxHeight()
@@ -764,6 +794,7 @@ fun NativeCodeReaderScreen(
                             }
                         },
                         onRequestSignIn = onRequestSignIn,
+                        onSearchFocusChanged = onSearchFocusChanged,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
@@ -783,8 +814,15 @@ private fun FileTreePane(
     onSelectEntry: (WorkspaceFileEntryDto) -> Unit,
     onRetry: () -> Unit,
     onRequestSignIn: (() -> Unit)?,
+    onSearchFocusChanged: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val latestOnSearchFocusChanged by rememberUpdatedState(onSearchFocusChanged)
+    DisposableEffect(Unit) {
+        onDispose {
+            latestOnSearchFocusChanged?.invoke(false)
+        }
+    }
     Column(modifier = modifier.testTag("codeReader.treePane")) {
         OutlinedTextField(
             value = uiState.searchQuery,
@@ -833,6 +871,7 @@ private fun FileTreePane(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp)
+                .onFocusChanged { latestOnSearchFocusChanged?.invoke(it.isFocused) }
                 .testTag("codeReader.searchField"),
         )
 

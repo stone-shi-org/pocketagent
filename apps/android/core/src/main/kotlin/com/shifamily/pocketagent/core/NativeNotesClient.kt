@@ -2370,6 +2370,12 @@ data class NativeNotesUiState(
     val errorMessage: String? = null,
     val isLocked: Boolean = false,
     val isAuthenticated: Boolean = true,
+    /**
+     * Monotonic counter incremented when an external launcher (e.g. Global Search, `PA-411`)
+     * requests opening a note so repeated taps on the exact same `initialNotePath` cleanly
+     * reopen the note in `NativeNotesBrowserScreen`. Reset to `0` on lock/logout/clear.
+     */
+    val openNoteRequestNonce: Long = 0L,
 ) {
     /** Instant local filtering over vault tree entries + aliases (zero network wait). */
     val localFilteredResults: List<NativeNoteSearchResult>
@@ -2507,6 +2513,13 @@ class NativeNotesBrowserStore(
     fun handleServerSwitched() = clearAll()
     fun handleServerDeleted() = clearAll()
 
+    /** Signals `NativeNotesBrowserScreen` to re-run `openVault` / `openNote` even for the same path. */
+    fun bumpOpenNoteRequestNonce() = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        _state.value = cur.copy(openNoteRequestNonce = cur.openNoteRequestNonce + 1L)
+    }
+
     fun dismissBanners() = synchronized(lock) {
         _state.value = _state.value.copy(
             conflictBannerMessage = null,
@@ -2536,6 +2549,58 @@ class NativeNotesBrowserStore(
         val cur = _state.value
         if (cur.isLocked) return@synchronized
         _state.value = cur.copy(quickAppendDraft = draft)
+    }
+
+    /**
+     * Synchronizes an in-memory quick-editor save (`PA-414`, mirroring iOS PA-402) back into
+     * the currently open [NativeNotesUiState.activeDocument] strictly when
+     * `(vaultId, hostId, path)` all match, and updates the opt-in offline cache if enabled.
+     */
+    fun applyQuickEditorSave(
+        vaultId: String,
+        hostId: String?,
+        path: String,
+        content: String,
+        version: String,
+        size: Int,
+        mtimeMs: Double,
+        profile: ServerProfile,
+    ) {
+        val updatedDoc = synchronized(lock) {
+            val cur = _state.value
+            val current = cur.activeDocument ?: return
+            if (cur.isLocked ||
+                current.vaultId != vaultId ||
+                current.hostId != hostId ||
+                current.path != path
+            ) {
+                return
+            }
+            val parsedFm = NativeNoteMarkdownParser.parseFrontmatter(content).first
+            val next = current.copy(
+                content = content,
+                version = version,
+                size = maxOf(0, size),
+                mtimeMs = mtimeMs,
+                frontmatter = parsedFm,
+                title = parsedFm.title?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: NativeNotesPathPolicy.displayTitle(path),
+                mastery = parsedFm.mastery ?: current.mastery,
+                lastReviewed = parsedFm.lastReviewed ?: current.lastReviewed,
+                nextReview = parsedFm.nextReview ?: current.nextReview,
+                track = parsedFm.track ?: current.track,
+                trackTitle = parsedFm.trackTitle ?: current.trackTitle,
+                isOfflineFallback = false,
+            )
+            _state.value = cur.copy(
+                activeDocument = next,
+                conflictBannerMessage = null,
+                errorMessage = null,
+                statusBannerMessage = "Saved ${next.name}.",
+            )
+            next
+        }
+        persistToOptInCacheIfEnabled(updatedDoc, profile)
     }
 
     suspend fun openVault(

@@ -994,4 +994,162 @@ object AppLockPolicy {
      * Native Usage & Quota API fetches are strictly refused while App Lock is active (`PA-406`).
      */
     fun allowsUsageNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native PA-224 Pending Device Approval screen (`PA-415`, mirroring iOS PA-403) must stay
+     * hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsDeviceApprovalPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * PA-224 device lookup, approval, denial, and session revocation are strictly refused
+     * while App Lock is active (`PA-415`).
+     */
+    fun allowsDeviceApprovalAction(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Fleet Admin Console (`PA-415`, mirroring iOS PA-403) must stay hidden and
+     * strictly wiped from memory while App Lock is active.
+     */
+    fun allowsFleetAdminPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Fleet Admin host health, drain state, CLI catalog, and provider/MCP fetches are
+     * strictly refused while App Lock is active (`PA-415`).
+     */
+    fun allowsFleetAdminNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Fleet Admin destructive/state-changing actions (drain/restart, CLI install/update)
+     * are strictly refused while App Lock is active (`PA-415`).
+     */
+    fun allowsFleetAdminMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Zero-Secret Providers, Models & MCP Health Inspector (`PA-415`, mirroring iOS PA-403)
+     * must stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsProvidersHealthPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Markdown Quick-Editor (`PA-414`, mirroring iOS PA-402) must stay hidden and
+     * strictly clear unsaved drafts & conflict buffers from memory while App Lock is active.
+     */
+    fun allowsNoteEditorPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Markdown Quick-Editor saves (`PUT .../note`) are strictly refused while
+     * App Lock is active (`PA-414`).
+     */
+    fun allowsNoteEditorMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Personal Note Annotations (`PA-414`, mirroring iOS PA-402) must stay hidden and
+     * strictly wiped from memory while App Lock is active.
+     */
+    fun allowsAnnotationsPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Personal Note Annotation mutations (`POST`/`PATCH`/`DELETE .../annotations`) are
+     * strictly refused while App Lock is active (`PA-414`).
+     */
+    fun allowsAnnotationsMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Knowledge Studio Import Triage Queue (`PA-414`, mirroring iOS PA-402) must stay
+     * hidden and wiped from memory while App Lock is active.
+     */
+    fun allowsImportTriagePresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Import Triage sync, batch updates, AI classify, and materialization calls are
+     * strictly refused while App Lock is active (`PA-414`).
+     */
+    fun allowsImportTriageMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Document Workspaces Browser & Artifact Viewer preview (`PA-414`, mirroring
+     * iOS PA-402) must stay hidden, dismiss any active preview temp dir, and wipe memory on lock.
+     */
+    fun allowsDocWorkspacesPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Document Workspaces listing, search, preview, and download requests are strictly
+     * refused while App Lock is active (`PA-414`).
+     */
+    fun allowsDocWorkspacesNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Docked / modal Side-by-Side Workspace Inspector Split Pane (`PA-413`, mirroring iOS PA-401)
+     * must stay hidden and wipe all session-scoped state (paired terminal, diffs, file previews)
+     * while App Lock is active.
+     */
+    fun allowsWorkspaceInspectorPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Git Worktree Manager (`PA-413`, mirroring iOS PA-401) must stay hidden and wipe
+     * repository lists, pending confirmations, and remote-branch offers while App Lock is active.
+     */
+    fun allowsWorktreeManagerPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Git Worktree Manager inventory fetches (`GET /api/workspaces`, `/api/projects`)
+     * are strictly refused while App Lock is active (`PA-413`).
+     */
+    fun allowsWorktreeNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Git Worktree create, local delete, and remote-branch delete mutations are strictly
+     * refused while App Lock is active (`PA-413`).
+     */
+    fun allowsWorktreeMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native 60 fps Shared Browser Live Viewer (`PA-412`, mirroring iOS PA-400) must stay
+     * hidden and immediately zero/wipe its strictly in-memory frame buffer while App Lock is active.
+     */
+    fun allowsNativeBrowserPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Shared Browser REST & WebSocket network activity (list, start/stop, screencast WS,
+     * reconnect) is strictly refused while App Lock is active (`PA-412`).
+     */
+    fun allowsNativeBrowserNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Explicit manual user input forwarding (taps, drags, scrolling, typing, navigation)
+     * to the shared browser is strictly refused while App Lock is active (`PA-412`).
+     */
+    fun allowsNativeBrowserInput(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.BRIDGE_ACTION, isLocked = isLocked)
+
+    /**
+     * Resolving a `browser_help_request` ("Done — Hand Back to Agent" / Cancel) requires explicit
+     * human confirmation and is strictly refused while App Lock is active (`PA-412`).
+     */
+    fun allowsNativeBrowserHelpResolution(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.BRIDGE_ACTION, isLocked = isLocked)
+
+    /**
+     * Unified 120 Hz Native Global Search (`PA-411`, mirroring iOS `PA-399`) must stay hidden and
+     * immediately wipe all queries and result snippets from memory while App Lock is active.
+     */
+    fun allowsGlobalSearchPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Global Search network requests (`/api/transcripts/search*`, `/api/notes/search`,
+     * `/api/hub/{transcripts,notes}/search`) are strictly refused while App Lock is active (`PA-411`).
+     */
+    fun allowsGlobalSearchNetworkActivity(isLocked: Boolean): Boolean = !isLocked
 }

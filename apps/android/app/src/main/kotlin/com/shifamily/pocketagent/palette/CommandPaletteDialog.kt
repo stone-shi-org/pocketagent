@@ -899,6 +899,7 @@ private fun KeyHintChip(
 
 private fun paletteItemIcon(item: CommandPaletteItem): ImageVector {
     when (item.builtInAction) {
+        CommandPaletteBuiltInAction.GLOBAL_SEARCH -> return Icons.Rounded.Search
         CommandPaletteBuiltInAction.QUICK_CAPTURE -> return Icons.Rounded.AddCircleOutline
         CommandPaletteBuiltInAction.SWITCH_SERVER -> return Icons.Rounded.Dns
         CommandPaletteBuiltInAction.NEW_WINDOW -> return Icons.AutoMirrored.Rounded.OpenInNew

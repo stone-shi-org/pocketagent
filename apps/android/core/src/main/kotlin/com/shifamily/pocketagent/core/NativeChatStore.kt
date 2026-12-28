@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -67,8 +69,33 @@ data class NativeChatTurnStats(
         }
 }
 
+/**
+ * An inline `browser_help_request` card surfaced inside `NativeChatScreen` when a
+ * Pocket Agent pauses on a login wall, 2FA prompt, or CAPTCHA (`PA-412`, mirroring iOS PA-400).
+ */
+data class NativeChatBrowserHelpRequest(
+    val id: String,
+    val browserId: String,
+    val reason: String,
+    val resolvedOutcome: String? = null,
+) {
+    val isResolved: Boolean
+        get() = resolvedOutcome != null
+}
+
 sealed class NativeChatTimelineItem {
     abstract val stableId: String
+
+    /** Raw underlying event/tool ID without the visual row prefix (used by jump-to-turn matching). */
+    val rawEventId: String
+        get() = when (this) {
+            is Message -> id
+            is Thinking -> id
+            is ToolCall -> tool.id
+            is BrowserHelp -> request.id
+            is Notice -> id
+            is TurnFooter -> id
+        }
 
     data class Message(
         val id: String,
@@ -91,6 +118,10 @@ sealed class NativeChatTimelineItem {
 
     data class ToolCall(val tool: NativeChatToolCallItem) : NativeChatTimelineItem() {
         override val stableId: String = "tool:${tool.id}"
+    }
+
+    data class BrowserHelp(val request: NativeChatBrowserHelpRequest) : NativeChatTimelineItem() {
+        override val stableId: String = "browserHelp:${request.id}"
     }
 
     data class Notice(
@@ -374,11 +405,21 @@ data class NativeChatReconnectBackoffPolicy(
     }
 }
 
+/** Strictly memory-only pending jump-to-turn request from Global Search (`PA-411`). */
+data class NativeChatJumpTarget(
+    val profileId: String,
+    val targetId: String,
+    val turnIndex: Int?,
+    val eventId: String?,
+    val nonce: Long = 0L,
+)
+
 /** Strictly memory-only state published by [NativeChatStore]. */
 data class NativeChatUiState(
     val target: FastPathTargetSelection? = null,
     val timeline: List<NativeChatTimelineItem> = emptyList(),
     val pendingApprovals: List<NativeChatApprovalRequest> = emptyList(),
+    val pendingBrowserHelps: List<NativeChatBrowserHelpRequest> = emptyList(),
     val isLoadingHistory: Boolean = false,
     val isStreaming: Boolean = false,
     val isSending: Boolean = false,
@@ -397,6 +438,9 @@ data class NativeChatUiState(
     val draftText: String = "",
     val stagedAttachments: List<NativeChatComposerAttachment> = emptyList(),
     val streamTick: Long = 0L,
+    val highlightedTimelineItemId: String? = null,
+    val jumpScrollTick: Long = 0L,
+    val skipApprovalsEnabled: Boolean = false,
 ) {
     val canSendCurrentDraft: Boolean
         get() {
@@ -409,6 +453,7 @@ data class NativeChatUiState(
                 is FastPathTargetSelection.CodingSession -> sessionIsLive && isConnectedStream
                 is FastPathTargetSelection.Conversation,
                 is FastPathTargetSelection.NotesVault,
+                is FastPathTargetSelection.DocWorkspace,
                 is FastPathTargetSelection.TerminalSession,
                 -> false
             }
@@ -466,6 +511,7 @@ class NativeChatStore(
     val promptQueueStore: NativePromptQueueStore = NativePromptQueueStore(initialLocked = initialLocked),
     private val reconnectBackoff: NativeChatReconnectBackoffPolicy = NativeChatReconnectBackoffPolicy.DEFAULT,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val jumpHighlightDurationMs: Long = DEFAULT_JUMP_HIGHLIGHT_DURATION_MS,
 ) {
     private val lock = Any()
     private val _state = MutableStateFlow(NativeChatUiState(isLocked = initialLocked))
@@ -507,6 +553,16 @@ class NativeChatStore(
     private var isStreamClosedForSessionEnd: Boolean = false
     private var pendingAskAgentPrefill: PendingAskAgentPrefill? = null
     private var pendingLaunchInitialPrompt: PendingLaunchInitialPrompt? = null
+    private var pendingJumpTarget: NativeChatJumpTarget? = null
+    private var jumpNonceCounter: Long = 0L
+    private var isHistoryWindowed: Boolean = false
+    private var jumpHighlightClearJob: Job? = null
+    private var jumpRefetchJob: Job? = null
+    /**
+     * True strictly while a live `NativeChatScreen` is attached to this store (set in [open]
+     * and cleared in [disconnectStreamsForDisappear], [closeActiveTarget], and [clearLocked]).
+     */
+    private var isViewAttached: Boolean = false
 
     val activeSessionKey: NativePromptSessionKey?
         get() = synchronized(lock) { activeSessionKeyLocked() }
@@ -576,6 +632,40 @@ class NativeChatStore(
         val next = if (cur.draftText.trim().isEmpty()) trimmed else "${cur.draftText}\n$trimmed"
         _state.value = cur.copy(draftText = next)
         persistActiveDraftInMemoryLocked()
+    }
+
+    /**
+     * Pre-fills the strictly memory-only draft for `(profileId, targetId)` without EVER
+     * auto-sending (used by PA-414 1-tap "Ask Vault AI" on personal note annotations).
+     * Updates the live composer immediately if that exact target is already active;
+     * otherwise stores it in `promptQueueStore` (wiped on App Lock, logout, switch, or delete)
+     * so opening that target hydrates it into the composer.
+     */
+    fun prefillDraftInMemory(
+        text: String,
+        profileId: String,
+        targetId: String,
+    ): Boolean = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)) {
+            return@synchronized false
+        }
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || profileId.isBlank() || targetId.isBlank()) {
+            return@synchronized false
+        }
+        val key = NativePromptSessionKey(profileId = profileId, targetId = targetId)
+        val existing = if (activeProfile?.id == profileId && cur.target?.id == targetId) {
+            cur.draftText
+        } else {
+            promptQueueStore.draft(key)
+        }
+        val combined = if (existing.trim().isEmpty()) trimmed else "$existing\n$trimmed"
+        promptQueueStore.saveDraft(combined, key)
+        if (activeProfile?.id == profileId && cur.target?.id == targetId) {
+            _state.value = cur.copy(draftText = combined)
+        }
+        true
     }
 
     /**
@@ -689,6 +779,30 @@ class NativeChatStore(
         )
     }
 
+    /**
+     * Optimistically marks a `browser_help_request` resolved in this chat timeline
+     * right after the user taps "Done — Hand Back to Agent" (or Cancel) in `NativeBrowserScreen`.
+     */
+    fun markBrowserHelpResolvedLocally(helpId: String, outcome: NativeBrowserHelpOutcome) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        val remaining = cur.pendingBrowserHelps.filterNot { it.id == helpId }
+        val updatedTimeline = cur.timeline.map { item ->
+            if (item is NativeChatTimelineItem.BrowserHelp && item.request.id == helpId) {
+                item.copy(request = item.request.copy(resolvedOutcome = outcome.wireValue))
+            } else {
+                item
+            }
+        }
+        if (remaining.size != cur.pendingBrowserHelps.size || updatedTimeline != cur.timeline) {
+            _state.value = cur.copy(
+                timeline = updatedTimeline,
+                pendingBrowserHelps = remaining,
+                streamTick = cur.streamTick + 1L,
+            )
+        }
+    }
+
     fun setLocked(locked: Boolean) = synchronized(lock) {
         promptQueueStore.setLocked(locked)
         if (locked) {
@@ -748,12 +862,266 @@ class NativeChatStore(
             persistActiveDraftInMemoryLocked()
         }
         val preservedPrefill = pendingAskAgentPrefill?.takeIf { it.targetId != targetId }
+        val preservedJump = pendingJumpTarget?.takeIf { !_state.value.isLocked && it.targetId != targetId }
         clearLocked(
             locked = _state.value.isLocked,
             clearPromptQueueStore = false,
             deferSessionEditSocketClose = true,
         )
         pendingAskAgentPrefill = preservedPrefill
+        pendingJumpTarget = preservedJump
+    }
+
+    // ---- Jump-to-Turn Navigation from Global Search (PA-411, Strictly Memory-Only) ----
+
+    /**
+     * Queues a jump-to-turn request for `(profileId, targetId)`. Only consumes immediately
+     * when a live `NativeChatScreen` is currently attached to that exact target and history
+     * has finished loading; otherwise retains it so the upcoming [open] resolves and highlights
+     * the matched turn once the reopened view mounts.
+     */
+    fun requestJumpToTurn(
+        profileId: String,
+        targetId: String,
+        turnIndex: Int?,
+        eventId: String?,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !AppLockPolicy.allowsGlobalSearchPresentation(isLocked = cur.isLocked)) {
+            pendingJumpTarget = null
+            return@synchronized
+        }
+        jumpNonceCounter += 1L
+        val jump = NativeChatJumpTarget(
+            profileId = profileId,
+            targetId = targetId,
+            turnIndex = turnIndex?.takeIf { it >= 0 },
+            eventId = eventId?.trim()?.takeIf { it.isNotEmpty() },
+            nonce = jumpNonceCounter,
+        )
+        pendingJumpTarget = jump
+        val activeProf = activeProfile
+        val currentTarget = cur.target
+        if (isViewAttached &&
+            activeProf != null &&
+            activeProf.id == profileId &&
+            currentTarget != null &&
+            currentTarget.id == targetId &&
+            !cur.isLoadingHistory
+        ) {
+            val directMatch = when {
+                jump.eventId != null -> resolveJumpTargetTimelineItemId(
+                    timeline = cur.timeline,
+                    target = jump,
+                    isTimelineWindowed = true,
+                )
+                !isHistoryWindowed -> resolveJumpTargetTimelineItemId(
+                    timeline = cur.timeline,
+                    target = jump,
+                    isTimelineWindowed = false,
+                )
+                else -> null
+            }
+            if (directMatch != null) {
+                pendingJumpTarget = null
+                jumpRefetchJob?.cancel()
+                jumpRefetchJob = null
+                val nextTick = cur.jumpScrollTick + 1L
+                _state.value = cur.copy(
+                    highlightedTimelineItemId = directMatch,
+                    jumpScrollTick = nextTick,
+                )
+                scheduleJumpHighlightAutoClearLocked(
+                    matchedId = directMatch,
+                    capturedGen = stateGeneration,
+                    capturedTick = nextTick,
+                )
+            } else if (currentTarget is FastPathTargetSelection.CodingSession ||
+                currentTarget is FastPathTargetSelection.Conversation
+            ) {
+                refetchWindowedHistoryForJumpLocked(
+                    profile = activeProf,
+                    target = currentTarget,
+                    jump = jump,
+                )
+            } else {
+                pendingJumpTarget = null
+            }
+        }
+    }
+
+    fun clearJumpHighlight() = synchronized(lock) {
+        jumpHighlightClearJob?.cancel()
+        jumpHighlightClearJob = null
+        val cur = _state.value
+        if (cur.highlightedTimelineItemId != null) {
+            _state.value = cur.copy(highlightedTimelineItemId = null)
+        }
+    }
+
+    private fun scheduleJumpHighlightAutoClearLocked(
+        matchedId: String,
+        capturedGen: Long,
+        capturedTick: Long,
+    ) {
+        jumpHighlightClearJob?.cancel()
+        jumpHighlightClearJob = null
+        val duration = jumpHighlightDurationMs
+        if (duration <= 0L) return
+        jumpHighlightClearJob = scope.launch {
+            delay(duration)
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked &&
+                    stateGeneration == capturedGen &&
+                    cur.jumpScrollTick == capturedTick &&
+                    cur.highlightedTimelineItemId == matchedId
+                ) {
+                    _state.value = cur.copy(highlightedTimelineItemId = null)
+                }
+            }
+        }
+    }
+
+    private fun refetchWindowedHistoryForJumpLocked(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        jump: NativeChatJumpTarget,
+    ) {
+        val window = NativeChatHistoryWindow(
+            aroundEventId = jump.eventId,
+            aroundTurnIndex = jump.turnIndex,
+        ).takeIf { it.hasParams } ?: run {
+            pendingJumpTarget = null
+            return
+        }
+        jumpRefetchJob?.cancel()
+        val capturedGen = stateGeneration
+        jumpRefetchJob = scope.launch {
+            try {
+                val refetched = service.fetchHistory(
+                    profile = profile,
+                    target = target,
+                    historyWindow = window,
+                )
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != capturedGen || pendingJumpTarget?.nonce != jump.nonce) {
+                        return@synchronized
+                    }
+                    pendingJumpTarget = null
+                    if (refetched.isEmpty()) {
+                        return@synchronized
+                    }
+                    val prevState = cur
+                    val prevSeenKeys = seenEventKeys.toSet()
+                    val prevWindowed = isHistoryWindowed
+
+                    seenEventKeys.clear()
+                    _state.value = cur.copy(
+                        timeline = emptyList(),
+                        highlightedTimelineItemId = null,
+                    )
+                    for (ev in refetched) {
+                        applyEventLocked(ev, NativeChatStreamSource.HISTORY)
+                    }
+                    val refetchedWindowed = target !is FastPathTargetSelection.PlannerChat &&
+                        refetched.size >= SERVER_DEFAULT_HISTORY_WINDOW_EVENTS
+                    val matchedId = resolveJumpTargetTimelineItemId(
+                        timeline = _state.value.timeline,
+                        target = jump,
+                        isTimelineWindowed = refetchedWindowed || jump.eventId != null,
+                    )
+                    if (matchedId != null) {
+                        isHistoryWindowed = refetchedWindowed
+                        val nextTick = _state.value.jumpScrollTick + 1L
+                        _state.value = _state.value.copy(
+                            pendingApprovals = prevState.pendingApprovals,
+                            pendingBrowserHelps = prevState.pendingBrowserHelps,
+                            highlightedTimelineItemId = matchedId,
+                            jumpScrollTick = nextTick,
+                        )
+                        scheduleJumpHighlightAutoClearLocked(
+                            matchedId = matchedId,
+                            capturedGen = capturedGen,
+                            capturedTick = nextTick,
+                        )
+                    } else if (jump.eventId == null) {
+                        // Show the server's centered window around turnIndex without highlighting a wrong turn.
+                        isHistoryWindowed = refetchedWindowed
+                        _state.value = _state.value.copy(
+                            pendingApprovals = prevState.pendingApprovals,
+                            pendingBrowserHelps = prevState.pendingBrowserHelps,
+                        )
+                    } else {
+                        // Event still absent even in refetched window; keep prior timeline intact.
+                        seenEventKeys.clear()
+                        seenEventKeys.addAll(prevSeenKeys)
+                        isHistoryWindowed = prevWindowed
+                        _state.value = prevState
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: NativeChatError) {
+                var notifyUnauth = false
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != capturedGen) return@synchronized
+                    if (pendingJumpTarget?.nonce == jump.nonce) {
+                        pendingJumpTarget = null
+                    }
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true, errorMessage = err.userMessage)
+                        notifyUnauth = true
+                    }
+                }
+                if (notifyUnauth) onUnauthorized?.invoke()
+            } catch (_: Exception) {
+                synchronized(lock) {
+                    if (stateGeneration == capturedGen && pendingJumpTarget?.nonce == jump.nonce) {
+                        pendingJumpTarget = null
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applyPendingJumpTargetIfMatchingLocked(
+        profileId: String,
+        targetId: String,
+        keepIfUnmatched: Boolean = false,
+    ) {
+        val cur = _state.value
+        val pending = pendingJumpTarget ?: return
+        if (cur.isLocked || pending.profileId != profileId || pending.targetId != targetId) {
+            return
+        }
+        if (cur.timeline.isEmpty() && keepIfUnmatched) {
+            return
+        }
+        val requireStrictWindow = isHistoryWindowed || (keepIfUnmatched && pending.eventId != null)
+        val matchedId = resolveJumpTargetTimelineItemId(
+            timeline = cur.timeline,
+            target = pending,
+            isTimelineWindowed = requireStrictWindow,
+        )
+        if (matchedId == null && keepIfUnmatched) {
+            return
+        }
+        pendingJumpTarget = null
+        if (matchedId != null) {
+            val nextTick = cur.jumpScrollTick + 1L
+            _state.value = cur.copy(
+                highlightedTimelineItemId = matchedId,
+                jumpScrollTick = nextTick,
+            )
+            scheduleJumpHighlightAutoClearLocked(
+                matchedId = matchedId,
+                capturedGen = stateGeneration,
+                capturedTick = nextTick,
+            )
+        }
     }
 
     /** Explicitly clears the active native chat target while retaining unlocked in-memory draft recovery. */
@@ -816,7 +1184,7 @@ class NativeChatStore(
             return
         }
         val sessionKey = NativePromptSessionKey(profileId = resolvedProfile.id, targetId = target.id)
-        val capturedGen = synchronized(lock) {
+        val (capturedGen, historyWindow) = synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked) ||
                 !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked)
@@ -850,11 +1218,13 @@ class NativeChatStore(
             pendingIdleFlushConnectionId = null
             isFlushingLocalFollowUp = false
             isStreamClosedForSessionEnd = false
+            isHistoryWindowed = false
             val live = when (target) {
                 is FastPathTargetSelection.PlannerChat -> true
                 is FastPathTargetSelection.CodingSession -> target.isLive
                 is FastPathTargetSelection.Conversation,
                 is FastPathTargetSelection.NotesVault,
+                is FastPathTargetSelection.DocWorkspace,
                 is FastPathTargetSelection.TerminalSession,
                 -> false
             }
@@ -870,6 +1240,21 @@ class NativeChatStore(
             if (matchedLaunchPrompt == null) {
                 pendingLaunchInitialPrompt = null
             }
+            val matchedJump = pendingJumpTarget?.takeIf { pending ->
+                pending.profileId == resolvedProfile.id && pending.targetId == target.id
+            }
+            pendingJumpTarget = matchedJump
+            val jumpWindow = if (matchedJump != null &&
+                (target is FastPathTargetSelection.CodingSession || target is FastPathTargetSelection.Conversation)
+            ) {
+                NativeChatHistoryWindow(
+                    aroundEventId = matchedJump.eventId,
+                    aroundTurnIndex = matchedJump.turnIndex,
+                ).takeIf { it.hasParams }
+            } else {
+                null
+            }
+            isViewAttached = true
             val restoredDraft = promptQueueStore.draft(sessionKey)
             val prefillText = matchedPrefill?.payload?.promptText?.trim().orEmpty()
             val combinedDraft = when {
@@ -893,22 +1278,72 @@ class NativeChatStore(
                 queuedPrompts = queued,
                 queuedPromptCount = queued.size,
                 isMutatingQueue = promptQueueStore.isMutatingQueue,
+                skipApprovalsEnabled = target.initialSkipApprovalsEnabled(),
             )
             if (prefillText.isNotEmpty() || matchedLaunchPrompt != null) {
                 promptQueueStore.saveDraft(initialDraft, sessionKey)
             }
-            stateGeneration
+            stateGeneration to jumpWindow
         }
 
         try {
-            val history = service.fetchHistory(profile = resolvedProfile, target = target)
+            val (history, targetMetadata) = coroutineScope {
+                val metadataDeferred = if (target is FastPathTargetSelection.CodingSession ||
+                    target is FastPathTargetSelection.PlannerChat
+                ) {
+                    async {
+                        try {
+                            service.fetchTargetMetadata(profile = resolvedProfile, target = target)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (err: NativeChatError) {
+                            if (err == NativeChatError.Unauthorized ||
+                                err == NativeChatError.CrossOriginRedirectRefused
+                            ) {
+                                throw err
+                            }
+                            null
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                } else {
+                    null
+                }
+                val fetchedHistory = service.fetchHistory(
+                    profile = resolvedProfile,
+                    target = target,
+                    historyWindow = historyWindow,
+                )
+                val fetchedMetadata = metadataDeferred?.await()
+                fetchedHistory to fetchedMetadata
+            }
             val stillValid = synchronized(lock) {
                 val cur = _state.value
                 if (cur.isLocked || stateGeneration != capturedGen) return
                 for (ev in history) {
                     applyEventLocked(ev, NativeChatStreamSource.HISTORY)
                 }
-                _state.value = _state.value.copy(isLoadingHistory = false)
+                isHistoryWindowed = target !is FastPathTargetSelection.PlannerChat &&
+                    history.size >= SERVER_DEFAULT_HISTORY_WINDOW_EVENTS
+                val effectiveSkip = targetMetadata?.skipApprovalsEnabled ?: _state.value.skipApprovalsEnabled
+                val updatedTarget = if (targetMetadata != null) {
+                    _state.value.target?.withSkipApprovalsEnabled(targetMetadata.skipApprovalsEnabled)
+                } else {
+                    _state.value.target
+                }
+                _state.value = _state.value.copy(
+                    target = updatedTarget,
+                    skipApprovalsEnabled = effectiveSkip,
+                    isLoadingHistory = false,
+                    highlightedTimelineItemId = null,
+                )
+                val awaitsStreamReplay = target is FastPathTargetSelection.CodingSession && target.isLive
+                applyPendingJumpTargetIfMatchingLocked(
+                    profileId = resolvedProfile.id,
+                    targetId = target.id,
+                    keepIfUnmatched = awaitsStreamReplay,
+                )
                 true
             }
             if (stillValid && target is FastPathTargetSelection.PlannerChat) {
@@ -1011,6 +1446,7 @@ class NativeChatStore(
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> restoreUnconsumedLaunchPromptToDraftIfMatching(
                 profile = resolvedProfile,
@@ -1123,7 +1559,14 @@ class NativeChatStore(
             }
             val trimmed = rawText.trim()
             if (trimmed.isEmpty() && cur.stagedAttachments.isEmpty()) return
-            _state.value = cur.copy(draftText = rawText, isSending = true, errorMessage = null)
+            jumpHighlightClearJob?.cancel()
+            jumpHighlightClearJob = null
+            _state.value = cur.copy(
+                draftText = rawText,
+                isSending = true,
+                errorMessage = null,
+                highlightedTimelineItemId = null,
+            )
             SendSnapshot(cur.target, trimmed, cur.stagedAttachments, stateGeneration)
         }
 
@@ -1474,6 +1917,7 @@ class NativeChatStore(
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> synchronized(lock) {
                 val cur = _state.value
@@ -1632,6 +2076,7 @@ class NativeChatStore(
 
                     is FastPathTargetSelection.Conversation,
                     is FastPathTargetSelection.NotesVault,
+                    is FastPathTargetSelection.DocWorkspace,
                     is FastPathTargetSelection.TerminalSession,
                     -> Unit
                 }
@@ -1720,6 +2165,7 @@ class NativeChatStore(
 
                     is FastPathTargetSelection.Conversation,
                     is FastPathTargetSelection.NotesVault,
+                    is FastPathTargetSelection.DocWorkspace,
                     is FastPathTargetSelection.TerminalSession,
                     -> Unit
                 }
@@ -1804,6 +2250,7 @@ class NativeChatStore(
 
                     is FastPathTargetSelection.Conversation,
                     is FastPathTargetSelection.NotesVault,
+                    is FastPathTargetSelection.DocWorkspace,
                     is FastPathTargetSelection.TerminalSession,
                     -> Unit
                 }
@@ -2144,6 +2591,7 @@ class NativeChatStore(
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
             is FastPathTargetSelection.TerminalSession,
             -> {
                 synchronized(lock) {
@@ -2193,6 +2641,7 @@ class NativeChatStore(
         var hapticToEmit: NativeHapticStyle? = null
         val timeline = cur.timeline.toMutableList()
         var pendingApprovals = cur.pendingApprovals
+        var pendingBrowserHelps = cur.pendingBrowserHelps
         var isStreaming = cur.isStreaming
         var queuedPromptCount = cur.queuedPromptCount
 
@@ -2409,13 +2858,42 @@ class NativeChatStore(
             }
 
             is NativeChatEvent.BrowserHelpRequest -> {
-                timeline.add(
-                    NativeChatTimelineItem.Notice(
+                if (NativeBrowserIdValidator.isValid(event.browserId)) {
+                    val req = NativeChatBrowserHelpRequest(
                         id = event.id,
-                        level = "warn",
-                        text = "Browser input needed: ${event.reason} (Open Full View)",
-                    ),
-                )
+                        browserId = event.browserId,
+                        reason = event.reason,
+                    )
+                    if (timeline.none { it is NativeChatTimelineItem.BrowserHelp && it.request.id == event.id }) {
+                        timeline.add(NativeChatTimelineItem.BrowserHelp(req))
+                    }
+                    if (pendingBrowserHelps.none { it.id == event.id }) {
+                        pendingBrowserHelps = pendingBrowserHelps + req
+                    }
+                    if (!isReplayOrHistory) {
+                        hapticToEmit = NativeHapticStyle.WARNING
+                    }
+                } else {
+                    timeline.add(
+                        NativeChatTimelineItem.Notice(
+                            id = event.id,
+                            level = "warn",
+                            text = "Browser input needed: ${event.reason} (Open Full View)",
+                        ),
+                    )
+                }
+            }
+
+            is NativeChatEvent.BrowserHelpResolved -> {
+                pendingBrowserHelps = pendingBrowserHelps.filterNot { it.id == event.id }
+                for (idx in timeline.indices) {
+                    val item = timeline[idx]
+                    if (item is NativeChatTimelineItem.BrowserHelp && item.request.id == event.id) {
+                        timeline[idx] = item.copy(
+                            request = item.request.copy(resolvedOutcome = event.outcome),
+                        )
+                    }
+                }
             }
 
             is NativeChatEvent.PromptQueue -> {
@@ -2428,9 +2906,7 @@ class NativeChatStore(
                 }
             }
 
-            is NativeChatEvent.BrowserHelpResolved,
-            is NativeChatEvent.Unknown,
-            -> return null
+            is NativeChatEvent.Unknown -> return null
         }
 
         val liveKey = activeSessionKeyLocked()
@@ -2448,6 +2924,7 @@ class NativeChatStore(
         _state.value = cur.copy(
             timeline = timeline,
             pendingApprovals = pendingApprovals,
+            pendingBrowserHelps = pendingBrowserHelps,
             isStreaming = isStreaming,
             queuedPromptCount = effectiveQueuedCount,
             queuedPrompts = liveQueuedItems,
@@ -2490,6 +2967,7 @@ class NativeChatStore(
                         _state.value = cur.copy(
                             timeline = emptyList(),
                             pendingApprovals = emptyList(),
+                            pendingBrowserHelps = emptyList(),
                         )
                     }
                     if (frame.epoch != null) {
@@ -2512,9 +2990,20 @@ class NativeChatStore(
                         }
                         existing
                     }
+                    if (frame.replayTruncated) {
+                        isHistoryWindowed = true
+                    }
                     hasAttachedStructuredOnce = true
                     attachedStructuredConnectionId = connectionId
+                    val effectiveSkip = frame.skipPermissionsEnabled ?: _state.value.skipApprovalsEnabled
+                    val updatedTarget = if (frame.skipPermissionsEnabled != null) {
+                        _state.value.target?.withSkipApprovalsEnabled(frame.skipPermissionsEnabled)
+                    } else {
+                        _state.value.target
+                    }
                     _state.value = _state.value.copy(
+                        target = updatedTarget,
+                        skipApprovalsEnabled = effectiveSkip,
                         isConnectedStream = true,
                         isReconnecting = false,
                         reconnectAttempt = 0,
@@ -2523,6 +3012,15 @@ class NativeChatStore(
                         isStreaming = frame.busy,
                         pendingApprovals = mergedPending,
                     )
+                    val attachedProfileId = activeProfile?.id
+                    val attachedTargetId = _state.value.target?.id
+                    if (attachedProfileId != null && attachedTargetId != null) {
+                        applyPendingJumpTargetIfMatchingLocked(
+                            profileId = attachedProfileId,
+                            targetId = attachedTargetId,
+                            keepIfUnmatched = false,
+                        )
+                    }
                     // Per-connection attach flush guard: after `.Attached` completes for the CURRENT
                     // connection, flush at most ONE local follow-up only if live, idle, and zero
                     // pending approvals. If `.Attached` arrived before `structuredSocket` was assigned,
@@ -2953,6 +3451,7 @@ class NativeChatStore(
             if (cur.target is FastPathTargetSelection.CodingSession && !cur.sessionIsLive) return
             if (cur.target is FastPathTargetSelection.Conversation ||
                 cur.target is FastPathTargetSelection.NotesVault ||
+                cur.target is FastPathTargetSelection.DocWorkspace ||
                 cur.target is FastPathTargetSelection.TerminalSession
             ) return
             reconnectJob?.cancel()
@@ -3027,6 +3526,7 @@ class NativeChatStore(
             _state.value = _state.value.copy(
                 timeline = emptyList(),
                 pendingApprovals = emptyList(),
+                pendingBrowserHelps = emptyList(),
                 isStreaming = false,
             )
             for (ev in history) {
@@ -3048,6 +3548,10 @@ class NativeChatStore(
         observerJob = null
         activeTurnJob?.cancel()
         activeTurnJob = null
+        jumpHighlightClearJob?.cancel()
+        jumpHighlightClearJob = null
+        jumpRefetchJob?.cancel()
+        jumpRefetchJob = null
         val currentSocket = structuredSocket
         structuredSocket = null
         if (deferSessionEditSocketClose &&
@@ -3099,6 +3603,9 @@ class NativeChatStore(
         isStreamClosedForSessionEnd = false
         pendingAskAgentPrefill = null
         pendingLaunchInitialPrompt = null
+        pendingJumpTarget = null
+        isHistoryWindowed = false
+        isViewAttached = false
         _state.value = NativeChatUiState(
             isLocked = locked,
             requiresWebLogin = requiresWebLogin,
@@ -3141,6 +3648,18 @@ class NativeChatStore(
         else -> false
     }
 
+    private fun FastPathTargetSelection.initialSkipApprovalsEnabled(): Boolean = when (this) {
+        is FastPathTargetSelection.CodingSession -> skipPermissionsEnabled
+        is FastPathTargetSelection.PlannerChat -> skipToolApprovalsEnabled
+        else -> false
+    }
+
+    private fun FastPathTargetSelection.withSkipApprovalsEnabled(enabled: Boolean): FastPathTargetSelection = when (this) {
+        is FastPathTargetSelection.CodingSession -> copy(skipPermissionsEnabled = enabled)
+        is FastPathTargetSelection.PlannerChat -> copy(skipToolApprovalsEnabled = enabled)
+        else -> this
+    }
+
     private data class SendSnapshot(
         val target: FastPathTargetSelection,
         val text: String,
@@ -3166,4 +3685,86 @@ class NativeChatStore(
         val generation: Long,
         val socket: NativeStructuredSessionSocket?,
     )
+
+    companion object {
+        const val DEFAULT_JUMP_HIGHLIGHT_DURATION_MS: Long = 3_000L
+        const val SERVER_DEFAULT_HISTORY_WINDOW_EVENTS: Int = 400
+        private val EVENT_ID_PREFIXES: List<String> = listOf("u_", "t_", "x_", "k_", "cc_", "co_")
+
+        /**
+         * Resolves a Global Search hit's `eventId` / `turnIndex` to a concrete
+         * [NativeChatTimelineItem.stableId] inside [timeline] (matching `eventId` first,
+         * mirroring `Transcript.tsx`'s `findJumpTargetTurnIndex`, then falling back to
+         * searchable turn index only when [isTimelineWindowed] is `false`).
+         */
+        fun resolveJumpTargetTimelineItemId(
+            timeline: List<NativeChatTimelineItem>,
+            target: NativeChatJumpTarget,
+            isTimelineWindowed: Boolean = false,
+        ): String? {
+            if (timeline.isEmpty()) return null
+
+            val rawEvent = target.eventId?.trim()?.takeIf { it.isNotEmpty() }
+            if (rawEvent != null) {
+                val candidates = buildSet {
+                    add(rawEvent)
+                    for (prefix in EVENT_ID_PREFIXES) add("$prefix$rawEvent")
+                }
+                val match = timeline.firstOrNull { item ->
+                    val raw = item.rawEventId
+                    if (raw in candidates || item.stableId == rawEvent) {
+                        true
+                    } else {
+                        EVENT_ID_PREFIXES.any { prefix ->
+                            raw.startsWith(prefix) && raw.removePrefix(prefix) == rawEvent
+                        }
+                    }
+                }
+                if (match != null) return match.stableId
+            }
+
+            if (isTimelineWindowed) return null
+
+            val turnIndex = target.turnIndex
+            if (turnIndex != null && turnIndex >= 0) {
+                val turnStartIds = ArrayList<String>()
+                var inTurn = false
+                for (item in timeline) {
+                    when (item) {
+                        is NativeChatTimelineItem.Message -> when (item.role) {
+                            NativeChatEntryRole.USER -> {
+                                turnStartIds.add(item.stableId)
+                                inTurn = true
+                            }
+                            NativeChatEntryRole.ASSISTANT -> {
+                                if (!inTurn && item.text.trim().isNotEmpty()) {
+                                    turnStartIds.add(item.stableId)
+                                    inTurn = true
+                                }
+                            }
+                            NativeChatEntryRole.SYSTEM -> Unit
+                        }
+                        is NativeChatTimelineItem.ToolCall -> {
+                            if (!inTurn) {
+                                turnStartIds.add(item.stableId)
+                                inTurn = true
+                            }
+                        }
+                        is NativeChatTimelineItem.TurnFooter -> {
+                            inTurn = false
+                        }
+                        is NativeChatTimelineItem.Thinking,
+                        is NativeChatTimelineItem.BrowserHelp,
+                        is NativeChatTimelineItem.Notice,
+                        -> Unit
+                    }
+                }
+                if (turnIndex < turnStartIds.size) {
+                    return turnStartIds[turnIndex]
+                }
+            }
+
+            return null
+        }
+    }
 }

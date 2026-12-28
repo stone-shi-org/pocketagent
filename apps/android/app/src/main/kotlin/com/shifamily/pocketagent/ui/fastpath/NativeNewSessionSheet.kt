@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Info
@@ -100,6 +101,7 @@ fun NativeNewSessionSheet(
     isLocked: Boolean,
     onCreated: (NativeSessionLaunchResult) -> Unit,
     onOpenWebCompose: (String) -> Unit,
+    onOpenWorktreeManager: ((hostId: String?, focusedCwd: String?) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
@@ -515,6 +517,25 @@ fun NativeNewSessionSheet(
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = PocketColors.TextDim,
                                             )
+                                        }
+                                    }
+
+                                    if (onOpenWorktreeManager != null && !isLocked) {
+                                        TextButton(
+                                            onClick = {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                onOpenWorktreeManager(state.selectedHostId, ws.path)
+                                            },
+                                            modifier = Modifier.testTag("newSession.manageWorktreesButton"),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.AccountTree,
+                                                contentDescription = null,
+                                                tint = PocketColors.Accent,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Manage Worktrees…", color = PocketColors.Accent)
                                         }
                                     }
                                 }

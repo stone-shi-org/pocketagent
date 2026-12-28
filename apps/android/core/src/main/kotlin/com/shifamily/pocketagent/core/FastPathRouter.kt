@@ -200,6 +200,21 @@ sealed class FastPathTargetSelection {
         override val diffViewerRequest: DiffViewerOpenRequest? = null
     }
 
+    data class DocWorkspace(
+        val workspaceId: String,
+        override val hostId: String?,
+        val name: String,
+    ) : FastPathTargetSelection() {
+        override val id: String = "docws:${hostId ?: "local"}:$workspaceId"
+        override val displayTitle: String
+            get() = name.trim().ifEmpty { "Document Workspace" }
+        override val subtitle: String
+            get() = hostId?.let { "$it · Document Workspace" } ?: "Document Workspace"
+        override val fullWebHashRoute: String
+            get() = FastPathRouteBuilder.homeHash(hostId = hostId)
+        override val diffViewerRequest: DiffViewerOpenRequest? = null
+    }
+
     val isCodingSession: Boolean
         get() = this is CodingSession
 
@@ -208,6 +223,9 @@ sealed class FastPathTargetSelection {
 
     val isNotesVault: Boolean
         get() = this is NotesVault
+
+    val isDocWorkspace: Boolean
+        get() = this is DocWorkspace
 
     val isTerminalSession: Boolean
         get() = this is TerminalSession
@@ -279,6 +297,34 @@ object FastPathRouteBuilder {
         return if (serverKind == ServerKind.HUB) "#/hub/agents" else "#/agents"
     }
 
+    fun browserHash(browserId: String, hostId: String? = null): String {
+        val leaf = "browser/${encodeSegment(browserId)}"
+        val safeHost = sanitizeSegment(hostId) ?: return "#/$leaf"
+        return "#/h/${encodeSegment(safeHost)}/$leaf"
+    }
+
+    /**
+     * Appends `?turn=<n>&event=<id>` jump parameters to a chat/session hash route
+     * matching `apps/web/src/components/TranscriptSearch.tsx` (`PA-411`).
+     */
+    fun withJumpParams(
+        baseHash: String,
+        turnIndex: Int?,
+        eventId: String?,
+    ): String {
+        val params = ArrayList<String>(2)
+        if (turnIndex != null && turnIndex >= 0) {
+            params.add("turn=$turnIndex")
+        }
+        val trimmedEvent = eventId?.trim()
+        if (!trimmedEvent.isNullOrEmpty() && trimmedEvent.none { Character.isISOControl(it) }) {
+            params.add("event=${AttentionInboxRequestBuilder.encodeQueryValue(trimmedEvent)}")
+        }
+        if (params.isEmpty()) return baseHash
+        val separator = if ('?' in baseHash) '&' else '?'
+        return "$baseHash$separator${params.joinToString("&")}"
+    }
+
     fun classifyWebHandoffReason(hashRoute: String): WebViewHandoffReason {
         val normalized = DeepLinkRouter.normalizeHashRoute(hashRoute) ?: hashRoute
         val withoutHost = if (normalized.startsWith("#/h/")) {
@@ -294,7 +340,8 @@ object FastPathRouteBuilder {
                 withoutHost.startsWith("#/breakout/ink/") ||
                 withoutHost.startsWith("#/hub/notes") -> WebViewHandoffReason.NOTES
             withoutHost.startsWith("#/new") -> WebViewHandoffReason.COMPOSE
-            withoutHost.startsWith("#/s/") -> WebViewHandoffReason.FULL_WEB_VIEW
+            withoutHost.startsWith("#/s/") ||
+                withoutHost.startsWith("#/browser/") -> WebViewHandoffReason.FULL_WEB_VIEW
             else -> WebViewHandoffReason.ROUTE
         }
     }

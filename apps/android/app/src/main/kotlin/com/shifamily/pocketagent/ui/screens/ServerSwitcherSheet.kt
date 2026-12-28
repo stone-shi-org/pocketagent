@@ -30,6 +30,7 @@ import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Key
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -139,6 +141,8 @@ fun ServerSwitcherSheet(
     meetingRecorderActive: Boolean = false,
     meetingRecorderPendingCount: Int = 0,
     onOpenOpsConsole: (() -> Unit)? = null,
+    onOpenFleetAdmin: (() -> Unit)? = null,
+    onOpenDeviceApproval: (() -> Unit)? = null,
     onOpenKeyboardShortcuts: (() -> Unit)? = null,
     onOpenDiagnostics: (() -> Unit)? = null,
     onToggleAppSearch: (Boolean) -> Unit = {},
@@ -268,6 +272,36 @@ fun ServerSwitcherSheet(
                                     if (AppLockPolicy.allowsOpsConsolePresentation(isLocked = appLockState.isLocked)) {
                                         onDismiss()
                                         onOpenOpsConsole()
+                                    }
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        if (onOpenFleetAdmin != null) {
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.Dns,
+                                label = "Fleet Admin Console",
+                                enabled = AppLockPolicy.allowsFleetAdminPresentation(isLocked = appLockState.isLocked),
+                                testTag = "switcher.fleetAdminButton",
+                                onClick = {
+                                    if (AppLockPolicy.allowsFleetAdminPresentation(isLocked = appLockState.isLocked)) {
+                                        onDismiss()
+                                        onOpenFleetAdmin()
+                                    }
+                                },
+                            )
+                            HorizontalDivider(color = PocketColors.Border)
+                        }
+                        if (onOpenDeviceApproval != null) {
+                            SwitcherActionRow(
+                                icon = Icons.Rounded.VpnKey,
+                                label = "Approve Device (PA-224)",
+                                enabled = AppLockPolicy.allowsDeviceApprovalPresentation(isLocked = appLockState.isLocked),
+                                testTag = "switcher.approveDeviceButton",
+                                onClick = {
+                                    if (AppLockPolicy.allowsDeviceApprovalPresentation(isLocked = appLockState.isLocked)) {
+                                        onDismiss()
+                                        onOpenDeviceApproval()
                                     }
                                 },
                             )
