@@ -156,6 +156,7 @@ private sealed class PdfDocLoadState {
 private sealed class PendingExitAction {
     data object Close : PendingExitAction()
     data class OpenFullWeb(val hashRoute: String) : PendingExitAction()
+    data class SwitchToRequest(val nextRequest: PdfAnnotatorOpenRequest) : PendingExitAction()
 }
 
 /**
@@ -190,6 +191,8 @@ fun NativePdfAnnotatorScreen(
     onClose: (PdfAnnotatorResultPayload) -> Unit,
     onOpenFullWeb: ((hashRoute: String) -> Unit)? = null,
     onUnauthorized: (() -> Unit)? = null,
+    pendingReplacementRequest: PdfAnnotatorOpenRequest? = null,
+    onReplacementHandled: ((accepted: Boolean, replacement: PdfAnnotatorOpenRequest) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -201,7 +204,9 @@ fun NativePdfAnnotatorScreen(
     val sessionOwnerId = remember(request.requestId) { "pdf-${request.requestId}-${UUID.randomUUID()}" }
     val store: PdfAnnotationStore = remember(storeRegistry, sessionOwnerId) {
         storeRegistry.acquireStore(sessionOwnerId).also { acquired ->
-            acquired.onUnauthorized = onUnauthorized
+            if (onUnauthorized != null) {
+                acquired.onUnauthorized = onUnauthorized
+            }
         }
     }
     val uiState by store.state.collectAsState()
@@ -249,7 +254,11 @@ fun NativePdfAnnotatorScreen(
         }
     }
 
-    fun finishOnce(payload: PdfAnnotatorResultPayload, afterCloseFullWebHash: String? = null) {
+    fun finishOnce(
+        payload: PdfAnnotatorResultPayload,
+        afterCloseFullWebHash: String? = null,
+        afterCloseReplacement: PdfAnnotatorOpenRequest? = null,
+    ) {
         if (didFinish) return
         didFinish = true
         pendingDiscardExit = null
@@ -257,7 +266,9 @@ fun NativePdfAnnotatorScreen(
         releaseInMemoryPdf()
         storeRegistry.releaseStore(sessionOwnerId)
         onClose(payload)
-        if (afterCloseFullWebHash != null && onOpenFullWeb != null) {
+        if (afterCloseReplacement != null && onReplacementHandled != null) {
+            onReplacementHandled(true, afterCloseReplacement)
+        } else if (afterCloseFullWebHash != null && onOpenFullWeb != null) {
             onOpenFullWeb(afterCloseFullWebHash)
         }
     }
@@ -265,6 +276,7 @@ fun NativePdfAnnotatorScreen(
     fun attemptExit(action: PendingExitAction) {
         if (didFinish || isFlushingForExit) return
         val fullWebHash = (action as? PendingExitAction.OpenFullWeb)?.hashRoute
+        val replacementReq = (action as? PendingExitAction.SwitchToRequest)?.nextRequest
         val cur = store.currentState
         if (isLocked) {
             finishOnce(PdfAnnotatorResultPayload.cancelled(request.requestId, PdfAnnotatorCancelReason.LOCKED))
@@ -272,7 +284,11 @@ fun NativePdfAnnotatorScreen(
         }
         // If there are no unsaved edits and nothing is currently saving, close/navigate immediately.
         if (cur.dirtyPages.isEmpty() && !cur.isSaving) {
-            finishOnce(buildClosePayload(cur), afterCloseFullWebHash = fullWebHash)
+            finishOnce(
+                buildClosePayload(cur),
+                afterCloseFullWebHash = fullWebHash,
+                afterCloseReplacement = replacementReq,
+            )
             return
         }
         // If there is an unresolved conflict or read-only sidecar with dirty local ink, NEVER drop
@@ -293,7 +309,11 @@ fun NativePdfAnnotatorScreen(
             if (didFinish || isLocked) return@launch
             val finalState = store.currentState
             if (flushed && finalState.dirtyPages.isEmpty() && finalState.conflict == null) {
-                finishOnce(buildClosePayload(finalState), afterCloseFullWebHash = fullWebHash)
+                finishOnce(
+                    buildClosePayload(finalState),
+                    afterCloseFullWebHash = fullWebHash,
+                    afterCloseReplacement = replacementReq,
+                )
             } else {
                 onHaptic(NativeHapticStyle.WARNING)
                 pendingDiscardExit = action
@@ -308,6 +328,12 @@ fun NativePdfAnnotatorScreen(
         }
     }
 
+    // Route incoming OpenPdfAnnotator deep links through the same unsaved-ink flush/discard guard.
+    LaunchedEffect(pendingReplacementRequest) {
+        val nextReq = pendingReplacementRequest ?: return@LaunchedEffect
+        attemptExit(PendingExitAction.SwitchToRequest(nextReq))
+    }
+
     DisposableEffect(sessionOwnerId) {
         onDispose {
             releaseInMemoryPdf()
@@ -315,7 +341,9 @@ fun NativePdfAnnotatorScreen(
         }
     }
 
-    BackHandler(enabled = !isFlushingForExit) {
+    // Keep BackHandler enabled even while flushing (`attemptExit` ignores repeat calls while
+    // `isFlushingForExit` is true) so Back never leaks through to close the underlying screen.
+    BackHandler(enabled = true) {
         attemptExit(PendingExitAction.Close)
     }
 
@@ -370,6 +398,7 @@ fun NativePdfAnnotatorScreen(
         } catch (err: CancellationException) {
             throw err
         } catch (_: NativeNotesError.Unauthorized) {
+            store.onUnauthorized?.invoke()
             docLoadState = PdfDocLoadState.Error(
                 message = "Sign in required to view this PDF.",
                 cancelReason = PdfAnnotatorCancelReason.UNAUTHORIZED,
@@ -1198,25 +1227,41 @@ fun NativePdfAnnotatorScreen(
         )
     }
 
-    // Explicit unsaved-ink confirmation dialog so closing or switching to Full Web never drops
-    // unsaved strokes silently after a failed save, 409 conflict, or read-only sidecar.
+    // Explicit unsaved-ink confirmation dialog so closing, switching to Full Web, or opening
+    // another PDF via deep link never drops unsaved strokes silently after a failed save,
+    // 409 conflict, or read-only sidecar.
     val discardExit = pendingDiscardExit
     if (discardExit != null) {
         val fullWebHash = (discardExit as? PendingExitAction.OpenFullWeb)?.hashRoute
-        val discardLabel = if (fullWebHash != null) "Discard & Open Web" else "Discard & Close"
+        val replacementReq = (discardExit as? PendingExitAction.SwitchToRequest)?.nextRequest
+        val discardLabel = when (discardExit) {
+            is PendingExitAction.OpenFullWeb -> "Discard & Open Web"
+            is PendingExitAction.SwitchToRequest -> "Discard & Open PDF"
+            PendingExitAction.Close -> "Discard & Close"
+        }
         val detail = uiState.conflict?.message
             ?: uiState.sidecarReadOnlyError
             ?: uiState.errorMessage
             ?: "Some pages still have unsaved ink annotations."
+        fun cancelDiscardAndKeepEditing() {
+            pendingDiscardExit = null
+            if (replacementReq != null) {
+                onReplacementHandled?.invoke(false, replacementReq)
+            }
+        }
         AlertDialog(
-            onDismissRequest = { pendingDiscardExit = null },
+            onDismissRequest = { cancelDiscardAndKeepEditing() },
             title = { Text("Unsaved ink annotations") },
             text = { Text("$detail\n\nLeaving now will discard your unsaved strokes.") },
             confirmButton = {
                 TextButton(
                     onClick = {
                         pendingDiscardExit = null
-                        finishOnce(buildClosePayload(store.currentState), afterCloseFullWebHash = fullWebHash)
+                        finishOnce(
+                            buildClosePayload(store.currentState),
+                            afterCloseFullWebHash = fullWebHash,
+                            afterCloseReplacement = replacementReq,
+                        )
                     },
                     modifier = Modifier.testTag("pdfAnnotator.confirmDiscardButton"),
                 ) {
@@ -1237,7 +1282,7 @@ fun NativePdfAnnotatorScreen(
                         }
                     }
                     TextButton(
-                        onClick = { pendingDiscardExit = null },
+                        onClick = { cancelDiscardAndKeepEditing() },
                         modifier = Modifier.testTag("pdfAnnotator.keepEditingButton"),
                     ) {
                         Text("Keep Editing")

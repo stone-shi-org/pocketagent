@@ -199,6 +199,7 @@ internal class RootShellCodeOpsState {
     var primaryNativeTerminalFocused by mutableStateOf(false)
     var activePdfAnnotatorRequest by mutableStateOf<PdfAnnotatorOpenRequest?>(null)
     var activePdfAnnotatorFromBridge by mutableStateOf(false)
+    var pendingPdfReplacementRequest by mutableStateOf<PdfAnnotatorOpenRequest?>(null)
 
     val hasAny: Boolean
         get() = activeFileBrowserRequest != null ||
@@ -231,6 +232,7 @@ internal class RootShellCodeOpsState {
         primaryNativeTerminalFocused = false
         activePdfAnnotatorRequest = null
         activePdfAnnotatorFromBridge = false
+        pendingPdfReplacementRequest = null
     }
 }
 
@@ -1358,29 +1360,39 @@ internal fun RootShellSecondaryOverlays(
 
         val pdfReq = services.codeOpsState.activePdfAnnotatorRequest
         if (pdfReq != null && AppLockPolicy.allowsPdfAnnotatorPresentation(isLocked = isLocked)) {
-            NativePdfAnnotatorScreen(
-                request = pdfReq,
-                profile = activeProfile,
-                service = services.pdfAnnotationService,
-                storeRegistry = services.pdfAnnotationStoreRegistry,
-                isLocked = isLocked,
-                onClose = { payload ->
-                    val fromBridge = services.codeOpsState.activePdfAnnotatorFromBridge
-                    if (services.codeOpsState.activePdfAnnotatorRequest?.requestId == pdfReq.requestId) {
-                        services.codeOpsState.activePdfAnnotatorRequest = null
-                        services.codeOpsState.activePdfAnnotatorFromBridge = false
-                    }
-                    if (fromBridge) {
-                        controller.dispatchNativePdfAnnotatorResult(payload)
-                    }
-                },
-                onOpenFullWeb = { hashRoute ->
-                    services.fastPathRouter.handoffToWebView(WebViewHandoffReason.NOTES)
-                    onDispatchResolvedRoute(hashRoute, null, false, activeProfile)
-                },
-                onUnauthorized = { services.fastPathRouter.handleUnauthorizedHandoff() },
-                onHaptic = onHaptic,
-            )
+            androidx.compose.runtime.key(pdfReq.requestId) {
+                NativePdfAnnotatorScreen(
+                    request = pdfReq,
+                    profile = activeProfile,
+                    service = services.pdfAnnotationService,
+                    storeRegistry = services.pdfAnnotationStoreRegistry,
+                    isLocked = isLocked,
+                    onClose = { payload ->
+                        val fromBridge = services.codeOpsState.activePdfAnnotatorFromBridge
+                        if (services.codeOpsState.activePdfAnnotatorRequest?.requestId == pdfReq.requestId) {
+                            services.codeOpsState.activePdfAnnotatorRequest = null
+                            services.codeOpsState.activePdfAnnotatorFromBridge = false
+                        }
+                        if (fromBridge) {
+                            controller.dispatchNativePdfAnnotatorResult(payload)
+                        }
+                    },
+                    onOpenFullWeb = { hashRoute ->
+                        services.fastPathRouter.handoffToWebView(WebViewHandoffReason.NOTES)
+                        onDispatchResolvedRoute(hashRoute, null, false, activeProfile)
+                    },
+                    onUnauthorized = { services.fastPathRouter.handleUnauthorizedHandoff() },
+                    pendingReplacementRequest = services.codeOpsState.pendingPdfReplacementRequest,
+                    onReplacementHandled = { accepted, replacement ->
+                        services.codeOpsState.pendingPdfReplacementRequest = null
+                        if (accepted) {
+                            services.codeOpsState.activePdfAnnotatorFromBridge = false
+                            services.codeOpsState.activePdfAnnotatorRequest = replacement
+                        }
+                    },
+                    onHaptic = onHaptic,
+                )
+            }
         }
     }
 

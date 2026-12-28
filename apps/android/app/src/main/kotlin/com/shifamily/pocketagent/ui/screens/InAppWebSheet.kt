@@ -601,6 +601,10 @@ fun InAppWebSheet(
                                 sheetController.dispatchNativePdfAnnotatorResult(payload)
                             }
                         },
+                        onUnauthorized = {
+                            appCtx.fastPathRouter.handleUnauthorizedHandoff()
+                            sheetController.reload()
+                        },
                         onHaptic = { style ->
                             effectiveHaptics.trigger(
                                 style = style,

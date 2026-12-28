@@ -637,6 +637,7 @@ class PocketAgentApplication : Application() {
         pdfAnnotationStoreRegistry = PdfAnnotationStoreRegistry(
             service = pdfAnnotationService,
             initialLocked = appLockManager.isLocked,
+            defaultOnUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() },
         )
         nativeImportTriageStore = NativeImportTriageStore(
             service = NativeImportTriageClient(

@@ -2233,6 +2233,10 @@ private fun BreakoutShellScreen(
                         controller.dispatchNativePdfAnnotatorResult(payload)
                     }
                 },
+                onUnauthorized = {
+                    app.fastPathRouter.handleUnauthorizedHandoff()
+                    controller.reload()
+                },
                 onHaptic = { style ->
                     app.hapticsManager.trigger(
                         style = style,

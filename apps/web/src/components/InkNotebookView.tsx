@@ -293,6 +293,8 @@ export default function InkNotebookView({
 
   // Save queue & status
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved');
+  const saveStateRef = useRef<'saved' | 'saving' | 'error'>('saved');
+  const saveErrorCountRef = useRef(0);
   const [saveError, setSaveError] = useState<string | null>(null);
   const saveQueueRef = useRef<InkPageSaveQueue | null>(null);
 
@@ -502,6 +504,7 @@ export default function InkNotebookView({
       notebookPath: path,
       callbacks: {
         onSaveStart: () => {
+          saveStateRef.current = 'saving';
           setSaveState('saving');
           setSaveError(null);
         },
@@ -538,10 +541,13 @@ export default function InkNotebookView({
             });
           }
           if (!queue.hasPendingWork()) {
+            saveStateRef.current = 'saved';
             setSaveState('saved');
           }
         },
         onSaveError: (pageNum, err, pageKey) => {
+          saveErrorCountRef.current += 1;
+          saveStateRef.current = 'error';
           setSaveState('error');
           const label = pageKey ?? `Page ${pageNum}`;
           setSaveError(
@@ -2320,8 +2326,21 @@ export default function InkNotebookView({
       try {
         // Flush any pending web ink edits before opening the native annotator so the
         // native layer reads fresh server state and post-close reload never clobbers edits.
-        saveQueueRef.current?.flushAll();
-        await saveQueueRef.current?.waitForIdle();
+        // Abort the handoff if the web flush fails or prior web saves are in error state.
+        const queue = saveQueueRef.current;
+        if (saveStateRef.current === 'error' && !queue?.hasPendingWork()) {
+          return;
+        }
+        const errorsBefore = saveErrorCountRef.current;
+        queue?.flushAll();
+        await queue?.waitForIdle();
+        if (
+          saveErrorCountRef.current !== errorsBefore ||
+          saveStateRef.current === 'error' ||
+          queue?.hasPendingWork()
+        ) {
+          return;
+        }
         const result = await nativeBridge.openPdfAnnotator({
           vaultId,
           pdfPath: backgroundPath,

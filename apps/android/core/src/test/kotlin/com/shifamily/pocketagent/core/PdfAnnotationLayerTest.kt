@@ -1381,6 +1381,337 @@ class PdfAnnotationLayerTest {
         assertTrue("Surviving strokes s2, s3 must remain", "s2" in finalIds && "s3" in finalIds)
     }
 
+    // ---- 7. Review Round 2 Regression Tests (Two-page sidecar reconciliation, undo tombstones, 401 default) ----
+
+    @Test
+    fun noteSidecarTwoPageConflictReconcilesSiblingPageAcrossMergeReloadKeepMineAndPreventsDuplicatePost() = runBlocking {
+        val profile = ServerProfile(id = "srv-1", name = "Lab", urlString = "https://pa.example.com", createdAtEpochMs = 1_700_000_000_000L)
+        val twoPages = listOf(PdfPageMetrics(1, 612.0, 792.0), PdfPageMetrics(2, 612.0, 792.0))
+
+        data class MockSidecarAnn(
+            val id: String,
+            val targetRef: String,
+            var strokeIds: List<String>,
+            var updatedAt: String = "2026-12-28T19:00:00.000Z",
+        )
+
+        class StatefulTwoPageSidecarServer {
+            val annotations = LinkedHashMap<String, MockSidecarAnn>()
+            var version: String? = null
+            var idSeq = 0
+            var verSeq = 0
+            val methods = mutableListOf<String>()
+
+            fun seed(vararg items: MockSidecarAnn, ver: String = "sha256_ver_${++verSeq}") {
+                annotations.clear()
+                for (a in items) annotations[a.id] = a
+                version = ver
+            }
+
+            fun liveAnnotationsForPage(page: Int): List<MockSidecarAnn> =
+                annotations.values.filter { it.targetRef == "pdf:papers/a.pdf#page=$page" }
+
+            fun strokeIdsForPage(page: Int): Set<String> =
+                liveAnnotationsForPage(page).flatMap { it.strokeIds }.toSet()
+
+            val transport = object : HttpTransport {
+                override suspend fun execute(request: HttpRequest): HttpResponse {
+                    methods.add("${request.method} ${request.url.substringAfter("/api/notes")}")
+                    return when {
+                        request.method == "GET" && request.url.contains("/annotations?") -> {
+                            val listJson = annotations.values.joinToString(",") { ann ->
+                                val strokesJson = ann.strokeIds.joinToString(",") { sid ->
+                                    """{"id":"$sid","tool":"pen","color":"#0b0b0d","width":3,"opacity":1,"points":[[0.3,0.3,0.5]]}"""
+                                }
+                                """{"id":"${ann.id}","kind":"ink","anchorType":"block","targetRef":"${ann.targetRef}","createdAt":"2026-12-28T19:00:00.000Z","updatedAt":"${ann.updatedAt}","inkData":{"version":1,"mode":"prose_overlay","refWidth":612,"refHeight":792,"updatedAt":"${ann.updatedAt}","strokes":[$strokesJson]}}"""
+                            }
+                            val verJson = version?.let { "\"$it\"" } ?: "null"
+                            HttpResponse(200, """{"path":"papers/a.md","version":$verJson,"state":"ok","annotations":[$listJson]}""".toByteArray())
+                        }
+
+                        request.method == "POST" && request.url.endsWith("/annotations") -> {
+                            val bodyObj = Json.parseToJsonElement(request.body!!.toString(Charsets.UTF_8)).jsonObject
+                            val reqBase = bodyObj["baseVersion"]?.let { if (it is JsonNull) null else it.jsonPrimitive.content }
+                            if (reqBase != version) {
+                                return HttpResponse(409, """{"error":{"code":"version_conflict","message":"Stale baseVersion","currentVersion":"$version"}}""".toByteArray())
+                            }
+                            val targetRef = bodyObj["targetRef"]!!.jsonPrimitive.content
+                            val ids = bodyObj["inkData"]!!.jsonObject["strokes"]!!.jsonArray.map {
+                                it.jsonObject["id"]!!.jsonPrimitive.content
+                            }
+                            val newId = "01JPOST${++idSeq}"
+                            val nextVer = "sha256_ver_${++verSeq}"
+                            annotations[newId] = MockSidecarAnn(newId, targetRef, ids)
+                            version = nextVer
+                            HttpResponse(201, """{"annotation":{"id":"$newId"},"version":"$nextVer"}""".toByteArray())
+                        }
+
+                        request.method == "PATCH" && request.url.contains("/annotations/") -> {
+                            val annId = request.url.substringAfter("/annotations/").substringBefore("?")
+                            val bodyObj = Json.parseToJsonElement(request.body!!.toString(Charsets.UTF_8)).jsonObject
+                            val reqBase = bodyObj["baseVersion"]?.let { if (it is JsonNull) null else it.jsonPrimitive.content }
+                            if (reqBase != version) {
+                                return HttpResponse(409, """{"error":{"code":"version_conflict","message":"Stale baseVersion","currentVersion":"$version"}}""".toByteArray())
+                            }
+                            val existing = annotations[annId]
+                                ?: return HttpResponse(404, """{"error":{"code":"not_found"}}""".toByteArray())
+                            existing.strokeIds = bodyObj["inkData"]!!.jsonObject["strokes"]!!.jsonArray.map {
+                                it.jsonObject["id"]!!.jsonPrimitive.content
+                            }
+                            val nextVer = "sha256_ver_${++verSeq}"
+                            version = nextVer
+                            HttpResponse(200, """{"annotation":{"id":"$annId"},"version":"$nextVer"}""".toByteArray())
+                        }
+
+                        request.method == "DELETE" && request.url.contains("/annotations/") -> {
+                            val annId = request.url.substringAfter("/annotations/").substringBefore("?")
+                            val existing = annotations.remove(annId)
+                                ?: return HttpResponse(404, """{"error":{"code":"not_found"}}""".toByteArray())
+                            val nextVer = "sha256_ver_${++verSeq}"
+                            version = nextVer
+                            HttpResponse(200, """{"ok":true,"id":"${existing.id}","version":"$nextVer"}""".toByteArray())
+                        }
+
+                        else -> HttpResponse(404, ByteArray(0))
+                    }
+                }
+            }
+        }
+
+        val strategies = listOf("MERGE", "RELOAD", "KEEP_MINE")
+
+        for (strategy in strategies) {
+            // --- Scenario A: Clean Page 2 modified remotely before Page 1 conflicts ---
+            run {
+                val srv = StatefulTwoPageSidecarServer()
+                srv.seed(
+                    MockSidecarAnn("ann_p1", "pdf:papers/a.pdf#page=1", listOf("orig_p1")),
+                    MockSidecarAnn("ann_p2", "pdf:papers/a.pdf#page=2", listOf("orig_p2")),
+                    ver = "ver_init",
+                )
+                val store = PdfAnnotationStore(
+                    service = PdfAnnotationClient(srv.transport) { "pocketagent_sid=ok" },
+                    initialLocked = false,
+                )
+                val req = PdfAnnotatorOpenRequest("rA_$strategy", "v1", "papers/a.pdf", notePath = "papers/a.md")
+                assertTrue(store.openSession(profile, req, twoPages))
+
+                // Remote device adds remote_p2 on Page 2, advancing shared sidecarVersion!
+                srv.annotations["ann_p2"]!!.strokeIds = listOf("orig_p2", "remote_p2")
+                srv.version = "ver_remote_p2"
+
+                // Local edits Page 1 and hits 409
+                assertTrue(store.addStroke(1, sampleStroke("local_p1", 0.2, 0.2)))
+                assertTrue(store.savePage(profile, 1) is PdfAnnotationSaveOutcome.VersionConflict)
+
+                // Resolve Page 1 using the strategy under test
+                when (strategy) {
+                    "MERGE" -> assertTrue(store.resolveConflictMergeAndSave(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+                    "RELOAD" -> assertTrue(store.resolveConflictReloadServer(profile, 1))
+                    "KEEP_MINE" -> assertTrue(store.resolveConflictKeepMine(profile, 1, explicitConfirmation = true) is PdfAnnotationSaveOutcome.Saved)
+                }
+
+                // Now user draws local_p2 on Page 2 and saves Page 2 -> remote_p2 MUST NOT be lost!
+                assertTrue(store.addStroke(2, sampleStroke("local_p2", 0.6, 0.6)))
+                val p2Save = store.savePage(profile, 2)
+                assertTrue("$strategy Scenario A: page 2 save failed: $p2Save", p2Save is PdfAnnotationSaveOutcome.Saved)
+                assertEquals(
+                    "$strategy Scenario A: remote_p2 must be preserved on server Page 2",
+                    setOf("orig_p2", "remote_p2", "local_p2"),
+                    srv.strokeIdsForPage(2),
+                )
+                assertEquals("$strategy Scenario A: single annotation for page 2", 1, srv.liveAnnotationsForPage(2).size)
+            }
+
+            // --- Scenario B: Dirty Page 2 also modified locally before Page 1 conflicts ---
+            run {
+                val srv = StatefulTwoPageSidecarServer()
+                srv.seed(
+                    MockSidecarAnn("ann_p1", "pdf:papers/a.pdf#page=1", listOf("orig_p1")),
+                    MockSidecarAnn("ann_p2", "pdf:papers/a.pdf#page=2", listOf("orig_p2")),
+                    ver = "ver_init",
+                )
+                val store = PdfAnnotationStore(
+                    service = PdfAnnotationClient(srv.transport) { "pocketagent_sid=ok" },
+                    initialLocked = false,
+                )
+                val req = PdfAnnotatorOpenRequest("rB_$strategy", "v1", "papers/a.pdf", notePath = "papers/a.md")
+                assertTrue(store.openSession(profile, req, twoPages))
+
+                // Remote device adds remote_p2 to Page 2
+                srv.annotations["ann_p2"]!!.strokeIds = listOf("orig_p2", "remote_p2")
+                srv.version = "ver_remote_p2"
+
+                // Local edits BOTH Page 1 AND Page 2 before saving Page 1
+                assertTrue(store.addStroke(1, sampleStroke("local_p1", 0.2, 0.2)))
+                assertTrue(store.addStroke(2, sampleStroke("local_p2_early", 0.7, 0.7)))
+                assertTrue(store.savePage(profile, 1) is PdfAnnotationSaveOutcome.VersionConflict)
+
+                when (strategy) {
+                    "MERGE" -> assertTrue(store.resolveConflictMergeAndSave(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+                    "RELOAD" -> assertTrue(store.resolveConflictReloadServer(profile, 1))
+                    "KEEP_MINE" -> assertTrue(store.resolveConflictKeepMine(profile, 1, explicitConfirmation = true) is PdfAnnotationSaveOutcome.Saved)
+                }
+
+                // Page 2 must still be dirty and contain merged [orig_p2, remote_p2, local_p2_early]
+                assertTrue("$strategy Scenario B: dirty page 2 must stay dirty", 2 in store.currentState.dirtyPages)
+                assertTrue(store.savePage(profile, 2) is PdfAnnotationSaveOutcome.Saved)
+                assertEquals(
+                    "$strategy Scenario B: both remote_p2 and local_p2_early must persist",
+                    setOf("orig_p2", "remote_p2", "local_p2_early"),
+                    srv.strokeIdsForPage(2),
+                )
+                assertEquals(1, srv.liveAnnotationsForPage(2).size)
+            }
+
+            // --- Scenario C (Duplicate-POST bug): Page 2 starts empty (null ID), remote creates Page 2's first annotation ---
+            run {
+                val srv = StatefulTwoPageSidecarServer()
+                srv.seed(
+                    MockSidecarAnn("ann_p1", "pdf:papers/a.pdf#page=1", listOf("orig_p1")),
+                    ver = "ver_init",
+                )
+                val store = PdfAnnotationStore(
+                    service = PdfAnnotationClient(srv.transport) { "pocketagent_sid=ok" },
+                    initialLocked = false,
+                )
+                val req = PdfAnnotatorOpenRequest("rC_$strategy", "v1", "papers/a.pdf", notePath = "papers/a.md")
+                assertTrue(store.openSession(profile, req, twoPages))
+                assertNull("Page 2 initially has no sidecar annotation", store.currentState.pages[2]!!.sidecarAnnotationId)
+
+                // Another device creates Page 2's first annotation on the server
+                srv.annotations["ann_p2_remote"] = MockSidecarAnn("ann_p2_remote", "pdf:papers/a.pdf#page=2", listOf("remote_p2"))
+                srv.version = "ver_remote_created_p2"
+
+                // Local edits Page 1 -> 409 -> resolve with strategy
+                assertTrue(store.addStroke(1, sampleStroke("local_p1", 0.2, 0.2)))
+                assertTrue(store.savePage(profile, 1) is PdfAnnotationSaveOutcome.VersionConflict)
+                when (strategy) {
+                    "MERGE" -> assertTrue(store.resolveConflictMergeAndSave(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+                    "RELOAD" -> assertTrue(store.resolveConflictReloadServer(profile, 1))
+                    "KEEP_MINE" -> assertTrue(store.resolveConflictKeepMine(profile, 1, explicitConfirmation = true) is PdfAnnotationSaveOutcome.Saved)
+                }
+
+                // Client Page 2 MUST adopt ann_p2_remote so saving Page 2 PATCHes instead of duplicate-POSTing!
+                assertEquals(
+                    "$strategy Scenario C: Page 2 must adopt remote annotation ID",
+                    "ann_p2_remote",
+                    store.currentState.pages[2]!!.sidecarAnnotationId,
+                )
+                srv.methods.clear()
+                assertTrue(store.addStroke(2, sampleStroke("local_p2", 0.5, 0.5)))
+                assertTrue(store.savePage(profile, 2) is PdfAnnotationSaveOutcome.Saved)
+                assertTrue(
+                    "$strategy Scenario C: Page 2 save must PATCH ann_p2_remote, got ${srv.methods}",
+                    srv.methods.single().startsWith("PATCH ") && srv.methods.single().contains("ann_p2_remote"),
+                )
+                assertEquals(
+                    "$strategy Scenario C: exactly 1 annotation for Page 2 (zero duplicates)",
+                    1,
+                    srv.liveAnnotationsForPage(2).size,
+                )
+                assertEquals(setOf("remote_p2", "local_p2"), srv.strokeIdsForPage(2))
+            }
+        }
+    }
+
+    @Test
+    fun undoOfAlreadySavedStrokeRecordsTombstoneAndRegistryWiresDefaultUnauthorized() = runBlocking {
+        val profile = ServerProfile(id = "srv-1", name = "Lab", urlString = "https://pa.example.com", createdAtEpochMs = 1_700_000_000_000L)
+        var clockMs = 1_766_948_400_000L
+        var serverVersion = "v0"
+        var serverStrokes = emptyList<PdfVectorStroke>()
+
+        val fakeNotebookService = object : PdfAnnotationService {
+            override suspend fun downloadPdfBytes(profile: ServerProfile, vaultId: String, pdfPath: String, hostId: String?) = "%PDF-1.4\n".toByteArray()
+            override suspend fun resolveOrCreateCompanionNotebook(profile: ServerProfile, vaultId: String, pdfPath: String, hostId: String?) = "papers/u.ink.md"
+            override suspend fun loadNotebookManifest(profile: ServerProfile, vaultId: String, notebookPath: String, hostId: String?) =
+                InkNotebookPdfManifest(notebookPath, "papers/u.pdf", 1, 612.0, 792.0)
+            override suspend fun listNotebookWrittenPages(profile: ServerProfile, vaultId: String, notebookPath: String, hostId: String?) = emptySet<Int>()
+            override suspend fun readNotebookPage(
+                profile: ServerProfile,
+                vaultId: String,
+                notebookPath: String,
+                pageNumber: Int,
+                fallbackWidthPt: Double,
+                fallbackHeightPt: Double,
+                hostId: String?,
+            ) = PdfPageAnnotationData(
+                pageNumber = pageNumber,
+                widthPt = fallbackWidthPt,
+                heightPt = fallbackHeightPt,
+                strokes = serverStrokes,
+                baseVersion = serverVersion,
+            )
+
+            override suspend fun saveNotebookPage(
+                profile: ServerProfile,
+                vaultId: String,
+                notebookPath: String,
+                pageData: PdfPageAnnotationData,
+                baseVersion: String?,
+                hostId: String?,
+            ): PdfAnnotationSaveOutcome {
+                if (baseVersion != null && baseVersion != serverVersion) {
+                    return PdfAnnotationSaveOutcome.VersionConflict(pageData.pageNumber, serverVersion, "Conflict")
+                }
+                serverStrokes = pageData.strokes
+                serverVersion = "v_${clockMs}"
+                return PdfAnnotationSaveOutcome.Saved(pageData.pageNumber, serverVersion)
+            }
+
+            override suspend fun listNoteSidecarAnnotations(profile: ServerProfile, vaultId: String, notePath: String, pdfPath: String, hostId: String?) =
+                PdfAnnotationSidecarCodec.DecodedNoteSidecar(notePath, null, PdfSidecarState.OK, null, emptyMap())
+
+            override suspend fun saveNoteSidecarPage(profile: ServerProfile, vaultId: String, notePath: String, pdfPath: String, pageData: PdfPageAnnotationData, baseVersion: String?, hostId: String?) =
+                PdfAnnotationSaveOutcome.Saved(pageData.pageNumber, "v1", null)
+        }
+
+        val store = PdfAnnotationStore(service = fakeNotebookService, initialLocked = false, nowProvider = { clockMs })
+        assertTrue(store.openSession(profile, PdfAnnotatorOpenRequest("u1", "v1", "papers/u.pdf"), listOf(PdfPageMetrics(1, 612.0, 792.0))))
+
+        // Draw s1 at T=0 and save to server -> s1 is now a persisted stroke
+        val s1 = sampleStroke("s1", 0.2, 0.2, updatedAt = "2025-12-28T19:00:00.000Z")
+        assertTrue(store.addStroke(1, s1))
+        assertTrue(store.savePage(profile, 1) is PdfAnnotationSaveOutcome.Saved)
+
+        // Advance clock to T=30s and Undo s1 -> MUST record tombstone for s1!
+        clockMs += 30_000L
+        assertTrue(store.undo(1))
+        assertTrue(store.currentState.pages[1]!!.strokes.isEmpty())
+        assertTrue("Undo of already-saved s1 must record tombstone", store.currentState.pages[1]!!.tombstones.any { it.id == "s1" })
+
+        // Simulate remote adding s_remote alongside old s1 (triggering 409)
+        val sRemote = sampleStroke("s_remote", 0.7, 0.7, updatedAt = "2025-12-28T19:00:15.000Z")
+        serverStrokes = listOf(s1, sRemote)
+        serverVersion = "v_remote_concurrent"
+
+        assertTrue(store.savePage(profile, 1) is PdfAnnotationSaveOutcome.VersionConflict)
+        val merged = store.resolveConflictMergeAndSave(profile, 1)
+        assertTrue(merged is PdfAnnotationSaveOutcome.Saved)
+        assertEquals(
+            "Undone saved stroke s1 must stay deleted after Merge & Save, preserving s_remote",
+            listOf("s_remote"),
+            store.currentState.pages[1]!!.strokes.map { it.id },
+        )
+
+        // Verify PdfAnnotationStoreRegistry wires defaultOnUnauthorized onto every acquired store!
+        val unauthCalls = AtomicInteger(0)
+        val unauthService = object : PdfAnnotationService by fakeNotebookService {
+            override suspend fun resolveOrCreateCompanionNotebook(profile: ServerProfile, vaultId: String, pdfPath: String, hostId: String?): String {
+                throw NativeNotesError.Unauthorized
+            }
+        }
+        val registry = PdfAnnotationStoreRegistry(
+            service = unauthService,
+            initialLocked = false,
+            defaultOnUnauthorized = { unauthCalls.incrementAndGet() },
+        )
+        val breakoutStore = registry.acquireStore("breakout-win")
+        assertFalse(breakoutStore.openSession(profile, PdfAnnotatorOpenRequest("u401", "v1", "papers/u.pdf"), listOf(PdfPageMetrics(1, 612.0, 792.0))))
+        assertEquals("Registry defaultOnUnauthorized must fire on 401 in secondary windows", 1, unauthCalls.get())
+    }
+
     private fun sampleStroke(
         id: String,
         normX: Double,

@@ -1431,8 +1431,19 @@ fun RootShellScreen(
                     showingMacroEditor = false
                     activeRouteHandoffPayload = null
                     showingOnDeviceSummary = false
-                    codeOpsState.activePdfAnnotatorFromBridge = false
-                    codeOpsState.activePdfAnnotatorRequest = link.request
+                    if (codeOpsState.activePdfAnnotatorRequest != null) {
+                        // Route replacement through NativePdfAnnotatorScreen's unsaved-ink flush/discard guard.
+                        val currentId = codeOpsState.activePdfAnnotatorRequest?.requestId
+                        val distinctReq = if (link.request.requestId == currentId) {
+                            link.request.copy(requestId = "${link.request.requestId}_${UUID.randomUUID().toString().take(8)}")
+                        } else {
+                            link.request
+                        }
+                        codeOpsState.pendingPdfReplacementRequest = distinctReq
+                    } else {
+                        codeOpsState.activePdfAnnotatorFromBridge = false
+                        codeOpsState.activePdfAnnotatorRequest = link.request
+                    }
                 }
             }
 
