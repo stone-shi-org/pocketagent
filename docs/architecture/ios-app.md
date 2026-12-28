@@ -651,6 +651,48 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       sessions into `MacNativeTerminalView` when enabled and fall back to `WKWebView` otherwise. Strictly memory-only
       buffers (plus IME & selection state) wipe immediately on dismiss, App Lock, logout, server switch, origin edit,
       or deletion (including disabling Fast-Path or Native Terminal).
+  - **M1E Full-Window Git Diff Viewer, Code Reader, Quick Look & Ops Console (PA-421):** Mirrors iOS Batch 6B diff
+    viewer (PA-362), Batch 7C code/ops (PA-395), and Batch 4 Quick Look (PA-351) with zero new backend endpoints, zero
+    paid entitlements (`QuickLook.framework` and `QuickLookUI.framework` linked in `apps/ios/project.yml` under
+    `PocketAgentMac`, `BridgeCapabilities.macOSDefault()` advertising `diffViewer: true` and `quickLook: true`), and
+    `Package.swift` / `PocketAgentUI` untouched:
+    - `MacOpsPolicy.swift` (`PocketAgentCore`, Foundation + Combine): `MacOpsConsoleTab`, `MacOpsConsoleRequest`,
+      strictly memory-only `MacDiffViewerStore` (backed by `DiffViewerMemoryCache` and monotonic generation tokens with
+      post-await lock/auth guards), and pure `MacOpsPolicy` helpers (session/project/Mission Control/URL request
+      resolution, hunk wrapping, Shift-click/range line selection, terminal Ask Agent gating, same-origin MIME-checked
+      `QuickLookRequest` builder, and explicit Hub host resolution). `QuickLookTempStaging` in `QuickLook.swift` also
+      protects its parent `PocketAgentQuickLook/` directory (`0700` + `isExcludedFromBackup = true`), removes failed
+      staging directories on write error, and adds `removeAll()`.
+    - `MacQuickLookPresenter.swift` (`MacApp/Platform/`): native AppKit `QLPreviewPanel` integration with
+      `PocketAgentMacAppDelegate` responder-chain ownership (`@NSApplicationDelegateAdaptor`), `OriginGuard` same-origin
+      redirect refusal, `MTLSChallengeHandler`, `MacSessionCookieProvider` on an ephemeral `URLSession`, 20 MiB streaming
+      cap, and isolated per-preview temp dirs (`0700`/`0600`, excluded from backup) wiped immediately on panel close,
+      replacement, dismiss, App Lock, logout, server switch/origin edit/delete, and app termination. Also replaces
+      `NSWorkspace.shared.open` in `MacWorkspaceInspectorView`'s **Artifacts** tab and handles `WKWebView`
+      `openQuickLook` bridge messages (returning `pocketagent:native-quicklook-result`).
+    - `MacNativeDiffViewerView.swift` (`MacApp/Ops/`): dedicated full-size sheet (default side-by-side split, toggleable
+      to unified) reusing `GitDiffParser` with collapsible changed-files rail, file-jumper menu, prev/next hunk
+      navigation, line-level **Ask Agent** pre-fill (native chat draft, sanitized non-executing bracketed paste via
+      `NativeTerminalStore.insertSanitizedPromptReference` for active PTY terminals, or `WKWebView`
+      `pocketagent:native-diff-ask-agent` — never auto-sending), open-file jump to Code Reader, zero-secret Route Handoff
+      QR, and session/planner **Artifacts** tab opening in `QLPreviewPanel`. Wired from `pocketagent://diff` (deferred
+      while locked), `WKWebView` `openDiffViewer`, `MacAttentionInboxView`, `MacNativeChatView`, `MacNativeTerminalView`,
+      `MacMissionControlView`, `MacWorkspaceInspectorView` (expand button), and `⌘⇧D`.
+    - `MacNativeCodeReaderView.swift` (`MacApp/Ops/`): split-pane `MacNativeFileBrowserView` + `MacNativeCodeReaderView`
+      reusing `NativeFileBrowserStore` / `NativeFileBrowserClient` / `CodeReaderSyntaxHighlighter` with breadcrumb tree
+      navigation, recursive fuzzy filename search, dark `#0b0e13` syntax-highlighted viewer with line numbers, font size
+      controls, wrap toggle, copy snippet/file, and click/Shift-click line-range **Ask Agent** pre-fill (never
+      auto-sending). Wired from `MacNativeHomeView` (sessions, terminals, projects), `MacNativeChatView`,
+      `MacNativeTerminalView`, `MacNativeDiffViewerView`, `MacMissionControlView`, `MacWorkspaceInspectorView`, and `⌘⇧O`.
+    - `MacNativeCiLogView.swift` & `MacNativeCronWebhooksView.swift` (`MacApp/Ops/`): reusing `NativeCiLogStore`,
+      `NativeOpsConsoleStore`, and `NativeOpsClient` for searchable CI build logs with **Jump to Error**, **Copy
+      Excerpt**, and explicit 1-click **Send Failure to Agent** (`explicitUserAction: true`, never auto-sending), plus
+      the Cron / Webhooks / CI Ops Console (explicit Hub host selection, pause/resume sending strictly `{"enabled": ...}`
+      without altering `skipPermissions`, persistent `skipPermissionsEnabled` disclosure, explicit confirmation dialog
+      for manual runs, zero webhook secret reveal). Wired from `MacNativeHomeView` sidebar, `MacShellWindowView` toolbar,
+      `MacAttentionInboxView` CI rows (`Logs` + `Ops Console`), `MacMenuBarView` (`Logs` + `Ops Console…`), and `⌘⌥O`.
+    - Strictly memory-only caches wipe immediately on dismiss, App Lock, logout, `memoryWipeSequence`, server switch,
+      origin edit, or deletion, with all privileged actions denied while locked.
 - **Crash-safe background Meeting & Lecture recorder + dynamic `AppEntity` Siri/Shortcuts pickers (PA-363, `FreeDev` / `FreeRelease` / `PaidRelease`):**
   - **Chunked crash-safe staging (`MeetingRecorderStore.swift` in `PocketAgentCore`, iOS 17+ & macOS 14+ compatible):**
     Stages sequential bounded truncation-tolerant AAC-in-CAF (`.caf`) segments (default 5-minute chunks, capped at

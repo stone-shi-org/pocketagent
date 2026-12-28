@@ -29,6 +29,8 @@ public struct MacAttentionInboxView: View {
     public let initialSection: AttentionInboxSection?
     public let onOpenRoute: (String) -> Void
     public let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
+    public let onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)?
+    public let onOpenOpsConsole: ((MacOpsConsoleTab, String?) -> Void)?
     public let onInboxWebEvent: (AttentionInboxWebEventPayload) -> Void
     public let onDismiss: () -> Void
 
@@ -44,6 +46,8 @@ public struct MacAttentionInboxView: View {
         initialSection: AttentionInboxSection? = nil,
         onOpenRoute: @escaping (String) -> Void,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
+        onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)? = nil,
+        onOpenOpsConsole: ((MacOpsConsoleTab, String?) -> Void)? = nil,
         onInboxWebEvent: @escaping (AttentionInboxWebEventPayload) -> Void = { _ in },
         onDismiss: @escaping () -> Void
     ) {
@@ -54,6 +58,8 @@ public struct MacAttentionInboxView: View {
         self.initialSection = initialSection
         self.onOpenRoute = onOpenRoute
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenCiLogViewer = onOpenCiLogViewer
+        self.onOpenOpsConsole = onOpenOpsConsole
         self.onInboxWebEvent = onInboxWebEvent
         self.onDismiss = onDismiss
     }
@@ -138,6 +144,21 @@ public struct MacAttentionInboxView: View {
             }
 
             Spacer()
+
+            if let onOpenOpsConsole {
+                Button {
+                    guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else { return }
+                    onOpenOpsConsole(.cron, activeHostID)
+                    onDismiss()
+                } label: {
+                    Label("Ops Console", systemImage: "clock.badge.checkmark")
+                        .font(.caption.weight(.medium))
+                }
+                .controlSize(.small)
+                .disabled(appState.isLocked || profile == nil)
+                .help("Open Cron, Webhooks & CI Ops Console (⌘⌥O)")
+                .accessibilityIdentifier("macInbox.opsConsoleButton")
+            }
 
             Button {
                 guard !appState.isLocked else { return }
@@ -641,6 +662,22 @@ public struct MacAttentionInboxView: View {
                 }
 
                 Spacer()
+
+                if let onOpenCiLogViewer {
+                    Button {
+                        guard AppLockPolicy.allowsCiLogViewerPresentation(isLocked: appState.isLocked) else { return }
+                        onOpenCiLogViewer(MacOpsPolicy.ciLogRequest(from: item))
+                        onDismiss()
+                    } label: {
+                        Label("Logs", systemImage: "doc.plaintext")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .controlSize(.small)
+                    .disabled(appState.isLocked)
+                    .accessibilityIdentifier("macInbox.ci.viewLogs.\(item.watchID)")
+                }
 
                 if let sessionID = item.sessionID, !sessionID.isEmpty, let onOpenDiffViewer {
                     Button {

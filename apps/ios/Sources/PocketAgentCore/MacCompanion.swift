@@ -982,7 +982,7 @@ public extension BridgeCapabilities {
             spotlight: false,
             haptics: false,
             nativeChrome: false,
-            quickLook: false,
+            quickLook: true,
             commandPalette: true,
             nativeDrop: true,
             offlineNotes: false,
@@ -991,7 +991,7 @@ public extension BridgeCapabilities {
             attentionInbox: true,
             liveTextScanner: false,
             pipStatusMonitor: false,
-            diffViewer: false,
+            diffViewer: true,
             terminalControls: false
         )
     }

@@ -375,6 +375,14 @@ public struct MacMenuBarView: View {
                     }
                     Spacer()
 
+                    Button("Logs") {
+                        wireWindowOpener()
+                        appState.openCiLogViewerInWindow(MacOpsPolicy.ciLogRequest(from: item))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Inspect CI build logs")
+
                     Button("Send") {
                         Task { @MainActor in
                             _ = await appState.sendCIFailureToAgent(itemID: item.id)
@@ -548,6 +556,12 @@ public struct MacMenuBarView: View {
             menuRow(title: "Mission Control", systemImage: "rectangle.split.3x1", shortcut: "⌘⇧M") {
                 wireWindowOpener()
                 appState.openMissionControlInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "Ops Console…", systemImage: "clock.badge.checkmark", shortcut: "⌘⌥O") {
+                wireWindowOpener()
+                appState.openOpsConsoleInWindow()
             }
             .disabled(appState.serverStore.activeProfile == nil)
 

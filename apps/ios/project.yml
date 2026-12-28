@@ -393,6 +393,8 @@ targets:
       - sdk: LocalAuthentication.framework
       - sdk: Network.framework
       - sdk: QuartzCore.framework
+      - sdk: QuickLook.framework
+      - sdk: QuickLookUI.framework
       - sdk: Security.framework
       - sdk: ServiceManagement.framework
       - sdk: Speech.framework

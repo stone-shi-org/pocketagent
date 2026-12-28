@@ -388,6 +388,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
     let onOpenNewWindow: (URL) -> Void
     let onShowServerSwitcher: () -> Void
     let onOpenAttentionInbox: (AttentionInboxSection?) -> Void
+    let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
     let onToast: (NativeToastPayload) -> Void
     let onLoadError: (String?) -> Void
     let onDidFinishLoad: () -> Void
@@ -404,6 +405,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
             onOpenAttentionInbox: onOpenAttentionInbox,
+            onOpenDiffViewer: onOpenDiffViewer,
             onToast: onToast,
             onLoadError: onLoadError,
             onDidFinishLoad: onDidFinishLoad,
@@ -450,6 +452,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
             onOpenAttentionInbox: onOpenAttentionInbox,
+            onOpenDiffViewer: onOpenDiffViewer,
             onToast: onToast,
             onLoadError: onLoadError,
             onDidFinishLoad: onDidFinishLoad,
@@ -482,6 +485,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         var onOpenNewWindow: (URL) -> Void
         var onShowServerSwitcher: () -> Void
         var onOpenAttentionInbox: (AttentionInboxSection?) -> Void
+        var onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
         var onToast: (NativeToastPayload) -> Void
         var onLoadError: (String?) -> Void
         var onDidFinishLoad: () -> Void
@@ -491,6 +495,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         private var urlObservation: NSKeyValueObservation?
         private var originGuard: OriginGuard?
         private let downloadHandler = MacDownloadHandler()
+        private var activeQuickLookHandle: MacQuickLookPresentationHandle?
         private var titleState: WindowTitleStateMachine
         private var pendingNetworkChangePayload: NetworkChangeEventPayload?
         private var currentThemeSurface: ThemeSurfacePayload?
@@ -507,6 +512,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
             onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
+            onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
             onToast: @escaping (NativeToastPayload) -> Void,
             onLoadError: @escaping (String?) -> Void,
             onDidFinishLoad: @escaping () -> Void,
@@ -526,6 +532,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.onOpenNewWindow = onOpenNewWindow
             self.onShowServerSwitcher = onShowServerSwitcher
             self.onOpenAttentionInbox = onOpenAttentionInbox
+            self.onOpenDiffViewer = onOpenDiffViewer
             self.onToast = onToast
             self.onLoadError = onLoadError
             self.onDidFinishLoad = onDidFinishLoad
@@ -577,6 +584,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             isHiddenForFastPath = hidden
             if hidden {
                 webView?.cancelActiveDrop()
+                cancelActiveQuickLook(notifyReason: .dismissed)
                 let window = webView?.window ?? bridgeController.attachedWindow
                 window?.appearance = nil
                 window?.backgroundColor = .windowBackgroundColor
@@ -594,6 +602,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             pendingNetworkChangePayload = nil
             hasFinishedInitialLoad = false
             webView?.cancelActiveDrop()
+            cancelActiveQuickLook(notifyReason: .dismissed)
             appState.keepAwakeManager.releaseWebOwner(shellWindowID)
             bridgeController.navigateHandler = nil
             bridgeController.dispatchDiffAskAgentHandler = nil
@@ -646,6 +655,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
             onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
+            onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
             onToast: @escaping (NativeToastPayload) -> Void,
             onLoadError: @escaping (String?) -> Void,
             onDidFinishLoad: @escaping () -> Void,
@@ -654,6 +664,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.onOpenNewWindow = onOpenNewWindow
             self.onShowServerSwitcher = onShowServerSwitcher
             self.onOpenAttentionInbox = onOpenAttentionInbox
+            self.onOpenDiffViewer = onOpenDiffViewer
             self.onToast = onToast
             self.onLoadError = onLoadError
             self.onDidFinishLoad = onDidFinishLoad
@@ -667,6 +678,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             self.currentThemeSurface = nil
             self.hasFinishedInitialLoad = false
             webView.cancelActiveDrop()
+            cancelActiveQuickLook(notifyReason: .dismissed)
             appState.keepAwakeManager.releaseWebOwner(shellWindowID)
             applyWindowTitle(titleState.resetForServerSwitch())
             webView.window?.appearance = nil
@@ -760,6 +772,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                     self.applyWindowTitle(effective)
                     if locked {
                         self.webView?.cancelActiveDrop()
+                        self.cancelActiveQuickLook(notifyReason: .locked)
                     } else if let deferred = self.pendingNetworkChangePayload {
                         self.pendingNetworkChangePayload = nil
                         self.dispatchEvent(name: "pocketagent:network-change", payload: deferred)
@@ -887,6 +900,12 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         private func handleBridgeMessage(_ message: BridgeMessage) {
             let lockAction = AppLockPolicy.evaluate(bridgeMessage: message, isLocked: appState.isLocked)
             if lockAction == .deny {
+                if case .openQuickLook(let req) = message {
+                    dispatchEvent(
+                        name: "pocketagent:native-quicklook-result",
+                        payload: QuickLookResultPayload.cancelled(requestId: req.requestId, reason: .locked)
+                    )
+                }
                 return
             }
 
@@ -923,6 +942,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 if !authenticated {
                     pendingNetworkChangePayload = nil
                     webView?.cancelActiveDrop()
+                    cancelActiveQuickLook(notifyReason: .dismissed)
                 }
                 appState.handleAuthenticationChanged(authenticated, for: profile)
                 onAuthenticationChanged(authenticated)
@@ -935,6 +955,12 @@ struct MacWebViewRepresentable: NSViewRepresentable {
 
             case .openAttentionInbox(let request):
                 onOpenAttentionInbox(request.section)
+
+            case .openDiffViewer(let request):
+                onOpenDiffViewer(request)
+
+            case .openQuickLook(let request):
+                handleOpenQuickLook(request)
 
             case .setAudioActive,
                  .setTerminalFocused,
@@ -949,18 +975,49 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                  .showApprovalBanner,
                  .dismissApprovalBanner,
                  .syncVoiceState,
-                 .openQuickLook,
                  .syncOfflineNote,
                  .openVoiceMode,
                  .announceStatusCue,
                  .openLiveTextScanner,
                  .setPiPMonitor,
                  .syncPiPStatus,
-                 .openDiffViewer,
                  .setTerminalTrackpadMode:
                 // iOS-specific or not advertised on macOS capabilities; safely ignored.
                 break
             }
+        }
+
+        private func handleOpenQuickLook(_ request: QuickLookRequest) {
+            guard !appState.isLocked else {
+                dispatchEvent(
+                    name: "pocketagent:native-quicklook-result",
+                    payload: QuickLookResultPayload.cancelled(requestId: request.requestId, reason: .locked)
+                )
+                return
+            }
+            guard let originGuard else {
+                dispatchEvent(
+                    name: "pocketagent:native-quicklook-result",
+                    payload: QuickLookResultPayload.cancelled(requestId: request.requestId, reason: .unauthorizedOrigin)
+                )
+                return
+            }
+            cancelActiveQuickLook(notifyReason: .dismissed)
+            let lockState = appState
+            activeQuickLookHandle = MacQuickLookPresenter.shared.present(
+                request: request,
+                originGuard: originGuard,
+                cookieProvider: appState.cookieProvider,
+                isLockedProvider: { [weak lockState] in lockState?.isLocked ?? true }
+            ) { [weak self] result in
+                self?.activeQuickLookHandle = nil
+                self?.dispatchEvent(name: "pocketagent:native-quicklook-result", payload: result)
+            }
+        }
+
+        private func cancelActiveQuickLook(notifyReason: QuickLookCancelReason?) {
+            activeQuickLookHandle?.cancelAndDismiss(notifyReason: notifyReason)
+            activeQuickLookHandle = nil
         }
 
         // MARK: - WKNavigationDelegate
@@ -1261,6 +1318,10 @@ public struct MacShellWindowView: View {
     @StateObject private var missionControlStore: NativeMissionControlStore
     @StateObject private var sessionLauncherStore: NativeSessionLauncherStore
     @StateObject private var usageStore: NativeUsageStore
+    @StateObject private var diffViewerStore: MacDiffViewerStore
+    @StateObject private var fileBrowserStore: NativeFileBrowserStore
+    @StateObject private var ciLogStore: NativeCiLogStore
+    @StateObject private var opsConsoleStore: NativeOpsConsoleStore
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
     @State private var worktreeManagerInitialHostID: String?
@@ -1270,6 +1331,10 @@ public struct MacShellWindowView: View {
     @State private var attentionInboxInitialSection: AttentionInboxSection?
     @State private var showMissionControlSheet = false
     @State private var newSessionRequest: MacNewSessionSheetRequest?
+    @State private var diffViewerRequest: DiffViewerOpenRequest?
+    @State private var fileBrowserRequest: FileBrowserOpenRequest?
+    @State private var ciLogViewerRequest: CiLogViewerRequest?
+    @State private var opsConsoleRequest: MacOpsConsoleRequest?
     @State private var inspectedMissionCardURL: URL?
     @State private var routeHandoffItem: MacRouteHandoffSheetItem?
     @State private var loadError: String?
@@ -1314,6 +1379,19 @@ public struct MacShellWindowView: View {
             service: NativeUsageClient(cookieProvider: appState.cookieProvider)
         )
         usage.setLocked(appState.isLocked)
+        let diff = MacDiffViewerStore(
+            service: SessionDiffAPIClient(cookieProvider: appState.cookieProvider)
+        )
+        diff.setLocked(appState.isLocked)
+        let fileBrowser = NativeFileBrowserStore(
+            service: NativeFileBrowserClient(cookieProvider: appState.cookieProvider)
+        )
+        fileBrowser.setLocked(appState.isLocked)
+        let opsClient = NativeOpsClient(cookieProvider: appState.cookieProvider)
+        let ciLogs = NativeCiLogStore(service: opsClient)
+        ciLogs.setLocked(appState.isLocked)
+        let opsConsole = NativeOpsConsoleStore(service: opsClient)
+        opsConsole.setLocked(appState.isLocked)
         _fastPathRouter = StateObject(wrappedValue: router)
         _nativeHomeStore = StateObject(wrappedValue: home)
         _nativeChatStore = StateObject(wrappedValue: chat)
@@ -1321,6 +1399,10 @@ public struct MacShellWindowView: View {
         _missionControlStore = StateObject(wrappedValue: mission)
         _sessionLauncherStore = StateObject(wrappedValue: launcher)
         _usageStore = StateObject(wrappedValue: usage)
+        _diffViewerStore = StateObject(wrappedValue: diff)
+        _fileBrowserStore = StateObject(wrappedValue: fileBrowser)
+        _ciLogStore = StateObject(wrappedValue: ciLogs)
+        _opsConsoleStore = StateObject(wrappedValue: opsConsole)
     }
 
     private var activeProfile: ServerProfile? {
@@ -1417,6 +1499,9 @@ public struct MacShellWindowView: View {
                                         onOpenAttentionInbox: { section in
                                             presentAttentionInbox(section: section)
                                         },
+                                        onOpenDiffViewer: { diffReq in
+                                            presentDiffViewer(diffReq)
+                                        },
                                         onToast: { toast in
                                             showToast(toast)
                                         },
@@ -1456,7 +1541,16 @@ public struct MacShellWindowView: View {
                                             openRouteInNewWindow(hashRoute, profile: profile)
                                         },
                                         onOpenDiffViewer: { diffReq, target in
-                                            openDiffInspector(diffReq, target: target, profile: profile)
+                                            if let target, fastPathRouter.selectedTarget != target {
+                                                fastPathRouter.selectNativeTarget(target)
+                                            }
+                                            presentDiffViewer(diffReq)
+                                        },
+                                        onOpenFileBrowser: { fileReq in
+                                            presentFileBrowser(fileReq)
+                                        },
+                                        onOpenOpsConsole: { tab, hostID in
+                                            presentOpsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID))
                                         },
                                         onOpenMissionInspector: { card, tab in
                                             openInspectorForMissionCard(card, tab: tab, profile: profile)
@@ -1549,6 +1643,12 @@ public struct MacShellWindowView: View {
                                 onOpenWorktreeManager: { hostID in
                                     worktreeManagerInitialHostID = hostID
                                     showWorktreeManager = true
+                                },
+                                onOpenFullDiffViewer: { diffReq in
+                                    presentDiffViewer(diffReq)
+                                },
+                                onOpenFullFileBrowser: { fileReq in
+                                    presentFileBrowser(fileReq)
                                 },
                                 onOpenRouteInWindow: { hashRoute in
                                     let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
@@ -1670,6 +1770,20 @@ public struct MacShellWindowView: View {
                     .help("Attention Inbox (⌘⇧I)")
                     .accessibilityLabel("Attention Inbox")
                     .accessibilityIdentifier("macShell.attentionInboxButton")
+
+                    Button {
+                        let hostID = isShowingNativeFastPath
+                            ? nativeHomeStore.selectedHostID
+                            : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                        let failedCI = !appState.attentionInboxStore.ciFailures.isEmpty
+                        presentOpsConsole(MacOpsConsoleRequest(tab: failedCI ? .ciBuilds : .cron, hostID: hostID))
+                    } label: {
+                        Image(systemName: "clock.badge.checkmark")
+                            .foregroundStyle(appState.attentionInboxStore.ciFailures.isEmpty ? Color.secondary : Color.red)
+                    }
+                    .help("Ops Console — Cron, Webhooks & CI (⌘⌥O)")
+                    .accessibilityLabel("Ops Console")
+                    .accessibilityIdentifier("macShell.opsConsoleButton")
 
                     Menu {
                         Button {
@@ -1851,8 +1965,24 @@ public struct MacShellWindowView: View {
                     }
                 },
                 onOpenDiffViewer: { diffReq in
-                    if let profile = activeProfile {
-                        openDiffInspector(diffReq, target: nil, profile: profile)
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentDiffViewer(diffReq)
+                    }
+                },
+                onOpenCiLogViewer: { logReq in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentCiLogViewer(logReq)
+                    }
+                },
+                onOpenOpsConsole: { tab, hostID in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentOpsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID))
                     }
                 },
                 onInboxWebEvent: { payload in
@@ -1933,7 +2063,13 @@ public struct MacShellWindowView: View {
                     },
                     onOpenInspector: { card, tab in
                         showMissionControlSheet = false
-                        openInspectorForMissionCard(card, tab: tab, profile: profile)
+                        if tab == .terminal {
+                            openInspectorForMissionCard(card, tab: tab, profile: profile)
+                        } else {
+                            scheduleSheetTransition {
+                                openInspectorForMissionCard(card, tab: tab, profile: profile)
+                            }
+                        }
                     },
                     onOpenNewSession: { kind, hostID in
                         showMissionControlSheet = false
@@ -1955,6 +2091,125 @@ public struct MacShellWindowView: View {
                 )
                 .frame(minWidth: 880, idealWidth: 1080, minHeight: 540, idealHeight: 680)
             }
+        }
+        .sheet(item: $diffViewerRequest, onDismiss: {
+            diffViewerStore.clearAll()
+        }) { req in
+            MacNativeDiffViewerView(
+                appState: appState,
+                diffStore: diffViewerStore,
+                profile: activeProfile,
+                request: req,
+                onAskAgent: { payload in
+                    handleAskAgentPrefill(payload)
+                },
+                onOpenFileBrowser: { fileReq in
+                    diffViewerRequest = nil
+                    diffViewerStore.clearAll()
+                    scheduleSheetTransition {
+                        presentFileBrowser(fileReq)
+                    }
+                },
+                onShareRouteQR: { payload, serverName, badge in
+                    diffViewerRequest = nil
+                    diffViewerStore.clearAll()
+                    scheduleSheetTransition {
+                        guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+                        routeHandoffItem = MacRouteHandoffSheetItem(
+                            payload: payload,
+                            serverName: serverName,
+                            colorBadge: badge
+                        )
+                    }
+                },
+                onDismiss: {
+                    diffViewerRequest = nil
+                    diffViewerStore.clearAll()
+                }
+            )
+        }
+        .sheet(item: $fileBrowserRequest, onDismiss: {
+            fileBrowserStore.clearAll()
+        }) { req in
+            MacNativeFileBrowserView(
+                appState: appState,
+                browserStore: fileBrowserStore,
+                profile: activeProfile,
+                request: req,
+                onAskAgent: { payload in
+                    handleAskAgentPrefill(payload)
+                },
+                onOpenDiffViewer: { diffReq in
+                    fileBrowserRequest = nil
+                    fileBrowserStore.clearAll()
+                    scheduleSheetTransition {
+                        presentDiffViewer(diffReq)
+                    }
+                },
+                onDismiss: {
+                    fileBrowserRequest = nil
+                    fileBrowserStore.clearAll()
+                }
+            )
+        }
+        .sheet(item: $ciLogViewerRequest, onDismiss: {
+            ciLogStore.clearAll()
+        }) { req in
+            MacNativeCiLogView(
+                appState: appState,
+                logStore: ciLogStore,
+                profile: activeProfile,
+                request: req,
+                onOpenRoute: { hashRoute in
+                    if let profile = activeProfile {
+                        let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                        handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                    }
+                },
+                onFailureSent: { watchID, hostID in
+                    handleInboxWebEvent(
+                        AttentionInboxWebEventPayload(
+                            kind: .ciFailureSent,
+                            watchId: watchID,
+                            hostId: hostID
+                        ),
+                        profile: activeProfile
+                    )
+                },
+                onDismiss: {
+                    ciLogViewerRequest = nil
+                    ciLogStore.clearAll()
+                }
+            )
+        }
+        .sheet(item: $opsConsoleRequest, onDismiss: {
+            opsConsoleStore.clearAll()
+        }) { req in
+            MacNativeCronWebhooksView(
+                appState: appState,
+                opsStore: opsConsoleStore,
+                profile: activeProfile,
+                availableHosts: resolvedOpsHosts,
+                initialHostID: req.hostID,
+                initialTab: req.tab,
+                onOpenCiLogViewer: { logReq in
+                    opsConsoleRequest = nil
+                    opsConsoleStore.clearAll()
+                    scheduleSheetTransition {
+                        presentCiLogViewer(logReq)
+                    }
+                },
+                onOpenRoute: { hashRoute in
+                    if let profile = activeProfile {
+                        let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                        handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                    }
+                },
+                onDismiss: {
+                    opsConsoleRequest = nil
+                    opsConsoleStore.clearAll()
+                }
+            )
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
             guard bridgeController.isKeyWindow, !appState.isLocked else { return }
@@ -2023,6 +2278,40 @@ public struct MacShellWindowView: View {
             guard bridgeController.isKeyWindow, let profile = activeProfile else { return }
             presentRouteHandoffQR(for: profile)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenDiffActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                  AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+            if let req = MacOpsPolicy.resolveDiffRequest(
+                fromInspectorURL: bridgeController.effectiveInspectorURL,
+                selectedTarget: fastPathRouter.selectedTarget,
+                isShowingNativeFastPath: isShowingNativeFastPath
+            ) {
+                presentDiffViewer(req)
+            } else {
+                showToast(NativeToastPayload(kind: .info, message: "Open a session to view its Git diff or artifacts."))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenFilesActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                  AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }
+            if let req = MacOpsPolicy.resolveFileBrowserRequest(
+                fromInspectorURL: bridgeController.effectiveInspectorURL,
+                selectedTarget: fastPathRouter.selectedTarget,
+                isShowingNativeFastPath: isShowingNativeFastPath
+            ) {
+                presentFileBrowser(req)
+            } else {
+                showToast(NativeToastPayload(kind: .info, message: "Open a coding session to browse workspace files."))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenOpsConsoleActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                  AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else { return }
+            let hostID = isShowingNativeFastPath
+                ? nativeHomeStore.selectedHostID
+                : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+            presentOpsConsole(MacOpsConsoleRequest(tab: .cron, hostID: hostID))
+        }
         .onChange(of: activeProfile?.id) { _, newID in
             dismissTransientOverlaysAndClearInspector()
             bridgeController.pendingNavigation = nil
@@ -2035,6 +2324,10 @@ public struct MacShellWindowView: View {
                 missionControlStore.handleServerDeleted()
                 sessionLauncherStore.handleServerDeleted()
                 usageStore.handleServerDeleted()
+                diffViewerStore.handleServerDeleted()
+                fileBrowserStore.handleServerDeleted()
+                ciLogStore.handleServerDeleted()
+                opsConsoleStore.handleServerDeleted()
             } else {
                 fastPathRouter.handleServerSwitched()
                 nativeHomeStore.handleServerSwitched()
@@ -2043,6 +2336,10 @@ public struct MacShellWindowView: View {
                 missionControlStore.handleServerSwitched()
                 sessionLauncherStore.handleServerSwitched()
                 usageStore.handleServerSwitched()
+                diffViewerStore.handleServerSwitched()
+                fileBrowserStore.handleServerSwitched()
+                ciLogStore.handleServerSwitched()
+                opsConsoleStore.handleServerSwitched()
             }
             syncFastPathBridgeAndTitle()
         }
@@ -2056,6 +2353,11 @@ public struct MacShellWindowView: View {
             missionControlStore.handleServerSwitched()
             sessionLauncherStore.handleServerSwitched()
             usageStore.handleServerSwitched()
+            diffViewerStore.handleServerSwitched()
+            fileBrowserStore.handleServerSwitched()
+            ciLogStore.handleServerSwitched()
+            opsConsoleStore.handleServerSwitched()
+            dismissTransientOverlaysAndClearInspector()
             syncFastPathBridgeAndTitle()
         }
         .onChange(of: appState.fastPathRouter.isFastPathEnabled) { _, enabled in
@@ -2114,6 +2416,10 @@ public struct MacShellWindowView: View {
             missionControlStore.setAuthenticated(true)
             sessionLauncherStore.setAuthenticated(true)
             usageStore.setAuthenticated(true)
+            diffViewerStore.setAuthenticated(true)
+            fileBrowserStore.setAuthenticated(true)
+            ciLogStore.setAuthenticated(true)
+            opsConsoleStore.setAuthenticated(true)
             fastPathRouter.handleAuthenticatedChanged(true)
             syncFastPathBridgeAndTitle()
         }
@@ -2126,12 +2432,20 @@ public struct MacShellWindowView: View {
             missionControlStore.clearAll()
             sessionLauncherStore.clearAll()
             usageStore.clearAll()
+            diffViewerStore.clearAll()
+            fileBrowserStore.clearAll()
+            ciLogStore.clearAll()
+            opsConsoleStore.clearAll()
             if appState.isLocked {
                 nativeChatStore.setLocked(true)
                 nativeTerminalStore.setLocked(true)
                 missionControlStore.setLocked(true)
                 sessionLauncherStore.setLocked(true)
                 usageStore.setLocked(true)
+                diffViewerStore.setLocked(true)
+                fileBrowserStore.setLocked(true)
+                ciLogStore.setLocked(true)
+                opsConsoleStore.setLocked(true)
             } else {
                 nativeChatStore.clearAll()
                 nativeChatStore.promptQueueStore.clearAll()
@@ -2147,6 +2461,10 @@ public struct MacShellWindowView: View {
             missionControlStore.setLocked(locked)
             sessionLauncherStore.setLocked(locked)
             usageStore.setLocked(locked)
+            diffViewerStore.setLocked(locked)
+            fileBrowserStore.setLocked(locked)
+            ciLogStore.setLocked(locked)
+            opsConsoleStore.setLocked(locked)
             if locked {
                 dismissTransientOverlaysAndClearInspector()
                 bridgeController.pendingNavigation = nil
@@ -2170,6 +2488,10 @@ public struct MacShellWindowView: View {
             missionControlStore.clearAll()
             sessionLauncherStore.clearAll()
             usageStore.clearAll()
+            diffViewerStore.clearAll()
+            fileBrowserStore.clearAll()
+            ciLogStore.clearAll()
+            opsConsoleStore.clearAll()
             bridgeController.nativeDiffAskAgentHandler = nil
             bridgeController.pendingNavigation = nil
         }
@@ -2264,6 +2586,10 @@ public struct MacShellWindowView: View {
         missionControlStore.setAuthenticated(false)
         sessionLauncherStore.setAuthenticated(false)
         usageStore.setAuthenticated(false)
+        diffViewerStore.setAuthenticated(false)
+        fileBrowserStore.setAuthenticated(false)
+        ciLogStore.setAuthenticated(false)
+        opsConsoleStore.setAuthenticated(false)
         if fastPathRouter.isFastPathEnabled {
             fastPathRouter.handleUnauthorizedHandoff()
             if shouldReloadWeb && profile != nil {
@@ -2339,35 +2665,72 @@ public struct MacShellWindowView: View {
         openWindow(id: WindowLaunchRequest.sceneID, value: req)
     }
 
-    private func openDiffInspector(
-        _ diffReq: DiffViewerOpenRequest,
-        target: FastPathTargetSelection?,
-        profile: ServerProfile
+    private var resolvedOpsHosts: [FleetHostItem] {
+        if !nativeHomeStore.hosts.isEmpty {
+            return nativeHomeStore.hosts
+        }
+        return appState.hubHosts.map { row in
+            FleetHostItem(
+                id: row.id,
+                label: row.label,
+                enabled: true,
+                online: row.online
+            )
+        }
+    }
+
+    private func presentDiffViewer(_ request: DiffViewerOpenRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        diffViewerRequest = request
+    }
+
+    private func presentFileBrowser(_ request: FileBrowserOpenRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        fileBrowserRequest = request
+    }
+
+    private func presentCiLogViewer(_ request: CiLogViewerRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsCiLogViewerPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        ciLogViewerRequest = request
+    }
+
+    private func presentOpsConsole(_ request: MacOpsConsoleRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        opsConsoleRequest = request
+    }
+
+    private func scheduleSheetTransition(
+        delayMs: Int = 180,
+        _ action: @escaping @MainActor () -> Void
     ) {
-        guard !appState.isLocked else { return }
-        if let target, fastPathRouter.selectedTarget != target {
-            fastPathRouter.selectNativeTarget(target)
+        let expectedProfileID = activeProfile?.id
+        let expectedWipeSeq = appState.memoryWipeSequence
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled,
+                  !appState.isLocked,
+                  activeProfile?.id == expectedProfileID,
+                  appState.memoryWipeSequence == expectedWipeSeq else {
+                return
+            }
+            action()
         }
-        let hashRoute: String
-        switch diffReq.kind {
-        case .session:
-            hashRoute = FastPathRouteBuilder.sessionHash(sessionID: diffReq.sessionId, hostID: diffReq.hostId)
-        case .plannerChat:
-            hashRoute = FastPathRouteBuilder.plannerChatHash(chatID: diffReq.sessionId, hostID: diffReq.hostId)
-        }
-        let builtURL = DeepLinkRouter.buildURL(
-            baseURLString: profile.urlString,
-            hashOrPath: hashRoute
-        )
-        bridgeController.isNativeFastPathActive = isShowingNativeFastPath
-        bridgeController.nativeTargetURL = builtURL
-        if fastPathRouter.isShowingMissionControl {
-            inspectedMissionCardURL = builtURL
-        } else if !isShowingNativeFastPath {
-            handoffToWebView(hashRoute: hashRoute, reason: .fullWebView, profile: profile)
-        }
-        let tab: WorkspaceInspectorTab = diffReq.initialTab == .artifacts ? .artifacts : .diff
-        inspectorStore.openInspector(tab: tab, isLocked: appState.isLocked)
     }
 
     private func syncInspectorTargetURL(for profile: ServerProfile) {
@@ -2435,11 +2798,18 @@ public struct MacShellWindowView: View {
         }
     }
 
-    /// Pre-fills the native chat composer strictly in memory from `MacWorkspaceInspectorView`
-    /// (Diff or Files **Ask Agent**). Never auto-sends.
+    /// Pre-fills the native chat composer (or inserts a sanitized non-executing bracketed
+    /// paste into an active native PTY terminal) strictly in memory. Never auto-sends.
     private func deliverAskAgentToNativeChat(_ payload: DiffViewerAskAgentPayload) -> Bool {
         guard isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked else {
             return false
+        }
+        if MacOpsPolicy.shouldAcceptAskAgentForTerminal(
+            payload: payload,
+            activeTarget: fastPathRouter.selectedTarget,
+            isLocked: appState.isLocked
+        ) {
+            return nativeTerminalStore.insertSanitizedPromptReference(payload.promptText)
         }
         switch MacFastPathPolicy.resolveAskAgentTarget(
             payload: payload,
@@ -2464,6 +2834,43 @@ public struct MacShellWindowView: View {
         }
     }
 
+    /// Delivers a line-level **Ask Agent** reference from `MacNativeDiffViewerView` or
+    /// `MacNativeCodeReaderView` strictly as a pre-fill (never auto-sending or executing).
+    private func handleAskAgentPrefill(
+        _ payload: DiffViewerAskAgentPayload
+    ) -> DiffViewerAskAgentDeliveryOutcome {
+        guard !appState.isLocked,
+              AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else {
+            return .unavailable("Unlock PocketAgent before sending a reference.")
+        }
+        guard activeProfile != nil else {
+            return .unavailable("No active server connection. Use Copy instead.")
+        }
+        if isShowingNativeFastPath {
+            if MacOpsPolicy.shouldAcceptAskAgentForTerminal(
+                payload: payload,
+                activeTarget: fastPathRouter.selectedTarget,
+                isLocked: appState.isLocked
+            ) {
+                if nativeTerminalStore.insertSanitizedPromptReference(payload.promptText) {
+                    showToast(NativeToastPayload(kind: .success, message: "Inserted reference (not submitted)"))
+                    return .deliveredToNativeComposer
+                }
+                return .unavailable("Terminal is not connected — reference was not inserted. Use Copy instead.")
+            }
+            if deliverAskAgentToNativeChat(payload) {
+                showToast(NativeToastPayload(kind: .success, message: "Pre-filled composer (not sent)"))
+                return .deliveredToNativeComposer
+            }
+            return .unavailable("Open this session in chat or terminal first, or use Copy instead.")
+        }
+        if bridgeController.dispatchDiffAskAgent(payload) {
+            showToast(NativeToastPayload(kind: .success, message: "Pre-filled composer (not sent)"))
+            return .dispatchedToWebView
+        }
+        return .unavailable("Session composer is unavailable — use Copy instead.")
+    }
+
     // MARK: - M1C Attention Inbox, Mission Control & New Session (PA-419)
 
     private func handlePendingShellPresentation(_ presentation: MacPendingShellPresentation) {
@@ -2478,6 +2885,17 @@ public struct MacShellWindowView: View {
                 ? nativeHomeStore.selectedHostID
                 : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
             presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: nil)
+        case .diffViewer(let request):
+            presentDiffViewer(request)
+        case .fileBrowser(let request):
+            presentFileBrowser(request)
+        case .ciLogViewer(let request):
+            presentCiLogViewer(request)
+        case .opsConsole(let request):
+            let effectiveHost = request.hostID ?? (isShowingNativeFastPath
+                ? nativeHomeStore.selectedHostID
+                : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID)
+            presentOpsConsole(MacOpsConsoleRequest(tab: request.tab, hostID: effectiveHost))
         }
     }
 
@@ -2528,6 +2946,22 @@ public struct MacShellWindowView: View {
         profile: ServerProfile
     ) {
         guard !appState.isLocked else { return }
+        if tab == .diff || tab == .artifacts, let baseDiff = card.diffViewerRequest {
+            let resolved = DiffViewerOpenRequest(
+                sessionId: baseDiff.sessionId,
+                hostId: baseDiff.hostId,
+                initialPath: baseDiff.initialPath,
+                kind: baseDiff.kind,
+                initialTab: tab == .artifacts ? .artifacts : .diff,
+                transport: baseDiff.transport
+            )
+            presentDiffViewer(resolved)
+            return
+        }
+        if tab == .code, let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: card) {
+            presentFileBrowser(fileReq)
+            return
+        }
         let targetURL = DeepLinkRouter.buildURL(
             baseURLString: profile.urlString,
             hashOrPath: card.fullWebHashRoute
@@ -2611,6 +3045,10 @@ public struct MacShellWindowView: View {
         attentionInboxInitialSection = nil
         showMissionControlSheet = false
         newSessionRequest = nil
+        diffViewerRequest = nil
+        fileBrowserRequest = nil
+        ciLogViewerRequest = nil
+        opsConsoleRequest = nil
         inspectedMissionCardURL = nil
         routeHandoffItem = nil
     }

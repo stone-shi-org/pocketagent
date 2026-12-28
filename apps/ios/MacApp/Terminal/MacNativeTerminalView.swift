@@ -380,7 +380,7 @@ public struct MacNativeTerminalView: View {
                         systemImage: "doc.text.magnifyingglass",
                         isActive: false,
                         tint: .white,
-                        help: "Inspect Git diff in Workspace Inspector",
+                        help: "Open full Git diff viewer (⌘⇧D)",
                         identifier: "macNativeTerminal.diffButton"
                     ) {
                         guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
@@ -393,7 +393,7 @@ public struct MacNativeTerminalView: View {
                     systemImage: "folder",
                     isActive: false,
                     tint: .white,
-                    help: "Browse workspace files in Inspector",
+                    help: "Browse workspace files and Code Reader (⌘⇧O)",
                     identifier: "macNativeTerminal.filesButton"
                 ) {
                     guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }

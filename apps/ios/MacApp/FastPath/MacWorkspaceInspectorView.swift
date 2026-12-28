@@ -32,6 +32,8 @@ public struct MacWorkspaceInspectorView: View {
 
     public let profile: ServerProfile
     public let onOpenWorktreeManager: (String?) -> Void
+    public let onOpenFullDiffViewer: (DiffViewerOpenRequest) -> Void
+    public let onOpenFullFileBrowser: (FileBrowserOpenRequest) -> Void
     public let onOpenRouteInWindow: (String) -> Void
     public let onToast: (NativeToastPayload) -> Void
 
@@ -41,11 +43,10 @@ public struct MacWorkspaceInspectorView: View {
     private let diffClient: SessionDiffAPIClient
     private let fleetClient: NativeFleetClient
     private let launcherClient: NativeSessionLauncherClient
-    private let transport: HeadlessHTTPTransport = URLSessionHeadlessTransport()
 
     // Strictly in-memory session, diff, artifact, and generation state
     @State private var sessionState: MacInspectorSessionState
-    @State private var previewTempDir: URL?
+    @State private var activeQuickLookHandle: MacQuickLookPresentationHandle?
 
     public init(
         appState: MacAppState,
@@ -53,6 +54,8 @@ public struct MacWorkspaceInspectorView: View {
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
         onOpenWorktreeManager: @escaping (String?) -> Void,
+        onOpenFullDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
+        onOpenFullFileBrowser: @escaping (FileBrowserOpenRequest) -> Void,
         onOpenRouteInWindow: @escaping (String) -> Void,
         onToast: @escaping (NativeToastPayload) -> Void
     ) {
@@ -61,6 +64,8 @@ public struct MacWorkspaceInspectorView: View {
         self.bridgeController = bridgeController
         self.profile = profile
         self.onOpenWorktreeManager = onOpenWorktreeManager
+        self.onOpenFullDiffViewer = onOpenFullDiffViewer
+        self.onOpenFullFileBrowser = onOpenFullFileBrowser
         self.onOpenRouteInWindow = onOpenRouteInWindow
         self.onToast = onToast
 
@@ -238,6 +243,44 @@ public struct MacWorkspaceInspectorView: View {
                 Label("Inspector", systemImage: "sidebar.right")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
+                if let diffReq = activeDiffRequest,
+                   inspectorStore.selectedTab == .diff || inspectorStore.selectedTab == .artifacts {
+                    Button {
+                        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                        onOpenFullDiffViewer(DiffViewerOpenRequest(
+                            sessionId: diffReq.sessionId,
+                            hostId: diffReq.hostId,
+                            initialPath: diffReq.initialPath,
+                            kind: diffReq.kind,
+                            initialTab: inspectorStore.selectedTab == .artifacts ? .artifacts : .diff,
+                            transport: activeSessionItem?.isTerminal == true ? .terminal : .structured
+                        ))
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!appState.isAuthenticated || appState.isLocked)
+                    .help(inspectorStore.selectedTab == .artifacts ? "Open Artifacts in Full Viewer" : "Open Side-by-Side Diff Viewer (⌘⇧D)")
+                    .accessibilityLabel("Open Full Diff Viewer")
+                    .accessibilityIdentifier("macInspector.expandDiffButton")
+                } else if let fileReq = activeFileBrowserRequest,
+                          inspectorStore.selectedTab == .code {
+                    Button {
+                        guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }
+                        onOpenFullFileBrowser(FileBrowserOpenRequest(
+                            source: fileReq.source,
+                            initialPath: sessionState.selectedFilePath,
+                            initialLine: sessionState.selectedCodeLine
+                        ))
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!appState.isAuthenticated || appState.isLocked)
+                    .help("Open Full File Browser & Code Reader (⌘⇧O)")
+                    .accessibilityLabel("Open Full Code Reader")
+                    .accessibilityIdentifier("macInspector.expandFilesButton")
+                }
                 Button {
                     onOpenWorktreeManager(effectiveHostID)
                 } label: {
@@ -383,6 +426,23 @@ public struct MacWorkspaceInspectorView: View {
                             Text("Click any line to Ask Agent (pre-fill only)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                            if let diffReq = activeDiffRequest {
+                                Button {
+                                    guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                                    onOpenFullDiffViewer(DiffViewerOpenRequest(
+                                        sessionId: diffReq.sessionId,
+                                        hostId: diffReq.hostId,
+                                        kind: diffReq.kind,
+                                        initialTab: .diff,
+                                        transport: activeSessionItem?.isTerminal == true ? .terminal : .structured
+                                    ))
+                                } label: {
+                                    Label("Full Viewer", systemImage: "arrow.up.left.and.arrow.down.right")
+                                        .font(.caption2.weight(.medium))
+                                }
+                                .controlSize(.mini)
+                                .disabled(appState.isLocked)
+                            }
                         }
 
                         ForEach(sessionState.diffDocument.files) { file in
@@ -967,52 +1027,37 @@ public struct MacWorkspaceInspectorView: View {
 
     private func openArtifactPreview(_ item: DiffViewerArtifactItem) async {
         guard appState.isAuthenticated,
-              let originGuard = OriginGuard(allowedURLString: profile.urlString),
-              let url = URL(string: item.fileURLString),
-              originGuard.isSameOriginNavigation(url: url) else {
-            sessionState.artifactsError = "Refused cross-origin or invalid artifact URL."
+              !appState.isLocked,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString) else {
+            sessionState.artifactsError = "Server origin is unavailable."
             return
         }
-        let previewToken = sessionState.currentContentToken(for: profile.id)
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        if let cookie = await appState.cookieProvider.cookieHeader(for: url), !cookie.isEmpty {
-            req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        }
-        do {
-            let (data, http) = try await transport.data(for: req, originGuard: originGuard)
-            guard sessionState.isContentTokenCurrent(previewToken, activeProfileID: profile.id),
-                  appState.isAuthenticated else {
-                return
-            }
-            guard (200...299).contains(http.statusCode) else {
-                sessionState.artifactsError = "Artifact fetch returned HTTP \(http.statusCode)."
-                return
-            }
+        switch MacOpsPolicy.resolveQuickLookRequest(for: item, profile: profile, requestIDPrefix: "insp_art_") {
+        case .failure(let error):
+            sessionState.artifactsError = error.message
+        case .success(let qlRequest):
+            sessionState.artifactsError = nil
             cleanupPreviewTempDir()
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("pa-mac-artifact-\(UUID().uuidString)", isDirectory: true)
-            try MacFileProtection.createProtectedDirectory(at: dir)
-            let safeName = FilenameSanitizer.sanitize(item.displayName)
-            let dest = dir.appendingPathComponent(safeName)
-            try data.write(to: dest, options: .atomic)
-            MacFileProtection.protectFile(at: dest)
-            previewTempDir = dir
-            NSWorkspace.shared.open(dest)
-        } catch {
-            guard sessionState.isContentTokenCurrent(previewToken, activeProfileID: profile.id) else {
-                return
+            let lockState = appState
+            activeQuickLookHandle = MacQuickLookPresenter.shared.present(
+                request: qlRequest,
+                originGuard: originGuard,
+                cookieProvider: appState.cookieProvider,
+                isLockedProvider: { [weak lockState] in lockState?.isLocked ?? true }
+            ) { result in
+                activeQuickLookHandle = nil
+                if result.status == "cancelled",
+                   let reason = result.reason,
+                   reason != .unmodified && reason != .user && reason != .dismissed {
+                    sessionState.artifactsError = "Could not preview \(item.displayName) (\(reason.rawValue))."
+                }
             }
-            sessionState.artifactsError = error.localizedDescription
         }
     }
 
     private func cleanupPreviewTempDir() {
-        if let dir = previewTempDir {
-            try? FileManager.default.removeItem(at: dir)
-            previewTempDir = nil
-        }
+        activeQuickLookHandle?.cancelAndDismiss(notifyReason: nil)
+        activeQuickLookHandle = nil
     }
 
     private func resetPerSessionSubstores() {

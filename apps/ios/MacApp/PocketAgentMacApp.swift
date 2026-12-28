@@ -10,6 +10,7 @@ import SwiftUI
 /// ad-hoc or free Personal Team signing via `apps/ios/scripts/build-macos.sh`).
 @main
 struct PocketAgentMacApp: App {
+    @NSApplicationDelegateAdaptor(PocketAgentMacAppDelegate.self) private var appDelegate
     @StateObject private var appState: MacAppState
     private let quickCaptureController: MacQuickCapturePanelController
     private let commandPaletteController: MacCommandPalettePanelController
@@ -142,12 +143,7 @@ struct PocketAgentMacApp: App {
                 appState.openMainWindow()
             }
         case .openDiffViewer(let req):
-            let route = AttentionInboxRequestBuilder.buildSessionHashRoute(
-                agentKind: req.kind == .plannerChat ? .pocket : .coding,
-                sessionID: req.sessionId,
-                hostID: req.hostId
-            )
-            appState.openRouteInWindow(route, preferNewWindow: false)
+            appState.openDiffViewerInWindow(req)
         }
     }
 }
@@ -288,6 +284,27 @@ struct MacMenuCommands: Commands {
             }
             .keyboardShortcut("i", modifiers: [.command, .option])
             .disabled(appState.isLocked)
+
+            Button("View Git Diff…") {
+                guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacOpenDiffActiveWindow, object: nil)
+            }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Browse Workspace Files…") {
+                guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacOpenFilesActiveWindow, object: nil)
+            }
+            .keyboardShortcut("o", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Ops Console (Cron / Webhooks / CI)…") {
+                wireWindowOpenerIfNeeded()
+                appState.openOpsConsoleInWindow()
+            }
+            .keyboardShortcut("o", modifiers: [.command, .option])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
 
             Button("Git Worktrees…") {
                 guard !appState.isLocked else { return }

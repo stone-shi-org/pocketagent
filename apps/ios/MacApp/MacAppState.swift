@@ -78,15 +78,22 @@ extension Notification.Name {
     static let pocketAgentMacCommandPaletteResync = Notification.Name("com.shifamily.pocketagent.macos.commandPaletteResync")
     static let pocketAgentMacReturnToNativeHomeActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.returnToNativeHome")
     static let pocketAgentMacOpenFullWebActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openFullWeb")
+    static let pocketAgentMacOpenDiffActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openDiff")
+    static let pocketAgentMacOpenFilesActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openFiles")
+    static let pocketAgentMacOpenOpsConsoleActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openOpsConsole")
 }
 
 /// Deferred sheet or native surface presentation queued when a menu-bar, shortcut,
-/// or deep-link command opens a brand-new `MacShellWindowView` window (PA-419).
+/// or deep-link command opens a brand-new `MacShellWindowView` window (PA-419 / PA-421).
 /// Cleared immediately on App Lock, logout, server switch, or server deletion.
 enum MacPendingShellPresentation: Equatable, Sendable {
     case attentionInbox(AttentionInboxSection?)
     case missionControl
     case newSession(NativeSessionLaunchKind)
+    case diffViewer(DiffViewerOpenRequest)
+    case fileBrowser(FileBrowserOpenRequest)
+    case ciLogViewer(CiLogViewerRequest)
+    case opsConsole(MacOpsConsoleRequest)
 }
 
 /// Profile-scoped attention-inbox mutation event so Server A's window never
@@ -305,10 +312,11 @@ public final class MacAppState: ObservableObject {
             self.summarySnapshot = WidgetSummaryMapper.locked(profile: self.serverStore.activeProfile)
         }
 
-        // Clean up any stale interrupted uploads or orphaned transient voice files on launch.
+        // Clean up any stale interrupted uploads or orphaned transient voice/Quick Look files on launch.
         _ = queueStore.recoverInterruptedUploads(staleAfterSeconds: 180)
         _ = queueStore.pruneOrphanedAttachmentFiles()
         _ = voiceMemoStagingStore.pruneStaleFiles()
+        MacQuickLookPresenter.shared.pruneStalePreviews()
 
         cacheManager.configureSharedCache()
         refreshCaptureCounts()
@@ -416,6 +424,7 @@ public final class MacAppState: ObservableObject {
             hubHosts = []
             summarySnapshot = WidgetSummaryMapper.locked()
             redactAllWindowTitles()
+            MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .locked)
             onDidLockDismissPanels?()
         } else {
             isLocked = false
@@ -647,6 +656,7 @@ public final class MacAppState: ObservableObject {
             authLogoutSequence &+= 1
             memoryWipeSequence &+= 1
             pendingShellPresentation = nil
+            MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         }
         guard let profile else { return }
         if authenticated {
@@ -695,6 +705,7 @@ public final class MacAppState: ObservableObject {
             refreshGeneration &+= 1
             memoryWipeSequence &+= 1
             pendingShellPresentation = nil
+            MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             isAuthenticated = true
             keepAwakeManager.handleServerSwitched(from: previousID)
             diagnosticsHealthTracker.clearAll()
@@ -739,6 +750,7 @@ public final class MacAppState: ObservableObject {
             memoryWipeSequence &+= 1
             authLogoutSequence &+= 1
             pendingShellPresentation = nil
+            MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             let remaining = serverStore.profiles
             if plan.revokeMTLSIdentity {
                 ClientIdentityStore.shared.handleServerOriginChanged(
@@ -799,6 +811,7 @@ public final class MacAppState: ObservableObject {
         authLogoutSequence &+= 1
         memoryWipeSequence &+= 1
         pendingShellPresentation = nil
+        MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         if let oldOrigin {
             let stillUsed = serverStore.profiles.contains { $0.id != id && $0.origin == oldOrigin }
             if !stillUsed {
@@ -1263,6 +1276,30 @@ public final class MacAppState: ObservableObject {
         guard !isLocked,
               AppLockPolicy.allowsSessionLauncherPresentation(isLocked: isLocked) else { return }
         presentInMainShellWindow(.newSession(kind))
+    }
+
+    public func openDiffViewerInWindow(_ request: DiffViewerOpenRequest) {
+        guard !isLocked,
+              AppLockPolicy.allowsDiffViewerPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.diffViewer(request))
+    }
+
+    public func openFileBrowserInWindow(_ request: FileBrowserOpenRequest) {
+        guard !isLocked,
+              AppLockPolicy.allowsFileBrowserPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.fileBrowser(request))
+    }
+
+    public func openCiLogViewerInWindow(_ request: CiLogViewerRequest) {
+        guard !isLocked,
+              AppLockPolicy.allowsCiLogViewerPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.ciLogViewer(request))
+    }
+
+    public func openOpsConsoleInWindow(tab: MacOpsConsoleTab = .cron, hostID: String? = nil) {
+        guard !isLocked,
+              AppLockPolicy.allowsOpsConsolePresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.opsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID)))
     }
 
     private func presentInMainShellWindow(_ presentation: MacPendingShellPresentation) {

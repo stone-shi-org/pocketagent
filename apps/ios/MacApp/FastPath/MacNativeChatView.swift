@@ -305,7 +305,7 @@ public struct MacNativeChatView: View {
                 }
                 .controlSize(.small)
                 .disabled(appState.isLocked)
-                .help("Browse workspace files in the docked Inspector")
+                .help("Browse workspace files and Code Reader (⌘⇧O)")
                 .accessibilityIdentifier("macNativeChat.filesButton")
             }
 
@@ -321,7 +321,7 @@ public struct MacNativeChatView: View {
                 }
                 .controlSize(.small)
                 .disabled(appState.isLocked)
-                .help(target.isCodingSession ? "Open live Git diff in the docked Inspector" : "Inspect planner artifacts")
+                .help(target.isCodingSession ? "Open full Git diff viewer (⌘⇧D)" : "Inspect planner artifacts")
                 .accessibilityIdentifier("macNativeChat.viewDiffButton")
             }
 

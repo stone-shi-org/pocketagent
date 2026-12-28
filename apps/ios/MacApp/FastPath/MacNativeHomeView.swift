@@ -33,6 +33,8 @@ public struct MacNativeHomeView: View {
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void
+    public let onOpenFileBrowser: (FileBrowserOpenRequest) -> Void
+    public let onOpenOpsConsole: (MacOpsConsoleTab, String?) -> Void
     public let onOpenMissionInspector: (MissionControlCard, WorkspaceInspectorTab) -> Void
     public let onOpenFilesInspector: () -> Void
     public let onToggleInspector: () -> Void
@@ -63,6 +65,8 @@ public struct MacNativeHomeView: View {
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void,
+        onOpenFileBrowser: @escaping (FileBrowserOpenRequest) -> Void,
+        onOpenOpsConsole: @escaping (MacOpsConsoleTab, String?) -> Void,
         onOpenMissionInspector: @escaping (MissionControlCard, WorkspaceInspectorTab) -> Void,
         onOpenFilesInspector: @escaping () -> Void,
         onToggleInspector: @escaping () -> Void,
@@ -87,6 +91,8 @@ public struct MacNativeHomeView: View {
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenFileBrowser = onOpenFileBrowser
+        self.onOpenOpsConsole = onOpenOpsConsole
         self.onOpenMissionInspector = onOpenMissionInspector
         self.onOpenFilesInspector = onOpenFilesInspector
         self.onToggleInspector = onToggleInspector
@@ -512,6 +518,38 @@ public struct MacNativeHomeView: View {
             .buttonStyle(.plain)
             .disabled(appState.isLocked)
             .accessibilityIdentifier("macNativeHome.missionControlRow")
+
+            let failedCICount = appState.attentionInboxStore.ciFailures.count
+            Button {
+                guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else { return }
+                onOpenOpsConsole(failedCICount > 0 ? .ciBuilds : .cron, homeStore.selectedHostID)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.badge.checkmark")
+                        .font(.caption)
+                        .foregroundStyle(failedCICount > 0 ? Color.red : Color.accentColor)
+                        .frame(width: 14)
+                    Text("Ops Console")
+                        .font(.subheadline.weight(.medium))
+                    Spacer(minLength: 4)
+                    if failedCICount > 0 {
+                        Text("\(failedCICount) CI failed")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.red, in: Capsule())
+                    } else {
+                        Text("⌘⌥O")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .accessibilityIdentifier("macNativeHome.opsConsoleRow")
         }
     }
 
@@ -998,6 +1036,13 @@ public struct MacNativeHomeView: View {
                         Label("View Diff", systemImage: "doc.text.magnifyingglass")
                     }
                 }
+                if let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: session) {
+                    Button {
+                        onOpenFileBrowser(fileReq)
+                    } label: {
+                        Label("Browse Files…", systemImage: "folder")
+                    }
+                }
                 Divider()
                 Button {
                     Task { @MainActor in
@@ -1121,6 +1166,13 @@ public struct MacNativeHomeView: View {
                     onOpenDiffViewer(diffReq, nativeTarget)
                 } label: {
                     Label("View Diff", systemImage: "doc.text.magnifyingglass")
+                }
+            }
+            if let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: shell) {
+                Button {
+                    onOpenFileBrowser(fileReq)
+                } label: {
+                    Label("Browse Files…", systemImage: "folder")
                 }
             }
             Divider()
@@ -1351,6 +1403,13 @@ public struct MacNativeHomeView: View {
                 } label: {
                     Label("Open in New Window", systemImage: "rectangle.badge.plus")
                 }
+                if let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: project) {
+                    Button {
+                        onOpenFileBrowser(fileReq)
+                    } label: {
+                        Label("Browse Files…", systemImage: "folder")
+                    }
+                }
                 if project.isGitRepo {
                     Button {
                         onOpenWorktreeManager(project.hostID ?? homeStore.selectedHostID)
@@ -1489,7 +1548,13 @@ public struct MacNativeHomeView: View {
                     onOpenDiffViewer: { diffReq in
                         onOpenDiffViewer(diffReq, target)
                     },
-                    onOpenFilesInspector: onOpenFilesInspector,
+                    onOpenFilesInspector: {
+                        if let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: target) {
+                            onOpenFileBrowser(fileReq)
+                        } else {
+                            onOpenFilesInspector()
+                        }
+                    },
                     onToggleInspector: onToggleInspector,
                     onToast: onToast,
                     onApprovalResolved: { approvalID in
@@ -1532,7 +1597,13 @@ public struct MacNativeHomeView: View {
                     onOpenDiffViewer: { diffReq in
                         onOpenDiffViewer(diffReq, target)
                     },
-                    onOpenFilesInspector: onOpenFilesInspector,
+                    onOpenFilesInspector: {
+                        if let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: target) {
+                            onOpenFileBrowser(fileReq)
+                        } else {
+                            onOpenFilesInspector()
+                        }
+                    },
                     onToggleInspector: onToggleInspector,
                     onToast: onToast,
                     onSessionStopped: {
