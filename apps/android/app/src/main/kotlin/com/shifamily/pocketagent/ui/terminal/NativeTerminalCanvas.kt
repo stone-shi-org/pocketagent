@@ -149,6 +149,7 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
                     imeComposer.cancel()
                     hideSoftKeyboard()
                     clearFocus()
+                    onFocusStateChanged?.invoke(false)
                 }
                 invalidate()
             }
@@ -165,6 +166,7 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
     var onFontSizeChanged: ((Int) -> Unit)? = null
     var onViewportGridSizeChanged: ((TerminalGridSize) -> Unit)? = null
     var onScrolledUpChanged: ((Boolean) -> Unit)? = null
+    var onFocusStateChanged: ((Boolean) -> Unit)? = null
     var onHaptic: ((NativeHapticStyle) -> Unit)? = null
 
     private var fontSizePt: Int = 13
@@ -456,15 +458,18 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         reportViewportGridSize()
-        if (hasFocus() && !isLocked) {
+        val focusedNow = hasFocus() && !isLocked
+        if (focusedNow) {
             restartCursorBlink()
         }
+        onFocusStateChanged?.invoke(focusedNow)
     }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(cursorBlinkRunnable)
         scroller.forceFinished(true)
         imeComposer.cancel()
+        onFocusStateChanged?.invoke(false)
         super.onDetachedFromWindow()
     }
 
@@ -472,11 +477,13 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
         super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
         removeCallbacks(cursorBlinkRunnable)
         cursorBlinkOn = true
-        if (gainFocus && !isLocked) {
+        val effectiveFocus = gainFocus && !isLocked
+        if (effectiveFocus) {
             restartCursorBlink()
         } else {
             imeComposer.cancel()
         }
+        onFocusStateChanged?.invoke(effectiveFocus)
         postInvalidateOnAnimation()
     }
 
@@ -490,6 +497,9 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (isLocked) return false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && !hasFocus()) {
+            requestFocus()
+        }
         val scaleHandled = scaleDetector.onTouchEvent(event)
         val gestureHandled = if (!scaleDetector.isInProgress) {
             gestureDetector.onTouchEvent(event)

@@ -56,6 +56,176 @@ sealed class HardwareKeyAction {
     data object ToggleWorkspaceInspector : HardwareKeyAction()
 }
 
+/**
+ * Identifies which input surface currently holds keyboard focus when evaluating
+ * closed-catalog hardware keyboard shortcuts (`PA-413`).
+ */
+enum class HardwareKeyFocusTarget {
+    /** Default shell / WebView (not inside a focused terminal or inspector text field). */
+    SHELL_OR_WEB,
+
+    /** WebView xterm.js terminal is focused (`setTerminalFocused(true)`). */
+    WEB_TERMINAL,
+
+    /** Primary native `NativeTerminalScreen` canvas holds focus (and is not in selection mode). */
+    PRIMARY_NATIVE_TERMINAL,
+
+    /** Embedded Workspace Inspector paired PTY `NativeTerminalScreen` canvas holds focus. */
+    INSPECTOR_PAIRED_TERMINAL,
+
+    /** A text input inside the Workspace Inspector (e.g., Code Reader search field) holds focus. */
+    INSPECTOR_TEXT_INPUT,
+}
+
+/**
+ * Pure routing destination produced by [HardwareKeyRouterPolicy] for a matched [HardwareKeyAction].
+ */
+enum class HardwareKeyDispatchTarget {
+    /** Deliver directly to the primary [NativeTerminalStore]. */
+    PRIMARY_NATIVE_TERMINAL,
+
+    /** Deliver directly to the active window's inspector paired [NativeTerminalStore]. */
+    INSPECTOR_PAIRED_TERMINAL,
+
+    /** Handle in the shell / WebView (tabs, switcher, reload, command palette, inspector toggle, lock). */
+    SHELL,
+
+    /** Do not intercept; let Android / Compose deliver the raw `KeyEvent` to the focused view/TextField. */
+    PASS_THROUGH_TO_FOCUSED_VIEW,
+}
+
+/** Paired result of matching a hardware key event and resolving its dispatch target. */
+data class HardwareKeyRoutedCommand(
+    val spec: HardwareKeyCommandSpec,
+    val dispatchTarget: HardwareKeyDispatchTarget,
+)
+
+/**
+ * Pure-JVM focus resolution and hardware-key routing policy (`PA-413`).
+ *
+ * Ensures hardware keys typed inside an embedded Workspace Inspector paired PTY shell route
+ * exclusively to the paired terminal (never interrupting a primary terminal or acting on the
+ * shell/WebView), and prevents shell shortcuts from hijacking keys while an inspector text field
+ * holds focus.
+ */
+object HardwareKeyRouterPolicy {
+    /**
+     * Resolves the live [HardwareKeyFocusTarget] from per-view focus flags and surface state.
+     */
+    fun resolveFocusTarget(
+        isLocked: Boolean,
+        isFastPathNativeSurface: Boolean,
+        hasPrimaryNativeTerminal: Boolean,
+        isPrimaryTerminalSelectionMode: Boolean,
+        isPrimaryTerminalViewFocused: Boolean,
+        isInspectorOpen: Boolean,
+        isInspectorTerminalTabActive: Boolean,
+        hasBoundPairedTerminal: Boolean,
+        isPairedTerminalSelectionMode: Boolean,
+        isPairedTerminalViewFocused: Boolean,
+        isInspectorTextInputFocused: Boolean,
+        isWebTerminalFocused: Boolean,
+    ): HardwareKeyFocusTarget {
+        if (isLocked) return HardwareKeyFocusTarget.SHELL_OR_WEB
+        if (!isFastPathNativeSurface) {
+            return if (isWebTerminalFocused) {
+                HardwareKeyFocusTarget.WEB_TERMINAL
+            } else {
+                HardwareKeyFocusTarget.SHELL_OR_WEB
+            }
+        }
+        if (isInspectorOpen && isInspectorTextInputFocused) {
+            return HardwareKeyFocusTarget.INSPECTOR_TEXT_INPUT
+        }
+        if (isInspectorOpen &&
+            isInspectorTerminalTabActive &&
+            hasBoundPairedTerminal &&
+            !isPairedTerminalSelectionMode &&
+            isPairedTerminalViewFocused
+        ) {
+            return HardwareKeyFocusTarget.INSPECTOR_PAIRED_TERMINAL
+        }
+        if (hasPrimaryNativeTerminal && !isPrimaryTerminalSelectionMode) {
+            if (isPrimaryTerminalViewFocused || !isInspectorOpen) {
+                return HardwareKeyFocusTarget.PRIMARY_NATIVE_TERMINAL
+            }
+        }
+        return HardwareKeyFocusTarget.SHELL_OR_WEB
+    }
+
+    /** True when [HardwareKeyCatalog.match] should treat terminal chords (`Ctrl+C/D/Z/L/R`) as active. */
+    fun isTerminalFocused(focusTarget: HardwareKeyFocusTarget): Boolean = when (focusTarget) {
+        HardwareKeyFocusTarget.WEB_TERMINAL,
+        HardwareKeyFocusTarget.PRIMARY_NATIVE_TERMINAL,
+        HardwareKeyFocusTarget.INSPECTOR_PAIRED_TERMINAL,
+        -> true
+
+        HardwareKeyFocusTarget.SHELL_OR_WEB,
+        HardwareKeyFocusTarget.INSPECTOR_TEXT_INPUT,
+        -> false
+    }
+
+    /** Resolves which subsystem should consume [action] given the active [focusTarget]. */
+    fun resolveDispatchTarget(
+        action: HardwareKeyAction,
+        focusTarget: HardwareKeyFocusTarget,
+    ): HardwareKeyDispatchTarget = when (focusTarget) {
+        HardwareKeyFocusTarget.PRIMARY_NATIVE_TERMINAL -> when (action) {
+            is HardwareKeyAction.ForwardToWeb,
+            HardwareKeyAction.OpenCommandPalette,
+            HardwareKeyAction.NavigateBack,
+            -> HardwareKeyDispatchTarget.PRIMARY_NATIVE_TERMINAL
+
+            else -> HardwareKeyDispatchTarget.SHELL
+        }
+
+        HardwareKeyFocusTarget.INSPECTOR_PAIRED_TERMINAL -> when (action) {
+            is HardwareKeyAction.ForwardToWeb,
+            HardwareKeyAction.OpenCommandPalette,
+            HardwareKeyAction.NavigateBack,
+            -> HardwareKeyDispatchTarget.INSPECTOR_PAIRED_TERMINAL
+
+            else -> HardwareKeyDispatchTarget.SHELL
+        }
+
+        HardwareKeyFocusTarget.INSPECTOR_TEXT_INPUT -> when (action) {
+            is HardwareKeyAction.ForwardToWeb,
+            HardwareKeyAction.OpenCommandPalette,
+            HardwareKeyAction.OpenGlobalSearch,
+            HardwareKeyAction.Reload,
+            HardwareKeyAction.NavigateBack,
+            -> HardwareKeyDispatchTarget.PASS_THROUGH_TO_FOCUSED_VIEW
+
+            else -> HardwareKeyDispatchTarget.SHELL
+        }
+
+        HardwareKeyFocusTarget.WEB_TERMINAL,
+        HardwareKeyFocusTarget.SHELL_OR_WEB,
+        -> HardwareKeyDispatchTarget.SHELL
+    }
+
+    /** Convenience pure function combining [HardwareKeyCatalog.match] and [resolveDispatchTarget]. */
+    fun routeEvent(
+        event: HardwareKeyEventInput,
+        focusTarget: HardwareKeyFocusTarget,
+        supportsMultiWindow: Boolean,
+        isLocked: Boolean = false,
+        isAppLockEnabled: Boolean = false,
+    ): HardwareKeyRoutedCommand? {
+        val spec = HardwareKeyCatalog.match(
+            event = event,
+            supportsMultiWindow = supportsMultiWindow,
+            isTerminalFocused = isTerminalFocused(focusTarget),
+            isLocked = isLocked,
+            isAppLockEnabled = isAppLockEnabled,
+        ) ?: return null
+        return HardwareKeyRoutedCommand(
+            spec = spec,
+            dispatchTarget = resolveDispatchTarget(spec.action, focusTarget),
+        )
+    }
+}
+
 /** Single closed-catalog shortcut specification shared by Android key handlers and HUD groups. */
 data class HardwareKeyCommandSpec(
     val id: String,

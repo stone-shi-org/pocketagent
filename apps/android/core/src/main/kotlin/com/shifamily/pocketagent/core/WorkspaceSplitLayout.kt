@@ -1,9 +1,11 @@
 package com.shifamily.pocketagent.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
@@ -423,6 +425,8 @@ data class WorkspaceInspectorUiState(
     val pairedTerminal: WorkspacePairedTerminalBinding? = null,
     val isStartingPairedTerminal: Boolean = false,
     val pairedTerminalError: String? = null,
+    val isPairedTerminalFocused: Boolean = false,
+    val isInspectorTextInputFocused: Boolean = false,
     val activeScope: WorkspaceInspectorScope = WorkspaceInspectorScope.EMPTY,
     val generation: Long = 0L,
     val isLocked: Boolean = false,
@@ -536,6 +540,8 @@ class WorkspaceInspectorStore(
                     pairedTerminal = null,
                     isStartingPairedTerminal = false,
                     pairedTerminalError = null,
+                    isPairedTerminalFocused = false,
+                    isInspectorTextInputFocused = false,
                     activeScope = nextScope,
                     generation = generation,
                     wipedBySecurityBoundary = false,
@@ -552,6 +558,8 @@ class WorkspaceInspectorStore(
                     pairedTerminal = null,
                     isStartingPairedTerminal = false,
                     pairedTerminalError = null,
+                    isPairedTerminalFocused = false,
+                    isInspectorTextInputFocused = false,
                     activeScope = nextScope,
                     generation = generation,
                     wipedBySecurityBoundary = false,
@@ -567,6 +575,7 @@ class WorkspaceInspectorStore(
                 _state.value = cur.copy(
                     pairedTerminal = if (keepBound) bound else null,
                     pairedTerminalError = if (keepBound) cur.pairedTerminalError else null,
+                    isPairedTerminalFocused = if (keepBound) cur.isPairedTerminalFocused else false,
                     activeScope = nextScope,
                 )
             }
@@ -680,6 +689,8 @@ class WorkspaceInspectorStore(
                 val next = !cur.isInspectorOpen
                 _state.value = cur.copy(
                     isInspectorOpen = next,
+                    isPairedTerminalFocused = if (next) cur.isPairedTerminalFocused else false,
+                    isInspectorTextInputFocused = if (next) cur.isInspectorTextInputFocused else false,
                     wipedBySecurityBoundary = false,
                 )
                 next
@@ -723,8 +734,12 @@ class WorkspaceInspectorStore(
     fun closeInspector() {
         synchronized(lock) {
             val cur = _state.value
-            if (!cur.isInspectorOpen) return
-            _state.value = cur.copy(isInspectorOpen = false)
+            if (!cur.isInspectorOpen && !cur.isPairedTerminalFocused && !cur.isInspectorTextInputFocused) return
+            _state.value = cur.copy(
+                isInspectorOpen = false,
+                isPairedTerminalFocused = false,
+                isInspectorTextInputFocused = false,
+            )
         }
     }
 
@@ -732,7 +747,35 @@ class WorkspaceInspectorStore(
         synchronized(lock) {
             val cur = _state.value
             preferences.saveTab(tab, cur.activeDeviceClass)
-            _state.value = cur.copy(selectedTab = tab)
+            _state.value = cur.copy(
+                selectedTab = tab,
+                isPairedTerminalFocused = if (tab == WorkspaceInspectorTab.TERMINAL) cur.isPairedTerminalFocused else false,
+                isInspectorTextInputFocused = if (tab == WorkspaceInspectorTab.CODE) cur.isInspectorTextInputFocused else false,
+            )
+        }
+    }
+
+    fun setPairedTerminalFocused(focused: Boolean) {
+        synchronized(lock) {
+            val cur = _state.value
+            val effective = focused && !isLocked && isAuthenticated && cur.isInspectorOpen && cur.pairedTerminal != null
+            if (cur.isPairedTerminalFocused == effective) return
+            _state.value = cur.copy(
+                isPairedTerminalFocused = effective,
+                isInspectorTextInputFocused = if (effective) false else cur.isInspectorTextInputFocused,
+            )
+        }
+    }
+
+    fun setInspectorTextInputFocused(focused: Boolean) {
+        synchronized(lock) {
+            val cur = _state.value
+            val effective = focused && !isLocked && isAuthenticated && cur.isInspectorOpen
+            if (cur.isInspectorTextInputFocused == effective) return
+            _state.value = cur.copy(
+                isInspectorTextInputFocused = effective,
+                isPairedTerminalFocused = if (effective) false else cur.isPairedTerminalFocused,
+            )
         }
     }
 
@@ -776,6 +819,7 @@ class WorkspaceInspectorStore(
             _state.value = cur.copy(
                 pairedTerminal = binding,
                 pairedTerminalError = if (binding != null) null else cur.pairedTerminalError,
+                isPairedTerminalFocused = if (binding == null) false else cur.isPairedTerminalFocused,
             )
         }
         if (didWipe) {
@@ -795,6 +839,7 @@ class WorkspaceInspectorStore(
                 pairedTerminal = null,
                 isStartingPairedTerminal = false,
                 pairedTerminalError = null,
+                isPairedTerminalFocused = false,
                 generation = generation,
             )
         }
@@ -815,6 +860,7 @@ class WorkspaceInspectorStore(
         hostId: String?,
         cwd: String,
         launcher: NativeSessionLauncherService,
+        onCancelOrphanedSession: (suspend (profile: ServerProfile, hostId: String?, sessionId: String) -> Unit)? = null,
     ): WorkspacePairedTerminalBinding? {
         val trimmedCwd = cwd.trim()
         val capturedGen: Long
@@ -900,30 +946,49 @@ class WorkspaceInspectorStore(
                 draft = draft,
                 agentOption = shellOption,
             )
-            synchronized(lock) {
+            var shouldCancelOrphaned = false
+            val bound: WorkspacePairedTerminalBinding? = synchronized(lock) {
                 val cur = _state.value
                 if (generation != capturedGen ||
                     isLocked ||
                     !isAuthenticated ||
                     !cur.activeScope.hasSameSessionIdentity(capturedScope)
                 ) {
-                    return null
+                    // Only attempt best-effort server cleanup if still unlocked & authenticated
+                    // (App Lock & logout strictly forbid initiating follow-up network traffic).
+                    shouldCancelOrphaned = !isLocked && isAuthenticated
+                    null
+                } else {
+                    val binding = WorkspacePairedTerminalBinding(
+                        sessionId = created.id,
+                        hostId = created.hostId,
+                        cwd = created.cwd?.ifBlank { null } ?: trimmedCwd,
+                        title = created.title.ifBlank { "Shell" },
+                        adopted = created.adopted,
+                        skipPermissionsEnabled = created.skipPermissionsEnabled,
+                    )
+                    _state.value = cur.copy(
+                        pairedTerminal = binding,
+                        isStartingPairedTerminal = false,
+                        pairedTerminalError = null,
+                    )
+                    binding
                 }
-                val binding = WorkspacePairedTerminalBinding(
-                    sessionId = created.id,
-                    hostId = created.hostId,
-                    cwd = created.cwd?.ifBlank { null } ?: trimmedCwd,
-                    title = created.title.ifBlank { "Shell" },
-                    adopted = created.adopted,
-                    skipPermissionsEnabled = created.skipPermissionsEnabled,
-                )
-                _state.value = cur.copy(
-                    pairedTerminal = binding,
-                    isStartingPairedTerminal = false,
-                    pairedTerminalError = null,
-                )
-                binding
             }
+            if (bound == null && shouldCancelOrphaned && onCancelOrphanedSession != null) {
+                withContext(NonCancellable) {
+                    try {
+                        onCancelOrphanedSession(
+                            profile,
+                            created.hostId ?: capturedScope.hostId,
+                            created.id,
+                        )
+                    } catch (_: Exception) {
+                        // Best-effort cleanup of orphaned paired shell.
+                    }
+                }
+            }
+            bound
         } catch (ce: CancellationException) {
             synchronized(lock) {
                 val cur = _state.value
@@ -985,6 +1050,8 @@ class WorkspaceInspectorStore(
             pairedTerminal = null,
             isStartingPairedTerminal = false,
             pairedTerminalError = null,
+            isPairedTerminalFocused = false,
+            isInspectorTextInputFocused = false,
             activeScope = if (resetScope) WorkspaceInspectorScope.EMPTY else cur.activeScope,
             generation = generation,
             isLocked = isLocked,

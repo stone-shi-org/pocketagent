@@ -66,7 +66,7 @@ sealed class NativeWorktreeError(val userMessage: String) : IOException(userMess
 enum class WorktreeGitStatus(val wireValue: String, val displayLabel: String) {
     CLEAN("clean", "Clean"),
     DIRTY("dirty", "Dirty"),
-    UNPUSHED("unpushed", "Ahead / Unpushed"),
+    UNPUSHED("unpushed", "Unpushed"),
     UNKNOWN("unknown", "Unknown");
 
     companion object {
@@ -130,15 +130,13 @@ data class WorktreeEntryItem(
     val displayBranchName: String
         get() = gitBranch?.trim()?.ifEmpty { null } ?: "(detached HEAD)"
 
-    /** Formatted ahead/behind summary when available (e.g. `↑2 ↓1` or `↑ Unpushed`). */
+    /** Formatted ahead/behind summary strictly when numeric counts are reported (never duplicates `Unpushed`). */
     val aheadBehindLabel: String?
         get() {
             val parts = ArrayList<String>(2)
             if (aheadCount != null && aheadCount > 0) parts.add("↑$aheadCount")
             if (behindCount != null && behindCount > 0) parts.add("↓$behindCount")
-            if (parts.isNotEmpty()) return parts.joinToString(" ")
-            if (gitStatus == WorktreeGitStatus.UNPUSHED) return "↑ Unpushed"
-            return null
+            return if (parts.isNotEmpty()) parts.joinToString(" ") else null
         }
 
     /** Deletion eligibility respecting main-checkout safety, live occupancy, and pins. */
@@ -165,8 +163,11 @@ data class WorktreeEntryItem(
                     lines.add("WARNING: This worktree has uncommitted changes (dirty working tree). Commit or discard changes before deleting.")
                 }
             }
-            aheadBehindLabel?.let { ab ->
+            val ab = aheadBehindLabel
+            if (ab != null) {
                 lines.add("Branch status: $ab. Unmerged commits are refused by safe git branch deletion.")
+            } else if (gitStatus == WorktreeGitStatus.UNPUSHED) {
+                lines.add("Branch has unpushed commits. Unmerged commits are refused by safe git branch deletion.")
             }
             return lines.joinToString("\n\n")
         }
@@ -280,6 +281,18 @@ data class PendingRemoteBranchDeletionOffer(
 data class WorktreeCreateAndLaunchResult(
     val worktree: WorktreeCreateResult,
     val launchedSession: NativeSessionLaunchResult? = null,
+)
+
+/**
+ * Strictly in-memory retry target recorded when `POST /api/projects/worktree` succeeded
+ * but the follow-up `POST /api/sessions` launch failed, so retrying launches directly into
+ * the already-created worktree instead of failing with `branch_exists`.
+ */
+data class PendingWorktreeLaunchRetry(
+    val profileId: String,
+    val hostId: String?,
+    val projectCwd: String,
+    val worktree: WorktreeCreateResult,
 )
 
 /** Request to open `NativeWorktreeManagerScreen`. */
@@ -573,7 +586,7 @@ interface NativeWorktreeService {
 
 @Serializable
 private data class WorktreeWorkspacesResponseDto(
-    val workspaces: List<EntryDto> = emptyList(),
+    val workspaces: List<EntryDto>,
 ) {
     @Serializable
     data class EntryDto(
@@ -586,7 +599,7 @@ private data class WorktreeWorkspacesResponseDto(
 
 @Serializable
 private data class WorktreeProjectsResponseDto(
-    val projects: List<ProjectDto> = emptyList(),
+    val projects: List<ProjectDto>,
 ) {
     @Serializable
     data class ChatDto(
@@ -658,15 +671,17 @@ class NativeWorktreeClient(
         val normalizedHost = hostId?.trim()?.ifEmpty { null }
 
         val workspacesDeferred = async {
-            fetchOptional<WorktreeWorkspacesResponseDto>(
-                NativeWorktreeRequestBuilder.workspacesRequest(normalized, normalizedHost, cookieHeader),
-                originGuard,
+            fetchRequired<WorktreeWorkspacesResponseDto>(
+                request = NativeWorktreeRequestBuilder.workspacesRequest(normalized, normalizedHost, cookieHeader),
+                originGuard = originGuard,
+                label = "workspaces list",
             )
         }
         val projectsDeferred = async {
-            fetchOptional<WorktreeProjectsResponseDto>(
-                NativeWorktreeRequestBuilder.projectsRequest(normalized, normalizedHost, cookieHeader),
-                originGuard,
+            fetchRequired<WorktreeProjectsResponseDto>(
+                request = NativeWorktreeRequestBuilder.projectsRequest(normalized, normalizedHost, cookieHeader),
+                originGuard = originGuard,
+                label = "git projects list",
             )
         }
 
@@ -676,8 +691,8 @@ class NativeWorktreeClient(
         WorktreeInventorySnapshot(
             hostId = normalizedHost,
             repositories = buildRepositoryGroups(
-                workspaces = workspacesDto?.workspaces.orEmpty(),
-                projects = projectsDto?.projects.orEmpty(),
+                workspaces = workspacesDto.workspaces,
+                projects = projectsDto.projects,
                 hostId = normalizedHost,
             ),
             loadedAtEpochMs = clockMs(),
@@ -753,16 +768,17 @@ class NativeWorktreeClient(
         return Triple(normalized, originGuard, cookieHeader)
     }
 
-    private suspend inline fun <reified T> fetchOptional(
+    private suspend inline fun <reified T> fetchRequired(
         request: HttpRequest?,
         originGuard: OriginGuard,
-    ): T? {
-        if (request == null) return null
+        label: String,
+    ): T {
+        if (request == null) throw NativeWorktreeError.NotConfigured
         val resp = perform(request, originGuard)
         return try {
             json.decodeFromString<T>(resp.body.toString(Charsets.UTF_8))
         } catch (_: Exception) {
-            null
+            throw NativeWorktreeError.DecodingError("Could not decode $label from the server.")
         }
     }
 
@@ -954,6 +970,7 @@ data class NativeWorktreeManagerUiState(
     val requiresWebLogin: Boolean = false,
     val entryPendingDeleteConfirmation: WorktreeEntryItem? = null,
     val pendingRemoteBranchOffer: PendingRemoteBranchDeletionOffer? = null,
+    val pendingLaunchRetry: PendingWorktreeLaunchRetry? = null,
     val isLocked: Boolean = false,
     val isAuthenticated: Boolean = true,
 ) {
@@ -1120,6 +1137,7 @@ class NativeWorktreeManagerStore(
                 repositories = if (scopeChanged) emptyList() else cur.repositories,
                 entryPendingDeleteConfirmation = if (scopeChanged) null else cur.entryPendingDeleteConfirmation,
                 pendingRemoteBranchOffer = if (scopeChanged) null else cur.pendingRemoteBranchOffer,
+                pendingLaunchRetry = if (scopeChanged) null else cur.pendingLaunchRetry,
                 isLoading = true,
                 errorMessage = null,
                 requiresWebLogin = false,
@@ -1269,9 +1287,141 @@ class NativeWorktreeManagerStore(
         }
     }
 
+    fun clearPendingLaunchRetry() {
+        synchronized(lock) {
+            if (_state.value.pendingLaunchRetry != null) {
+                _state.value = _state.value.copy(pendingLaunchRetry = null)
+            }
+        }
+    }
+
+    /**
+     * Launches a coding session directly into an already-created worktree (from [PendingWorktreeLaunchRetry])
+     * without re-calling `POST /api/projects/worktree`. Strictly keeps `skipPermissions = false`.
+     */
+    suspend fun retryLaunchInCreatedWorktree(
+        profile: ServerProfile,
+        hostId: String?,
+        worktree: WorktreeCreateResult,
+        launchAgent: NativeLaunchAgentOption,
+        launchTransport: FleetSessionTransport? = null,
+    ): WorktreeCreateAndLaunchResult? {
+        val launcher = launcherService
+        if (launcher == null) {
+            synchronized(lock) {
+                _state.value = _state.value.copy(isMutating = false)
+            }
+            return null
+        }
+        val effectiveHostId: String?
+        val capturedGen: Long
+        val knownHosts: List<FleetHostItem>
+
+        synchronized(lock) {
+            if (!AppLockPolicy.allowsWorktreeMutation(isLocked = isLocked) || !isAuthenticated) {
+                clearAllLocked()
+                return null
+            }
+            val normHost = hostId?.trim()?.ifEmpty { null }
+            effectiveHostId = if (profile.kind == ServerKind.HUB) {
+                normHost ?: _state.value.selectedHostId
+            } else {
+                null
+            }
+            if (activeScopeProfileId != null &&
+                (activeScopeProfileId != profile.id || activeScopeHostId != effectiveHostId)
+            ) {
+                _state.value = _state.value.copy(
+                    pendingLaunchRetry = null,
+                    errorMessage = "Active server or host changed. Refresh and try again.",
+                )
+                return null
+            }
+            if (activeScopeProfileId == null) {
+                activeScopeProfileId = profile.id
+                activeScopeHostId = effectiveHostId
+            }
+            capturedGen = generation
+            knownHosts = _state.value.hosts
+            _state.value = _state.value.copy(
+                isMutating = true,
+                errorMessage = null,
+                statusMessage = null,
+            )
+        }
+
+        return try {
+            val effectiveTransport = launchTransport ?: launchAgent.defaultTransport
+            val draft = NativeCodingSessionLaunchDraft(
+                hostId = effectiveHostId,
+                agent = launchAgent.id,
+                cwd = worktree.cwd,
+                transport = effectiveTransport,
+                skipPermissions = false,
+                worktreeMode = NativeLaunchWorktreeMode.MAIN,
+            )
+            val launched = launcher.launchCodingSession(
+                profile = profile,
+                draft = draft,
+                agentOption = launchAgent,
+            )
+            val accepted = synchronized(lock) {
+                if (generation != capturedGen || isLocked || !isAuthenticated ||
+                    activeScopeProfileId != profile.id ||
+                    activeScopeHostId != effectiveHostId
+                ) {
+                    false
+                } else {
+                    _state.value = _state.value.copy(
+                        isMutating = false,
+                        pendingLaunchRetry = null,
+                        statusMessage = "Started session in worktree \"${worktree.branch}\".",
+                    )
+                    true
+                }
+            }
+            if (!accepted) return null
+            refresh(profile = profile, hostId = effectiveHostId, knownHosts = knownHosts)
+            WorktreeCreateAndLaunchResult(worktree = worktree, launchedSession = launched)
+        } catch (ce: CancellationException) {
+            synchronized(lock) {
+                if (generation == capturedGen) {
+                    _state.value = _state.value.copy(isMutating = false)
+                }
+            }
+            throw ce
+        } catch (err: Exception) {
+            var notifyUnauth = false
+            synchronized(lock) {
+                if (generation != capturedGen || isLocked || !isAuthenticated ||
+                    activeScopeProfileId != profile.id ||
+                    activeScopeHostId != effectiveHostId
+                ) {
+                    return null
+                }
+                notifyUnauth = err == NativeSessionLauncherError.Unauthorized || err == NativeWorktreeError.Unauthorized
+                val msg = (err as? NativeSessionLauncherError)?.userMessage
+                    ?: (err as? NativeWorktreeError)?.userMessage
+                    ?: err.message?.ifBlank { null }
+                    ?: "Could not start session."
+                _state.value = _state.value.copy(
+                    isMutating = false,
+                    requiresWebLogin = notifyUnauth,
+                    errorMessage = "Worktree \"${worktree.branch}\" already exists, but launching failed: $msg",
+                )
+            }
+            if (notifyUnauth) onUnauthorized?.invoke()
+            null
+        }
+    }
+
     /**
      * Creates a new branch/worktree and optionally launches a coding session inside it in one flow.
      * Strictly defaults `skipPermissions` to `false` (never quietly enabled).
+     *
+     * If a matching [PendingWorktreeLaunchRetry] already exists for this repo/branch (because a
+     * prior attempt created the worktree but session launch failed), retries launch-only instead
+     * of hitting `branch_exists`.
      */
     suspend fun createWorktree(
         profile: ServerProfile,
@@ -1296,6 +1446,7 @@ class NativeWorktreeManagerStore(
         val effectiveHostId: String?
         val capturedGen: Long
         val knownHosts: List<FleetHostItem>
+        var existingWorktreeForRetry: WorktreeCreateResult? = null
 
         synchronized(lock) {
             if (!AppLockPolicy.allowsWorktreeMutation(isLocked = isLocked) || !isAuthenticated) {
@@ -1323,6 +1474,17 @@ class NativeWorktreeManagerStore(
                 )
                 return null
             }
+            val retry = _state.value.pendingLaunchRetry
+            if (retry != null &&
+                launchAgent != null &&
+                launcherService != null &&
+                retry.profileId == profile.id &&
+                retry.hostId == effectiveHostId &&
+                retry.projectCwd == validated.cwd &&
+                (branchMode == NativeLaunchBranchMode.CURRENT || retry.worktree.branch == validated.branchName)
+            ) {
+                existingWorktreeForRetry = retry.worktree
+            }
             capturedGen = generation
             knownHosts = _state.value.hosts
             _state.value = _state.value.copy(
@@ -1332,12 +1494,26 @@ class NativeWorktreeManagerStore(
             )
         }
 
+        existingWorktreeForRetry?.let { alreadyCreated ->
+            if (launchAgent != null) {
+                return retryLaunchInCreatedWorktree(
+                    profile = profile,
+                    hostId = effectiveHostId,
+                    worktree = alreadyCreated,
+                    launchAgent = launchAgent,
+                    launchTransport = launchTransport,
+                )
+            }
+        }
+
+        var createdWorktree: WorktreeCreateResult? = null
         return try {
             val created = service.createWorktree(
                 profile = profile,
                 hostId = effectiveHostId,
                 request = validated,
             )
+            createdWorktree = created
             val stillCurrent = synchronized(lock) {
                 if (generation != capturedGen || isLocked || !isAuthenticated ||
                     activeScopeProfileId != profile.id ||
@@ -1355,6 +1531,12 @@ class NativeWorktreeManagerStore(
                         isMainCheckout = false,
                         gitBranch = created.branch,
                         gitStatus = WorktreeGitStatus.CLEAN,
+                    )
+                    // Surface the newly created worktree in the inventory immediately even if launch fails next.
+                    val merged = mergeCreatedOverlayLocked(_state.value.repositories, effectiveHostId)
+                    _state.value = _state.value.copy(
+                        repositories = merged,
+                        pendingLaunchRetry = null,
                     )
                     true
                 }
@@ -1389,6 +1571,7 @@ class NativeWorktreeManagerStore(
                 if (generation != capturedGen || isLocked || !isAuthenticated) return null
                 _state.value = _state.value.copy(
                     isMutating = false,
+                    pendingLaunchRetry = null,
                     statusMessage = if (launchedSession != null) {
                         "Created worktree \"${created.branch}\" and started session."
                     } else {
@@ -1424,6 +1607,7 @@ class NativeWorktreeManagerStore(
             if (notifyUnauth) onUnauthorized?.invoke()
             null
         } catch (err: Exception) {
+            var notifyUnauth = false
             synchronized(lock) {
                 if (generation != capturedGen || isLocked || !isAuthenticated ||
                     activeScopeProfileId != profile.id ||
@@ -1431,13 +1615,32 @@ class NativeWorktreeManagerStore(
                 ) {
                     return null
                 }
-                _state.value = _state.value.copy(
-                    isMutating = false,
-                    errorMessage = (err as? NativeSessionLauncherError)?.userMessage
-                        ?: err.message?.ifBlank { null }
-                        ?: "Could not create worktree.",
-                )
+                notifyUnauth = err == NativeSessionLauncherError.Unauthorized
+                val detail = (err as? NativeSessionLauncherError)?.userMessage
+                    ?: err.message?.ifBlank { null }
+                    ?: "Could not start session."
+                val created = createdWorktree
+                if (created != null) {
+                    _state.value = _state.value.copy(
+                        isMutating = false,
+                        requiresWebLogin = notifyUnauth,
+                        pendingLaunchRetry = PendingWorktreeLaunchRetry(
+                            profileId = profile.id,
+                            hostId = effectiveHostId,
+                            projectCwd = validated.cwd,
+                            worktree = created,
+                        ),
+                        errorMessage = "Worktree \"${created.branch}\" was created, but starting the session failed: $detail Tap \"Retry Launch\" to launch without recreating it.",
+                    )
+                } else {
+                    _state.value = _state.value.copy(
+                        isMutating = false,
+                        requiresWebLogin = notifyUnauth,
+                        errorMessage = detail,
+                    )
+                }
             }
+            if (notifyUnauth) onUnauthorized?.invoke()
             null
         }
     }

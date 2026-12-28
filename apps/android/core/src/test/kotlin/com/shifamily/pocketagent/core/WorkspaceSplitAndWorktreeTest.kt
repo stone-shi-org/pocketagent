@@ -795,4 +795,431 @@ class WorkspaceSplitAndWorktreeTest {
         assertNull(store.currentState.selectedHostId)
         assertNull(store.createWorktree(hubProfile, "h1", "/repo", NativeLaunchBranchMode.NEW, "feat-locked"))
     }
+
+    // ---- 7. Hardware Keyboard Focus Target & Routing Policy (PA-413 Rework) ----
+
+    @Test
+    fun hardwareKeyRouterPolicyRoutesByLiveFocusTargetAcrossPrimaryPairedAndTextInput() {
+        // 1) Primary terminal + inspector paired shell focused -> terminal keys route strictly to paired terminal.
+        val pairedFocusWithPrimaryTerm = HardwareKeyRouterPolicy.resolveFocusTarget(
+            isLocked = false,
+            isFastPathNativeSurface = true,
+            hasPrimaryNativeTerminal = true,
+            isPrimaryTerminalSelectionMode = false,
+            isPrimaryTerminalViewFocused = false,
+            isInspectorOpen = true,
+            isInspectorTerminalTabActive = true,
+            hasBoundPairedTerminal = true,
+            isPairedTerminalSelectionMode = false,
+            isPairedTerminalViewFocused = true,
+            isInspectorTextInputFocused = false,
+            isWebTerminalFocused = false,
+        )
+        assertEquals(HardwareKeyFocusTarget.INSPECTOR_PAIRED_TERMINAL, pairedFocusWithPrimaryTerm)
+        assertTrue(HardwareKeyRouterPolicy.isTerminalFocused(pairedFocusWithPrimaryTerm))
+
+        val ctrlC = HardwareKeyEventInput(HardwareKeyInput.Character("c"), ctrlPressed = true)
+        val esc = HardwareKeyEventInput(HardwareKeyInput.Escape)
+        val ctrlR = HardwareKeyEventInput(HardwareKeyInput.Character("r"), ctrlPressed = true)
+        val ctrlK = HardwareKeyEventInput(HardwareKeyInput.Character("k"), ctrlPressed = true)
+        val ctrlLeftBracket = HardwareKeyEventInput(HardwareKeyInput.Character("["), ctrlPressed = true)
+        val ctrlAltI = HardwareKeyEventInput(HardwareKeyInput.Character("i"), ctrlPressed = true, altPressed = true)
+        val ctrlShiftL = HardwareKeyEventInput(HardwareKeyInput.Character("l"), ctrlPressed = true, shiftPressed = true)
+        val ctrlShiftF = HardwareKeyEventInput(HardwareKeyInput.Character("f"), ctrlPressed = true, shiftPressed = true)
+
+        for (event in listOf(ctrlC, esc, ctrlR, ctrlK, ctrlLeftBracket)) {
+            val routed = HardwareKeyRouterPolicy.routeEvent(
+                event = event,
+                focusTarget = pairedFocusWithPrimaryTerm,
+                supportsMultiWindow = true,
+                isAppLockEnabled = true,
+            )
+            assertNotNull("Expected match for $event", routed)
+            assertEquals(
+                "Paired shell focused must route $event to INSPECTOR_PAIRED_TERMINAL, not primary",
+                HardwareKeyDispatchTarget.INSPECTOR_PAIRED_TERMINAL,
+                routed!!.dispatchTarget,
+            )
+        }
+        assertEquals(
+            HardwareKeyDispatchTarget.SHELL,
+            HardwareKeyRouterPolicy.routeEvent(ctrlAltI, pairedFocusWithPrimaryTerm, supportsMultiWindow = true)?.dispatchTarget,
+        )
+        assertEquals(
+            HardwareKeyDispatchTarget.SHELL,
+            HardwareKeyRouterPolicy.routeEvent(ctrlShiftL, pairedFocusWithPrimaryTerm, supportsMultiWindow = true, isAppLockEnabled = true)?.dispatchTarget,
+        )
+
+        // 2) Primary CHAT (no primary terminal) + inspector paired shell focused -> Ctrl+R/K/[/Esc/C go to paired shell, NOT app/WebView.
+        val pairedFocusWithPrimaryChat = HardwareKeyRouterPolicy.resolveFocusTarget(
+            isLocked = false,
+            isFastPathNativeSurface = true,
+            hasPrimaryNativeTerminal = false,
+            isPrimaryTerminalSelectionMode = false,
+            isPrimaryTerminalViewFocused = false,
+            isInspectorOpen = true,
+            isInspectorTerminalTabActive = true,
+            hasBoundPairedTerminal = true,
+            isPairedTerminalSelectionMode = false,
+            isPairedTerminalViewFocused = true,
+            isInspectorTextInputFocused = false,
+            isWebTerminalFocused = false,
+        )
+        assertEquals(HardwareKeyFocusTarget.INSPECTOR_PAIRED_TERMINAL, pairedFocusWithPrimaryChat)
+        val routedCtrlR = HardwareKeyRouterPolicy.routeEvent(ctrlR, pairedFocusWithPrimaryChat, supportsMultiWindow = true)
+        assertNotNull(routedCtrlR)
+        assertEquals("ctrl-r-history", routedCtrlR!!.spec.id)
+        assertEquals(HardwareKeyDispatchTarget.INSPECTOR_PAIRED_TERMINAL, routedCtrlR.dispatchTarget)
+        assertEquals(
+            HardwareKeyDispatchTarget.INSPECTOR_PAIRED_TERMINAL,
+            HardwareKeyRouterPolicy.routeEvent(ctrlK, pairedFocusWithPrimaryChat, supportsMultiWindow = true)?.dispatchTarget,
+        )
+        assertEquals(
+            HardwareKeyDispatchTarget.INSPECTOR_PAIRED_TERMINAL,
+            HardwareKeyRouterPolicy.routeEvent(ctrlLeftBracket, pairedFocusWithPrimaryChat, supportsMultiWindow = true)?.dispatchTarget,
+        )
+        assertEquals(
+            HardwareKeyDispatchTarget.INSPECTOR_PAIRED_TERMINAL,
+            HardwareKeyRouterPolicy.routeEvent(esc, pairedFocusWithPrimaryChat, supportsMultiWindow = true)?.dispatchTarget,
+        )
+
+        // 3) Primary terminal focused while inspector is open -> routes to PRIMARY_NATIVE_TERMINAL.
+        val primaryFocusWithInspectorOpen = HardwareKeyRouterPolicy.resolveFocusTarget(
+            isLocked = false,
+            isFastPathNativeSurface = true,
+            hasPrimaryNativeTerminal = true,
+            isPrimaryTerminalSelectionMode = false,
+            isPrimaryTerminalViewFocused = true,
+            isInspectorOpen = true,
+            isInspectorTerminalTabActive = true,
+            hasBoundPairedTerminal = true,
+            isPairedTerminalSelectionMode = false,
+            isPairedTerminalViewFocused = false,
+            isInspectorTextInputFocused = false,
+            isWebTerminalFocused = false,
+        )
+        assertEquals(HardwareKeyFocusTarget.PRIMARY_NATIVE_TERMINAL, primaryFocusWithInspectorOpen)
+        assertEquals(
+            HardwareKeyDispatchTarget.PRIMARY_NATIVE_TERMINAL,
+            HardwareKeyRouterPolicy.routeEvent(ctrlC, primaryFocusWithInspectorOpen, supportsMultiWindow = true)?.dispatchTarget,
+        )
+
+        // 4) Inspector text field (e.g. Code Reader search) focused -> do NOT intercept typing/nav shortcuts.
+        val inspectorTextFocus = HardwareKeyRouterPolicy.resolveFocusTarget(
+            isLocked = false,
+            isFastPathNativeSurface = true,
+            hasPrimaryNativeTerminal = true,
+            isPrimaryTerminalSelectionMode = false,
+            isPrimaryTerminalViewFocused = false,
+            isInspectorOpen = true,
+            isInspectorTerminalTabActive = false,
+            hasBoundPairedTerminal = true,
+            isPairedTerminalSelectionMode = false,
+            isPairedTerminalViewFocused = false,
+            isInspectorTextInputFocused = true,
+            isWebTerminalFocused = false,
+        )
+        assertEquals(HardwareKeyFocusTarget.INSPECTOR_TEXT_INPUT, inspectorTextFocus)
+        assertFalse(HardwareKeyRouterPolicy.isTerminalFocused(inspectorTextFocus))
+        // Ctrl+C must NOT be intercepted so standard clipboard copy works inside text input.
+        assertNull(HardwareKeyRouterPolicy.routeEvent(ctrlC, inspectorTextFocus, supportsMultiWindow = true))
+        for (passThroughEvent in listOf(esc, ctrlR, ctrlK, ctrlLeftBracket, ctrlShiftF)) {
+            assertEquals(
+                "Inspector text input must pass through $passThroughEvent",
+                HardwareKeyDispatchTarget.PASS_THROUGH_TO_FOCUSED_VIEW,
+                HardwareKeyRouterPolicy.routeEvent(passThroughEvent, inspectorTextFocus, supportsMultiWindow = true)?.dispatchTarget,
+            )
+        }
+        assertEquals(
+            HardwareKeyDispatchTarget.SHELL,
+            HardwareKeyRouterPolicy.routeEvent(ctrlAltI, inspectorTextFocus, supportsMultiWindow = true)?.dispatchTarget,
+        )
+
+        // 5) Paired terminal in selection mode or App Lock active -> never routes terminal input.
+        val pairedInSelection = HardwareKeyRouterPolicy.resolveFocusTarget(
+            isLocked = false,
+            isFastPathNativeSurface = true,
+            hasPrimaryNativeTerminal = false,
+            isPrimaryTerminalSelectionMode = false,
+            isPrimaryTerminalViewFocused = false,
+            isInspectorOpen = true,
+            isInspectorTerminalTabActive = true,
+            hasBoundPairedTerminal = true,
+            isPairedTerminalSelectionMode = true,
+            isPairedTerminalViewFocused = true,
+            isInspectorTextInputFocused = false,
+            isWebTerminalFocused = false,
+        )
+        assertEquals(HardwareKeyFocusTarget.SHELL_OR_WEB, pairedInSelection)
+        val lockedFocus = HardwareKeyRouterPolicy.resolveFocusTarget(
+            isLocked = true,
+            isFastPathNativeSurface = true,
+            hasPrimaryNativeTerminal = true,
+            isPrimaryTerminalSelectionMode = false,
+            isPrimaryTerminalViewFocused = true,
+            isInspectorOpen = true,
+            isInspectorTerminalTabActive = true,
+            hasBoundPairedTerminal = true,
+            isPairedTerminalSelectionMode = false,
+            isPairedTerminalViewFocused = true,
+            isInspectorTextInputFocused = false,
+            isWebTerminalFocused = false,
+        )
+        assertEquals(HardwareKeyFocusTarget.SHELL_OR_WEB, lockedFocus)
+        assertNull(HardwareKeyRouterPolicy.routeEvent(ctrlC, pairedFocusWithPrimaryTerm, supportsMultiWindow = true, isLocked = true))
+    }
+
+    @Test
+    fun inspectorStoreClearsFocusFlagsAndCancelsOrphanedPairedShellOnStaleLaunch() = runBlocking {
+        val store = WorkspaceInspectorStore(preferences = InMemoryWorkspaceSplitPreferenceStore())
+        store.updateScope(standaloneProfile.id, null, "sess-1", DiffViewerTargetKind.SESSION, "/repo")
+        store.openInspector(WorkspaceInspectorTab.TERMINAL)
+        // Without a bound paired terminal, paired focus stays false.
+        store.setPairedTerminalFocused(true)
+        assertFalse(store.currentState.isPairedTerminalFocused)
+
+        store.bindPairedTerminal(
+            WorkspacePairedTerminalBinding(
+                sessionId = "shell-1",
+                hostId = null,
+                cwd = "/repo",
+                title = "Shell",
+            ),
+        )
+        store.setPairedTerminalFocused(true)
+        assertTrue(store.currentState.isPairedTerminalFocused)
+
+        // Toggling inspector closed clears focus flags immediately.
+        assertFalse(store.toggleInspector())
+        assertFalse(store.currentState.isPairedTerminalFocused)
+        store.openInspector(WorkspaceInspectorTab.TERMINAL)
+        store.setPairedTerminalFocused(true)
+        assertTrue(store.currentState.isPairedTerminalFocused)
+
+        // Switching tab clears paired terminal focus.
+        store.selectTab(WorkspaceInspectorTab.CODE)
+        assertFalse(store.currentState.isPairedTerminalFocused)
+        store.setInspectorTextInputFocused(true)
+        assertTrue(store.currentState.isInspectorTextInputFocused)
+
+        // Closing inspector clears text input focus.
+        store.closeInspector()
+        assertFalse(store.currentState.isInspectorTextInputFocused)
+
+        // Stale paired shell launch after session switch while unlocked cancels the orphaned shell.
+        store.openInspector(WorkspaceInspectorTab.TERMINAL)
+        val launchGate1 = CompletableDeferred<NativeSessionLaunchResult>()
+        val launcher1 = object : NativeSessionLauncherService {
+            override suspend fun fetchLaunchOptions(profile: ServerProfile, hostId: String?, knownHosts: List<FleetHostItem>) =
+                NativeLaunchOptionsSnapshot()
+
+            override suspend fun launchCodingSession(
+                profile: ServerProfile,
+                draft: NativeCodingSessionLaunchDraft,
+                agentOption: NativeLaunchAgentOption?,
+            ): NativeSessionLaunchResult = launchGate1.await()
+
+            override suspend fun launchPocketChat(profile: ServerProfile, draft: NativePocketChatLaunchDraft, workspaceNameFallback: String?) =
+                error("unused")
+        }
+        val cancelledSessions = mutableListOf<Triple<String, String?, String>>()
+        val staleJob = async(start = CoroutineStart.UNDISPATCHED) {
+            store.launchPairedShell(
+                profile = standaloneProfile,
+                hostId = null,
+                cwd = "/repo",
+                launcher = launcher1,
+                onCancelOrphanedSession = { p, hId, sId ->
+                    cancelledSessions.add(Triple(p.id, hId, sId))
+                },
+            )
+        }
+        // Switch session before launch finishes -> generation bumps while unlocked/authenticated.
+        store.updateScope(standaloneProfile.id, null, "sess-2", DiffViewerTargetKind.SESSION, "/repo-other")
+        launchGate1.complete(
+            NativeSessionLaunchResult(
+                kind = NativeSessionLaunchKind.CODING_SESSION,
+                id = "orphan-shell-1",
+                hostId = null,
+                title = "Shell",
+                agentDisplayName = "Shell",
+                cwd = "/repo",
+                transport = FleetSessionTransport.TERMINAL,
+                hashRoute = "#/s/orphan-shell-1",
+            ),
+        )
+        assertNull(staleJob.await())
+        assertNull(store.currentState.pairedTerminal)
+        assertEquals(listOf(Triple(standaloneProfile.id, null, "orphan-shell-1")), cancelledSessions)
+
+        // Stale launch after App Lock must NOT issue any network cancellation request.
+        cancelledSessions.clear()
+        val launchGate2 = CompletableDeferred<NativeSessionLaunchResult>()
+        val launcher2 = object : NativeSessionLauncherService {
+            override suspend fun fetchLaunchOptions(profile: ServerProfile, hostId: String?, knownHosts: List<FleetHostItem>) =
+                NativeLaunchOptionsSnapshot()
+
+            override suspend fun launchCodingSession(
+                profile: ServerProfile,
+                draft: NativeCodingSessionLaunchDraft,
+                agentOption: NativeLaunchAgentOption?,
+            ): NativeSessionLaunchResult = launchGate2.await()
+
+            override suspend fun launchPocketChat(profile: ServerProfile, draft: NativePocketChatLaunchDraft, workspaceNameFallback: String?) =
+                error("unused")
+        }
+        val lockedJob = async(start = CoroutineStart.UNDISPATCHED) {
+            store.launchPairedShell(
+                profile = standaloneProfile,
+                hostId = null,
+                cwd = "/repo-other",
+                launcher = launcher2,
+                onCancelOrphanedSession = { p, hId, sId ->
+                    cancelledSessions.add(Triple(p.id, hId, sId))
+                },
+            )
+        }
+        store.setLocked(true)
+        launchGate2.complete(
+            NativeSessionLaunchResult(
+                kind = NativeSessionLaunchKind.CODING_SESSION,
+                id = "locked-shell-2",
+                hostId = null,
+                title = "Shell",
+                agentDisplayName = "Shell",
+                cwd = "/repo-other",
+                transport = FleetSessionTransport.TERMINAL,
+                hashRoute = "#/s/locked-shell-2",
+            ),
+        )
+        assertNull(lockedJob.await())
+        assertTrue("Locked store must never invoke orphaned-session network cleanup", cancelledSessions.isEmpty())
+    }
+
+    @Test
+    fun worktreeMinorFixesDecodeErrorRetryLaunchAndUnpushedLabel() = runBlocking {
+        // (a) Malformed /api/projects payload surfaces DecodingError instead of silent empty list.
+        val badProjectsTransport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse {
+                val body = when {
+                    request.url.endsWith("/api/workspaces") -> """{"workspaces":[]}"""
+                    request.url.endsWith("/api/projects") -> """{"unexpected":true}"""
+                    else -> """{}"""
+                }
+                return HttpResponse(statusCode = 200, body = body.toByteArray(Charsets.UTF_8), headers = emptyMap())
+            }
+
+            override suspend fun streamSse(request: HttpRequest, originGuard: OriginGuard, maxBytes: Int, onLine: (String) -> Boolean) = 0
+        }
+        val badClient = NativeWorktreeClient(badProjectsTransport, cookieHeaderProvider = { "pa=1" })
+        try {
+            badClient.fetchInventory(standaloneProfile, null)
+            fail("Expected DecodingError on malformed /api/projects JSON")
+        } catch (err: NativeWorktreeError.DecodingError) {
+            assertTrue(err.userMessage.contains("projects list", ignoreCase = true))
+        }
+        val errStore = NativeWorktreeManagerStore(service = badClient)
+        errStore.refresh(standaloneProfile, null)
+        assertTrue(errStore.currentState.repositories.isEmpty())
+        assertNotNull(errStore.currentState.errorMessage)
+        assertTrue(errStore.currentState.errorMessage!!.contains("projects list", ignoreCase = true))
+
+        // (b) Create succeeds + launch fails -> records pendingLaunchRetry and retry launches WITHOUT re-creating worktree.
+        var createCalls = 0
+        var launchAttempts = 0
+        val repo = WorktreeRepositoryGroup(
+            mainCheckout = linkedWorktree(cwd = "/repo", branch = "main", isMain = true),
+            worktrees = emptyList(),
+        )
+        val retryService = object : NativeWorktreeService {
+            override suspend fun fetchInventory(profile: ServerProfile, hostId: String?) =
+                WorktreeInventorySnapshot(hostId = hostId, repositories = listOf(repo))
+
+            override suspend fun createWorktree(
+                profile: ServerProfile,
+                hostId: String?,
+                request: ValidatedWorktreeCreateRequest,
+            ): WorktreeCreateResult {
+                createCalls += 1
+                if (createCalls > 1) throw NativeWorktreeError.BranchExists("Branch already exists.")
+                return WorktreeCreateResult(cwd = "/repo/.worktrees/feat-retry", branch = request.branchName!!)
+            }
+
+            override suspend fun deleteWorktree(profile: ServerProfile, hostId: String?, request: ValidatedWorktreeDeleteRequest) =
+                error("unused")
+
+            override suspend fun deleteRemoteBranch(profile: ServerProfile, hostId: String?, request: ValidatedDeleteRemoteBranchRequest) =
+                error("unused")
+        }
+        val flakyLauncher = object : NativeSessionLauncherService {
+            override suspend fun fetchLaunchOptions(profile: ServerProfile, hostId: String?, knownHosts: List<FleetHostItem>) =
+                NativeLaunchOptionsSnapshot()
+
+            override suspend fun launchCodingSession(
+                profile: ServerProfile,
+                draft: NativeCodingSessionLaunchDraft,
+                agentOption: NativeLaunchAgentOption?,
+            ): NativeSessionLaunchResult {
+                assertFalse("Retry launch must keep skipPermissions = false", draft.skipPermissions)
+                launchAttempts += 1
+                if (launchAttempts == 1) {
+                    throw NativeSessionLauncherError.ServerError(503, "Temporary launcher failure")
+                }
+                return NativeSessionLaunchResult(
+                    kind = NativeSessionLaunchKind.CODING_SESSION,
+                    id = "sess-retried",
+                    hostId = draft.hostId,
+                    title = "Retried",
+                    agentDisplayName = "Claude",
+                    cwd = draft.cwd,
+                    transport = draft.transport,
+                    hashRoute = "#/s/sess-retried",
+                )
+            }
+
+            override suspend fun launchPocketChat(profile: ServerProfile, draft: NativePocketChatLaunchDraft, workspaceNameFallback: String?) =
+                error("unused")
+        }
+        val retryStore = NativeWorktreeManagerStore(service = retryService, launcherService = flakyLauncher)
+        retryStore.refresh(standaloneProfile, null)
+        val agent = NativeLaunchAgentOption(id = "claude", displayName = "Claude")
+
+        val firstAttempt = retryStore.createWorktree(
+            profile = standaloneProfile,
+            hostId = null,
+            projectCwd = "/repo",
+            branchMode = NativeLaunchBranchMode.NEW,
+            branchName = "feat-retry",
+            launchAgent = agent,
+        )
+        assertNull(firstAttempt)
+        assertEquals(1, createCalls)
+        assertNotNull("Failed launch after create must record pendingLaunchRetry", retryStore.currentState.pendingLaunchRetry)
+        assertEquals("feat-retry", retryStore.currentState.pendingLaunchRetry?.worktree?.branch)
+        assertTrue(
+            "Newly created worktree should appear immediately in repositories",
+            retryStore.currentState.repositories[0].worktrees.any { it.gitBranch == "feat-retry" },
+        )
+
+        // Retrying createWorktree with the same branch automatically does launch-only without hitting branch_exists!
+        val secondAttempt = retryStore.createWorktree(
+            profile = standaloneProfile,
+            hostId = null,
+            projectCwd = "/repo",
+            branchMode = NativeLaunchBranchMode.NEW,
+            branchName = "feat-retry",
+            launchAgent = agent,
+        )
+        assertNotNull(secondAttempt)
+        assertEquals(1, createCalls)
+        assertEquals(2, launchAttempts)
+        assertEquals("sess-retried", secondAttempt!!.launchedSession?.id)
+        assertNull(retryStore.currentState.pendingLaunchRetry)
+
+        // (d) UNPUSHED status without numeric counts hides redundant ahead/behind pill while keeping delete warning.
+        val unpushedNoCounts = linkedWorktree(status = WorktreeGitStatus.UNPUSHED, ahead = null, behind = null)
+        assertEquals("Unpushed", unpushedNoCounts.gitStatus.displayLabel)
+        assertNull(unpushedNoCounts.aheadBehindLabel)
+        assertTrue(unpushedNoCounts.destructiveDeleteConfirmationMessage.contains("unpushed commits"))
+    }
 }

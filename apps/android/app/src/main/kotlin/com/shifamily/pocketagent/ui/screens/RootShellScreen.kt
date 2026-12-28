@@ -189,6 +189,9 @@ import com.shifamily.pocketagent.core.DropEligibilityPolicy
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
+import com.shifamily.pocketagent.core.HardwareKeyDispatchTarget
+import com.shifamily.pocketagent.core.HardwareKeyFocusTarget
+import com.shifamily.pocketagent.core.HardwareKeyRouterPolicy
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.LiveTextPostAuthDecision
 import com.shifamily.pocketagent.core.LiveTextScanCancelReason
@@ -1553,11 +1556,34 @@ fun RootShellScreen(
         }
     }
 
+    fun currentHardwareFocusTarget(): HardwareKeyFocusTarget =
+        resolveWindowHardwareKeyFocusTarget(
+            isLocked = appLockManager.isLocked,
+            fastPathState = fastPathRouter.currentState,
+            primaryTerminalStore = nativeTerminalStore,
+            isPrimaryTerminalViewFocused = codeOpsState.primaryNativeTerminalFocused,
+            inspectorHandle = workspaceInspectorRegistry.getHandle(windowInstanceId),
+            isWebTerminalFocused = shellState.isTerminalFocused,
+        )
+
     fun handleHardwareAction(action: HardwareKeyAction): Boolean {
         if (appLockManager.isLocked) return false
         if (onboardingMode != null) return false
-        if (isNativeTerminalFocusedNow(fastPathRouter.currentState, nativeTerminalStore, false)) {
-            dispatchHardwareActionToNativeTerminal(action, nativeTerminalStore)?.let { return it }
+        when (HardwareKeyRouterPolicy.resolveDispatchTarget(action, currentHardwareFocusTarget())) {
+            HardwareKeyDispatchTarget.PRIMARY_NATIVE_TERMINAL -> {
+                return dispatchHardwareActionToNativeTerminal(action, nativeTerminalStore) == true
+            }
+
+            HardwareKeyDispatchTarget.INSPECTOR_PAIRED_TERMINAL -> {
+                val paired = workspaceInspectorRegistry.getHandle(windowInstanceId)?.pairedTerminalStore
+                return paired != null && dispatchHardwareActionToNativeTerminal(action, paired) == true
+            }
+
+            HardwareKeyDispatchTarget.PASS_THROUGH_TO_FOCUSED_VIEW -> {
+                return false
+            }
+
+            HardwareKeyDispatchTarget.SHELL -> Unit
         }
         return when (action) {
             is HardwareKeyAction.ForwardToWeb -> {
@@ -2353,8 +2379,7 @@ fun RootShellScreen(
                 handleHardwareAction = { action -> handleHardwareAction(action) },
                 supportsMultiWindow = { latestLayoutProfile.supportsMultiWindow },
                 isTerminalFocused = {
-                    shellState.isTerminalFocused ||
-                        isNativeTerminalFocusedNow(fastPathRouter.currentState, nativeTerminalStore, appLockManager.isLocked)
+                    HardwareKeyRouterPolicy.isTerminalFocused(currentHardwareFocusTarget())
                 },
                 isShowingNativeModal = {
                     onboardingMode != null ||
@@ -3053,8 +3078,7 @@ fun RootShellScreen(
                     hardwareKeyRouter.handleComposeKeyEvent(
                         composeEvent = keyEvent,
                         supportsMultiWindow = latestLayoutProfile.supportsMultiWindow,
-                        isTerminalFocused = shellState.isTerminalFocused ||
-                            isNativeTerminalFocusedNow(overlayServices.fastPathRouter.currentState, overlayServices.nativeTerminalStore, appLockManager.isLocked),
+                        isTerminalFocused = HardwareKeyRouterPolicy.isTerminalFocused(currentHardwareFocusTarget()),
                         isLocked = appLockManager.isLocked,
                         isAppLockEnabled = appLockManager.isEnabled,
                         onAction = { action -> handleHardwareAction(action) },

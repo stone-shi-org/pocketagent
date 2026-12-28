@@ -58,6 +58,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -195,6 +196,7 @@ fun NativeWorkspaceSplitScreen(
     var containerLeftInWindowDp by remember { mutableDoubleStateOf(0.0) }
     var lastContainerWidthDp by remember { mutableDoubleStateOf(0.0) }
     var awaitingSidebarCollapseForDock by remember { mutableStateOf(false) }
+    var pairedTerminalFocusRequestToken by remember { mutableIntStateOf(0) }
 
     val availableTabs = remember(context) { context.availableTabs }
     val effectiveTab = remember(inspectorState.selectedTab, availableTabs) {
@@ -294,6 +296,12 @@ fun NativeWorkspaceSplitScreen(
     }
 
     LaunchedEffect(effectiveTab, inspectorState.isInspectorOpen) {
+        if (!inspectorState.isInspectorOpen || effectiveTab != WorkspaceInspectorTab.TERMINAL) {
+            inspectorStore.setPairedTerminalFocused(false)
+        }
+        if (!inspectorState.isInspectorOpen || effectiveTab != WorkspaceInspectorTab.CODE) {
+            inspectorStore.setInspectorTextInputFocused(false)
+        }
         if (inspectorState.isInspectorOpen && effectiveTab == WorkspaceInspectorTab.TERMINAL) {
             autoBindExistingShellIfNeeded()
         }
@@ -419,7 +427,10 @@ fun NativeWorkspaceSplitScreen(
                             }
                         },
                         onAskAgent = onAskAgent,
-                        onBindShell = ::bindShell,
+                        onBindShell = { shell ->
+                            bindShell(shell)
+                            pairedTerminalFocusRequestToken += 1
+                        },
                         onDetachTerminal = {
                             pairedTerminalStore.disconnectAndWipe()
                             inspectorStore.clearPairedTerminal()
@@ -427,12 +438,18 @@ fun NativeWorkspaceSplitScreen(
                         onStartPairedShell = { cwd ->
                             onHaptic(NativeHapticStyle.MEDIUM)
                             scope.launch {
-                                inspectorStore.launchPairedShell(
+                                val launched = inspectorStore.launchPairedShell(
                                     profile = profile,
                                     hostId = context.hostId,
                                     cwd = cwd,
                                     launcher = launcherService,
+                                    onCancelOrphanedSession = { p, hId, sId ->
+                                        pairedTerminalStore.stopOrphanedSession(p, hId, sId)
+                                    },
                                 )
+                                if (launched != null) {
+                                    pairedTerminalFocusRequestToken += 1
+                                }
                                 homeStore.refresh(profile = profile)
                             }
                         },
@@ -443,6 +460,13 @@ fun NativeWorkspaceSplitScreen(
                             pairedTerminalStore.disconnectAndWipe()
                             inspectorStore.clearPairedTerminal()
                             scope.launch { homeStore.refresh(profile = profile) }
+                        },
+                        pairedTerminalFocusRequestToken = pairedTerminalFocusRequestToken,
+                        onCodeSearchFocusChanged = { focused ->
+                            inspectorStore.setInspectorTextInputFocused(focused)
+                        },
+                        onPairedTerminalFocusChanged = { focused ->
+                            inspectorStore.setPairedTerminalFocused(focused)
                         },
                         onHaptic = onHaptic,
                     )
@@ -507,7 +531,10 @@ fun NativeWorkspaceSplitScreen(
                             }
                             outcome
                         },
-                        onBindShell = ::bindShell,
+                        onBindShell = { shell ->
+                            bindShell(shell)
+                            pairedTerminalFocusRequestToken += 1
+                        },
                         onDetachTerminal = {
                             pairedTerminalStore.disconnectAndWipe()
                             inspectorStore.clearPairedTerminal()
@@ -515,12 +542,18 @@ fun NativeWorkspaceSplitScreen(
                         onStartPairedShell = { cwd ->
                             onHaptic(NativeHapticStyle.MEDIUM)
                             scope.launch {
-                                inspectorStore.launchPairedShell(
+                                val launched = inspectorStore.launchPairedShell(
                                     profile = profile,
                                     hostId = context.hostId,
                                     cwd = cwd,
                                     launcher = launcherService,
+                                    onCancelOrphanedSession = { p, hId, sId ->
+                                        pairedTerminalStore.stopOrphanedSession(p, hId, sId)
+                                    },
                                 )
+                                if (launched != null) {
+                                    pairedTerminalFocusRequestToken += 1
+                                }
                                 homeStore.refresh(profile = profile)
                             }
                         },
@@ -531,6 +564,13 @@ fun NativeWorkspaceSplitScreen(
                             pairedTerminalStore.disconnectAndWipe()
                             inspectorStore.clearPairedTerminal()
                             scope.launch { homeStore.refresh(profile = profile) }
+                        },
+                        pairedTerminalFocusRequestToken = pairedTerminalFocusRequestToken,
+                        onCodeSearchFocusChanged = { focused ->
+                            inspectorStore.setInspectorTextInputFocused(focused)
+                        },
+                        onPairedTerminalFocusChanged = { focused ->
+                            inspectorStore.setPairedTerminalFocused(focused)
                         },
                         onHaptic = onHaptic,
                     )
@@ -658,6 +698,9 @@ private fun WorkspaceInspectorPaneContent(
     onOpenMacroEditor: () -> Unit,
     onShowToast: (NativeToastPayload) -> Unit,
     onPairedTerminalStopped: () -> Unit,
+    pairedTerminalFocusRequestToken: Int,
+    onCodeSearchFocusChanged: (Boolean) -> Unit,
+    onPairedTerminalFocusChanged: (Boolean) -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
     if (isLocked) {
@@ -871,6 +914,7 @@ private fun WorkspaceInspectorPaneContent(
                                 onAskAgent = onAskAgent,
                                 onHaptic = onHaptic,
                                 isEmbeddedInInspector = true,
+                                onSearchFocusChanged = onCodeSearchFocusChanged,
                                 onDismiss = onClose,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -978,6 +1022,8 @@ private fun WorkspaceInspectorPaneContent(
                                     onShowToast = onShowToast,
                                     onSessionStopped = onPairedTerminalStopped,
                                     isEmbeddedInInspector = true,
+                                    requestFocusToken = pairedTerminalFocusRequestToken,
+                                    onTerminalFocusChanged = onPairedTerminalFocusChanged,
                                     onHaptic = onHaptic,
                                     modifier = Modifier
                                         .weight(1f)

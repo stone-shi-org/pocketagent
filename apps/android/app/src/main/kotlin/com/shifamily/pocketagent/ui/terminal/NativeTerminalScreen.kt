@@ -58,6 +58,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -178,6 +179,8 @@ fun NativeTerminalScreen(
     isEmbeddedInInspector: Boolean = false,
     isInspectorOpen: Boolean = false,
     onToggleInspector: (() -> Unit)? = null,
+    requestFocusToken: Int = 0,
+    onTerminalFocusChanged: ((Boolean) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -199,6 +202,9 @@ fun NativeTerminalScreen(
     var showMoreKeys by remember { mutableStateOf(false) }
     var tabletopExpandedFullScreen by remember { mutableStateOf(false) }
     var canvasViewRef by remember { mutableStateOf<NativeTerminalCanvasView?>(null) }
+    val latestSelectionMode by rememberUpdatedState(uiState.isSelectionModeActive)
+    val latestIsLocked by rememberUpdatedState(isLocked)
+    val latestOnTerminalFocusChanged by rememberUpdatedState(onTerminalFocusChanged)
 
     val sessionHashRoute = remember(sessionId, hostId) {
         FastPathRouteBuilder.sessionHash(sessionId = sessionId, hostId = hostId)
@@ -358,9 +364,21 @@ fun NativeTerminalScreen(
         }
     }
 
+    LaunchedEffect(uiState.isSelectionModeActive, isLocked) {
+        val focused = !isLocked && !uiState.isSelectionModeActive && (canvasViewRef?.hasFocus() == true)
+        latestOnTerminalFocusChanged?.invoke(focused)
+    }
+
+    LaunchedEffect(requestFocusToken, canvasViewRef, isLocked) {
+        if (requestFocusToken > 0 && !isLocked && !uiState.isSelectionModeActive) {
+            canvasViewRef?.requestFocus()
+        }
+    }
+
     // Strictly memory-only wipe on dismiss (guarded by session identity so switching A -> B keeps B alive).
     DisposableEffect(profile.id, sessionId, hostId) {
         onDispose {
+            latestOnTerminalFocusChanged?.invoke(false)
             keepAwakeManager.setNativeLease(false, wakeLeaseOwnerId)
             if (terminalStore.currentState.activeProfileId == profile.id &&
                 terminalStore.currentState.activeSessionId == sessionId &&
@@ -685,6 +703,9 @@ fun NativeTerminalScreen(
                             view.onScrolledUpChanged = { scrolledUp ->
                                 isScrolledUp = scrolledUp
                             }
+                            view.onFocusStateChanged = { focused ->
+                                latestOnTerminalFocusChanged?.invoke(focused && !latestSelectionMode && !latestIsLocked)
+                            }
                             view.onHaptic = onHaptic
                         }
                     },
@@ -698,6 +719,9 @@ fun NativeTerminalScreen(
                         view.onSendText = { text -> terminalStore.sendInput(text) }
                         view.onPasteRequested = pasteFromClipboard
                         view.onEnterSelectionMode = enterSelectionMode
+                        view.onFocusStateChanged = { focused ->
+                            latestOnTerminalFocusChanged?.invoke(focused && !latestSelectionMode && !latestIsLocked)
+                        }
                         view.visibility = if (uiState.isSelectionModeActive || isLocked) {
                             android.view.View.INVISIBLE
                         } else {

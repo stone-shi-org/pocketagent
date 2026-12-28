@@ -238,6 +238,7 @@ fun NativeHomeScreen(
     onOpenWorktreeManager: ((hostId: String?, focusedCwd: String?) -> Unit)? = null,
     onOpenBrowser: ((NativeBrowserOpenRequest) -> Unit)? = null,
     onOpenGlobalSearch: ((initialQuery: String?) -> Unit)? = null,
+    onPrimaryTerminalFocusChanged: ((Boolean) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -277,6 +278,12 @@ fun NativeHomeScreen(
     LaunchedEffect(isInspectorOpen, selectedTarget?.id, isLocked, isDualPane) {
         if (!isInspectorOpen || selectedTarget == null || isLocked || !isDualPane) {
             inspectorCollapsedSidebar = false
+        }
+    }
+
+    LaunchedEffect(selectedTarget?.id, isLocked) {
+        if (isLocked || selectedTarget !is FastPathTargetSelection.TerminalSession) {
+            onPrimaryTerminalFocusChanged?.invoke(false)
         }
     }
 
@@ -450,6 +457,7 @@ fun NativeHomeScreen(
                 },
                 isInspectorOpen = isInspectorOpen,
                 onToggleInspector = toggleWorkspaceInspector,
+                onTerminalFocusChanged = onPrimaryTerminalFocusChanged,
                 onHaptic = onHaptic,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -1712,6 +1720,7 @@ fun NativeHomeScreen(
                                 },
                                 isInspectorOpen = isInspectorOpen,
                                 onToggleInspector = toggleWorkspaceInspector,
+                                onTerminalFocusChanged = onPrimaryTerminalFocusChanged,
                                 onHaptic = onHaptic,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -3143,7 +3152,7 @@ private fun projectFileBrowserRequest(project: FleetProjectItem): FileBrowserOpe
     )
 }
 
-private fun buildWorkspaceSplitContext(target: FastPathTargetSelection): WorkspaceSplitContext? =
+internal fun buildWorkspaceSplitContext(target: FastPathTargetSelection): WorkspaceSplitContext? =
     when (target) {
         is FastPathTargetSelection.CodingSession -> {
             val safeHost = target.hostId?.takeIf { NativeChromeValidator.isValidOpaqueId(it) }

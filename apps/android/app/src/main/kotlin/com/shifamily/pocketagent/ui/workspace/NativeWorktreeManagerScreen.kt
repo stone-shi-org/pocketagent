@@ -95,6 +95,7 @@ import com.shifamily.pocketagent.core.NativeLaunchBranchMode
 import com.shifamily.pocketagent.core.NativeSessionLaunchResult
 import com.shifamily.pocketagent.core.NativeSessionLauncherValidator
 import com.shifamily.pocketagent.core.NativeWorktreeManagerStore
+import com.shifamily.pocketagent.core.PendingWorktreeLaunchRetry
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.WorktreeEntryItem
@@ -200,6 +201,7 @@ fun NativeWorktreeManagerScreen(
         onDismissRequest = {
             if (!state.isMutating) {
                 createTargetRepo = null
+                store.clearPendingLaunchRetry()
                 onDismiss()
             }
         },
@@ -412,28 +414,73 @@ fun NativeWorktreeManagerScreen(
                         }
                     }
                 } else if (orderedRepositories.isEmpty()) {
-                    item(key = "empty") {
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = PocketColors.Background,
-                            border = BorderStroke(1.dp, PocketColors.Border),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("worktreeManager.emptyState"),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(28.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                    if (!state.errorMessage.isNullOrBlank()) {
+                        item(key = "loadError") {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = PocketColors.Background,
+                                border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.35f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("worktreeManager.errorState"),
                             ) {
-                                Icon(Icons.Rounded.AccountTree, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(30.dp))
-                                Text("No Git repositories found", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = PocketColors.Text)
-                                Text(
-                                    text = "Add a git workspace on this host to create isolated worktrees.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = PocketColors.TextDim,
-                                    textAlign = TextAlign.Center,
-                                )
+                                Column(
+                                    modifier = Modifier.padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = PocketColors.Danger, modifier = Modifier.size(30.dp))
+                                    Text("Could not load Git repositories", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = PocketColors.Text)
+                                    Text(
+                                        text = state.errorMessage.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PocketColors.TextDim,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (!isLocked && !state.isLoading && !state.isMutating) {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                scope.launch {
+                                                    store.refresh(
+                                                        profile = profile,
+                                                        hostId = effectiveHostId,
+                                                        knownHosts = state.hosts.ifEmpty { knownHosts },
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("worktreeManager.retryLoadButton"),
+                                    ) {
+                                        Text("Retry", color = PocketColors.Accent)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        item(key = "empty") {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = PocketColors.Background,
+                                border = BorderStroke(1.dp, PocketColors.Border),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("worktreeManager.emptyState"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(28.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(Icons.Rounded.AccountTree, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(30.dp))
+                                    Text("No Git repositories found", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = PocketColors.Text)
+                                    Text(
+                                        text = "Add a git workspace on this host to create isolated worktrees.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PocketColors.TextDim,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
                             }
                         }
                     }
@@ -446,6 +493,7 @@ fun NativeWorktreeManagerScreen(
                             isLocked = isLocked,
                             onNewWorktree = {
                                 onHaptic(NativeHapticStyle.LIGHT)
+                                store.clearPendingLaunchRetry()
                                 createTargetRepo = group
                             },
                             onLaunchSessionInWorktree = { entry ->
@@ -472,25 +520,46 @@ fun NativeWorktreeManagerScreen(
     // Create Worktree (+ Optional Launch Session) Dialog
     val targetRepo = createTargetRepo
     if (targetRepo != null && !isLocked) {
+        val matchingPendingRetry = state.pendingLaunchRetry?.takeIf {
+            it.profileId == profile.id &&
+                it.hostId == effectiveHostId &&
+                it.projectCwd == targetRepo.mainCheckout.cwd
+        }
         CreateWorktreeDialog(
             repo = targetRepo,
             agents = effectiveAgents,
             isMutating = state.isMutating,
+            pendingRetry = matchingPendingRetry,
+            errorMessage = state.errorMessage,
+            onClearPendingRetry = { store.clearPendingLaunchRetry() },
             onDismiss = {
-                if (!state.isMutating) createTargetRepo = null
+                if (!state.isMutating) {
+                    store.clearPendingLaunchRetry()
+                    createTargetRepo = null
+                }
             },
             onSubmit = { branchMode, branchName, launchAgent, launchTransport ->
                 onHaptic(NativeHapticStyle.MEDIUM)
                 scope.launch {
-                    val outcome = store.createWorktree(
-                        profile = profile,
-                        hostId = effectiveHostId,
-                        projectCwd = targetRepo.mainCheckout.cwd,
-                        branchMode = branchMode,
-                        branchName = branchName,
-                        launchAgent = launchAgent,
-                        launchTransport = launchTransport,
-                    )
+                    val outcome = if (matchingPendingRetry != null && launchAgent != null) {
+                        store.retryLaunchInCreatedWorktree(
+                            profile = profile,
+                            hostId = effectiveHostId,
+                            worktree = matchingPendingRetry.worktree,
+                            launchAgent = launchAgent,
+                            launchTransport = launchTransport,
+                        )
+                    } else {
+                        store.createWorktree(
+                            profile = profile,
+                            hostId = effectiveHostId,
+                            projectCwd = targetRepo.mainCheckout.cwd,
+                            branchMode = branchMode,
+                            branchName = branchName,
+                            launchAgent = launchAgent,
+                            launchTransport = launchTransport,
+                        )
+                    }
                     if (outcome != null) {
                         onHaptic(NativeHapticStyle.SUCCESS)
                         createTargetRepo = null
@@ -992,6 +1061,9 @@ private fun CreateWorktreeDialog(
     repo: WorktreeRepositoryGroup,
     agents: List<NativeLaunchAgentOption>,
     isMutating: Boolean,
+    pendingRetry: PendingWorktreeLaunchRetry?,
+    errorMessage: String?,
+    onClearPendingRetry: () -> Unit,
     onDismiss: () -> Unit,
     onSubmit: (
         branchMode: NativeLaunchBranchMode,
@@ -1008,13 +1080,14 @@ private fun CreateWorktreeDialog(
     val selectedAgent = agents.firstOrNull { it.id == selectedAgentId } ?: preferredAgent
     var selectedTransport by remember(selectedAgent.id) { mutableStateOf(selectedAgent.defaultTransport) }
     var agentMenuOpen by remember { mutableStateOf(false) }
+    val isLaunchOnlyRetry = pendingRetry != null && launchAfterCreate
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = PocketColors.Background,
         title = {
             Text(
-                text = "New Worktree",
+                text = if (isLaunchOnlyRetry) "Retry Session Launch" else "New Worktree",
                 fontWeight = FontWeight.SemiBold,
                 color = PocketColors.Text,
             )
@@ -1033,6 +1106,42 @@ private fun CreateWorktreeDialog(
                     color = PocketColors.TextDim,
                 )
 
+                if (pendingRetry != null) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = PocketColors.Accent.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.3f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("worktreeManager.create.retryBanner"),
+                    ) {
+                        Text(
+                            text = "Worktree \"${pendingRetry.worktree.branch}\" was already created. Retry will launch a session there without recreating it.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.Text,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
+                }
+
+                if (!errorMessage.isNullOrBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = PocketColors.Danger.copy(alpha = 0.10f),
+                        border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.3f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("worktreeManager.create.errorBanner"),
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.Danger,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
+                }
+
                 SingleChoiceSegmentedButtonRow(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1041,7 +1150,12 @@ private fun CreateWorktreeDialog(
                     NativeLaunchBranchMode.entries.forEachIndexed { idx, mode ->
                         SegmentedButton(
                             selected = branchMode == mode,
-                            onClick = { branchMode = mode },
+                            onClick = {
+                                if (branchMode != mode) {
+                                    branchMode = mode
+                                    if (pendingRetry != null) onClearPendingRetry()
+                                }
+                            },
                             shape = SegmentedButtonDefaults.itemShape(idx, NativeLaunchBranchMode.entries.size),
                         ) {
                             Text(mode.displayTitle, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 12.sp)
@@ -1052,7 +1166,12 @@ private fun CreateWorktreeDialog(
                 if (branchMode == NativeLaunchBranchMode.NEW) {
                     OutlinedTextField(
                         value = branchName,
-                        onValueChange = { branchName = it },
+                        onValueChange = {
+                            branchName = it
+                            if (pendingRetry != null && it.trim() != pendingRetry.worktree.branch) {
+                                onClearPendingRetry()
+                            }
+                        },
                         label = { Text("Branch name") },
                         placeholder = { Text("feature/my-worktree") },
                         singleLine = true,
@@ -1179,11 +1298,18 @@ private fun CreateWorktreeDialog(
                         if (launchAfterCreate) selectedTransport else null,
                     )
                 },
-                enabled = !isMutating && (branchMode != NativeLaunchBranchMode.NEW || branchName.isNotBlank()),
+                enabled = !isMutating && (isLaunchOnlyRetry || branchMode != NativeLaunchBranchMode.NEW || branchName.isNotBlank()),
                 colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
                 modifier = Modifier.testTag("worktreeManager.create.submitButton"),
             ) {
-                Text(if (launchAfterCreate) "Create & Launch" else "Create", color = Color.White)
+                Text(
+                    text = when {
+                        isLaunchOnlyRetry -> "Retry Launch"
+                        launchAfterCreate -> "Create & Launch"
+                        else -> "Create"
+                    },
+                    color = Color.White,
+                )
             }
         },
         dismissButton = {

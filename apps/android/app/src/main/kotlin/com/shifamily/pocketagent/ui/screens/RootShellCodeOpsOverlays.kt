@@ -53,6 +53,8 @@ import com.shifamily.pocketagent.core.FileBrowserRouteParser
 import com.shifamily.pocketagent.core.FlashcardStudyRequest
 import com.shifamily.pocketagent.core.FleetAdminOpenRequest
 import com.shifamily.pocketagent.core.HardwareKeyAction
+import com.shifamily.pocketagent.core.HardwareKeyFocusTarget
+import com.shifamily.pocketagent.core.HardwareKeyRouterPolicy
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTag
 import com.shifamily.pocketagent.core.HostColorTagResolver
@@ -110,6 +112,9 @@ import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.core.WorkspaceInspectorStoreRegistry
+import com.shifamily.pocketagent.core.WorkspaceInspectorTab
+import com.shifamily.pocketagent.core.WorkspaceInspectorWindowHandle
+import com.shifamily.pocketagent.core.WorkspaceSplitLayoutCalculator
 import com.shifamily.pocketagent.core.WorktreeManagerOpenRequest
 import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.diagnostics.DiagnosticsScreen
@@ -139,6 +144,7 @@ import com.shifamily.pocketagent.ui.fastpath.NativeChatScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeNewSessionSheet
 import com.shifamily.pocketagent.ui.fastpath.NativeUsageDetailSheet
+import com.shifamily.pocketagent.ui.fastpath.buildWorkspaceSplitContext
 import com.shifamily.pocketagent.ui.handoff.RouteHandoffQRDialog
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.notes.NativeFlashcardStudyScreen
@@ -186,6 +192,7 @@ internal class RootShellCodeOpsState {
     var activeBrowserRequest by mutableStateOf<NativeBrowserOpenRequest?>(null)
     var showingGlobalSearch by mutableStateOf(false)
     var activeGlobalSearchTarget by mutableStateOf<FastPathTargetSelection?>(null)
+    var primaryNativeTerminalFocused by mutableStateOf(false)
 
     val hasAny: Boolean
         get() = activeFileBrowserRequest != null ||
@@ -214,6 +221,7 @@ internal class RootShellCodeOpsState {
         activeBrowserRequest = null
         showingGlobalSearch = false
         activeGlobalSearchTarget = null
+        primaryNativeTerminalFocused = false
     }
 }
 
@@ -304,6 +312,55 @@ internal fun isNativeTerminalFocusedNow(
     fastPathState.shouldUseNativeTerminal &&
     fastPathState.selectedTarget is FastPathTargetSelection.TerminalSession &&
     !terminalStore.currentState.isSelectionModeActive
+
+/**
+ * Resolves the live hardware keyboard focus target for the current window by combining
+ * actual per-view focus state across the primary terminal, the workspace inspector's paired
+ * terminal, inspector text inputs (e.g., Code Reader search), and the WebView terminal.
+ */
+internal fun resolveWindowHardwareKeyFocusTarget(
+    isLocked: Boolean,
+    fastPathState: FastPathRouterState,
+    primaryTerminalStore: NativeTerminalStore,
+    isPrimaryTerminalViewFocused: Boolean,
+    inspectorHandle: WorkspaceInspectorWindowHandle?,
+    isWebTerminalFocused: Boolean,
+): HardwareKeyFocusTarget {
+    val selectedTarget = fastPathState.selectedTarget
+    val hasPrimaryNativeTerminal = fastPathState.shouldShowNativeSurface &&
+        fastPathState.shouldUseNativeTerminal &&
+        selectedTarget is FastPathTargetSelection.TerminalSession
+    val inspectorState = inspectorHandle?.inspectorStore?.currentState
+    val isInspectorOpen = inspectorState?.isInspectorOpen == true
+    val isInspectorTerminalTabActive = if (isInspectorOpen && selectedTarget != null) {
+        val splitContext = buildWorkspaceSplitContext(selectedTarget)
+        if (splitContext != null) {
+            WorkspaceSplitLayoutCalculator.resolveTab(
+                preferred = inspectorState.selectedTab,
+                available = splitContext.availableTabs,
+            ) == WorkspaceInspectorTab.TERMINAL
+        } else {
+            inspectorState.selectedTab == WorkspaceInspectorTab.TERMINAL
+        }
+    } else {
+        false
+    }
+    val pairedTerminalStore = inspectorHandle?.pairedTerminalStore
+    return HardwareKeyRouterPolicy.resolveFocusTarget(
+        isLocked = isLocked,
+        isFastPathNativeSurface = fastPathState.shouldShowNativeSurface,
+        hasPrimaryNativeTerminal = hasPrimaryNativeTerminal,
+        isPrimaryTerminalSelectionMode = primaryTerminalStore.currentState.isSelectionModeActive,
+        isPrimaryTerminalViewFocused = isPrimaryTerminalViewFocused,
+        isInspectorOpen = isInspectorOpen,
+        isInspectorTerminalTabActive = isInspectorTerminalTabActive,
+        hasBoundPairedTerminal = inspectorState?.pairedTerminal != null,
+        isPairedTerminalSelectionMode = pairedTerminalStore?.currentState?.isSelectionModeActive == true,
+        isPairedTerminalViewFocused = inspectorState?.isPairedTerminalFocused == true,
+        isInspectorTextInputFocused = inspectorState?.isInspectorTextInputFocused == true,
+        isWebTerminalFocused = isWebTerminalFocused,
+    )
+}
 
 /**
  * Routes closed-catalog hardware keyboard actions directly to [NativeTerminalStore]
@@ -734,6 +791,7 @@ internal fun RootShellNativeHomeSlot(
                 services.nativeChatStore.closeActiveTarget()
             }
             if (target == null || !target.isTerminalSession) {
+                services.codeOpsState.primaryNativeTerminalFocused = false
                 services.nativeTerminalStore.disconnectAndWipe()
             }
             services.fastPathRouter.selectNativeTarget(target)
@@ -934,6 +992,9 @@ internal fun RootShellNativeHomeSlot(
                 }
                 services.codeOpsState.showingGlobalSearch = true
             }
+        },
+        onPrimaryTerminalFocusChanged = { focused ->
+            services.codeOpsState.primaryNativeTerminalFocused = focused
         },
         onHaptic = onHaptic,
         modifier = Modifier.fillMaxSize(),
