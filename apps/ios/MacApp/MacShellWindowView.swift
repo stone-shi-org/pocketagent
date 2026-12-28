@@ -79,6 +79,7 @@ private final class WeakMacScriptMessageHandler: NSObject, WKScriptMessageHandle
 }
 
 /// Loads `BridgeScript.js` from the app bundle and wraps it with `platform: 'macos'`.
+@MainActor
 private enum MacBridgeScriptLoader {
     static func makeUserScript(allowedOrigin: Origin, serverId: String?) -> WKUserScript? {
         guard let url = Bundle.main.url(forResource: "BridgeScript", withExtension: "js"),
@@ -109,11 +110,29 @@ private enum MacBridgeScriptLoader {
 /// `WKWebView`'s configured `OriginGuard`.
 @MainActor
 public final class MacShellWindowBridgeController: ObservableObject {
+    struct PendingWebNavigation {
+        let payload: NativeNavigateEventPayload
+        let fallbackURL: URL?
+        let expectedProfileID: UUID
+    }
+
     public var loadedProfileID: UUID?
     public weak var attachedWindow: NSWindow?
     @Published public var currentURL: URL?
+    /// True while this window is presenting the Native Fast-Path surface (`MacNativeHomeView` /
+    /// `MacNativeChatView`) rather than `WKWebView`.
+    @Published public var isNativeFastPathActive: Bool = false
+    /// Same-origin URL representing the currently selected native target (or inspected session)
+    /// so `MacWorkspaceInspectorView`, toolbar badges, and Route Handoff QR stay synchronized.
+    @Published public var nativeTargetURL: URL?
+
     var navigateHandler: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
     var dispatchDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
+    var nativeDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
+    var dispatchChromeActionHandler: (@MainActor (NativeChromeActionPayload) -> Bool)?
+    var reloadHandler: (@MainActor () -> Void)?
+    var pendingNavigation: PendingWebNavigation?
+    var pendingChromeAction: NativeChromeActionPayload?
 
     public init() {}
 
@@ -121,13 +140,43 @@ public final class MacShellWindowBridgeController: ObservableObject {
         attachedWindow?.isKeyWindow == true
     }
 
+    public var effectiveInspectorURL: URL? {
+        isNativeFastPathActive ? nativeTargetURL : currentURL
+    }
+
     public func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
-        navigateHandler?(payload, fallbackURL, expectedProfileID)
+        if let navigateHandler {
+            pendingNavigation = nil
+            navigateHandler(payload, fallbackURL, expectedProfileID)
+        } else {
+            pendingNavigation = PendingWebNavigation(
+                payload: payload,
+                fallbackURL: fallbackURL,
+                expectedProfileID: expectedProfileID
+            )
+        }
     }
 
     @discardableResult
     public func dispatchDiffAskAgent(_ payload: DiffViewerAskAgentPayload) -> Bool {
-        dispatchDiffAskAgentHandler?(payload) ?? false
+        if isNativeFastPathActive, let nativeDiffAskAgentHandler {
+            return nativeDiffAskAgentHandler(payload)
+        }
+        return dispatchDiffAskAgentHandler?(payload) ?? false
+    }
+
+    public func reloadWebView() {
+        reloadHandler?()
+    }
+
+    @discardableResult
+    public func dispatchChromeAction(_ action: NativeChromeActionPayload) -> Bool {
+        if let dispatchChromeActionHandler, dispatchChromeActionHandler(action) {
+            pendingChromeAction = nil
+            return true
+        }
+        pendingChromeAction = action
+        return false
     }
 }
 
@@ -143,6 +192,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
     let appState: MacAppState
     let onNavigate: @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void
     let onShowServerSwitcher: @MainActor () -> Void
+    let onPresentShell: @MainActor (MacPendingShellPresentation) -> Void
+    let onWindowAttached: @MainActor () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -151,7 +202,9 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             isBreakout: isBreakout,
             appState: appState,
             onNavigate: onNavigate,
-            onShowServerSwitcher: onShowServerSwitcher
+            onShowServerSwitcher: onShowServerSwitcher,
+            onPresentShell: onPresentShell,
+            onWindowAttached: onWindowAttached
         )
     }
 
@@ -168,7 +221,9 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         context.coordinator.update(
             isBreakout: isBreakout,
             onNavigate: onNavigate,
-            onShowServerSwitcher: onShowServerSwitcher
+            onShowServerSwitcher: onShowServerSwitcher,
+            onPresentShell: onPresentShell,
+            onWindowAttached: onWindowAttached
         )
         if let window = nsView.window {
             context.coordinator.attach(to: window)
@@ -198,6 +253,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         let appState: MacAppState
         var onNavigate: @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void
         var onShowServerSwitcher: @MainActor () -> Void
+        var onPresentShell: @MainActor (MacPendingShellPresentation) -> Void
+        var onWindowAttached: @MainActor () -> Void
 
         private weak var attachedWindow: NSWindow?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
@@ -208,7 +265,9 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             isBreakout: Bool,
             appState: MacAppState,
             onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
-            onShowServerSwitcher: @escaping @MainActor () -> Void
+            onShowServerSwitcher: @escaping @MainActor () -> Void,
+            onPresentShell: @escaping @MainActor (MacPendingShellPresentation) -> Void,
+            onWindowAttached: @escaping @MainActor () -> Void
         ) {
             self.windowID = windowID
             self.bridgeController = bridgeController
@@ -216,6 +275,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             self.appState = appState
             self.onNavigate = onNavigate
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onPresentShell = onPresentShell
+            self.onWindowAttached = onWindowAttached
         }
 
         deinit {
@@ -227,11 +288,15 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         func update(
             isBreakout: Bool,
             onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
-            onShowServerSwitcher: @escaping @MainActor () -> Void
+            onShowServerSwitcher: @escaping @MainActor () -> Void,
+            onPresentShell: @escaping @MainActor (MacPendingShellPresentation) -> Void,
+            onWindowAttached: @escaping @MainActor () -> Void
         ) {
             self.isBreakout = isBreakout
             self.onNavigate = onNavigate
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onPresentShell = onPresentShell
+            self.onWindowAttached = onWindowAttached
             let profileID = bridgeController.loadedProfileID
             if let window = attachedWindow {
                 appState.registerShellWindow(
@@ -240,7 +305,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
                     profileID: profileID,
                     isBreakout: isBreakout,
                     onNavigate: onNavigate,
-                    onShowServerSwitcher: onShowServerSwitcher
+                    onShowServerSwitcher: onShowServerSwitcher,
+                    onPresentShell: onPresentShell
                 )
             } else {
                 appState.updateShellWindow(id: windowID, profileID: profileID, isBreakout: isBreakout)
@@ -260,13 +326,17 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             removeObservers()
             attachedWindow = window
             bridgeController.attachedWindow = window
+            Task { @MainActor [weak self] in
+                self?.onWindowAttached()
+            }
             appState.registerShellWindow(
                 id: windowID,
                 window: window,
                 profileID: profileID,
                 isBreakout: isBreakout,
                 onNavigate: onNavigate,
-                onShowServerSwitcher: onShowServerSwitcher
+                onShowServerSwitcher: onShowServerSwitcher,
+                onPresentShell: onPresentShell
             )
 
             let nc = NotificationCenter.default
@@ -322,30 +392,42 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
 struct MacWebViewRepresentable: NSViewRepresentable {
     let shellWindowID: UUID
     let isBreakout: Bool
+    let isHiddenForFastPath: Bool
     let profile: ServerProfile
     let initialURL: URL
     let appState: MacAppState
     let bridgeController: MacShellWindowBridgeController
+    let voiceModeStore: MacVoiceModeStore
     let onOpenNewWindow: (URL) -> Void
     let onShowServerSwitcher: () -> Void
+    let onOpenAttentionInbox: (AttentionInboxSection?) -> Void
+    let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
     let onToast: (NativeToastPayload) -> Void
     let onLoadError: (String?) -> Void
+    let onDidFinishLoad: () -> Void
+    let onAuthenticationChanged: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             shellWindowID: shellWindowID,
             isBreakout: isBreakout,
+            isHiddenForFastPath: isHiddenForFastPath,
             profile: profile,
             appState: appState,
             bridgeController: bridgeController,
+            voiceModeStore: voiceModeStore,
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
+            onOpenAttentionInbox: onOpenAttentionInbox,
+            onOpenDiffViewer: onOpenDiffViewer,
             onToast: onToast,
-            onLoadError: onLoadError
+            onLoadError: onLoadError,
+            onDidFinishLoad: onDidFinishLoad,
+            onAuthenticationChanged: onAuthenticationChanged
         )
     }
 
-    func makeNSView(context: Context) -> WKWebView {
+    func makeNSView(context: Context) -> PocketAgentMacWebView {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -361,29 +443,45 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
         config.userContentController = ucc
 
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = PocketAgentMacWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsMagnification = false
+        let coordinator = context.coordinator
+        webView.isDropAllowed = { [weak coordinator] in
+            coordinator?.canAcceptDrop() ?? false
+        }
+        webView.onDropValidated = { [weak coordinator] batch in
+            coordinator?.handleValidatedDrop(batch)
+        }
         context.coordinator.attach(webView: webView, profile: profile)
-        webView.load(URLRequest(url: initialURL))
+        let launchURL = context.coordinator.resolveInitialLoadURL(defaultURL: initialURL)
+        webView.load(URLRequest(url: launchURL))
         return webView
     }
 
-    func updateNSView(_ webView: WKWebView, context: Context) {
+    func updateNSView(_ webView: PocketAgentMacWebView, context: Context) {
         context.coordinator.updateCallbacks(
             onOpenNewWindow: onOpenNewWindow,
             onShowServerSwitcher: onShowServerSwitcher,
+            onOpenAttentionInbox: onOpenAttentionInbox,
+            onOpenDiffViewer: onOpenDiffViewer,
             onToast: onToast,
-            onLoadError: onLoadError
+            onLoadError: onLoadError,
+            onDidFinishLoad: onDidFinishLoad,
+            onAuthenticationChanged: onAuthenticationChanged
         )
+        context.coordinator.setHiddenForFastPath(isHiddenForFastPath)
         if context.coordinator.profile.id != profile.id || context.coordinator.profile.urlString != profile.urlString {
             context.coordinator.reconfigure(webView: webView, profile: profile, targetURL: initialURL)
         }
     }
 
-    static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+    static func dismantleNSView(_ webView: PocketAgentMacWebView, coordinator: Coordinator) {
+        webView.cancelActiveDrop()
+        webView.isDropAllowed = nil
+        webView.onDropValidated = nil
         coordinator.detachBridgeController()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: BridgeMessageDecoder.handlerName)
         webView.navigationDelegate = nil
@@ -394,41 +492,68 @@ struct MacWebViewRepresentable: NSViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         let shellWindowID: UUID
         let isBreakout: Bool
+        var isHiddenForFastPath: Bool
         var profile: ServerProfile
         let appState: MacAppState
         let bridgeController: MacShellWindowBridgeController
+        let voiceModeStore: MacVoiceModeStore
         var onOpenNewWindow: (URL) -> Void
         var onShowServerSwitcher: () -> Void
+        var onOpenAttentionInbox: (AttentionInboxSection?) -> Void
+        var onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
         var onToast: (NativeToastPayload) -> Void
         var onLoadError: (String?) -> Void
+        var onDidFinishLoad: () -> Void
+        var onAuthenticationChanged: (Bool) -> Void
 
-        private weak var webView: WKWebView?
+        private weak var webView: PocketAgentMacWebView?
         private var urlObservation: NSKeyValueObservation?
         private var originGuard: OriginGuard?
         private let downloadHandler = MacDownloadHandler()
+        private var activeQuickLookHandle: MacQuickLookPresentationHandle?
+        private var titleState: WindowTitleStateMachine
+        private var pendingNetworkChangePayload: NetworkChangeEventPayload?
+        private var currentThemeSurface: ThemeSurfacePayload?
+        private var hasFinishedInitialLoad = false
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
         init(
             shellWindowID: UUID,
             isBreakout: Bool,
+            isHiddenForFastPath: Bool,
             profile: ServerProfile,
             appState: MacAppState,
             bridgeController: MacShellWindowBridgeController,
+            voiceModeStore: MacVoiceModeStore,
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
+            onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
+            onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
             onToast: @escaping (NativeToastPayload) -> Void,
-            onLoadError: @escaping (String?) -> Void
+            onLoadError: @escaping (String?) -> Void,
+            onDidFinishLoad: @escaping () -> Void,
+            onAuthenticationChanged: @escaping (Bool) -> Void
         ) {
             self.shellWindowID = shellWindowID
             self.isBreakout = isBreakout
+            self.isHiddenForFastPath = isHiddenForFastPath
             self.profile = profile
             self.appState = appState
             self.bridgeController = bridgeController
+            self.voiceModeStore = voiceModeStore
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
+            self.titleState = WindowTitleStateMachine(
+                isLocked: appState.isLocked,
+                isLoggedOut: !appState.isAuthenticated
+            )
             self.onOpenNewWindow = onOpenNewWindow
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onOpenAttentionInbox = onOpenAttentionInbox
+            self.onOpenDiffViewer = onOpenDiffViewer
             self.onToast = onToast
             self.onLoadError = onLoadError
+            self.onDidFinishLoad = onDidFinishLoad
+            self.onAuthenticationChanged = onAuthenticationChanged
             super.init()
             installWindowNotifications()
             attachBridgeController()
@@ -445,40 +570,115 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 self?.navigate(payload: payload, fallbackURL: fallbackURL, expectedProfileID: expectedProfileID)
             }
             bridgeController.dispatchDiffAskAgentHandler = { [weak self] payload in
-                guard let self, let webView = self.webView, let originGuard = self.originGuard,
+                guard let self, !self.appState.isLocked, let webView = self.webView, let originGuard = self.originGuard,
                       originGuard.isAllowed(url: webView.url, isMainFrame: true) else {
                     return false
                 }
                 self.dispatchEvent(name: "pocketagent:native-diff-ask-agent", payload: payload)
                 return true
             }
+            bridgeController.dispatchChromeActionHandler = { [weak self] action in
+                guard let self,
+                      self.hasFinishedInitialLoad,
+                      let webView = self.webView,
+                      let originGuard = self.originGuard,
+                      originGuard.isAllowed(url: webView.url, isMainFrame: true) else {
+                    return false
+                }
+                self.dispatchEvent(name: "pocketagent:native-chrome-action", payload: action)
+                return true
+            }
+            bridgeController.reloadHandler = { [weak self] in
+                guard let self, !self.appState.isLocked, let webView = self.webView else { return }
+                self.onLoadError(nil)
+                webView.reload()
+            }
+            voiceModeStore.onNowPlayingChanged = { [weak self] snapshot in
+                guard let self else { return }
+                MacAudioCoordinator.shared.updateNowPlaying(snapshot, for: self.shellWindowID)
+            }
+            MacAudioCoordinator.shared.registerRemoteCommandHandler(for: shellWindowID) { [weak self] command in
+                guard let self,
+                      let action = self.voiceModeStore.actionForRemoteCommand(command) else {
+                    return
+                }
+                self.dispatchEvent(name: "pocketagent:native-chrome-action", payload: action)
+            }
+        }
+
+        func resolveInitialLoadURL(defaultURL: URL) -> URL {
+            if let pending = bridgeController.pendingNavigation,
+               pending.expectedProfileID == profile.id,
+               let fallback = pending.fallbackURL,
+               let originGuard,
+               originGuard.isSameOriginNavigation(url: fallback) {
+                bridgeController.pendingNavigation = nil
+                return fallback
+            }
+            return defaultURL
+        }
+
+        func setHiddenForFastPath(_ hidden: Bool) {
+            guard isHiddenForFastPath != hidden else { return }
+            isHiddenForFastPath = hidden
+            if hidden {
+                webView?.cancelActiveDrop()
+                cancelActiveQuickLook(notifyReason: .dismissed)
+                let window = webView?.window ?? bridgeController.attachedWindow
+                window?.appearance = nil
+                window?.backgroundColor = .windowBackgroundColor
+            } else {
+                applyWindowTitle(titleState.effective)
+                if let surface = currentThemeSurface {
+                    applyThemeSurface(surface)
+                }
+            }
         }
 
         func detachBridgeController() {
             urlObservation?.invalidate()
             urlObservation = nil
+            pendingNetworkChangePayload = nil
+            hasFinishedInitialLoad = false
+            webView?.cancelActiveDrop()
+            cancelActiveQuickLook(notifyReason: .dismissed)
+            appState.keepAwakeManager.releaseWebOwner(shellWindowID)
+            MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+            MacAudioCoordinator.shared.unregisterRemoteCommandHandler(for: shellWindowID)
+            voiceModeStore.applyAudioLease(false)
+            voiceModeStore.onNowPlayingChanged = nil
             bridgeController.navigateHandler = nil
             bridgeController.dispatchDiffAskAgentHandler = nil
-            bridgeController.loadedProfileID = nil
+            bridgeController.dispatchChromeActionHandler = nil
+            bridgeController.reloadHandler = nil
             bridgeController.currentURL = nil
-            appState.updateShellWindow(id: shellWindowID, profileID: nil, isBreakout: isBreakout)
+            if !bridgeController.isNativeFastPathActive {
+                bridgeController.loadedProfileID = nil
+                appState.updateShellWindow(id: shellWindowID, profileID: nil, isBreakout: isBreakout)
+            }
         }
 
         /// Routes strictly inside this window only when its active profile matches
         /// `expectedProfileID`, preventing another server's route or IDs from ever
         /// landing in the wrong server's window.
         func navigate(payload: NativeNavigateEventPayload, fallbackURL: URL?, expectedProfileID: UUID) {
-            guard profile.id == expectedProfileID, let webView, let originGuard else {
+            guard !appState.isLocked, profile.id == expectedProfileID, let webView, let originGuard else {
                 return
             }
-            if originGuard.isAllowed(url: webView.url, isMainFrame: true) {
+            if hasFinishedInitialLoad && originGuard.isAllowed(url: webView.url, isMainFrame: true) {
                 dispatchEvent(name: "pocketagent:navigate", payload: payload)
+            } else if !hasFinishedInitialLoad && webView.isLoading {
+                bridgeController.pendingNavigation = MacShellWindowBridgeController.PendingWebNavigation(
+                    payload: payload,
+                    fallbackURL: fallbackURL,
+                    expectedProfileID: expectedProfileID
+                )
             } else if let fallbackURL, originGuard.isSameOriginNavigation(url: fallbackURL) {
                 webView.load(URLRequest(url: fallbackURL))
             }
         }
 
-        func attach(webView: WKWebView, profile: ServerProfile) {
+        func attach(webView: PocketAgentMacWebView, profile: ServerProfile) {
             self.webView = webView
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
@@ -492,23 +692,43 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 }
             }
             appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
+            applyWindowTitle(titleState.effective)
         }
 
         func updateCallbacks(
             onOpenNewWindow: @escaping (URL) -> Void,
             onShowServerSwitcher: @escaping () -> Void,
+            onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
+            onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
             onToast: @escaping (NativeToastPayload) -> Void,
-            onLoadError: @escaping (String?) -> Void
+            onLoadError: @escaping (String?) -> Void,
+            onDidFinishLoad: @escaping () -> Void,
+            onAuthenticationChanged: @escaping (Bool) -> Void
         ) {
             self.onOpenNewWindow = onOpenNewWindow
             self.onShowServerSwitcher = onShowServerSwitcher
+            self.onOpenAttentionInbox = onOpenAttentionInbox
+            self.onOpenDiffViewer = onOpenDiffViewer
             self.onToast = onToast
             self.onLoadError = onLoadError
+            self.onDidFinishLoad = onDidFinishLoad
+            self.onAuthenticationChanged = onAuthenticationChanged
         }
 
-        func reconfigure(webView: WKWebView, profile: ServerProfile, targetURL: URL) {
+        func reconfigure(webView: PocketAgentMacWebView, profile: ServerProfile, targetURL: URL) {
             self.profile = profile
             self.originGuard = OriginGuard(allowedURLString: profile.urlString)
+            self.pendingNetworkChangePayload = nil
+            self.currentThemeSurface = nil
+            self.hasFinishedInitialLoad = false
+            webView.cancelActiveDrop()
+            cancelActiveQuickLook(notifyReason: .dismissed)
+            appState.keepAwakeManager.releaseWebOwner(shellWindowID)
+            MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+            voiceModeStore.handleServerSwitched()
+            applyWindowTitle(titleState.resetForServerSwitch())
+            webView.window?.appearance = nil
+            webView.underPageBackgroundColor = .windowBackgroundColor
             bridgeController.loadedProfileID = profile.id
             bridgeController.currentURL = targetURL
             appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
@@ -534,7 +754,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
+                    guard let self, !self.appState.isLocked, !self.isHiddenForFastPath, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
                     self.onLoadError(nil)
                     webView.reload()
                 }
@@ -546,7 +766,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
+                    guard let self, !self.appState.isLocked, !self.isHiddenForFastPath, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
                     if webView.canGoBack {
                         webView.goBack()
                     } else {
@@ -565,10 +785,143 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             ) { [weak self] note in
                 let scoped = note.object as? MacScopedAttentionAction
                 Task { @MainActor [weak self] in
-                    guard let self, let scoped, scoped.profileID == self.profile.id else { return }
+                    guard let self, !self.appState.isLocked, let scoped, scoped.profileID == self.profile.id else { return }
                     self.dispatchEvent(name: "pocketagent:attention-inbox-action", payload: scoped.payload)
                 }
             })
+
+            observers.append(nc.addObserver(
+                forName: MacNetworkPathObserver.networkDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let payload = note.userInfo?[MacNetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
+                Task { @MainActor [weak self] in
+                    guard let self, let payload else { return }
+                    if self.appState.isLocked {
+                        self.pendingNetworkChangePayload = payload
+                    } else {
+                        self.dispatchEvent(name: "pocketagent:network-change", payload: payload)
+                    }
+                }
+            })
+
+            observers.append(nc.addObserver(
+                forName: MacAppLockManager.lockStateDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let locked = (note.userInfo?[MacAppLockManager.isLockedUserInfoKey] as? Bool) ?? false
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let effective = self.titleState.setLocked(locked)
+                    self.applyWindowTitle(effective)
+                    if locked {
+                        self.webView?.cancelActiveDrop()
+                        self.cancelActiveQuickLook(notifyReason: .locked)
+                    } else if let deferred = self.pendingNetworkChangePayload {
+                        self.pendingNetworkChangePayload = nil
+                        self.dispatchEvent(name: "pocketagent:network-change", payload: deferred)
+                    }
+                }
+            })
+
+            observers.append(nc.addObserver(
+                forName: .pocketAgentMacCommandPaletteResync,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.appState.isLocked else { return }
+                    self.dispatchEvent(
+                        name: "pocketagent:native-command-palette-resync",
+                        payload: CommandPaletteResyncEventPayload(reason: .unlocked)
+                    )
+                }
+            })
+
+            observers.append(nc.addObserver(
+                forName: .pocketAgentMacOfflineNotesResync,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let rawReason = note.userInfo?["reason"] as? String
+                let reason = rawReason.flatMap(OfflineNotesResyncReason.init(rawValue:)) ?? .enabled
+                Task { @MainActor [weak self] in
+                    guard let self, !self.appState.isLocked, self.appState.offlineNotesStore.isEnabled else { return }
+                    self.dispatchEvent(
+                        name: "pocketagent:native-offline-notes-resync",
+                        payload: OfflineNotesResyncEventPayload(reason: reason)
+                    )
+                }
+            })
+
+            observers.append(nc.addObserver(
+                forName: MacSpotlightIndexManager.resyncRequestedNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let rawReason = note.userInfo?[MacSpotlightIndexManager.resyncReasonUserInfoKey] as? String
+                let reason = rawReason.flatMap(SpotlightResyncReason.init(rawValue:)) ?? .enabled
+                Task { @MainActor [weak self] in
+                    guard let self, !self.appState.isLocked, self.appState.spotlightManager.isEnabled else { return }
+                    self.dispatchEvent(
+                        name: "pocketagent:native-spotlight-resync",
+                        payload: SpotlightResyncEventPayload(reason: reason)
+                    )
+                }
+            })
+        }
+
+        func canAcceptDrop() -> Bool {
+            guard !appState.isLocked,
+                  !isHiddenForFastPath,
+                  AppLockPolicy.allows(.bridgeAction, isLocked: appState.isLocked),
+                  let webView,
+                  let originGuard else {
+                return false
+            }
+            return originGuard.isAllowed(url: webView.url, isMainFrame: true)
+        }
+
+        func handleValidatedDrop(_ batch: ValidatedDropBatch) {
+            guard canAcceptDrop(), let webView else { return }
+            if !batch.isEmpty {
+                MacNativeDropDispatcher.dispatch(batch.eventPayload, to: webView, originGuard: originGuard)
+            }
+            if let warning = batch.warningMessage {
+                onToast(NativeToastPayload(kind: .info, message: warning))
+            }
+        }
+
+        private func applyWindowTitle(_ payload: WindowTitlePayload) {
+            if isHiddenForFastPath && !appState.isLocked {
+                return
+            }
+            let effective = AppLockPolicy.effectiveWindowTitle(payload, isLocked: appState.isLocked)
+            let window = webView?.window ?? bridgeController.attachedWindow
+            window?.title = effective.title
+            window?.subtitle = effective.subtitle ?? ""
+        }
+
+        private func applyThemeSurface(_ payload: ThemeSurfacePayload) {
+            currentThemeSurface = payload
+            let color = NSColor(
+                srgbRed: CGFloat(payload.rgb.redUnit),
+                green: CGFloat(payload.rgb.greenUnit),
+                blue: CGFloat(payload.rgb.blueUnit),
+                alpha: 1.0
+            )
+            webView?.underPageBackgroundColor = color
+            guard !isHiddenForFastPath else { return }
+            let window = webView?.window ?? bridgeController.attachedWindow
+            window?.backgroundColor = color
+            switch payload.surface {
+            case .dark, .terminal:
+                window?.appearance = NSAppearance(named: .darkAqua)
+            case .light:
+                window?.appearance = NSAppearance(named: .aqua)
+            }
         }
 
         private func dispatchEvent<T: Encodable>(name: String, payload: T) {
@@ -623,6 +976,17 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
 
         private func handleBridgeMessage(_ message: BridgeMessage) {
+            let lockAction = AppLockPolicy.evaluate(bridgeMessage: message, isLocked: appState.isLocked)
+            if lockAction == .deny {
+                if case .openQuickLook(let req) = message {
+                    dispatchEvent(
+                        name: "pocketagent:native-quicklook-result",
+                        payload: QuickLookResultPayload.cancelled(requestId: req.requestId, reason: .locked)
+                    )
+                }
+                return
+            }
+
             switch message {
             case .openWindow(let hashOrUrl):
                 if let url = MacWindowRoutingPolicy.resolveBridgeWindowURL(
@@ -634,8 +998,16 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 }
 
             case .setWindowTitle(let payload):
-                webView?.window?.title = payload.title
-                webView?.window?.subtitle = payload.subtitle ?? ""
+                let effective = titleState.apply(payload)
+                applyWindowTitle(effective)
+
+            case .setThemeSurface(let payload):
+                applyThemeSurface(payload)
+
+            case .setKeepAwake(let active):
+                // KeepAwakeState retains requested web leases in memory while locked/offline
+                // and releases/re-acquires the ProcessInfo assertion automatically.
+                appState.keepAwakeManager.setWebLease(active, for: shellWindowID, profileID: profile.id)
 
             case .syncCommandPaletteIndex(let request):
                 appState.syncCommandPaletteItems(request, for: profile)
@@ -644,42 +1016,173 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 onShowServerSwitcher()
 
             case .setAuthenticated(let authenticated):
+                applyWindowTitle(titleState.setAuthenticated(authenticated))
+                if !authenticated {
+                    pendingNetworkChangePayload = nil
+                    webView?.cancelActiveDrop()
+                    cancelActiveQuickLook(notifyReason: .dismissed)
+                    MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+                    voiceModeStore.handleLogout()
+                }
                 appState.handleAuthenticationChanged(authenticated, for: profile)
+                onAuthenticationChanged(authenticated)
 
             case .notify(let payload):
-                MacLocalNotificationManager.shared.post(payload)
+                MacLocalNotificationManager.shared.post(payload, serverOrigin: profile.origin)
+                switch payload.kind {
+                case .approval:
+                    appState.spokenCues.announce(
+                        SpokenCueRequest(kind: .approvalNeeded),
+                        isLocked: appState.isLocked,
+                        isAuthenticated: appState.isAuthenticated
+                    )
+                case .turnComplete:
+                    appState.spokenCues.announce(
+                        SpokenCueRequest(kind: .agentFinished),
+                        isLocked: appState.isLocked,
+                        isAuthenticated: appState.isAuthenticated
+                    )
+                case .idle, .info:
+                    break
+                }
 
             case .showToast(let toast):
                 onToast(toast)
 
-            case .setAudioActive,
-                 .setTerminalFocused,
+            case .openAttentionInbox(let request):
+                onOpenAttentionInbox(request.section)
+
+            case .openDiffViewer(let request):
+                onOpenDiffViewer(request)
+
+            case .openQuickLook(let request):
+                handleOpenQuickLook(request)
+
+            case .syncOfflineNote(let request):
+                appState.receiveOfflineNote(request, for: profile)
+
+            case .setAudioActive(let active):
+                let result = MacAudioCoordinator.shared.setWebVoiceActive(active, for: shellWindowID)
+                if active && !result.isAcquired {
+                    voiceModeStore.applyAudioLease(false)
+                    if case .busy(let owner) = result {
+                        onToast(NativeToastPayload(
+                            kind: .info,
+                            message: OnDeviceSpeechBlockReason.micBusy(owner).userMessage
+                        ))
+                    }
+                } else {
+                    voiceModeStore.applyAudioLease(active)
+                }
+
+            case .syncNavState(let payload):
+                voiceModeStore.syncPendingApprovalsCount(payload.pendingApprovals)
+                appState.floatingMonitor.applyNavCounts(
+                    runningAgents: payload.runningAgents,
+                    pendingApprovals: payload.pendingApprovals
+                )
+
+            case .showApprovalBanner(let payload):
+                voiceModeStore.notePendingApprovalArrived()
+                let hostLabel = resolveCachedHostLabel(hostID: payload.hostId)
+                appState.spokenCues.announce(
+                    SpokenCueRequest(kind: .approvalNeeded, hostLabel: hostLabel),
+                    isLocked: appState.isLocked,
+                    isAuthenticated: appState.isAuthenticated
+                )
+
+            case .dismissApprovalBanner:
+                break
+
+            case .syncVoiceState(let payload):
+                voiceModeStore.applyVoiceState(payload)
+
+            case .openVoiceMode(let request):
+                guard !appState.isLocked else { return }
+                let fallbackHost = request.hostLabel ?? profile.name
+                _ = voiceModeStore.openVoiceMode(mode: request.mode, hostLabel: fallbackHost)
+
+            case .announceStatusCue(let request):
+                appState.spokenCues.announce(
+                    request,
+                    isLocked: appState.isLocked,
+                    isAuthenticated: appState.isAuthenticated
+                )
+
+            case .syncSpotlightItems(let request):
+                if lockAction == .deferUntilUnlocked {
+                    appState.spotlightManager.deferWebItems(request, for: profile)
+                } else {
+                    appState.spotlightManager.syncWebItems(
+                        request,
+                        for: profile,
+                        isLocked: appState.isLocked
+                    )
+                }
+
+            case .setPiPMonitor(let active):
+                _ = appState.floatingMonitor.setPanelPinned(active)
+
+            case .syncPiPStatus(let payload):
+                appState.floatingMonitor.applyStatus(payload)
+
+            case .setTerminalFocused,
                  .openNativeInkSheet,
                  .syncLiveActivity,
                  .endLiveActivity,
                  .openDocumentScanner,
-                 .syncSpotlightItems,
                  .haptic,
                  .setSwipeBackEnabled,
-                 .setThemeSurface,
-                 .syncNavState,
-                 .showApprovalBanner,
-                 .dismissApprovalBanner,
-                 .syncVoiceState,
-                 .setKeepAwake,
-                 .openQuickLook,
-                 .syncOfflineNote,
-                 .openVoiceMode,
-                 .announceStatusCue,
-                 .openAttentionInbox,
                  .openLiveTextScanner,
-                 .setPiPMonitor,
-                 .syncPiPStatus,
-                 .openDiffViewer,
                  .setTerminalTrackpadMode:
                 // iOS-specific or not advertised on macOS capabilities; safely ignored.
                 break
             }
+        }
+
+        private func resolveCachedHostLabel(hostID: String?) -> String? {
+            guard let hostID, !hostID.isEmpty else { return nil }
+            if let hubRow = appState.hubHosts.first(where: { $0.id == hostID }) {
+                return SpokenCuePolicy.validateHostLabel(hubRow.label)
+            }
+            if let hints = appState.hintsStore.load(forProfileID: profile.id),
+               let matched = hints.hosts.first(where: { $0.id == hostID }) {
+                return SpokenCuePolicy.validateHostLabel(matched.label)
+            }
+            return nil
+        }
+
+        private func handleOpenQuickLook(_ request: QuickLookRequest) {
+            guard !appState.isLocked else {
+                dispatchEvent(
+                    name: "pocketagent:native-quicklook-result",
+                    payload: QuickLookResultPayload.cancelled(requestId: request.requestId, reason: .locked)
+                )
+                return
+            }
+            guard let originGuard else {
+                dispatchEvent(
+                    name: "pocketagent:native-quicklook-result",
+                    payload: QuickLookResultPayload.cancelled(requestId: request.requestId, reason: .unauthorizedOrigin)
+                )
+                return
+            }
+            cancelActiveQuickLook(notifyReason: .dismissed)
+            let lockState = appState
+            activeQuickLookHandle = MacQuickLookPresenter.shared.present(
+                request: request,
+                originGuard: originGuard,
+                cookieProvider: appState.cookieProvider,
+                isLockedProvider: { [weak lockState] in lockState?.isLocked ?? true }
+            ) { [weak self] result in
+                self?.activeQuickLookHandle = nil
+                self?.dispatchEvent(name: "pocketagent:native-quicklook-result", payload: result)
+            }
+        }
+
+        private func cancelActiveQuickLook(notifyReason: QuickLookCancelReason?) {
+            activeQuickLookHandle?.cancelAndDismiss(notifyReason: notifyReason)
+            activeQuickLookHandle = nil
         }
 
         // MARK: - WKNavigationDelegate
@@ -702,7 +1205,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
         ) {
             if navigationAction.shouldPerformDownload {
-                decisionHandler(.download)
+                decisionHandler(appState.isLocked ? .cancel : .download)
                 return
             }
             guard let url = navigationAction.request.url else {
@@ -710,7 +1213,9 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 return
             }
             if navigationAction.targetFrame == nil {
-                routeNewWindowURL(url)
+                if !appState.isLocked {
+                    routeNewWindowURL(url)
+                }
                 decisionHandler(.cancel)
                 return
             }
@@ -720,7 +1225,9 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 case .openNewWindow:
                     decisionHandler(.allow)
                 case .openInDefaultBrowser(let ext), .openSystemURL(let ext):
-                    NSWorkspace.shared.open(ext)
+                    if !appState.isLocked && AppLockPolicy.allows(.externalNavigation, isLocked: appState.isLocked) {
+                        NSWorkspace.shared.open(ext)
+                    }
                     decisionHandler(.cancel)
                 case .ignore:
                     decisionHandler(.cancel)
@@ -736,7 +1243,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void
         ) {
             if !navigationResponse.canShowMIMEType {
-                decisionHandler(.download)
+                decisionHandler(appState.isLocked ? .cancel : .download)
             } else {
                 decisionHandler(.allow)
             }
@@ -751,12 +1258,51 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            hasFinishedInitialLoad = true
             bridgeController.currentURL = webView.url
             onLoadError(nil)
+            onDidFinishLoad()
+            applyWindowTitle(titleState.effective)
+            if let surface = currentThemeSurface {
+                applyThemeSurface(surface)
+            }
+            if let pending = bridgeController.pendingNavigation,
+               pending.expectedProfileID == profile.id {
+                bridgeController.pendingNavigation = nil
+                navigate(
+                    payload: pending.payload,
+                    fallbackURL: pending.fallbackURL,
+                    expectedProfileID: pending.expectedProfileID
+                )
+            }
+            if !appState.isLocked, let pendingAction = bridgeController.pendingChromeAction {
+                bridgeController.pendingChromeAction = nil
+                dispatchEvent(name: "pocketagent:native-chrome-action", payload: pendingAction)
+            }
+            let currentProfile = self.profile
+            let currentOriginGuard = self.originGuard
+            let loadedURL = webView.url
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.appState.syncSessionCookie(for: self.profile)
-                await self.appState.flushOfflineCaptures(for: self.profile)
+                await self.appState.syncSessionCookie(for: currentProfile)
+                await self.appState.flushOfflineCaptures(for: currentProfile)
+            }
+            if !appState.isLocked,
+               let currentOriginGuard,
+               let loadedURL,
+               currentOriginGuard.isAllowed(url: loadedURL, isMainFrame: true),
+               let script = MacWebCacheManager.makeAssetTagsSnapshotScript(allowedOrigin: currentOriginGuard.allowedOrigin) {
+                webView.evaluateJavaScript(script) { [weak self] result, _ in
+                    guard let html = result as? String, !html.isEmpty else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.appState.isLocked else { return }
+                        self.appState.webCacheManager.warmAssets(
+                            fromHTML: html,
+                            baseURL: loadedURL,
+                            originGuard: currentOriginGuard
+                        )
+                    }
+                }
             }
         }
 
@@ -784,7 +1330,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             for navigationAction: WKNavigationAction,
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
-            if let url = navigationAction.request.url {
+            if !appState.isLocked, let url = navigationAction.request.url {
                 routeNewWindowURL(url)
             }
             return nil
@@ -797,6 +1343,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             type: WKMediaCaptureType,
             decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void
         ) {
+            guard !appState.isLocked, AppLockPolicy.allows(.mediaCapture, isLocked: appState.isLocked) else {
+                decisionHandler(.deny)
+                return
+            }
             let allowed = originGuard?.shouldGrantMediaPermission(
                 securityOriginScheme: origin.protocol,
                 host: origin.host,
@@ -813,6 +1363,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping @MainActor ([URL]?) -> Void
         ) {
+            guard !appState.isLocked, AppLockPolicy.allows(.modalPresentation, isLocked: appState.isLocked) else {
+                completionHandler(nil)
+                return
+            }
             let panel = NSOpenPanel()
             panel.allowsMultipleSelection = parameters.allowsMultipleSelection
             panel.canChooseDirectories = parameters.allowsDirectories
@@ -835,6 +1389,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping @MainActor () -> Void
         ) {
+            guard !appState.isLocked else {
+                completionHandler()
+                return
+            }
             let alert = NSAlert()
             alert.messageText = profile.name
             alert.informativeText = message
@@ -853,6 +1411,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping @MainActor (Bool) -> Void
         ) {
+            guard !appState.isLocked else {
+                completionHandler(false)
+                return
+            }
             let alert = NSAlert()
             alert.messageText = profile.name
             alert.informativeText = message
@@ -874,6 +1436,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping @MainActor (String?) -> Void
         ) {
+            guard !appState.isLocked else {
+                completionHandler(nil)
+                return
+            }
             let alert = NSAlert()
             alert.messageText = profile.name
             alert.informativeText = prompt
@@ -914,10 +1480,47 @@ public struct MacShellWindowView: View {
     @State private var shellWindowID = UUID()
     @StateObject private var bridgeController = MacShellWindowBridgeController()
     @StateObject private var inspectorStore = WorkspaceInspectorStore()
+    @StateObject private var fastPathRouter: FastPathRouter
+    @StateObject private var nativeHomeStore: NativeHomeStore
+    @StateObject private var nativeChatStore: NativeChatStore
+    @StateObject private var nativeTerminalStore: NativeTerminalStore
+    @StateObject private var missionControlStore: NativeMissionControlStore
+    @StateObject private var sessionLauncherStore: NativeSessionLauncherStore
+    @StateObject private var usageStore: NativeUsageStore
+    @StateObject private var diffViewerStore: MacDiffViewerStore
+    @StateObject private var fileBrowserStore: NativeFileBrowserStore
+    @StateObject private var ciLogStore: NativeCiLogStore
+    @StateObject private var opsConsoleStore: NativeOpsConsoleStore
+    @StateObject private var notesBrowserStore: NativeNotesBrowserStore
+    @StateObject private var noteEditorStore: NativeNoteEditorStore
+    @StateObject private var noteAnnotationsStore: NativeAnnotationsStore
+    @StateObject private var studyDeckStore: NativeStudyDeckStore
+    @StateObject private var importTriageStore: NativeImportTriageStore
+    @StateObject private var docWorkspacesStore: NativeDocWorkspacesStore
+    @StateObject private var nativeBrowserStore: NativeBrowserStore
+    @StateObject private var voiceModeStore: MacVoiceModeStore
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
     @State private var worktreeManagerInitialHostID: String?
     @State private var showGlobalSearch = false
+    @State private var showDiagnostics = false
+    @State private var showAttentionInbox = false
+    @State private var attentionInboxInitialSection: AttentionInboxSection?
+    @State private var showMissionControlSheet = false
+    @State private var newSessionRequest: MacNewSessionSheetRequest?
+    @State private var diffViewerRequest: DiffViewerOpenRequest?
+    @State private var fileBrowserRequest: FileBrowserOpenRequest?
+    @State private var ciLogViewerRequest: CiLogViewerRequest?
+    @State private var opsConsoleRequest: MacOpsConsoleRequest?
+    @State private var notesBrowserSheetRequest: MacNotesOpenRequest?
+    @State private var flashcardStudyRequest: MacFlashcardStudyRequest?
+    @State private var showOfflineReader = false
+    @State private var importTriageRequest: MacImportTriageRequest?
+    @State private var docWorkspacesSheetRequest: MacDocWorkspaceOpenRequest?
+    @State private var browserSheetPresentation: MacBrowserSheetPresentation?
+    @State private var meetingRecorderRequest: MacMeetingRecorderOpenRequest?
+    @State private var inspectedMissionCardURL: URL?
+    @State private var routeHandoffItem: MacRouteHandoffSheetItem?
     @State private var loadError: String?
     @State private var activeToast: NativeToastPayload?
     @State private var toastDismissTask: Task<Void, Never>?
@@ -926,6 +1529,108 @@ public struct MacShellWindowView: View {
     public init(appState: MacAppState, launchRequest: WindowLaunchRequest? = nil) {
         self.appState = appState
         self.launchRequest = launchRequest
+        let initialProfile = launchRequest?.profileID.flatMap { appState.serverStore.profile(id: $0) }
+            ?? appState.serverStore.activeProfile
+        let startInWeb = MacFastPathPolicy.shouldStartInWebView(
+            launchRequest: launchRequest,
+            profile: initialProfile
+        )
+        let router = FastPathRouter(startInWebView: startInWeb)
+        router.setLocked(appState.isLocked)
+        let home = NativeHomeStore(service: NativeFleetClient(cookieProvider: appState.cookieProvider))
+        home.setLocked(appState.isLocked)
+        let chat = NativeChatStore(
+            service: NativeChatClient(cookieProvider: appState.cookieProvider),
+            promptQueueStore: NativePromptQueueStore()
+        )
+        chat.setLocked(appState.isLocked)
+        let netObserver = appState.networkObserver
+        chat.configureNetworkOnlineProvider { netObserver.isOnline }
+        let terminal = NativeTerminalStore(
+            service: NativeTerminalClient(cookieProvider: appState.cookieProvider)
+        )
+        terminal.setLocked(appState.isLocked)
+        terminal.configureNetworkOnlineProvider { netObserver.isOnline }
+        let mission = NativeMissionControlStore(
+            service: NativeMissionControlClient(cookieProvider: appState.cookieProvider)
+        )
+        mission.setLocked(appState.isLocked)
+        let launcher = NativeSessionLauncherStore(
+            service: NativeSessionLauncherClient(cookieProvider: appState.cookieProvider)
+        )
+        launcher.setLocked(appState.isLocked)
+        let usage = NativeUsageStore(
+            service: NativeUsageClient(cookieProvider: appState.cookieProvider)
+        )
+        usage.setLocked(appState.isLocked)
+        let diff = MacDiffViewerStore(
+            service: SessionDiffAPIClient(cookieProvider: appState.cookieProvider)
+        )
+        diff.setLocked(appState.isLocked)
+        let fileBrowser = NativeFileBrowserStore(
+            service: NativeFileBrowserClient(cookieProvider: appState.cookieProvider)
+        )
+        fileBrowser.setLocked(appState.isLocked)
+        let opsClient = NativeOpsClient(cookieProvider: appState.cookieProvider)
+        let ciLogs = NativeCiLogStore(service: opsClient)
+        ciLogs.setLocked(appState.isLocked)
+        let opsConsole = NativeOpsConsoleStore(service: opsClient)
+        opsConsole.setLocked(appState.isLocked)
+        let notesBrowser = NativeNotesBrowserStore(
+            service: NativeNotesClient(cookieProvider: appState.cookieProvider),
+            offlineCache: appState.offlineNotesCache
+        )
+        notesBrowser.setLocked(appState.isLocked)
+        let noteEditor = NativeNoteEditorStore(
+            service: NativeNoteEditorClient(cookieProvider: appState.cookieProvider)
+        )
+        noteEditor.setLocked(appState.isLocked)
+        let noteAnnotations = NativeAnnotationsStore(
+            service: NativeAnnotationsClient(cookieProvider: appState.cookieProvider)
+        )
+        noteAnnotations.setLocked(appState.isLocked)
+        let studyDeck = NativeStudyDeckStore(
+            service: NativeStudyDeckClient(cookieProvider: appState.cookieProvider),
+            offlineCache: appState.offlineNotesCache,
+            studyQueue: appState.offlineStudySyncQueue
+        )
+        studyDeck.setLocked(appState.isLocked)
+        studyDeck.configureNetworkOnlineProvider { netObserver.isOnline }
+        let importTriage = NativeImportTriageStore(
+            service: NativeImportTriageClient(cookieProvider: appState.cookieProvider)
+        )
+        importTriage.setLocked(appState.isLocked)
+        let docWorkspaces = NativeDocWorkspacesStore(
+            service: NativeDocWorkspacesClient(cookieProvider: appState.cookieProvider)
+        )
+        docWorkspaces.setLocked(appState.isLocked)
+        let browser = NativeBrowserStore(
+            service: NativeBrowserClient(cookieProvider: appState.cookieProvider)
+        )
+        browser.setLocked(appState.isLocked)
+        let voiceStore = MacVoiceModeStore(
+            isLocked: appState.isLocked,
+            keepAwakeManager: appState.keepAwakeManager
+        )
+        _fastPathRouter = StateObject(wrappedValue: router)
+        _nativeHomeStore = StateObject(wrappedValue: home)
+        _nativeChatStore = StateObject(wrappedValue: chat)
+        _nativeTerminalStore = StateObject(wrappedValue: terminal)
+        _missionControlStore = StateObject(wrappedValue: mission)
+        _sessionLauncherStore = StateObject(wrappedValue: launcher)
+        _usageStore = StateObject(wrappedValue: usage)
+        _diffViewerStore = StateObject(wrappedValue: diff)
+        _fileBrowserStore = StateObject(wrappedValue: fileBrowser)
+        _ciLogStore = StateObject(wrappedValue: ciLogs)
+        _opsConsoleStore = StateObject(wrappedValue: opsConsole)
+        _notesBrowserStore = StateObject(wrappedValue: notesBrowser)
+        _noteEditorStore = StateObject(wrappedValue: noteEditor)
+        _noteAnnotationsStore = StateObject(wrappedValue: noteAnnotations)
+        _studyDeckStore = StateObject(wrappedValue: studyDeck)
+        _importTriageStore = StateObject(wrappedValue: importTriage)
+        _docWorkspacesStore = StateObject(wrappedValue: docWorkspaces)
+        _nativeBrowserStore = StateObject(wrappedValue: browser)
+        _voiceModeStore = StateObject(wrappedValue: voiceStore)
     }
 
     private var activeProfile: ServerProfile? {
@@ -934,6 +1639,19 @@ public struct MacShellWindowView: View {
             return matched
         }
         return appState.serverStore.activeProfile
+    }
+
+    private var isShowingNativeFastPath: Bool {
+        activeProfile != nil
+            && !appState.isLocked
+            && fastPathRouter.shouldShowNativeSurface
+    }
+
+    private var showReturnToNativeHomeBar: Bool {
+        activeProfile != nil
+            && !isShowingNativeFastPath
+            && !appState.isLocked
+            && fastPathRouter.canReturnToNativeHome
     }
 
     private var targetURL: URL? {
@@ -956,9 +1674,32 @@ public struct MacShellWindowView: View {
         return false
     }
 
+    private struct MacRouteHandoffSheetItem: Identifiable {
+        let id = UUID()
+        let payload: RouteHandoffQRPayload
+        let serverName: String
+        let colorBadge: HostColorBadgeInfo?
+    }
+
     public var body: some View {
+        applyM2ELifecycleHandlers(
+            to: applyLifecycleHandlers(
+                to: applyNotificationObservers(
+                    to: applyM2DSheets(
+                        to: applyM2CSheets(
+                            to: applyM2BSheets(to: rootShellBody)
+                        )
+                    )
+                )
+            )
+        )
+    }
+
+    @ViewBuilder
+    private var rootShellBody: some View {
         ZStack(alignment: .top) {
-            if let profile = activeProfile, let url = targetURL {
+            ZStack(alignment: .top) {
+                if let profile = activeProfile, let url = targetURL {
                 GeometryReader { proxy in
                     let showDocked = inspectorStore.isInspectorOpen
                         && WorkspaceSplitLayoutCalculator.presentationMode(
@@ -970,36 +1711,190 @@ public struct MacShellWindowView: View {
                         totalWidth: Double(proxy.size.width),
                         primaryRatio: inspectorStore.primaryRatio
                     )
+                    let primaryWidth = showDocked ? CGFloat(widths.primaryWidth) : proxy.size.width
                     HStack(spacing: 0) {
-                        MacWebViewRepresentable(
-                            shellWindowID: shellWindowID,
-                            isBreakout: isBreakoutWindow,
-                            profile: profile,
-                            initialURL: url,
-                            appState: appState,
-                            bridgeController: bridgeController,
-                            onOpenNewWindow: { newURL in
-                                let req = WindowLaunchRequest(
-                                    profileID: profile.id,
-                                    urlString: newURL.absoluteString,
-                                    isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
-                                )
-                                openWindow(id: WindowLaunchRequest.sceneID, value: req)
-                            },
-                            onShowServerSwitcher: {
-                                showServerSwitcher = true
-                            },
-                            onToast: { toast in
-                                showToast(toast)
-                            },
-                            onLoadError: { err in
-                                loadError = err
+                        VStack(spacing: 0) {
+                            if showReturnToNativeHomeBar {
+                                nativeReturnHeaderBar(for: profile)
                             }
-                        )
-                        .frame(
-                            width: showDocked ? CGFloat(widths.primaryWidth) : proxy.size.width,
-                            height: proxy.size.height
-                        )
+
+                            ZStack {
+                                if fastPathRouter.shouldMountWebView {
+                                    MacWebViewRepresentable(
+                                        shellWindowID: shellWindowID,
+                                        isBreakout: isBreakoutWindow,
+                                        isHiddenForFastPath: isShowingNativeFastPath,
+                                        profile: profile,
+                                        initialURL: url,
+                                        appState: appState,
+                                        bridgeController: bridgeController,
+                                        voiceModeStore: voiceModeStore,
+                                        onOpenNewWindow: { newURL in
+                                            let req = WindowLaunchRequest(
+                                                profileID: profile.id,
+                                                urlString: newURL.absoluteString,
+                                                isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
+                                            )
+                                            openWindow(id: WindowLaunchRequest.sceneID, value: req)
+                                        },
+                                        onShowServerSwitcher: {
+                                            showServerSwitcher = true
+                                        },
+                                        onOpenAttentionInbox: { section in
+                                            presentAttentionInbox(section: section)
+                                        },
+                                        onOpenDiffViewer: { diffReq in
+                                            presentDiffViewer(diffReq)
+                                        },
+                                        onToast: { toast in
+                                            showToast(toast)
+                                        },
+                                        onLoadError: { err in
+                                            loadError = err
+                                        },
+                                        onDidFinishLoad: {
+                                            fastPathRouter.markWebViewReady()
+                                        },
+                                        onAuthenticationChanged: { authenticated in
+                                            if !authenticated {
+                                                handleFastPathSignedOut(shouldReloadWeb: false, profile: profile)
+                                            }
+                                        }
+                                    )
+                                    .opacity(isShowingNativeFastPath ? 0 : 1)
+                                    .allowsHitTesting(!isShowingNativeFastPath)
+                                    .accessibilityHidden(isShowingNativeFastPath)
+                                }
+
+                                if isShowingNativeFastPath {
+                                    MacNativeHomeView(
+                                        appState: appState,
+                                        router: fastPathRouter,
+                                        homeStore: nativeHomeStore,
+                                        chatStore: nativeChatStore,
+                                        terminalStore: nativeTerminalStore,
+                                        missionControlStore: missionControlStore,
+                                        usageStore: usageStore,
+                                        notesStore: notesBrowserStore,
+                                        noteEditorStore: noteEditorStore,
+                                        annotationsStore: noteAnnotationsStore,
+                                        docWorkspacesStore: docWorkspacesStore,
+                                        bridgeController: bridgeController,
+                                        profile: profile,
+                                        isInspectorOpen: inspectorStore.isInspectorOpen,
+                                        onOpenWebRoute: { hashRoute, reason in
+                                            handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                                        },
+                                        onOpenInNewWindow: { hashRoute in
+                                            openRouteInNewWindow(hashRoute, profile: profile)
+                                        },
+                                        onOpenDiffViewer: { diffReq, target in
+                                            if let target, fastPathRouter.selectedTarget != target {
+                                                fastPathRouter.selectNativeTarget(target)
+                                            }
+                                            presentDiffViewer(diffReq)
+                                        },
+                                        onOpenFileBrowser: { fileReq in
+                                            presentFileBrowser(fileReq)
+                                        },
+                                        onOpenBrowser: { browserReq in
+                                            presentSharedBrowser(browserReq)
+                                        },
+                                        onOpenBrowserPicker: { hostID in
+                                            presentSharedBrowser(nil, hostIDOverride: hostID)
+                                        },
+                                        onOpenVoiceMode: {
+                                            presentVoiceMode(MacVoiceModeOpenPayload(
+                                                mode: nil,
+                                                hostLabel: nativeHomeStore.selectedHostLabel ?? profile.name,
+                                                triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+                                            ))
+                                        },
+                                        onOpenMeetingRecorder: { hostID in
+                                            presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
+                                        },
+                                        onOpenOpsConsole: { tab, hostID in
+                                            presentOpsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID))
+                                        },
+                                        onOpenMissionInspector: { card, tab in
+                                            openInspectorForMissionCard(card, tab: tab, profile: profile)
+                                        },
+                                        onOpenFilesInspector: {
+                                            guard !appState.isLocked else { return }
+                                            syncInspectorTargetURL(for: profile)
+                                            inspectorStore.openInspector(tab: .code, isLocked: appState.isLocked)
+                                        },
+                                        onToggleInspector: {
+                                            guard !appState.isLocked else { return }
+                                            syncInspectorTargetURL(for: profile)
+                                            inspectorStore.toggleInspector(isLocked: appState.isLocked)
+                                        },
+                                        onOpenWorktreeManager: { hostID in
+                                            worktreeManagerInitialHostID = hostID
+                                            showWorktreeManager = true
+                                        },
+                                        onOpenServerSwitcher: {
+                                            showServerSwitcher = true
+                                        },
+                                        onOpenGlobalSearch: {
+                                            guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else { return }
+                                            showGlobalSearch = true
+                                        },
+                                        onOpenAttentionInbox: { section in
+                                            presentAttentionInbox(section: section)
+                                        },
+                                        onOpenNewSession: { kind, hostID, prefillCwd in
+                                            presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: prefillCwd)
+                                        },
+                                        onAskVaultAI: { vaultID, promptText, hostID in
+                                            handleAskVaultAI(
+                                                vaultID: vaultID,
+                                                promptText: promptText,
+                                                hostID: hostID,
+                                                profile: profile
+                                            )
+                                        },
+                                        onStartFlashcardStudy: { req in
+                                            presentFlashcardStudy(req)
+                                        },
+                                        onOpenOfflineReader: {
+                                            presentOfflineReader()
+                                        },
+                                        onOpenImportTriage: { req in
+                                            presentImportTriage(req)
+                                        },
+                                        onShareRouteQR: { payload, serverName, badge in
+                                            guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+                                            routeHandoffItem = MacRouteHandoffSheetItem(
+                                                payload: payload,
+                                                serverName: serverName,
+                                                colorBadge: badge
+                                            )
+                                        },
+                                        onToast: { toast in
+                                            showToast(toast)
+                                        },
+                                        onTurnCompleted: {
+                                            inspectorStore.notifyAdjacentTurnCompleted(isLocked: appState.isLocked)
+                                        }
+                                    )
+                                    .zIndex(1)
+                                    .task(id: "\(profile.id.uuidString):\(fastPathRouter.warmupState.rawValue)") {
+                                        // Silently pre-warm `WKWebView` off-screen strictly after the
+                                        // initial SwiftUI fast-path frame has rendered (PA-418).
+                                        guard fastPathRouter.shouldShowNativeSurface,
+                                              fastPathRouter.warmupState == .idle,
+                                              !appState.isLocked else { return }
+                                        try? await Task.sleep(nanoseconds: 120_000_000)
+                                        guard !Task.isCancelled,
+                                              !appState.isLocked,
+                                              fastPathRouter.shouldShowNativeSurface else { return }
+                                        fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile: true)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(width: primaryWidth, height: proxy.size.height)
 
                         if showDocked {
                             Rectangle()
@@ -1038,14 +1933,15 @@ public struct MacShellWindowView: View {
                                     worktreeManagerInitialHostID = hostID
                                     showWorktreeManager = true
                                 },
+                                onOpenFullDiffViewer: { diffReq in
+                                    presentDiffViewer(diffReq)
+                                },
+                                onOpenFullFileBrowser: { fileReq in
+                                    presentFileBrowser(fileReq)
+                                },
                                 onOpenRouteInWindow: { hashRoute in
-                                    let payload = NativeNavigateEventPayload(route: hashRoute, action: nil)
-                                    let fallback = URL(string: "\(profile.urlString)/\(hashRoute)")
-                                    bridgeController.navigate(
-                                        payload: payload,
-                                        fallbackURL: fallback,
-                                        expectedProfileID: profile.id
-                                    )
+                                    let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                                    handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
                                 },
                                 onToast: { toast in
                                     showToast(toast)
@@ -1063,7 +1959,11 @@ public struct MacShellWindowView: View {
                 MacServerOnboardingView(appState: appState)
             }
 
-            if let error = loadError {
+            if MacFastPathPolicy.shouldShowWebLoadError(
+                isHiddenForFastPath: isShowingNativeFastPath,
+                isLocked: appState.isLocked,
+                error: loadError
+            ), let error = loadError {
                 HStack(spacing: 10) {
                     Image(systemName: "wifi.exclamationmark")
                         .foregroundStyle(.orange)
@@ -1071,6 +1971,12 @@ public struct MacShellWindowView: View {
                         .font(.caption)
                         .lineLimit(1)
                     Spacer()
+                    if appState.offlineNotesStore.isEnabled {
+                        Button("Offline Reader") {
+                            presentOfflineReader()
+                        }
+                        .controlSize(.small)
+                    }
                     Button("Quick Capture") {
                         appState.openQuickCaptureAction?()
                     }
@@ -1085,21 +1991,334 @@ public struct MacShellWindowView: View {
                 .background(.regularMaterial)
             }
 
-            if let toast = activeToast {
-                HStack(spacing: 6) {
-                    Image(systemName: toastIcon(toast.kind))
-                    Text(toast.message)
-                        .font(.caption.weight(.medium))
+            if !appState.isLocked {
+                VStack(spacing: 8) {
+                    if voiceModeStore.isVoiceHUDVisible {
+                        MacVoiceHUDView(
+                            voice: voiceModeStore.voiceHUD.voice,
+                            isLocked: appState.isLocked,
+                            onToggleMute: {
+                                guard let action = voiceModeStore.actionForHUDToggleMute() else { return }
+                                _ = bridgeController.dispatchChromeAction(action)
+                            },
+                            onStop: {
+                                guard let action = voiceModeStore.actionForHUDStop() else { return }
+                                _ = bridgeController.dispatchChromeAction(action)
+                            },
+                            onExpand: {
+                                presentVoiceMode(MacVoiceModeOpenPayload(
+                                    mode: voiceModeStore.voiceHUD.voice.mode,
+                                    hostLabel: activeProfile?.name,
+                                    triggerWebStart: false
+                                ))
+                            }
+                        )
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    if (appState.meetingRecorder.isRecording || appState.meetingRecorder.isPaused)
+                        && meetingRecorderRequest == nil {
+                        Button {
+                            presentMeetingRecorder(MacMeetingRecorderOpenRequest())
+                        } label: {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(appState.meetingRecorder.isRecording ? Color.red : Color.orange)
+                                    .frame(width: 8, height: 8)
+                                Text(appState.meetingRecorder.isRecording ? "Meeting" : "Paused")
+                                    .font(.caption.weight(.semibold))
+                                Text(appState.meetingRecorder.formattedElapsedTotal)
+                                    .font(.caption.monospacedDigit())
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.75)
+                            )
+                            .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .accessibilityIdentifier("macShell.activeMeetingPill")
+                    }
+
+                    if let toast = activeToast {
+                        HStack(spacing: 6) {
+                            Image(systemName: toastIcon(toast.kind))
+                            Text(toast.message)
+                                .font(.caption.weight(.medium))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .shadow(radius: 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(.ultraThinMaterial, in: Capsule())
-                .shadow(radius: 6)
                 .padding(.top, 14)
-                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            if voiceModeStore.isVoiceModePresented {
+                MacVoiceModeView(
+                    state: voiceModeStore.voiceMode,
+                    onPrimaryTap: {
+                        guard let action = voiceModeStore.actionForPrimaryTap() else { return }
+                        if !fastPathRouter.shouldMountWebView {
+                            fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile: activeProfile != nil)
+                        }
+                        _ = bridgeController.dispatchChromeAction(action)
+                    },
+                    onToggleMute: {
+                        guard let action = voiceModeStore.actionForToggleMute() else { return }
+                        _ = bridgeController.dispatchChromeAction(action)
+                    },
+                    onEnd: {
+                        if let action = voiceModeStore.endVoiceModeSession() {
+                            _ = bridgeController.dispatchChromeAction(action)
+                        } else {
+                            voiceModeStore.dismissVoiceMode()
+                        }
+                    },
+                    onMinimize: {
+                        voiceModeStore.dismissVoiceMode()
+                    },
+                    onOpenApprovals: {
+                        voiceModeStore.dismissVoiceMode()
+                        presentAttentionInbox(section: .approvals)
+                    },
+                    onOpenWebVoice: {
+                        voiceModeStore.dismissVoiceMode()
+                        if let profile = activeProfile {
+                            let route = FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+                            handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
+                        }
+                    }
+                )
+                .transition(.opacity)
+                .zIndex(20)
+            }
+            }
+            .opacity(appState.isLocked ? 0 : 1)
+            .allowsHitTesting(!appState.isLocked)
+            .accessibilityHidden(appState.isLocked)
+
+            if appState.isLocked {
+                MacLockScreenView(appLock: appState.appLock)
+                    .transition(.opacity)
             }
         }
         .frame(minWidth: 720, minHeight: 480)
+        .toolbar {
+            ToolbarItemGroup(placement: .automatic) {
+                if !appState.isLocked, let profile = activeProfile {
+                    if let badge = HostColorTagResolver.resolveBadge(
+                        for: profile,
+                        hostID: MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                            ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil)
+                    ) {
+                        MacHostColorBadgePill(badge: badge, compact: true)
+                    }
+
+                    if fastPathRouter.isFastPathEnabled {
+                        Button {
+                            if isShowingNativeFastPath {
+                                let route = fastPathRouter.selectedTarget?.fullWebHashRoute
+                                    ?? FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+                                handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
+                            } else {
+                                fastPathRouter.returnToNativeHome()
+                            }
+                        } label: {
+                            Label(
+                                isShowingNativeFastPath ? "Full Web" : "Native Home",
+                                systemImage: isShowingNativeFastPath ? "safari" : "sidebar.left"
+                            )
+                        }
+                        .disabled(!isShowingNativeFastPath && !fastPathRouter.canReturnToNativeHome)
+                        .help(isShowingNativeFastPath ? "Switch to Full Web View" : "Return to Native Home")
+                        .accessibilityIdentifier("macShell.fastPathModeToggle")
+                    }
+
+                    Button {
+                        presentAttentionInbox(section: nil)
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: appState.attentionInboxStore.totalBadgeCount > 0 ? "tray.full.fill" : "tray.full")
+                                .foregroundStyle(
+                                    appState.attentionInboxStore.approvals.isEmpty ? Color.secondary : Color.red
+                                )
+                            if appState.attentionInboxStore.totalBadgeCount > 0 {
+                                Circle()
+                                    .fill(appState.attentionInboxStore.approvals.isEmpty ? Color.accentColor : Color.red)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 2, y: -1)
+                            }
+                        }
+                    }
+                    .help("Attention Inbox (⌘⇧I)")
+                    .accessibilityLabel("Attention Inbox")
+                    .accessibilityIdentifier("macShell.attentionInboxButton")
+
+                    Button {
+                        let hostID = isShowingNativeFastPath
+                            ? nativeHomeStore.selectedHostID
+                            : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                        let failedCI = !appState.attentionInboxStore.ciFailures.isEmpty
+                        presentOpsConsole(MacOpsConsoleRequest(tab: failedCI ? .ciBuilds : .cron, hostID: hostID))
+                    } label: {
+                        Image(systemName: "clock.badge.checkmark")
+                            .foregroundStyle(appState.attentionInboxStore.ciFailures.isEmpty ? Color.secondary : Color.red)
+                    }
+                    .help("Ops Console — Cron, Webhooks & CI (⌘⌥O)")
+                    .accessibilityLabel("Ops Console")
+                    .accessibilityIdentifier("macShell.opsConsoleButton")
+
+                    Button {
+                        presentNotes(MacNotesOpenRequest())
+                    } label: {
+                        Image(systemName: "book.closed")
+                            .foregroundStyle(.secondary)
+                    }
+                    .help("Notes (⌘⇧B)")
+                    .accessibilityLabel("Notes")
+                    .accessibilityIdentifier("macShell.notesButton")
+
+                    Button {
+                        presentSharedBrowser(nil)
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "globe")
+                                .foregroundStyle(
+                                    appState.attentionInboxStore.browserHelps.isEmpty ? Color.secondary : Color.orange
+                                )
+                            if !appState.attentionInboxStore.browserHelps.isEmpty {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 2, y: -1)
+                            }
+                        }
+                    }
+                    .help("Shared Browser (⌘⌥B)")
+                    .accessibilityLabel("Shared Browser")
+                    .accessibilityIdentifier("macShell.browserButton")
+
+                    Menu {
+                        Button {
+                            presentVoiceMode(MacVoiceModeOpenPayload(
+                                mode: voiceModeStore.voiceHUD.voice.mode,
+                                hostLabel: profile.name,
+                                triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+                            ))
+                        } label: {
+                            Label("Voice Mode…", systemImage: "waveform.circle")
+                        }
+                        Button {
+                            let hostID = isShowingNativeFastPath
+                                ? nativeHomeStore.selectedHostID
+                                : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                            presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
+                        } label: {
+                            Label(
+                                appState.meetingRecorder.isRecording
+                                    ? "Meeting Recorder (\(appState.meetingRecorder.formattedElapsedTotal))…"
+                                    : "Meeting Recorder…",
+                                systemImage: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform.badge.mic"
+                            )
+                        }
+                    } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform")
+                                .foregroundStyle(
+                                    appState.meetingRecorder.isRecording
+                                        ? Color.red
+                                        : (appState.audioCoordinator.hasActiveWebVoiceLease ? Color.green : Color.secondary)
+                                )
+                            if appState.meetingRecorder.isRecording
+                                || appState.meetingRecorder.isPaused
+                                || appState.audioCoordinator.hasActiveWebVoiceLease {
+                                Circle()
+                                    .fill(
+                                        appState.meetingRecorder.isRecording
+                                            ? Color.red
+                                            : (appState.meetingRecorder.isPaused ? Color.orange : Color.green)
+                                    )
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 2, y: -1)
+                            }
+                        }
+                    }
+                    .help("Voice Mode (⌘⇧V) & Meeting Recorder (⌘⌥R)")
+                    .accessibilityLabel("Voice and Meeting Recorder")
+                    .accessibilityIdentifier("macShell.voiceMenu")
+
+                    Menu {
+                        Button {
+                            presentNewSessionSheet(
+                                kind: .codingSession,
+                                hostID: isShowingNativeFastPath ? nativeHomeStore.selectedHostID : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID,
+                                prefillCwd: nil
+                            )
+                        } label: {
+                            Label("New Coding Session…", systemImage: "terminal")
+                        }
+                        Button {
+                            presentNewSessionSheet(
+                                kind: .pocketAgent,
+                                hostID: isShowingNativeFastPath ? nativeHomeStore.selectedHostID : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID,
+                                prefillCwd: nil
+                            )
+                        } label: {
+                            Label("New Pocket Agent Chat…", systemImage: "sparkles")
+                        }
+                    } label: {
+                        Image(systemName: "plus.circle")
+                    }
+                    .help("New Session or Pocket Agent Chat (⌘⇧N)")
+                    .accessibilityLabel("New Session")
+                    .accessibilityIdentifier("macShell.newSessionMenu")
+
+                    Button {
+                        syncInspectorTargetURL(for: profile)
+                        inspectorStore.toggleInspector(isLocked: appState.isLocked)
+                    } label: {
+                        Image(systemName: inspectorStore.isInspectorOpen ? "sidebar.right" : "sidebar.trailing")
+                            .foregroundStyle(inspectorStore.isInspectorOpen ? Color.accentColor : .secondary)
+                    }
+                    .help(inspectorStore.isInspectorOpen ? "Hide Workspace Inspector (⌘⌥I)" : "Show Workspace Inspector (⌘⌥I)")
+                    .accessibilityLabel("Toggle Inspector")
+
+                    Button {
+                        presentRouteHandoffQR(for: profile)
+                    } label: {
+                        Image(systemName: "qrcode")
+                    }
+                    .help("Share View as QR (zero-secret)")
+                    .accessibilityLabel("Share View as QR")
+
+                    Button {
+                        appState.keepAwakeManager.setUserToggle(!appState.keepAwakeManager.isUserToggleEnabled)
+                    } label: {
+                        Image(systemName: appState.keepAwakeManager.isAssertionActive ? "sun.max.fill" : "sun.max")
+                            .foregroundStyle(appState.keepAwakeManager.isAssertionActive ? .orange : .secondary)
+                    }
+                    .help(appState.keepAwakeManager.isAssertionActive ? "Keep Display Awake (On)" : "Keep Display Awake")
+                    .disabled(!appState.keepAwakeManager.canEnable)
+                    .accessibilityLabel("Keep Display Awake")
+
+                    Button {
+                        guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appState.isLocked) else { return }
+                        showDiagnostics = true
+                    } label: {
+                        Image(systemName: "stethoscope")
+                    }
+                    .help("Diagnostics")
+                    .accessibilityLabel("Diagnostics")
+                }
+            }
+        }
         .background(
             MacShellWindowRegistrar(
                 windowID: shellWindowID,
@@ -1107,7 +2326,7 @@ public struct MacShellWindowView: View {
                 isBreakout: isBreakoutWindow,
                 appState: appState,
                 onNavigate: { payload, fallbackURL, expectedProfileID in
-                    bridgeController.navigate(
+                    handleIncomingWindowNavigation(
                         payload: payload,
                         fallbackURL: fallbackURL,
                         expectedProfileID: expectedProfileID
@@ -1115,6 +2334,12 @@ public struct MacShellWindowView: View {
                 },
                 onShowServerSwitcher: {
                     showServerSwitcher = true
+                },
+                onPresentShell: { presentation in
+                    handlePendingShellPresentation(presentation)
+                },
+                onWindowAttached: {
+                    syncFastPathBridgeAndTitle()
                 }
             )
             .frame(width: 0, height: 0)
@@ -1128,28 +2353,46 @@ public struct MacShellWindowView: View {
                     openWindow(id: WindowLaunchRequest.sceneID)
                 }
             }
-            if appState.consumePendingServerSwitcherPresentation() {
+            if !appState.isLocked && appState.consumePendingServerSwitcherPresentation() {
                 showServerSwitcher = true
             }
+            if !appState.isLocked, let pending = appState.consumePendingShellPresentation() {
+                handlePendingShellPresentation(pending)
+            }
+            inspectorStore.setLocked(appState.isLocked)
+            configureFastPathCallbacks()
+            syncFastPathBridgeAndTitle()
         }
         .sheet(isPresented: $showServerSwitcher) {
             MacServerSwitcherSheet(appState: appState, isPresented: $showServerSwitcher)
+        }
+        .sheet(isPresented: $showDiagnostics) {
+            MacDiagnosticsView(appState: appState) {
+                showDiagnostics = false
+            }
+        }
+        .sheet(item: $routeHandoffItem) { item in
+            MacRouteHandoffQRView(
+                appState: appState,
+                payload: item.payload,
+                serverName: item.serverName,
+                colorBadge: item.colorBadge
+            ) {
+                routeHandoffItem = nil
+            }
         }
         .sheet(isPresented: $showWorktreeManager) {
             VStack(spacing: 0) {
                 MacWorktreeManagerView(
                     appState: appState,
-                    initialHostID: worktreeManagerInitialHostID ?? MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID,
+                    initialHostID: worktreeManagerInitialHostID
+                        ?? MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                        ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil),
                     onOpenLaunchedRoute: { hashRoute in
                         showWorktreeManager = false
                         if let profile = activeProfile {
-                            let payload = NativeNavigateEventPayload(route: hashRoute, action: nil)
-                            let fallback = URL(string: "\(profile.urlString)/\(hashRoute)")
-                            bridgeController.navigate(
-                                payload: payload,
-                                fallbackURL: fallback,
-                                expectedProfileID: profile.id
-                            )
+                            let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                            handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
                         }
                     }
                 )
@@ -1175,38 +2418,2044 @@ public struct MacShellWindowView: View {
                 }
             )
         }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow else { return }
-            inspectorStore.toggleInspector(isLocked: false)
+        .sheet(isPresented: $showAttentionInbox) {
+            MacAttentionInboxView(
+                appState: appState,
+                inboxStore: appState.attentionInboxStore,
+                profile: activeProfile,
+                activeHostID: isShowingNativeFastPath
+                    ? nativeHomeStore.selectedHostID
+                    : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID,
+                initialSection: attentionInboxInitialSection,
+                onOpenRoute: { hashRoute in
+                    if let profile = activeProfile {
+                        let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                        handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                    }
+                },
+                onOpenBrowser: { browserReq in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentSharedBrowser(browserReq)
+                    }
+                },
+                onOpenDiffViewer: { diffReq in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentDiffViewer(diffReq)
+                    }
+                },
+                onOpenCiLogViewer: { logReq in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentCiLogViewer(logReq)
+                    }
+                },
+                onOpenOpsConsole: { tab, hostID in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentOpsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID))
+                    }
+                },
+                onStartFlashcardStudy: { req in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentFlashcardStudy(req)
+                    }
+                },
+                onOpenImportTriage: { req in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentImportTriage(req)
+                    }
+                },
+                onInboxWebEvent: { payload in
+                    handleInboxWebEvent(payload, profile: activeProfile)
+                },
+                onDismiss: {
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                }
+            )
         }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow else { return }
-            worktreeManagerInitialHostID = MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
-            showWorktreeManager = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow else { return }
-            showGlobalSearch = true
-        }
-        .onChange(of: activeProfile?.id) { _, _ in
-            inspectorStore.clearTransientState()
-            showWorktreeManager = false
-            worktreeManagerInitialHostID = nil
-            showGlobalSearch = false
-        }
-        .onChange(of: appState.authLogoutSequence) { _, _ in
-            inspectorStore.clearTransientState()
-            showWorktreeManager = false
-            worktreeManagerInitialHostID = nil
-            showGlobalSearch = false
-        }
-        .onChange(of: appState.isAuthenticated) { _, authenticated in
-            if !authenticated {
-                inspectorStore.clearTransientState()
-                showWorktreeManager = false
-                worktreeManagerInitialHostID = nil
-                showGlobalSearch = false
+        .sheet(item: $newSessionRequest, onDismiss: {
+            sessionLauncherStore.clearAll()
+        }) { req in
+            if let profile = activeProfile {
+                MacNewSessionSheet(
+                    appState: appState,
+                    store: sessionLauncherStore,
+                    profile: profile,
+                    initialKind: req.initialKind,
+                    initialHostID: req.initialHostID,
+                    prefillCwd: req.prefillCwd,
+                    knownHosts: nativeHomeStore.hosts,
+                    canQueueInitialPrompt: MacFastPathPolicy.canQueueInitialPromptOnLaunch(
+                        isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+                        isLocked: appState.isLocked
+                    ),
+                    onCreated: { result in
+                        handleNewSessionCreated(result, profile: profile)
+                    },
+                    onOpenWebCompose: { hashRoute in
+                        newSessionRequest = nil
+                        sessionLauncherStore.clearAll()
+                        handoffToWebView(hashRoute: hashRoute, reason: .compose, profile: profile)
+                    },
+                    onOpenWorktreeManager: { hostID in
+                        newSessionRequest = nil
+                        sessionLauncherStore.clearAll()
+                        worktreeManagerInitialHostID = hostID
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(200))
+                            guard !appState.isLocked,
+                                  AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
+                            showWorktreeManager = true
+                        }
+                    },
+                    onDismiss: {
+                        newSessionRequest = nil
+                        sessionLauncherStore.clearAll()
+                    }
+                )
             }
+        }
+        .sheet(isPresented: $showMissionControlSheet, onDismiss: {
+            if !fastPathRouter.isShowingMissionControl {
+                missionControlStore.clearAll()
+            }
+        }) {
+            if let profile = activeProfile {
+                MacMissionControlView(
+                    appState: appState,
+                    missionStore: missionControlStore,
+                    bridgeController: bridgeController,
+                    profile: profile,
+                    knownHosts: nativeHomeStore.hosts,
+                    isPresentedAsSheet: true,
+                    useNativeTerminal: fastPathRouter.shouldUseNativeTerminal,
+                    onBackToHome: {
+                        showMissionControlSheet = false
+                    },
+                    onOpenNativeTarget: { target in
+                        showMissionControlSheet = false
+                        fastPathRouter.selectNativeTarget(target)
+                    },
+                    onOpenWebRoute: { hashRoute, reason in
+                        showMissionControlSheet = false
+                        handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                    },
+                    onOpenBrowser: { browserReq in
+                        showMissionControlSheet = false
+                        scheduleSheetTransition {
+                            presentSharedBrowser(browserReq)
+                        }
+                    },
+                    onOpenInspector: { card, tab in
+                        showMissionControlSheet = false
+                        if tab == .terminal {
+                            openInspectorForMissionCard(card, tab: tab, profile: profile)
+                        } else {
+                            scheduleSheetTransition {
+                                openInspectorForMissionCard(card, tab: tab, profile: profile)
+                            }
+                        }
+                    },
+                    onOpenNewSession: { kind, hostID in
+                        showMissionControlSheet = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(200))
+                            presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: nil)
+                        }
+                    },
+                    onApprovalResolved: { approvalID, hostID in
+                        handleInboxWebEvent(
+                            AttentionInboxWebEventPayload(
+                                kind: .approvalResolved,
+                                approvalId: approvalID,
+                                hostId: hostID
+                            ),
+                            profile: profile
+                        )
+                    }
+                )
+                .frame(minWidth: 880, idealWidth: 1080, minHeight: 540, idealHeight: 680)
+            }
+        }
+        .sheet(item: $diffViewerRequest, onDismiss: {
+            diffViewerStore.clearAll()
+        }) { req in
+            MacNativeDiffViewerView(
+                appState: appState,
+                diffStore: diffViewerStore,
+                profile: activeProfile,
+                request: req,
+                onAskAgent: { payload in
+                    handleAskAgentPrefill(payload)
+                },
+                onOpenFileBrowser: { fileReq in
+                    diffViewerRequest = nil
+                    diffViewerStore.clearAll()
+                    scheduleSheetTransition {
+                        presentFileBrowser(fileReq)
+                    }
+                },
+                onShareRouteQR: { payload, serverName, badge in
+                    diffViewerRequest = nil
+                    diffViewerStore.clearAll()
+                    scheduleSheetTransition {
+                        guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+                        routeHandoffItem = MacRouteHandoffSheetItem(
+                            payload: payload,
+                            serverName: serverName,
+                            colorBadge: badge
+                        )
+                    }
+                },
+                onDismiss: {
+                    diffViewerRequest = nil
+                    diffViewerStore.clearAll()
+                }
+            )
+        }
+        .sheet(item: $fileBrowserRequest, onDismiss: {
+            fileBrowserStore.clearAll()
+        }) { req in
+            MacNativeFileBrowserView(
+                appState: appState,
+                browserStore: fileBrowserStore,
+                profile: activeProfile,
+                request: req,
+                onAskAgent: { payload in
+                    handleAskAgentPrefill(payload)
+                },
+                onOpenDiffViewer: { diffReq in
+                    fileBrowserRequest = nil
+                    fileBrowserStore.clearAll()
+                    scheduleSheetTransition {
+                        presentDiffViewer(diffReq)
+                    }
+                },
+                onDismiss: {
+                    fileBrowserRequest = nil
+                    fileBrowserStore.clearAll()
+                }
+            )
+        }
+        .sheet(item: $ciLogViewerRequest, onDismiss: {
+            ciLogStore.clearAll()
+        }) { req in
+            MacNativeCiLogView(
+                appState: appState,
+                logStore: ciLogStore,
+                profile: activeProfile,
+                request: req,
+                onOpenRoute: { hashRoute in
+                    if let profile = activeProfile {
+                        let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                        handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                    }
+                },
+                onFailureSent: { watchID, hostID in
+                    handleInboxWebEvent(
+                        AttentionInboxWebEventPayload(
+                            kind: .ciFailureSent,
+                            watchId: watchID,
+                            hostId: hostID
+                        ),
+                        profile: activeProfile
+                    )
+                },
+                onDismiss: {
+                    ciLogViewerRequest = nil
+                    ciLogStore.clearAll()
+                }
+            )
+        }
+        .sheet(item: $opsConsoleRequest, onDismiss: {
+            opsConsoleStore.clearAll()
+        }) { req in
+            MacNativeCronWebhooksView(
+                appState: appState,
+                opsStore: opsConsoleStore,
+                profile: activeProfile,
+                availableHosts: resolvedOpsHosts,
+                initialHostID: req.hostID,
+                initialTab: req.tab,
+                onOpenCiLogViewer: { logReq in
+                    opsConsoleRequest = nil
+                    opsConsoleStore.clearAll()
+                    scheduleSheetTransition {
+                        presentCiLogViewer(logReq)
+                    }
+                },
+                onOpenRoute: { hashRoute in
+                    if let profile = activeProfile {
+                        let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                        handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                    }
+                },
+                onDismiss: {
+                    opsConsoleRequest = nil
+                    opsConsoleStore.clearAll()
+                }
+            )
+        }
+        .sheet(item: $notesBrowserSheetRequest, onDismiss: {
+            if !fastPathRouter.isFastPathEnabled || fastPathRouter.selectedTarget?.isNotesVault != true {
+                notesBrowserStore.clearAll()
+                noteEditorStore.clearAll()
+                noteAnnotationsStore.clearAll()
+            }
+        }) { req in
+            if let profile = activeProfile, let vaultID = req.vaultID {
+                MacNotesBrowserView(
+                    appState: appState,
+                    notesStore: notesBrowserStore,
+                    editorStore: noteEditorStore,
+                    annotationsStore: noteAnnotationsStore,
+                    bridgeController: bridgeController,
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: req.vaultName ?? vaultID,
+                    hostID: req.hostID,
+                    initialNotePath: req.notePath,
+                    isPresentedAsSheet: true,
+                    onOpenFullWebView: { hashRoute in
+                        notesBrowserSheetRequest = nil
+                        handoffToWebView(hashRoute: hashRoute, reason: .notes, profile: profile)
+                    },
+                    onOpenInNewWindow: { hashRoute in
+                        openRouteInNewWindow(hashRoute, profile: profile)
+                    },
+                    onAskVaultAI: { targetVaultID, promptText, targetHostID in
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            handleAskVaultAI(
+                                vaultID: targetVaultID,
+                                promptText: promptText,
+                                hostID: targetHostID,
+                                profile: profile
+                            )
+                        }
+                    },
+                    onShareRouteQR: { payload, serverName, badge in
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+                            routeHandoffItem = MacRouteHandoffSheetItem(
+                                payload: payload,
+                                serverName: serverName,
+                                colorBadge: badge
+                            )
+                        }
+                    },
+                    onResumeUnsavedDraft: { draftVaultID, draftHostID, draftVaultName, draftNotePath in
+                        notesBrowserStore.bumpOpenNoteRequestNonce()
+                        notesBrowserSheetRequest = MacNotesOpenRequest(
+                            vaultID: draftVaultID,
+                            hostID: draftHostID,
+                            vaultName: draftVaultName,
+                            notePath: draftNotePath
+                        )
+                    },
+                    onStartFlashcardStudy: { studyReq in
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            presentFlashcardStudy(studyReq)
+                        }
+                    },
+                    onOpenImportTriage: { triageReq in
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            presentImportTriage(triageReq)
+                        }
+                    },
+                    onOpenOfflineReader: {
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            presentOfflineReader()
+                        }
+                    },
+                    onDismissSheet: {
+                        notesBrowserSheetRequest = nil
+                    }
+                )
+                .frame(minWidth: 960, idealWidth: 1180, minHeight: 620, idealHeight: 760)
+            }
+        }
+    }
+
+    // MARK: - Factored M2B Sheets, Notifications & Lifecycle (Keeps Body Type-Check Fast)
+
+    @ViewBuilder
+    private func applyM2BSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(item: $flashcardStudyRequest, onDismiss: {
+                studyDeckStore.clearAll()
+            }) { req in
+                MacFlashcardStudyView(
+                    appState: appState,
+                    deckStore: studyDeckStore,
+                    profile: activeProfile,
+                    request: req,
+                    onOpenNoteInReader: { vID, vName, hID, path in
+                        flashcardStudyRequest = nil
+                        studyDeckStore.clearAll()
+                        scheduleSheetTransition {
+                            presentNotes(MacNotesOpenRequest(
+                                vaultID: vID,
+                                hostID: hID,
+                                vaultName: vName,
+                                notePath: path
+                            ))
+                        }
+                    },
+                    onOpenInWebView: { hashRoute in
+                        flashcardStudyRequest = nil
+                        studyDeckStore.clearAll()
+                        if let profile = activeProfile {
+                            handoffToWebView(hashRoute: hashRoute, reason: .notes, profile: profile)
+                        }
+                    },
+                    onDismiss: {
+                        flashcardStudyRequest = nil
+                        studyDeckStore.clearAll()
+                    }
+                )
+            }
+            .sheet(isPresented: $showOfflineReader) {
+                MacOfflineReaderView(
+                    appState: appState,
+                    notesStore: appState.offlineNotesStore,
+                    profile: activeProfile,
+                    onOpenInWebView: { hashRoute in
+                        showOfflineReader = false
+                        if let profile = activeProfile {
+                            handoffToWebView(hashRoute: hashRoute, reason: .notes, profile: profile)
+                        }
+                    },
+                    onStartFlashcardStudy: { studyReq in
+                        showOfflineReader = false
+                        scheduleSheetTransition {
+                            presentFlashcardStudy(studyReq)
+                        }
+                    },
+                    onDismiss: {
+                        showOfflineReader = false
+                    }
+                )
+            }
+            .sheet(item: $importTriageRequest, onDismiss: {
+                importTriageStore.clearAll()
+            }) { req in
+                MacImportTriageView(
+                    appState: appState,
+                    triageStore: importTriageStore,
+                    profile: activeProfile,
+                    request: req,
+                    onOpenLandedNote: { landedPath in
+                        importTriageRequest = nil
+                        importTriageStore.clearAll()
+                        scheduleSheetTransition {
+                            presentNotes(MacNotesOpenRequest(
+                                vaultID: req.vaultID,
+                                hostID: req.hostID,
+                                vaultName: req.vaultName,
+                                notePath: landedPath
+                            ))
+                        }
+                    },
+                    onDismiss: {
+                        importTriageRequest = nil
+                        importTriageStore.clearAll()
+                    }
+                )
+            }
+            .sheet(item: $docWorkspacesSheetRequest, onDismiss: {
+                if !fastPathRouter.isFastPathEnabled || fastPathRouter.selectedTarget?.isDocWorkspace != true {
+                    docWorkspacesStore.clearAll()
+                }
+            }) { req in
+                if let profile = activeProfile {
+                    MacDocWorkspacesView(
+                        appState: appState,
+                        docsStore: docWorkspacesStore,
+                        profile: profile,
+                        workspaceID: req.workspaceID,
+                        workspaceName: req.workspaceName,
+                        hostID: req.hostID,
+                        isPresentedAsSheet: true,
+                        onOpenWebHome: {
+                            docWorkspacesSheetRequest = nil
+                            handoffToWebView(
+                                hashRoute: FastPathRouteBuilder.homeHash(hostID: req.hostID),
+                                reason: .fullWebView,
+                                profile: profile
+                            )
+                        },
+                        onDismissSheet: {
+                            docWorkspacesSheetRequest = nil
+                        }
+                    )
+                    .frame(minWidth: 860, idealWidth: 1020, minHeight: 560, idealHeight: 680)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func applyM2CSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(item: $browserSheetPresentation, onDismiss: {
+                nativeBrowserStore.disconnectAndWipe()
+            }) { presentation in
+                if let profile = activeProfile {
+                    MacNativeBrowserView(
+                        appState: appState,
+                        browserStore: nativeBrowserStore,
+                        profile: profile,
+                        initialPresentation: presentation,
+                        onOpenFullWebView: { hashRoute in
+                            browserSheetPresentation = nil
+                            nativeBrowserStore.disconnectAndWipe()
+                            handoffToWebView(hashRoute: hashRoute, reason: .fullWebView, profile: profile)
+                        },
+                        onOpenInNewWindow: { hashRoute in
+                            browserSheetPresentation = nil
+                            nativeBrowserStore.disconnectAndWipe()
+                            openRouteInNewWindow(hashRoute, profile: profile)
+                        },
+                        onHelpResolved: { helpID, outcome in
+                            nativeChatStore.markBrowserHelpResolvedLocally(helpID: helpID, outcome: outcome)
+                            Task { @MainActor in
+                                await appState.refreshAll()
+                                if isShowingNativeFastPath {
+                                    await nativeHomeStore.refresh(for: profile)
+                                }
+                                if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
+                                    await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                                }
+                            }
+                        },
+                        onDismiss: {
+                            browserSheetPresentation = nil
+                            nativeBrowserStore.disconnectAndWipe()
+                        }
+                    )
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func applyM2DSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(item: $meetingRecorderRequest) { req in
+                MacMeetingRecorderView(
+                    appState: appState,
+                    recorder: appState.meetingRecorder,
+                    profile: activeProfile,
+                    request: req,
+                    onDismiss: {
+                        meetingRecorderRequest = nil
+                    }
+                )
+            }
+    }
+
+    @ViewBuilder
+    private func applyNotificationObservers<Content: View>(to content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked else { return }
+                if let profile = activeProfile {
+                    syncInspectorTargetURL(for: profile)
+                }
+                inspectorStore.toggleInspector(isLocked: appState.isLocked)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacReturnToNativeHomeActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, fastPathRouter.canReturnToNativeHome else { return }
+                fastPathRouter.returnToNativeHome()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenFullWebActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, let profile = activeProfile else { return }
+                let route = fastPathRouter.selectedTarget?.fullWebHashRoute
+                    ?? FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+                handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: MacNetworkPathObserver.networkDidChangeNotification)) { _ in
+                handleWindowNetworkDidChange()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                nativeChatStore.handleSceneDidEnterBackground()
+                if appState.isLocked {
+                    browserSheetPresentation = nil
+                    nativeBrowserStore.handleSceneBackgrounded(isLocked: true)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
+                    nativeChatStore.handleSceneDidBecomeActive(profile: profile)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked,
+                      AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
+                worktreeManagerInitialHostID = MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                    ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil)
+                showWorktreeManager = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked,
+                      AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else { return }
+                showGlobalSearch = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenDiagnosticsActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow,
+                      AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appState.isLocked) else { return }
+                showDiagnostics = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacShareRouteQRActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, let profile = activeProfile else { return }
+                presentRouteHandoffQR(for: profile)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenDiffActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                if let req = MacOpsPolicy.resolveDiffRequest(
+                    fromInspectorURL: bridgeController.effectiveInspectorURL,
+                    selectedTarget: fastPathRouter.selectedTarget,
+                    isShowingNativeFastPath: isShowingNativeFastPath
+                ) {
+                    presentDiffViewer(req)
+                } else {
+                    showToast(NativeToastPayload(kind: .info, message: "Open a session to view its Git diff or artifacts."))
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenFilesActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }
+                if let req = MacOpsPolicy.resolveFileBrowserRequest(
+                    fromInspectorURL: bridgeController.effectiveInspectorURL,
+                    selectedTarget: fastPathRouter.selectedTarget,
+                    isShowingNativeFastPath: isShowingNativeFastPath
+                ) {
+                    presentFileBrowser(req)
+                } else {
+                    showToast(NativeToastPayload(kind: .info, message: "Open a coding session to browse workspace files."))
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenOpsConsoleActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else { return }
+                let hostID = isShowingNativeFastPath
+                    ? nativeHomeStore.selectedHostID
+                    : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                presentOpsConsole(MacOpsConsoleRequest(tab: .cron, hostID: hostID))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenNotesActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else { return }
+                presentNotes(MacNotesOpenRequest())
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenImportTriageActiveWindow)) { _ in
+                handleOpenImportTriageNotification()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenBrowserActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+                presentSharedBrowser(nil)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenVoiceModeActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, let profile = activeProfile,
+                      AppLockPolicy.allowsVoiceModePresentation(isLocked: appState.isLocked) else { return }
+                presentVoiceMode(MacVoiceModeOpenPayload(
+                    mode: voiceModeStore.voiceHUD.voice.mode,
+                    hostLabel: profile.name,
+                    triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+                ))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenMeetingRecorderActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appState.isLocked) else { return }
+                let hostID = isShowingNativeFastPath
+                    ? nativeHomeStore.selectedHostID
+                    : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacQuickCaptureCommitted)) { note in
+                handleQuickCaptureCommittedNotification(note)
+            }
+    }
+
+    @ViewBuilder
+    private func applyLifecycleHandlers<Content: View>(to content: Content) -> some View {
+        content
+            .onChange(of: activeProfile?.id) { _, newID in
+                handleActiveProfileIDChanged(newID)
+            }
+            .onChange(of: activeProfile?.urlString) { _, _ in
+                handleActiveProfileURLChanged()
+            }
+            .onChange(of: appState.fastPathRouter.isFastPathEnabled) { _, enabled in
+                handleFastPathEnabledChanged(enabled)
+            }
+            .onChange(of: appState.fastPathRouter.isNativeTerminalEnabled) { _, enabled in
+                fastPathRouter.setNativeTerminalEnabled(enabled)
+                if !enabled {
+                    nativeTerminalStore.disconnectAndWipe()
+                }
+                syncFastPathBridgeAndTitle()
+            }
+            .onChange(of: fastPathRouter.activeSurface) { _, _ in
+                syncFastPathBridgeAndTitle()
+            }
+            .onChange(of: fastPathRouter.selectedTarget) { _, _ in
+                inspectedMissionCardURL = nil
+                syncFastPathBridgeAndTitle()
+            }
+            .onChange(of: notesBrowserStore.activeDocument?.path) { _, _ in
+                syncFastPathBridgeAndTitle()
+            }
+            .onChange(of: fastPathRouter.isShowingMissionControl) { _, showing in
+                if !showing {
+                    inspectedMissionCardURL = nil
+                }
+                syncFastPathBridgeAndTitle()
+            }
+            .onChange(of: inspectorStore.isInspectorOpen) { _, open in
+                if !open {
+                    inspectedMissionCardURL = nil
+                    syncFastPathBridgeAndTitle()
+                }
+            }
+            .onChange(of: appState.authLogoutSequence) { _, _ in
+                dismissTransientOverlaysAndClearInspector()
+                handleFastPathSignedOut(shouldReloadWeb: false, profile: activeProfile)
+            }
+            .onChange(of: appState.authLoginSequence) { _, _ in
+                handleAuthLoginSequenceChanged()
+            }
+            .onChange(of: appState.memoryWipeSequence) { _, _ in
+                handleMemoryWipeSequenceChanged()
+            }
+            .onChange(of: appState.isLocked) { _, locked in
+                handleLockStateChanged(locked)
+            }
+            .onChange(of: appState.isAuthenticated) { _, authenticated in
+                if !authenticated {
+                    dismissTransientOverlaysAndClearInspector()
+                    handleFastPathSignedOut(shouldReloadWeb: false, profile: activeProfile)
+                }
+            }
+            .onDisappear {
+                clearAllWindowStores()
+                voiceModeStore.teardown()
+                MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+                MacAudioCoordinator.shared.unregisterRemoteCommandHandler(for: shellWindowID)
+                bridgeController.nativeDiffAskAgentHandler = nil
+                bridgeController.pendingNavigation = nil
+                bridgeController.pendingChromeAction = nil
+            }
+    }
+
+    @ViewBuilder
+    private func applyM2ELifecycleHandlers<Content: View>(to content: Content) -> some View {
+        content
+            .onChange(of: bridgeController.currentURL) { _, _ in
+                syncHandoffForKeyWindow()
+            }
+            .onChange(of: bridgeController.nativeTargetURL) { _, _ in
+                syncHandoffForKeyWindow()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+                if let win = note.object as? NSWindow, win === bridgeController.attachedWindow {
+                    syncHandoffForKeyWindow()
+                }
+            }
+            .onChange(of: nativeHomeStore.projects.count) { _, _ in
+                syncNativeSpotlightItemsIfNeeded()
+            }
+            .onChange(of: nativeHomeStore.vaults.count) { _, _ in
+                syncNativeSpotlightItemsIfNeeded()
+            }
+            .onChange(of: appState.spotlightManager.isEnabled) { _, enabled in
+                if enabled {
+                    syncNativeSpotlightItemsIfNeeded()
+                }
+            }
+    }
+
+    private func handleWindowNetworkDidChange() {
+        let online = appState.networkObserver.isOnline
+        if let profile = activeProfile, !appState.isLocked, flashcardStudyRequest != nil {
+            Task { @MainActor in
+                await studyDeckStore.handleNetworkAvailabilityChanged(isOnline: online, profile: profile)
+            }
+        }
+        if online, !appState.isLocked, browserSheetPresentation != nil {
+            nativeBrowserStore.handleNetworkPathRecovered()
+        }
+        if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
+            nativeChatStore.handleNetworkPathChanged(isOnline: online, profile: profile)
+            nativeTerminalStore.handleNetworkPathChanged(isOnline: online, profile: profile)
+            if online {
+                Task { @MainActor in
+                    await nativeHomeStore.refresh(for: profile)
+                    if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                        await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                    }
+                    if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
+                        await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                    }
+                    if notesBrowserStore.isOfflineMode,
+                       let vault = notesBrowserStore.activeVault,
+                       !noteEditorStore.hasUnsavedChanges {
+                        await notesBrowserStore.openVault(
+                            profile: profile,
+                            vaultID: vault.vaultID,
+                            vaultName: vault.name,
+                            hostID: vault.hostID,
+                            initialNotePath: notesBrowserStore.activeDocument?.path,
+                            isOnline: true
+                        )
+                    }
+                }
+            }
+        } else {
+            nativeChatStore.recordNetworkReachability(isOnline: online)
+            nativeTerminalStore.recordNetworkReachability(isOnline: online)
+        }
+    }
+
+    private func handleOpenImportTriageNotification() {
+        guard bridgeController.isKeyWindow, !appState.isLocked, let profile = activeProfile,
+              AppLockPolicy.allowsImportTriagePresentation(isLocked: appState.isLocked) else { return }
+        if let activeVault = notesBrowserStore.activeVault {
+            presentImportTriage(MacImportTriageRequest(
+                vaultID: activeVault.vaultID,
+                vaultName: activeVault.name,
+                hostID: activeVault.hostID
+            ))
+        } else if let defaultVault = resolveDefaultNotesVault(for: profile) {
+            presentImportTriage(MacImportTriageRequest(
+                vaultID: defaultVault.vaultID,
+                vaultName: defaultVault.name,
+                hostID: defaultVault.hostID
+            ))
+        } else {
+            showToast(NativeToastPayload(kind: .info, message: "No Notes vault available yet for Import Triage."))
+        }
+    }
+
+    private func handleQuickCaptureCommittedNotification(_ note: Notification) {
+        guard let event = note.object as? MacQuickCaptureCommittedEvent,
+              let profile = activeProfile,
+              let vault = notesBrowserStore.activeVault,
+              MacNotesPolicy.shouldRefreshAfterQuickCapture(
+                  committedProfileID: event.profileID,
+                  committedHostID: event.hostID,
+                  committedVaultID: event.vaultID,
+                  destination: event.destination,
+                  activeProfileID: profile.id,
+                  activeVault: vault,
+                  isLocked: appState.isLocked
+              ) else { return }
+        let reopenPath = noteEditorStore.isEditing ? nil : notesBrowserStore.activeDocument?.path
+        Task { @MainActor in
+            await notesBrowserStore.openVault(
+                profile: profile,
+                vaultID: vault.vaultID,
+                vaultName: vault.name,
+                hostID: vault.hostID,
+                initialNotePath: reopenPath,
+                isOnline: appState.networkObserver.isOnline
+            )
+        }
+    }
+
+    private func handleActiveProfileIDChanged(_ newID: UUID?) {
+        dismissTransientOverlaysAndClearInspector()
+        bridgeController.pendingNavigation = nil
+        bridgeController.nativeTargetURL = nil
+        if newID == nil {
+            fastPathRouter.handleServerDeleted(remainingEmpty: appState.serverStore.profiles.isEmpty)
+            handleAllWindowStoresServerDeleted()
+        } else {
+            fastPathRouter.handleServerSwitched()
+            handleAllWindowStoresServerSwitched()
+        }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleActiveProfileURLChanged() {
+        bridgeController.pendingNavigation = nil
+        bridgeController.nativeTargetURL = nil
+        inspectedMissionCardURL = nil
+        handleAllWindowStoresServerSwitched()
+        dismissTransientOverlaysAndClearInspector()
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleFastPathEnabledChanged(_ enabled: Bool) {
+        fastPathRouter.setFastPathEnabled(enabled)
+        if !enabled {
+            nativeHomeStore.clearAll()
+            nativeChatStore.clearAll()
+            nativeChatStore.promptQueueStore.clearAll()
+            nativeTerminalStore.disconnectAndWipe()
+            missionControlStore.clearAll()
+            usageStore.clearAll()
+            notesBrowserStore.clearAll()
+            noteEditorStore.clearAll()
+            noteAnnotationsStore.clearAll()
+            studyDeckStore.clearAll()
+            importTriageStore.clearAll()
+            docWorkspacesStore.clearAll()
+            nativeBrowserStore.disconnectAndWipe()
+            browserSheetPresentation = nil
+            bridgeController.nativeTargetURL = nil
+            inspectedMissionCardURL = nil
+        }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleAuthLoginSequenceChanged() {
+        guard let profile = activeProfile,
+              !appState.isLocked,
+              appState.lastAuthenticatedProfileID == profile.id else {
+            return
+        }
+        setAllWindowStoresAuthenticated(true)
+        fastPathRouter.handleAuthenticatedChanged(true)
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleMemoryWipeSequenceChanged() {
+        dismissTransientOverlaysAndClearInspector()
+        bridgeController.pendingNavigation = nil
+        bridgeController.nativeTargetURL = nil
+        clearAllWindowStores()
+        if appState.isLocked {
+            setAllWindowStoresLocked(true)
+        }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleLockStateChanged(_ locked: Bool) {
+        inspectorStore.setLocked(locked)
+        fastPathRouter.setLocked(locked)
+        setAllWindowStoresLocked(locked)
+        if locked {
+            dismissTransientOverlaysAndClearInspector()
+            bridgeController.pendingNavigation = nil
+            bridgeController.nativeTargetURL = nil
+            activeToast = nil
+            loadError = nil
+        }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func clearAllWindowStores() {
+        nativeHomeStore.clearAll()
+        nativeChatStore.clearAll()
+        nativeChatStore.promptQueueStore.clearAll()
+        nativeTerminalStore.disconnectAndWipe()
+        missionControlStore.clearAll()
+        sessionLauncherStore.clearAll()
+        usageStore.clearAll()
+        diffViewerStore.clearAll()
+        fileBrowserStore.clearAll()
+        ciLogStore.clearAll()
+        opsConsoleStore.clearAll()
+        notesBrowserStore.clearAll()
+        noteEditorStore.clearAll()
+        noteAnnotationsStore.clearAll()
+        studyDeckStore.clearAll()
+        importTriageStore.clearAll()
+        docWorkspacesStore.clearAll()
+        nativeBrowserStore.disconnectAndWipe()
+        if appState.isLocked {
+            voiceModeStore.setLocked(true)
+        } else {
+            MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+            voiceModeStore.handleLogout()
+        }
+    }
+
+    private func setAllWindowStoresLocked(_ locked: Bool) {
+        nativeHomeStore.setLocked(locked)
+        nativeChatStore.setLocked(locked)
+        nativeTerminalStore.setLocked(locked)
+        missionControlStore.setLocked(locked)
+        sessionLauncherStore.setLocked(locked)
+        usageStore.setLocked(locked)
+        diffViewerStore.setLocked(locked)
+        fileBrowserStore.setLocked(locked)
+        ciLogStore.setLocked(locked)
+        opsConsoleStore.setLocked(locked)
+        notesBrowserStore.setLocked(locked)
+        noteEditorStore.setLocked(locked)
+        noteAnnotationsStore.setLocked(locked)
+        studyDeckStore.setLocked(locked)
+        importTriageStore.setLocked(locked)
+        docWorkspacesStore.setLocked(locked)
+        nativeBrowserStore.setLocked(locked)
+        voiceModeStore.setLocked(locked)
+    }
+
+    private func setAllWindowStoresAuthenticated(_ authenticated: Bool) {
+        nativeHomeStore.setAuthenticated(authenticated)
+        nativeChatStore.setAuthenticated(authenticated)
+        nativeTerminalStore.setAuthenticated(authenticated)
+        missionControlStore.setAuthenticated(authenticated)
+        sessionLauncherStore.setAuthenticated(authenticated)
+        usageStore.setAuthenticated(authenticated)
+        diffViewerStore.setAuthenticated(authenticated)
+        fileBrowserStore.setAuthenticated(authenticated)
+        ciLogStore.setAuthenticated(authenticated)
+        opsConsoleStore.setAuthenticated(authenticated)
+        notesBrowserStore.setAuthenticated(authenticated)
+        noteEditorStore.setAuthenticated(authenticated)
+        noteAnnotationsStore.setAuthenticated(authenticated)
+        studyDeckStore.setAuthenticated(authenticated)
+        importTriageStore.setAuthenticated(authenticated)
+        docWorkspacesStore.setAuthenticated(authenticated)
+        nativeBrowserStore.setAuthenticated(authenticated)
+    }
+
+    private func handleAllWindowStoresServerSwitched() {
+        nativeHomeStore.handleServerSwitched()
+        nativeChatStore.handleServerSwitched()
+        nativeTerminalStore.handleServerSwitched()
+        missionControlStore.handleServerSwitched()
+        sessionLauncherStore.handleServerSwitched()
+        usageStore.handleServerSwitched()
+        diffViewerStore.handleServerSwitched()
+        fileBrowserStore.handleServerSwitched()
+        ciLogStore.handleServerSwitched()
+        opsConsoleStore.handleServerSwitched()
+        notesBrowserStore.handleServerSwitched()
+        noteEditorStore.handleServerSwitched()
+        noteAnnotationsStore.handleServerSwitched()
+        studyDeckStore.handleServerSwitched()
+        importTriageStore.handleServerSwitched()
+        docWorkspacesStore.handleServerSwitched()
+        nativeBrowserStore.handleServerSwitched()
+        MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+        voiceModeStore.handleServerSwitched()
+    }
+
+    private func handleAllWindowStoresServerDeleted() {
+        nativeHomeStore.handleServerDeleted()
+        nativeChatStore.handleServerDeleted()
+        nativeTerminalStore.handleServerDeleted()
+        missionControlStore.handleServerDeleted()
+        sessionLauncherStore.handleServerDeleted()
+        usageStore.handleServerDeleted()
+        diffViewerStore.handleServerDeleted()
+        fileBrowserStore.handleServerDeleted()
+        ciLogStore.handleServerDeleted()
+        opsConsoleStore.handleServerDeleted()
+        notesBrowserStore.handleServerDeleted()
+        noteEditorStore.handleServerDeleted()
+        noteAnnotationsStore.handleServerDeleted()
+        studyDeckStore.handleServerDeleted()
+        importTriageStore.handleServerDeleted()
+        docWorkspacesStore.handleServerDeleted()
+        nativeBrowserStore.handleServerDeleted()
+        MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+        voiceModeStore.handleServerDeleted()
+    }
+
+    // MARK: - Native Fast-Path Coordination
+
+    private func nativeReturnHeaderBar(for profile: ServerProfile) -> some View {
+        let reason: WebViewHandoffReason
+        if case .webView(let r) = fastPathRouter.activeSurface {
+            reason = r
+        } else {
+            reason = .fullWebView
+        }
+        return HStack(spacing: 10) {
+            Button {
+                fastPathRouter.returnToNativeHome()
+            } label: {
+                Label("Native Home", systemImage: "chevron.left")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .accessibilityIdentifier("macShell.returnToNativeHomeButton")
+
+            if let badge = HostColorTagResolver.resolveBadge(
+                for: profile,
+                hostID: MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
+            ) {
+                MacHostColorBadgePill(badge: badge, compact: true)
+            }
+
+            Text(MacFastPathPolicy.handoffReasonLabel(reason))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+        .accessibilityIdentifier("macShell.returnToNativeHomeBar")
+    }
+
+    private func configureFastPathCallbacks() {
+        nativeHomeStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        nativeChatStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        nativeTerminalStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        missionControlStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        sessionLauncherStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        usageStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        notesBrowserStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        noteEditorStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        noteAnnotationsStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        studyDeckStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        importTriageStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        docWorkspacesStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        nativeBrowserStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        bridgeController.nativeDiffAskAgentHandler = { payload in
+            deliverAskAgentToNativeChat(payload)
+        }
+    }
+
+    private func handleFastPathUnauthorized(for profile: ServerProfile?) {
+        let wasAuth = appState.isAuthenticated
+        let warmup = fastPathRouter.warmupState
+        let shouldReload = MacFastPathPolicy.shouldReloadWebViewOnUnauthorized(
+            wasAuthenticated: wasAuth,
+            warmupState: warmup,
+            isLocked: appState.isLocked
+        )
+        handleFastPathSignedOut(shouldReloadWeb: shouldReload, profile: profile)
+        if let profile {
+            appState.handleAuthenticationChanged(false, for: profile)
+        }
+    }
+
+    private func handleFastPathSignedOut(shouldReloadWeb: Bool, profile: ServerProfile?) {
+        bridgeController.pendingNavigation = nil
+        bridgeController.nativeTargetURL = nil
+        inspectedMissionCardURL = nil
+        nativeHomeStore.setAuthenticated(false)
+        nativeChatStore.setAuthenticated(false)
+        nativeTerminalStore.setAuthenticated(false)
+        missionControlStore.setAuthenticated(false)
+        sessionLauncherStore.setAuthenticated(false)
+        usageStore.setAuthenticated(false)
+        diffViewerStore.setAuthenticated(false)
+        fileBrowserStore.setAuthenticated(false)
+        ciLogStore.setAuthenticated(false)
+        opsConsoleStore.setAuthenticated(false)
+        notesBrowserStore.setAuthenticated(false)
+        noteEditorStore.setAuthenticated(false)
+        noteAnnotationsStore.setAuthenticated(false)
+        studyDeckStore.setAuthenticated(false)
+        importTriageStore.setAuthenticated(false)
+        docWorkspacesStore.setAuthenticated(false)
+        nativeBrowserStore.setAuthenticated(false)
+        browserSheetPresentation = nil
+        MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
+        voiceModeStore.handleLogout()
+        if fastPathRouter.isFastPathEnabled {
+            fastPathRouter.handleUnauthorizedHandoff()
+            if shouldReloadWeb && profile != nil {
+                bridgeController.reloadWebView()
+            }
+        }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handoffToWebView(
+        hashRoute: String,
+        reason: WebViewHandoffReason,
+        profile: ServerProfile
+    ) {
+        guard !appState.isLocked else { return }
+        if fastPathRouter.isFastPathEnabled {
+            fastPathRouter.handoffToWebView(reason: reason)
+        }
+        let normalized = DeepLinkRouter.normalizeHashRoute(hashRoute) ?? hashRoute
+        let fallback = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: normalized)
+            ?? URL(string: "\(profile.urlString)/\(normalized)")
+        bridgeController.navigate(
+            payload: NativeNavigateEventPayload(route: normalized, action: nil),
+            fallbackURL: fallback,
+            expectedProfileID: profile.id
+        )
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleIncomingWindowNavigation(
+        payload: NativeNavigateEventPayload,
+        fallbackURL: URL?,
+        expectedProfileID: UUID
+    ) {
+        guard !appState.isLocked else { return }
+        let normalized = DeepLinkRouter.normalizeHashRoute(payload.route) ?? payload.route
+        if normalized == "#/inbox" {
+            presentAttentionInbox(section: nil)
+            return
+        }
+        if fastPathRouter.isFastPathEnabled && (normalized == "#/agents" || normalized == "#/hub/agents") {
+            presentMissionControl()
+            return
+        }
+        if fastPathRouter.isFastPathEnabled && (normalized == "#/" || normalized.isEmpty) {
+            fastPathRouter.closeMissionControl()
+            fastPathRouter.returnToNativeHome()
+            syncFastPathBridgeAndTitle()
+            return
+        }
+        if fastPathRouter.isFastPathEnabled,
+           AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked),
+           let parsedNote = MacNotesPolicy.parseNotesHashRoute(normalized),
+           parsedNote.canOpenNatively {
+            presentNotes(MacNotesOpenRequest(
+                vaultID: parsedNote.vaultID,
+                hostID: parsedNote.hostID,
+                notePath: parsedNote.notePath
+            ))
+            return
+        }
+        if fastPathRouter.isFastPathEnabled,
+           AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked),
+           let parsedBrowser = MacBrowserPolicy.parseBrowserHashRoute(normalized) {
+            presentSharedBrowser(
+                parsedBrowser.openRequest,
+                hostIDOverride: parsedBrowser.hostID
+            )
+            return
+        }
+        if fastPathRouter.shouldShowNativeSurface {
+            let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: normalized)
+            fastPathRouter.handoffToWebView(reason: reason)
+        }
+        bridgeController.navigate(
+            payload: payload,
+            fallbackURL: fallbackURL,
+            expectedProfileID: expectedProfileID
+        )
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func openRouteInNewWindow(_ hashRoute: String, profile: ServerProfile) {
+        guard !appState.isLocked, AppLockPolicy.allows(.windowCreation, isLocked: appState.isLocked) else { return }
+        let target = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: hashRoute)
+            ?? profile.url
+        guard let target else { return }
+        let req = WindowLaunchRequest(
+            profileID: profile.id,
+            urlString: target.absoluteString,
+            isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(target)
+        )
+        openWindow(id: WindowLaunchRequest.sceneID, value: req)
+    }
+
+    private var resolvedOpsHosts: [FleetHostItem] {
+        if !nativeHomeStore.hosts.isEmpty {
+            return nativeHomeStore.hosts
+        }
+        return appState.hubHosts.map { row in
+            FleetHostItem(
+                id: row.id,
+                label: row.label,
+                enabled: true,
+                online: row.online
+            )
+        }
+    }
+
+    private func presentDiffViewer(_ request: DiffViewerOpenRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        diffViewerRequest = request
+    }
+
+    private func presentFileBrowser(_ request: FileBrowserOpenRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        fileBrowserRequest = request
+    }
+
+    private func presentCiLogViewer(_ request: CiLogViewerRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsCiLogViewerPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        ciLogViewerRequest = request
+    }
+
+    private func presentOpsConsole(_ request: MacOpsConsoleRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        opsConsoleRequest = request
+    }
+
+    private func presentNotes(_ request: MacNotesOpenRequest) {
+        guard !appState.isLocked,
+              let profile = activeProfile,
+              AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        let offlineEnabled = appState.offlineNotesCache.isEnabled
+        let cachedNotes = offlineEnabled
+            ? appState.offlineNotesCache.notes(forServerID: profile.id.uuidString)
+            : []
+        let hints = appState.hintsStore.load(forProfileID: profile.id)
+        let currentHostID = isShowingNativeFastPath
+            ? nativeHomeStore.selectedHostID
+            : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+
+        let resolvedVaultID: String
+        let resolvedHostID: String?
+        let resolvedVaultName: String
+        if let explicitVaultID = request.vaultID {
+            resolvedVaultID = explicitVaultID
+            resolvedHostID = request.hostID
+            resolvedVaultName = request.vaultName
+                ?? nativeHomeStore.vaults.first(where: { $0.vaultID == explicitVaultID && $0.hostID == request.hostID })?.name
+                ?? cachedNotes.first(where: { $0.vaultId == explicitVaultID && $0.hostId == request.hostID })?.vaultName
+                ?? explicitVaultID
+        } else if let fallback = MacNotesPolicy.resolveDefaultVault(
+            onlineVaults: nativeHomeStore.vaults,
+            offlineNotes: cachedNotes,
+            isOfflineCacheEnabled: offlineEnabled,
+            hints: hints,
+            selectedHostID: currentHostID,
+            isHub: profile.kind == .hub,
+            isLocked: appState.isLocked
+        ) {
+            resolvedVaultID = fallback.vaultID
+            resolvedHostID = fallback.hostID
+            resolvedVaultName = fallback.name
+        } else {
+            showToast(NativeToastPayload(kind: .info, message: "No Notes vault available yet. Refresh or open Full Web."))
+            return
+        }
+
+        if fastPathRouter.isFastPathEnabled {
+            if profile.kind == .hub, let resolvedHostID, resolvedHostID != nativeHomeStore.selectedHostID {
+                Task { @MainActor in
+                    await nativeHomeStore.selectHost(resolvedHostID, profile: profile)
+                }
+            }
+            notesBrowserStore.bumpOpenNoteRequestNonce()
+            fastPathRouter.selectNativeTarget(.notesVault(
+                vaultID: resolvedVaultID,
+                hostID: resolvedHostID,
+                name: resolvedVaultName,
+                initialNotePath: request.notePath
+            ))
+            syncFastPathBridgeAndTitle()
+        } else {
+            notesBrowserStore.bumpOpenNoteRequestNonce()
+            notesBrowserSheetRequest = MacNotesOpenRequest(
+                vaultID: resolvedVaultID,
+                hostID: resolvedHostID,
+                vaultName: resolvedVaultName,
+                notePath: request.notePath
+            )
+        }
+    }
+
+    private func handleAskVaultAI(
+        vaultID: String,
+        promptText: String,
+        hostID: String?,
+        profile: ServerProfile
+    ) {
+        guard !appState.isLocked else { return }
+        if fastPathRouter.isFastPathEnabled,
+           let planner = MacNotesPolicy.resolveAskVaultAITarget(
+               vaultID: vaultID,
+               hostID: hostID,
+               plannerChats: nativeHomeStore.plannerChats,
+               isLocked: appState.isLocked
+           ) {
+            let target = planner.nativeChatTarget
+            nativeChatStore.prefillDraftInMemory(
+                promptText,
+                profileID: profile.id,
+                targetID: target.id
+            )
+            fastPathRouter.selectNativeTarget(target)
+            showToast(NativeToastPayload(kind: .success, message: "Pre-filled Vault AI composer (not sent)"))
+        } else {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(promptText, forType: .string)
+            presentNewSessionSheet(kind: .pocketAgent, hostID: hostID, prefillCwd: nil)
+            showToast(NativeToastPayload(kind: .info, message: "Copied quoted anchor — start a Pocket Agent chat"))
+        }
+    }
+
+    private func scheduleSheetTransition(
+        delayMs: Int = 180,
+        _ action: @escaping @MainActor () -> Void
+    ) {
+        let expectedProfileID = activeProfile?.id
+        let expectedWipeSeq = appState.memoryWipeSequence
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled,
+                  !appState.isLocked,
+                  activeProfile?.id == expectedProfileID,
+                  appState.memoryWipeSequence == expectedWipeSeq else {
+                return
+            }
+            action()
+        }
+    }
+
+    private func syncInspectorTargetURL(for profile: ServerProfile) {
+        let showingNative = isShowingNativeFastPath
+        if showingNative, let target = fastPathRouter.selectedTarget {
+            let nextURL = DeepLinkRouter.buildURL(
+                baseURLString: profile.urlString,
+                hashOrPath: target.fullWebHashRoute
+            )
+            if bridgeController.nativeTargetURL != nextURL {
+                bridgeController.nativeTargetURL = nextURL
+            }
+        } else if !showingNative {
+            if bridgeController.nativeTargetURL != nil {
+                bridgeController.nativeTargetURL = nil
+            }
+        }
+        syncHandoffForKeyWindow()
+    }
+
+    private func syncFastPathBridgeAndTitle() {
+        bridgeController.loadedProfileID = activeProfile?.id
+        appState.updateShellWindow(
+            id: shellWindowID,
+            profileID: activeProfile?.id,
+            isBreakout: isBreakoutWindow
+        )
+        let showingNative = isShowingNativeFastPath
+        if bridgeController.isNativeFastPathActive != showingNative {
+            bridgeController.isNativeFastPathActive = showingNative
+        }
+        if let profile = activeProfile, showingNative {
+            let nextURL: URL?
+            if fastPathRouter.isShowingMissionControl, inspectorStore.isInspectorOpen, let inspectedMissionCardURL {
+                nextURL = inspectedMissionCardURL
+            } else if case .notesVault(let vaultID, let hostID, _, _) = fastPathRouter.selectedTarget,
+                      let doc = notesBrowserStore.activeDocument,
+                      doc.vaultID == vaultID,
+                      doc.hostID == hostID {
+                nextURL = DeepLinkRouter.buildURL(
+                    baseURLString: profile.urlString,
+                    hashOrPath: doc.fullWebHashRoute
+                )
+            } else {
+                nextURL = fastPathRouter.selectedTarget.flatMap { target in
+                    DeepLinkRouter.buildURL(
+                        baseURLString: profile.urlString,
+                        hashOrPath: target.fullWebHashRoute
+                    )
+                }
+            }
+            if bridgeController.nativeTargetURL != nextURL {
+                bridgeController.nativeTargetURL = nextURL
+            }
+            if let window = bridgeController.attachedWindow {
+                let effective: WindowTitlePayload
+                if !fastPathRouter.isShowingMissionControl,
+                   case .notesVault(let vaultID, let hostID, _, _) = fastPathRouter.selectedTarget,
+                   let doc = notesBrowserStore.activeDocument,
+                   doc.vaultID == vaultID,
+                   doc.hostID == hostID {
+                    effective = AppLockPolicy.effectiveWindowTitle(
+                        WindowTitlePayload(
+                            title: doc.title,
+                            subtitle: "\(profile.name) · \(fastPathRouter.selectedTarget?.displayTitle ?? "Notes")"
+                        ),
+                        isLocked: appState.isLocked
+                    )
+                } else {
+                    effective = MacFastPathPolicy.effectiveNativeWindowTitle(
+                        profileName: profile.name,
+                        selectedTarget: fastPathRouter.selectedTarget,
+                        isLocked: appState.isLocked,
+                        isShowingMissionControl: fastPathRouter.isShowingMissionControl
+                    )
+                }
+                window.title = effective.title
+                window.subtitle = effective.subtitle ?? ""
+                window.appearance = nil
+                window.backgroundColor = .windowBackgroundColor
+            }
+        } else if appState.isLocked, let window = bridgeController.attachedWindow {
+            window.title = WindowTitleConstants.defaultTitle
+            window.subtitle = ""
+        } else if !showingNative {
+            if bridgeController.nativeTargetURL != nil {
+                bridgeController.nativeTargetURL = nil
+            }
+        }
+        syncHandoffForKeyWindow()
+    }
+
+    private func syncHandoffForKeyWindow() {
+        guard bridgeController.isKeyWindow else { return }
+        guard !appState.isLocked, appState.isAuthenticated, let profile = activeProfile else {
+            appState.updateHandoffRoute(profile: nil, currentURL: nil)
+            return
+        }
+        let resolvedURL: URL?
+        if isShowingNativeFastPath {
+            if let nativeURL = bridgeController.nativeTargetURL {
+                resolvedURL = nativeURL
+            } else if fastPathRouter.isShowingMissionControl {
+                let hash = profile.kind == .hub ? "#/hub/agents" : "#/agents"
+                resolvedURL = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: hash)
+            } else {
+                let hash = FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+                resolvedURL = DeepLinkRouter.buildURL(baseURLString: profile.urlString, hashOrPath: hash)
+            }
+        } else {
+            resolvedURL = bridgeController.currentURL ?? profile.url
+        }
+        appState.updateHandoffRoute(profile: profile, currentURL: resolvedURL)
+    }
+
+    private func syncNativeSpotlightItemsIfNeeded() {
+        guard isShowingNativeFastPath,
+              let profile = activeProfile,
+              !nativeHomeStore.projects.isEmpty || !nativeHomeStore.vaults.isEmpty else {
+            return
+        }
+        appState.spotlightManager.syncNativeHomeItems(
+            profile: profile,
+            projects: nativeHomeStore.projects,
+            vaults: nativeHomeStore.vaults,
+            isLocked: appState.isLocked
+        )
+    }
+
+    /// Pre-fills the native chat composer (or inserts a sanitized non-executing bracketed
+    /// paste into an active native PTY terminal) strictly in memory. Never auto-sends.
+    private func deliverAskAgentToNativeChat(_ payload: DiffViewerAskAgentPayload) -> Bool {
+        guard isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked else {
+            return false
+        }
+        if MacOpsPolicy.shouldAcceptAskAgentForTerminal(
+            payload: payload,
+            activeTarget: fastPathRouter.selectedTarget,
+            isLocked: appState.isLocked
+        ) {
+            return nativeTerminalStore.insertSanitizedPromptReference(payload.promptText)
+        }
+        switch MacFastPathPolicy.resolveAskAgentTarget(
+            payload: payload,
+            activeTarget: fastPathRouter.selectedTarget,
+            sessions: nativeHomeStore.sessions,
+            plannerChats: nativeHomeStore.plannerChats,
+            isLocked: appState.isLocked
+        ) {
+        case .appendToActive:
+            nativeChatStore.appendCapturedText(payload.promptText)
+            return true
+        case .prefillAndSelect(let target):
+            nativeChatStore.prefillDraftInMemory(
+                payload.promptText,
+                profileID: profile.id,
+                targetID: target.id
+            )
+            fastPathRouter.selectNativeTarget(target)
+            return true
+        case .fallbackCopyOrWeb:
+            return false
+        }
+    }
+
+    /// Delivers a line-level **Ask Agent** reference from `MacNativeDiffViewerView` or
+    /// `MacNativeCodeReaderView` strictly as a pre-fill (never auto-sending or executing).
+    private func handleAskAgentPrefill(
+        _ payload: DiffViewerAskAgentPayload
+    ) -> DiffViewerAskAgentDeliveryOutcome {
+        guard !appState.isLocked,
+              AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else {
+            return .unavailable("Unlock PocketAgent before sending a reference.")
+        }
+        guard activeProfile != nil else {
+            return .unavailable("No active server connection. Use Copy instead.")
+        }
+        if isShowingNativeFastPath {
+            if MacOpsPolicy.shouldAcceptAskAgentForTerminal(
+                payload: payload,
+                activeTarget: fastPathRouter.selectedTarget,
+                isLocked: appState.isLocked
+            ) {
+                if nativeTerminalStore.insertSanitizedPromptReference(payload.promptText) {
+                    showToast(NativeToastPayload(kind: .success, message: "Inserted reference (not submitted)"))
+                    return .deliveredToNativeComposer
+                }
+                return .unavailable("Terminal is not connected — reference was not inserted. Use Copy instead.")
+            }
+            if deliverAskAgentToNativeChat(payload) {
+                showToast(NativeToastPayload(kind: .success, message: "Pre-filled composer (not sent)"))
+                return .deliveredToNativeComposer
+            }
+            return .unavailable("Open this session in chat or terminal first, or use Copy instead.")
+        }
+        if bridgeController.dispatchDiffAskAgent(payload) {
+            showToast(NativeToastPayload(kind: .success, message: "Pre-filled composer (not sent)"))
+            return .dispatchedToWebView
+        }
+        return .unavailable("Session composer is unavailable — use Copy instead.")
+    }
+
+    // MARK: - M1C Attention Inbox, Mission Control & New Session (PA-419)
+
+    private func resolveDefaultNotesVault(for profile: ServerProfile) -> FleetVaultItem? {
+        let offlineEnabled = appState.offlineNotesCache.isEnabled
+        let cachedNotes = offlineEnabled
+            ? appState.offlineNotesCache.notes(forServerID: profile.id.uuidString)
+            : []
+        let hints = appState.hintsStore.load(forProfileID: profile.id)
+        let currentHostID = isShowingNativeFastPath
+            ? nativeHomeStore.selectedHostID
+            : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+        return MacNotesPolicy.resolveDefaultVault(
+            onlineVaults: nativeHomeStore.vaults,
+            offlineNotes: cachedNotes,
+            isOfflineCacheEnabled: offlineEnabled,
+            hints: hints,
+            selectedHostID: currentHostID,
+            isHub: profile.kind == .hub,
+            isLocked: appState.isLocked
+        )
+    }
+
+    private func presentFlashcardStudy(_ request: MacFlashcardStudyRequest) {
+        guard !appState.isLocked,
+              let profile = activeProfile,
+              AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        if request.vaultID != nil {
+            flashcardStudyRequest = request
+            return
+        }
+        if let activeVault = notesBrowserStore.activeVault {
+            flashcardStudyRequest = MacFlashcardStudyRequest(
+                vaultID: activeVault.vaultID,
+                vaultName: activeVault.name,
+                hostID: activeVault.hostID,
+                focusPath: request.focusPath ?? notesBrowserStore.activeDocument?.path
+            )
+            return
+        }
+        if let firstDue = appState.attentionInboxStore.dueReviews.first {
+            flashcardStudyRequest = MacNotesPolicy.flashcardRequest(from: firstDue)
+            return
+        }
+        if let fallback = resolveDefaultNotesVault(for: profile) {
+            flashcardStudyRequest = MacFlashcardStudyRequest(
+                vaultID: fallback.vaultID,
+                vaultName: fallback.name,
+                hostID: fallback.hostID,
+                focusPath: request.focusPath
+            )
+            return
+        }
+        flashcardStudyRequest = request
+    }
+
+    private func presentOfflineReader() {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        appState.offlineNotesStore.refresh(for: activeProfile)
+        showOfflineReader = true
+    }
+
+    private func presentImportTriage(_ request: MacImportTriageRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsImportTriagePresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        importTriageRequest = request
+    }
+
+    private func presentDocWorkspaces(_ request: MacDocWorkspaceOpenRequest?) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsDocWorkspacesPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        let hostID = request?.hostID ?? (isShowingNativeFastPath
+            ? nativeHomeStore.selectedHostID
+            : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID)
+        if fastPathRouter.isFastPathEnabled, let wsID = request?.workspaceID {
+            fastPathRouter.selectNativeTarget(.docWorkspace(
+                workspaceID: wsID,
+                hostID: hostID,
+                name: request?.workspaceName ?? wsID
+            ))
+            syncFastPathBridgeAndTitle()
+        } else {
+            docWorkspacesSheetRequest = MacDocWorkspaceOpenRequest(
+                workspaceID: request?.workspaceID,
+                workspaceName: request?.workspaceName,
+                hostID: hostID
+            )
+        }
+    }
+
+    private func handlePendingShellPresentation(_ presentation: MacPendingShellPresentation) {
+        guard !appState.isLocked else { return }
+        switch presentation {
+        case .attentionInbox(let section):
+            presentAttentionInbox(section: section)
+        case .missionControl:
+            presentMissionControl()
+        case .newSession(let kind):
+            let hostID = isShowingNativeFastPath
+                ? nativeHomeStore.selectedHostID
+                : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+            presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: nil)
+        case .diffViewer(let request):
+            presentDiffViewer(request)
+        case .fileBrowser(let request):
+            presentFileBrowser(request)
+        case .ciLogViewer(let request):
+            presentCiLogViewer(request)
+        case .opsConsole(let request):
+            let effectiveHost = request.hostID ?? (isShowingNativeFastPath
+                ? nativeHomeStore.selectedHostID
+                : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID)
+            presentOpsConsole(MacOpsConsoleRequest(tab: request.tab, hostID: effectiveHost))
+        case .notes(let request):
+            presentNotes(request)
+        case .flashcardStudy(let request):
+            presentFlashcardStudy(request)
+        case .offlineReader:
+            presentOfflineReader()
+        case .importTriage(let request):
+            presentImportTriage(request)
+        case .docWorkspaces(let request):
+            presentDocWorkspaces(request)
+        case .sharedBrowser(let request, let hostID):
+            presentSharedBrowser(request, hostIDOverride: hostID)
+        case .voiceMode(let payload):
+            presentVoiceMode(payload)
+        case .meetingRecorder(let request):
+            presentMeetingRecorder(request)
+        }
+    }
+
+    private func presentVoiceMode(_ payload: MacVoiceModeOpenPayload) {
+        guard let profile = activeProfile,
+              AppLockPolicy.allowsVoiceModePresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        dismissTransientOverlaysAndClearInspector()
+        let hostLabel = payload.hostLabel ?? profile.name
+        let opened = voiceModeStore.openVoiceMode(
+            mode: payload.mode ?? voiceModeStore.voiceHUD.voice.mode,
+            hostLabel: hostLabel
+        )
+        guard opened else { return }
+        voiceModeStore.syncPendingApprovalsCount(appState.attentionInboxStore.approvals.count)
+        if !fastPathRouter.shouldMountWebView {
+            fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile: true)
+        }
+        if payload.triggerWebStart && !voiceModeStore.voiceHUD.voice.active {
+            if let action = voiceModeStore.actionForPrimaryTap() {
+                _ = bridgeController.dispatchChromeAction(action)
+            }
+        }
+    }
+
+    private func presentMeetingRecorder(_ request: MacMeetingRecorderOpenRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        meetingRecorderRequest = request
+    }
+
+    private func presentSharedBrowser(
+        _ request: NativeBrowserOpenRequest?,
+        hostIDOverride: String? = nil
+    ) {
+        guard let profile = activeProfile else { return }
+        let fallbackHostID: String?
+        if profile.kind == .hub {
+            fallbackHostID = hostIDOverride
+                ?? request?.hostID
+                ?? (isShowingNativeFastPath
+                    ? nativeHomeStore.selectedHostID
+                    : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID)
+        } else {
+            fallbackHostID = nil
+        }
+
+        let decision = MacBrowserPolicy.resolvePresentation(
+            request: request,
+            fallbackHostID: fallbackHostID,
+            isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+            isLocked: appState.isLocked
+        )
+        switch decision {
+        case .deniedWhileLocked:
+            browserSheetPresentation = nil
+            nativeBrowserStore.setLocked(true)
+        case .fullWeb(let hashRoute):
+            browserSheetPresentation = nil
+            nativeBrowserStore.disconnectAndWipe()
+            handoffToWebView(hashRoute: hashRoute, reason: .fullWebView, profile: profile)
+        case .nativeViewer(let openReq):
+            browserSheetPresentation = .viewer(openReq)
+        case .nativePicker(let hostID):
+            let hostLabel = hostID.flatMap { id in
+                nativeHomeStore.hosts.first(where: { $0.id == id })?.label
+                    ?? appState.hubHosts.first(where: { $0.id == id })?.label
+            }
+            browserSheetPresentation = .picker(hostID: hostID, hostLabel: hostLabel)
+        }
+    }
+
+    private func presentAttentionInbox(section: AttentionInboxSection?) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsAttentionInboxPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        attentionInboxInitialSection = section
+        showAttentionInbox = true
+    }
+
+    private func presentMissionControl() {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsMissionControlPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        if fastPathRouter.isFastPathEnabled {
+            fastPathRouter.openMissionControl()
+            syncFastPathBridgeAndTitle()
+        } else {
+            showMissionControlSheet = true
+        }
+    }
+
+    private func presentNewSessionSheet(
+        kind: NativeSessionLaunchKind,
+        hostID: String?,
+        prefillCwd: String?
+    ) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsSessionLauncherPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        newSessionRequest = MacNewSessionSheetRequest(
+            initialKind: kind,
+            initialHostID: hostID,
+            prefillCwd: prefillCwd
+        )
+    }
+
+    private func openInspectorForMissionCard(
+        _ card: MissionControlCard,
+        tab: WorkspaceInspectorTab,
+        profile: ServerProfile
+    ) {
+        guard !appState.isLocked else { return }
+        if tab == .diff || tab == .artifacts, let baseDiff = card.diffViewerRequest {
+            let resolved = DiffViewerOpenRequest(
+                sessionId: baseDiff.sessionId,
+                hostId: baseDiff.hostId,
+                initialPath: baseDiff.initialPath,
+                kind: baseDiff.kind,
+                initialTab: tab == .artifacts ? .artifacts : .diff,
+                transport: baseDiff.transport
+            )
+            presentDiffViewer(resolved)
+            return
+        }
+        if tab == .code, let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: card) {
+            presentFileBrowser(fileReq)
+            return
+        }
+        let targetURL = DeepLinkRouter.buildURL(
+            baseURLString: profile.urlString,
+            hashOrPath: card.fullWebHashRoute
+        )
+        inspectedMissionCardURL = targetURL
+        bridgeController.isNativeFastPathActive = isShowingNativeFastPath
+        bridgeController.nativeTargetURL = targetURL
+        if !fastPathRouter.isShowingMissionControl && !isShowingNativeFastPath {
+            let reason: WebViewHandoffReason = card.kind == .terminalSession ? .terminal : .fullWebView
+            handoffToWebView(hashRoute: card.fullWebHashRoute, reason: reason, profile: profile)
+        }
+        inspectorStore.openInspector(tab: tab, isLocked: appState.isLocked)
+    }
+
+    private func handleNewSessionCreated(
+        _ result: NativeSessionLaunchResult,
+        profile: ServerProfile
+    ) {
+        newSessionRequest = nil
+        sessionLauncherStore.clearAll()
+
+        let destination = MacFastPathPolicy.resolveNewSessionDestination(
+            result: result,
+            isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+            useNativeTerminal: fastPathRouter.shouldUseNativeTerminal
+        )
+        switch destination {
+        case .nativeChat(let target, let initialPrompt):
+            if let initialPrompt, !initialPrompt.isEmpty {
+                nativeChatStore.queueInitialPromptForLaunch(
+                    initialPrompt,
+                    profileID: profile.id,
+                    targetID: target.id
+                )
+            }
+            fastPathRouter.selectNativeTarget(target)
+        case .nativeTerminal(let target):
+            fastPathRouter.selectNativeTarget(target)
+        case .webView(let hashRoute, let reason):
+            handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+        }
+
+        Task { @MainActor in
+            await nativeHomeStore.refresh(for: profile)
+            if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
+                await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+            }
+            await appState.refreshAll()
+        }
+    }
+
+    private func handleInboxWebEvent(
+        _ payload: AttentionInboxWebEventPayload,
+        profile: ServerProfile?
+    ) {
+        if let profile {
+            NotificationCenter.default.post(
+                name: .pocketAgentMacAttentionAction,
+                object: MacScopedAttentionAction(profileID: profile.id, payload: payload)
+            )
+            Task { @MainActor in
+                await appState.refreshAll()
+                if isShowingNativeFastPath {
+                    await nativeHomeStore.refresh(for: profile)
+                }
+                if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
+                    await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                }
+            }
+        }
+    }
+
+    private func dismissTransientOverlaysAndClearInspector() {
+        inspectorStore.clearTransientState()
+        showServerSwitcher = false
+        showWorktreeManager = false
+        worktreeManagerInitialHostID = nil
+        showGlobalSearch = false
+        showDiagnostics = false
+        showAttentionInbox = false
+        attentionInboxInitialSection = nil
+        showMissionControlSheet = false
+        newSessionRequest = nil
+        diffViewerRequest = nil
+        fileBrowserRequest = nil
+        ciLogViewerRequest = nil
+        opsConsoleRequest = nil
+        notesBrowserSheetRequest = nil
+        flashcardStudyRequest = nil
+        showOfflineReader = false
+        importTriageRequest = nil
+        docWorkspacesSheetRequest = nil
+        browserSheetPresentation = nil
+        nativeBrowserStore.disconnectAndWipe()
+        meetingRecorderRequest = nil
+        bridgeController.pendingChromeAction = nil
+        inspectedMissionCardURL = nil
+        routeHandoffItem = nil
+    }
+
+    private func presentRouteHandoffQR(for profile: ServerProfile) {
+        guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+        switch RouteHandoffQRBuilder.build(
+            fromCurrentURL: bridgeController.effectiveInspectorURL ?? profile.url,
+            profile: profile
+        ) {
+        case .success(let payload):
+            let hostID = MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil)
+            let badge = HostColorTagResolver.resolveBadge(for: profile, hostID: hostID)
+            routeHandoffItem = MacRouteHandoffSheetItem(
+                payload: payload,
+                serverName: profile.name,
+                colorBadge: badge
+            )
+        case .failure(let error):
+            showToast(NativeToastPayload(
+                kind: .info,
+                message: error.errorDescription ?? "Cannot share this route as a QR code."
+            ))
         }
     }
 
@@ -1237,69 +4486,179 @@ public struct MacShellWindowView: View {
 
 struct MacServerOnboardingView: View {
     @ObservedObject var appState: MacAppState
+    @StateObject private var bonjour = MacBonjourBrowser()
 
+    @State private var draftProfileID = UUID()
     @State private var serverURL = ""
     @State private var displayName = ""
+    @State private var colorTag: HostColorTag?
+    @State private var importedCertificate: MTLSClientIdentityMetadata?
+    @State private var didImportCertDuringDraft = false
+    @State private var didSave = false
     @State private var isProbing = false
     @State private var probeResult: HealthProbeSuccess?
     @State private var errorMessage: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                Label("Connect PocketAgent", systemImage: "terminal.fill")
-                    .font(.title2.weight(.semibold))
-                Text("Enter your PocketAgent Hub or standalone server URL. Session cookies stay in persistent native WebKit storage.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("Connect PocketAgent", systemImage: "terminal.fill")
+                        .font(.title2.weight(.semibold))
+                    Text("Enter your PocketAgent Hub or standalone server URL, or pick a nearby server discovered via Bonjour. Session cookies stay in persistent native WebKit storage.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
 
-            VStack(alignment: .leading, spacing: 8) {
-                TextField("https://hub.example.com or http://100.x.y.z:8787", text: $serverURL)
-                    .textFieldStyle(.roundedBorder)
-                TextField("Display name (optional)", text: $displayName)
-                    .textFieldStyle(.roundedBorder)
-            }
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("https://hub.example.com or http://100.x.y.z:8787", text: $serverURL)
+                        .textFieldStyle(.roundedBorder)
+                    TextField("Display name (optional)", text: $displayName)
+                        .textFieldStyle(.roundedBorder)
+                }
 
-            if let notice = TransportNotice.forURLString(serverURL) {
-                Text("\(notice.title): \(notice.message)")
-                    .font(.caption)
-                    .foregroundStyle(notice.severity == .warning ? .orange : .secondary)
-            }
+                bonjourSection
 
-            if let success = probeResult {
-                Label(
-                    "Reachable \(success.kind.displayName) (v\(success.version))",
-                    systemImage: "checkmark.circle.fill"
+                MacHostColorTagPicker(selection: $colorTag)
+
+                MacMTLSCertificateSection(
+                    profileID: draftProfileID,
+                    serverURLString: serverURL,
+                    isLocked: appState.isLocked,
+                    importedMetadata: $importedCertificate,
+                    onDidImport: {
+                        didImportCertDuringDraft = true
+                    }
                 )
-                .font(.caption)
-                .foregroundStyle(.green)
-            }
 
-            if let errorMessage {
-                Text(errorMessage)
+                if let notice = TransportNotice.forURLString(serverURL) {
+                    Text("\(notice.title): \(notice.message)")
+                        .font(.caption)
+                        .foregroundStyle(notice.severity == .warning ? .orange : .secondary)
+                }
+
+                if let success = probeResult {
+                    Label(
+                        "Reachable \(success.kind.displayName) (v\(success.version))",
+                        systemImage: "checkmark.circle.fill"
+                    )
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(.green)
+                }
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                HStack {
+                    Button("Test Connection") {
+                        Task { @MainActor in await probe() }
+                    }
+                    .disabled(isProbing || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Spacer()
+
+                    Button("Connect") {
+                        Task { @MainActor in await saveAndConnect() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isProbing || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
             }
-
-            HStack {
-                Button("Test Connection") {
-                    Task { @MainActor in await probe() }
-                }
-                .disabled(isProbing || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                Spacer()
-
-                Button("Connect") {
-                    Task { @MainActor in await saveAndConnect() }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isProbing || serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .padding(28)
+            .frame(maxWidth: 500)
+            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            if !appState.isLocked {
+                bonjour.start()
             }
         }
-        .padding(28)
-        .frame(maxWidth: 460)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked {
+                bonjour.stop()
+            } else {
+                bonjour.start()
+            }
+        }
+        .onDisappear {
+            bonjour.stop()
+            if !didSave && didImportCertDuringDraft {
+                ClientIdentityStore.shared.removeIdentity(forProfileID: draftProfileID)
+                didImportCertDuringDraft = false
+                importedCertificate = nil
+            }
+        }
+    }
+
+    private var bonjourSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Label("Nearby Servers (Bonjour)", systemImage: "bonjour")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if bonjour.state == .browsing {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Spacer()
+            }
+
+            if bonjour.state == .permissionDenied {
+                Text("Local network discovery permission denied. Allow PocketAgent in System Settings → Privacy & Security → Local Network, or enter a URL manually.")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else if case .failed(let msg) = bonjour.state {
+                Text(msg)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if bonjour.servers.isEmpty {
+                Text("Searching for \(BonjourDiscoveryConstants.serviceType) on your local network… Selecting a server fills its URL and checks /health without auto-connecting.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(bonjour.servers) { server in
+                        Button {
+                            serverURL = server.urlString
+                            displayName = server.displayName
+                            probeResult = nil
+                            errorMessage = nil
+                            Task { @MainActor in await probe() }
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: server.role == .hub ? "network" : "server.rack")
+                                    .foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(server.displayName)
+                                        .font(.caption.weight(.medium))
+                                    Text(server.urlString)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if let ver = server.version {
+                                    Text("v\(ver)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text("Fill & Test")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+        }
     }
 
     private func probe() async {
@@ -1339,13 +4698,22 @@ struct MacServerOnboardingView: View {
         }
 
         do {
-            _ = try appState.serverStore.add(
+            let added = try appState.serverStore.add(
+                id: draftProfileID,
                 name: displayName,
                 urlString: serverURL,
                 kind: probedKind,
                 lastVersion: probedVersion,
+                colorTag: colorTag,
                 select: true
             )
+            // Ensure any imported draft mTLS cert still matches the final saved origin.
+            ClientIdentityStore.shared.handleServerOriginChanged(
+                profileID: added.id,
+                oldOrigin: nil,
+                newOrigin: added.origin
+            )
+            didSave = true
             await appState.refreshAll()
         } catch {
             errorMessage = error.localizedDescription
@@ -1359,7 +4727,9 @@ private struct MacServerSwitcherSheet: View {
 
     @State private var newURL = ""
     @State private var newName = ""
+    @State private var newColorTag: HostColorTag?
     @State private var addError: String?
+    @State private var editingProfile: ServerProfile?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -1375,13 +4745,28 @@ private struct MacServerSwitcherSheet: View {
                 ForEach(appState.serverStore.profiles) { profile in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(profile.name)
-                                .font(.body.weight(.medium))
+                            HStack(spacing: 6) {
+                                Text(profile.name)
+                                    .font(.body.weight(.medium))
+                                if let tag = profile.colorTag {
+                                    MacHostColorBadgePill(tag: tag, label: tag.displayName, compact: true)
+                                }
+                                if ClientIdentityStore.shared.metadata(forProfileID: profile.id) != nil {
+                                    Image(systemName: "key.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.green)
+                                        .help("mTLS client certificate configured")
+                                }
+                            }
                             Text(profile.urlString)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                        Button("Edit…") {
+                            editingProfile = profile
+                        }
+                        .controlSize(.small)
                         if profile.id == appState.serverStore.activeProfileID {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(Color.accentColor)
@@ -1401,7 +4786,7 @@ private struct MacServerSwitcherSheet: View {
                     }
                 }
             }
-            .frame(height: 180)
+            .frame(height: 190)
 
             Divider()
 
@@ -1417,9 +4802,15 @@ private struct MacServerSwitcherSheet: View {
                     Button("Add") {
                         addError = nil
                         do {
-                            _ = try appState.serverStore.add(name: newName, urlString: newURL, select: true)
+                            _ = try appState.serverStore.add(
+                                name: newName,
+                                urlString: newURL,
+                                colorTag: newColorTag,
+                                select: true
+                            )
                             newURL = ""
                             newName = ""
+                            newColorTag = nil
                             isPresented = false
                         } catch {
                             addError = error.localizedDescription
@@ -1427,6 +4818,7 @@ private struct MacServerSwitcherSheet: View {
                     }
                     .disabled(newURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+                MacHostColorTagPicker(selection: $newColorTag, title: "Color Tag (optional)")
                 if let addError {
                     Text(addError)
                         .font(.caption)
@@ -1435,7 +4827,18 @@ private struct MacServerSwitcherSheet: View {
             }
         }
         .padding(18)
-        .frame(width: 480)
+        .frame(width: 520)
+        .sheet(item: $editingProfile) { profile in
+            MacServerEditSheet(appState: appState, profile: profile) {
+                editingProfile = nil
+            }
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked {
+                editingProfile = nil
+                isPresented = false
+            }
+        }
     }
 }
 #endif

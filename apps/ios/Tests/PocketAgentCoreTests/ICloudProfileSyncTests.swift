@@ -696,8 +696,15 @@ final class ICloudProfileSyncTests: XCTestCase {
         let localB = try storeB.add(name: "Hub (iPad)", urlString: "https://hub.example.com", kind: .hub, lastVersion: "1.5.0")
         XCTAssertNotEqual(localA.id, localB.id)
 
+        // Advance wall clock past both add() timestamps so Device B's update is
+        // strictly newer in millisecond LWW even on fast CPUs (PA-417).
+        let minTimestamp1 = max(localA.updatedAtEpochMs, localB.updatedAtEpochMs)
+        while Int64(Date().timeIntervalSince1970 * 1000) <= minTimestamp1 {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+
         // Device B has a newer timestamp and pushes first.
-        _ = try storeB.update(id: localB.id, name: "Hub Primary", urlString: "https://hub.example.com", kind: .hub)
+        let updatedB1 = try storeB.update(id: localB.id, name: "Hub Primary", urlString: "https://hub.example.com", kind: .hub)
         _ = try engineB.sync(localProfiles: storeB.profiles, localMacros: [], isLocked: false, nowEpochMs: 10_000)
 
         // Device A enables iCloud sync and merges:
@@ -710,6 +717,10 @@ final class ICloudProfileSyncTests: XCTestCase {
         XCTAssertEqual(storeA.profiles.map(\.id), [localA.id])
         XCTAssertEqual(storeA.profile(id: localA.id)?.name, "Hub Primary")
         XCTAssertEqual(storeA.profile(id: localA.id)?.lastVersion, "1.5.0")
+
+        while Int64(Date().timeIntervalSince1970 * 1000) <= updatedB1.updatedAtEpochMs {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
 
         // Device B later edits the server's URL to a new origin and pushes.
         _ = try storeB.update(id: localB.id, name: "Hub Primary", urlString: "https://hub-v2.example.com", kind: .hub)

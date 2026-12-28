@@ -13,6 +13,7 @@ public enum NativePushEnvironment: String, Codable, Equatable, Hashable, Sendabl
 /// `PaidRelease` (defined in `project.yml`) opts into remote notifications.
 public enum NativePushConfig {
     public static let defaultBundleID = "com.shifamily.pocketagent"
+    public static let macOSDefaultBundleID = "com.shifamily.pocketagent.macos"
     public static let relayURLInfoPlistKey = "PocketAgentAPNsRelayURL"
     public static let registerPath = "/api/push/native/register"
     public static let unregisterPath = "/api/push/native/unregister"

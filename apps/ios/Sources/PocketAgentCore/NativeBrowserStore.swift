@@ -805,6 +805,166 @@ public final class NativeBrowserStore: ObservableObject {
         return wheel
     }
 
+    /// Forwards a desktop macOS mouse hover, click (`clickCount` 1..3), drag, or release
+    /// with explicit button (`.none` / `.left` / `.middle` / `.right`) and CDP modifier mask.
+    @discardableResult
+    public func sendDesktopMouseEvent(
+        _ event: NativeBrowserMouseEvent,
+        at viewportPoint: NativeBrowserPoint,
+        viewportSize: NativeBrowserSize,
+        contentSize: NativeBrowserSize? = nil,
+        button: NativeBrowserMouseButton = .none,
+        clickCount: Int? = nil,
+        modifiers: Int = 0,
+        explicitUserAction: Bool = true
+    ) -> NativeBrowserPoint? {
+        guard explicitUserAction,
+              AppLockPolicy.allowsNativeBrowserInput(isLocked: isLocked),
+              let socket = activeSocket,
+              let frame = currentFrame,
+              let point = NativeBrowserCoordinateTransform.viewportPointToChromium(
+                  touchPoint: viewportPoint,
+                  viewportSize: viewportSize,
+                  metadata: frame.metadata,
+                  zoomScale: zoomScale,
+                  panOffset: panOffset,
+                  contentSize: contentSize
+              ) else {
+            return nil
+        }
+        let resolvedClickCount: Int?
+        if event == .mousePressed || event == .mouseReleased {
+            resolvedClickCount = max(1, min(3, clickCount ?? 1))
+        } else {
+            resolvedClickCount = nil
+        }
+        if let encoded = NativeBrowserRequestBuilder.encodeMouseFrame(
+            event: event,
+            x: point.x,
+            y: point.y,
+            button: button,
+            clickCount: resolvedClickCount,
+            modifiers: modifiers
+        ) {
+            sendFramesOrdered([encoded], on: socket)
+        }
+        return point
+    }
+
+    /// Forwards normalized desktop macOS scroll-wheel / trackpad deltas (already in
+    /// Chromium screen px; positive `deltaY` scrolls downward) with optional CDP modifiers.
+    @discardableResult
+    public func sendDesktopWheel(
+        at viewportPoint: NativeBrowserPoint,
+        deltaX: Double,
+        deltaY: Double,
+        viewportSize: NativeBrowserSize,
+        contentSize: NativeBrowserSize? = nil,
+        modifiers: Int = 0,
+        explicitUserAction: Bool = true
+    ) -> NativeBrowserPoint? {
+        guard explicitUserAction,
+              AppLockPolicy.allowsNativeBrowserInput(isLocked: isLocked),
+              let socket = activeSocket,
+              let frame = currentFrame,
+              deltaX.isFinite,
+              deltaY.isFinite else {
+            return nil
+        }
+        guard deltaX != 0 || deltaY != 0 else {
+            return .zero
+        }
+        guard let point = NativeBrowserCoordinateTransform.viewportPointToChromium(
+            touchPoint: viewportPoint,
+            viewportSize: viewportSize,
+            metadata: frame.metadata,
+            zoomScale: zoomScale,
+            panOffset: panOffset,
+            contentSize: contentSize
+        ) else {
+            return nil
+        }
+        if let encoded = NativeBrowserRequestBuilder.encodeMouseFrame(
+            event: .mouseWheel,
+            x: point.x,
+            y: point.y,
+            deltaX: deltaX,
+            deltaY: deltaY,
+            modifiers: modifiers
+        ) {
+            sendFramesOrdered([encoded], on: socket)
+        }
+        return NativeBrowserPoint(x: deltaX, y: deltaY)
+    }
+
+    /// Forwards a general desktop key pair (`keyDown` then `keyUp`) atomically in FIFO
+    /// order for special keys, function keys (`F1`–`F12`), and Ctrl/Meta shortcuts.
+    public func sendKeyPair(
+        key: String,
+        code: String,
+        keyCode: Int? = nil,
+        text: String? = nil,
+        modifiers: Int = 0,
+        explicitUserAction: Bool = true
+    ) {
+        guard explicitUserAction,
+              AppLockPolicy.allowsNativeBrowserInput(isLocked: isLocked),
+              let socket = activeSocket else {
+            return
+        }
+        let down = NativeBrowserRequestBuilder.encodeKeyFrame(
+            event: .keyDown,
+            key: key,
+            code: code,
+            keyCode: keyCode,
+            text: text,
+            modifiers: modifiers
+        )
+        let up = NativeBrowserRequestBuilder.encodeKeyFrame(
+            event: .keyUp,
+            key: key,
+            code: code,
+            keyCode: keyCode,
+            modifiers: modifiers
+        )
+        sendFramesOrdered([down, up].compactMap { $0 }, on: socket)
+    }
+
+    /// Enqueues `{ type: "copy" }` strictly BEFORE the corresponding `⌘C`/`⌘X` key pair
+    /// on the serial FIFO outbound queue so selection text is captured before a cut deletes it
+    /// and page-level `copy`/`cut` listeners still run on Linux headless Chromium.
+    public func sendClipboardShortcut(
+        key: String,
+        code: String,
+        keyCode: Int,
+        modifiers: Int,
+        explicitUserAction: Bool = true
+    ) {
+        guard explicitUserAction,
+              AppLockPolicy.allowsNativeBrowserInput(isLocked: isLocked),
+              let socket = activeSocket else {
+            return
+        }
+        let frames = [
+            NativeBrowserRequestBuilder.encodeSimpleActionFrame("copy"),
+            NativeBrowserRequestBuilder.encodeKeyFrame(
+                event: .keyDown,
+                key: key,
+                code: code,
+                keyCode: keyCode,
+                modifiers: modifiers
+            ),
+            NativeBrowserRequestBuilder.encodeKeyFrame(
+                event: .keyUp,
+                key: key,
+                code: code,
+                keyCode: keyCode,
+                modifiers: modifiers
+            ),
+        ].compactMap { $0 }
+        sendFramesOrdered(frames, on: socket)
+    }
+
     public func sendInsertText(_ text: String, explicitUserAction: Bool = true) {
         guard explicitUserAction,
               AppLockPolicy.allowsNativeBrowserInput(isLocked: isLocked),

@@ -32,6 +32,8 @@ public struct MacWorkspaceInspectorView: View {
 
     public let profile: ServerProfile
     public let onOpenWorktreeManager: (String?) -> Void
+    public let onOpenFullDiffViewer: (DiffViewerOpenRequest) -> Void
+    public let onOpenFullFileBrowser: (FileBrowserOpenRequest) -> Void
     public let onOpenRouteInWindow: (String) -> Void
     public let onToast: (NativeToastPayload) -> Void
 
@@ -41,11 +43,10 @@ public struct MacWorkspaceInspectorView: View {
     private let diffClient: SessionDiffAPIClient
     private let fleetClient: NativeFleetClient
     private let launcherClient: NativeSessionLauncherClient
-    private let transport: HeadlessHTTPTransport = URLSessionHeadlessTransport()
 
     // Strictly in-memory session, diff, artifact, and generation state
     @State private var sessionState: MacInspectorSessionState
-    @State private var previewTempDir: URL?
+    @State private var activeQuickLookHandle: MacQuickLookPresentationHandle?
 
     public init(
         appState: MacAppState,
@@ -53,6 +54,8 @@ public struct MacWorkspaceInspectorView: View {
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
         onOpenWorktreeManager: @escaping (String?) -> Void,
+        onOpenFullDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
+        onOpenFullFileBrowser: @escaping (FileBrowserOpenRequest) -> Void,
         onOpenRouteInWindow: @escaping (String) -> Void,
         onToast: @escaping (NativeToastPayload) -> Void
     ) {
@@ -61,6 +64,8 @@ public struct MacWorkspaceInspectorView: View {
         self.bridgeController = bridgeController
         self.profile = profile
         self.onOpenWorktreeManager = onOpenWorktreeManager
+        self.onOpenFullDiffViewer = onOpenFullDiffViewer
+        self.onOpenFullFileBrowser = onOpenFullFileBrowser
         self.onOpenRouteInWindow = onOpenRouteInWindow
         self.onToast = onToast
 
@@ -73,11 +78,13 @@ public struct MacWorkspaceInspectorView: View {
                 service: NativeFileBrowserClient(cookieProvider: cookieProvider)
             )
         )
-        _pairedTerminalStore = StateObject(
-            wrappedValue: NativeTerminalStore(
-                service: NativeTerminalClient(cookieProvider: cookieProvider)
-            )
+        let paired = NativeTerminalStore(
+            service: NativeTerminalClient(cookieProvider: cookieProvider)
         )
+        paired.setLocked(appState.isLocked)
+        let netObserver = appState.networkObserver
+        paired.configureNetworkOnlineProvider { netObserver.isOnline }
+        _pairedTerminalStore = StateObject(wrappedValue: paired)
         _sessionState = State(initialValue: MacInspectorSessionState(activeProfileID: profile.id))
     }
 
@@ -143,7 +150,7 @@ public struct MacWorkspaceInspectorView: View {
         VStack(spacing: 0) {
             headerBar
 
-            if !appState.isAuthenticated {
+            if !appState.isAuthenticated || appState.isLocked {
                 VStack(spacing: 8) {
                     Image(systemName: "lock.fill")
                         .font(.title2)
@@ -174,26 +181,47 @@ public struct MacWorkspaceInspectorView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .task(id: "\(profile.id.uuidString):\(bridgeController.currentURL?.absoluteString ?? "")") {
+        .task(id: "\(profile.id.uuidString):\(bridgeController.effectiveInspectorURL?.absoluteString ?? "")") {
             if sessionState.activeProfileID != profile.id {
                 wipeAllMemory(nextProfileID: profile.id)
             }
-            guard appState.isAuthenticated else {
+            guard appState.isAuthenticated, !appState.isLocked else {
                 wipeAllMemory(nextProfileID: profile.id)
                 return
             }
-            applyRouteFromWebView(bridgeController.currentURL)
+            applyRouteFromWebView(bridgeController.effectiveInspectorURL)
             await refreshSessionsAndActiveTab()
         }
         .onChange(of: profile.id) { _, newProfileID in
             wipeAllMemory(nextProfileID: newProfileID)
         }
         .onChange(of: inspectorStore.selectedTab) { _, _ in
-            guard appState.isAuthenticated else { return }
+            guard appState.isAuthenticated, !appState.isLocked else { return }
+            Task { await refreshActiveTabContent() }
+        }
+        .onChange(of: inspectorStore.diffAutoRefreshToken) { _, _ in
+            guard appState.isAuthenticated, !appState.isLocked, inspectorStore.selectedTab == .diff else { return }
             Task { await refreshActiveTabContent() }
         }
         .onChange(of: appState.authLogoutSequence) { _, _ in
             wipeAllMemory(nextProfileID: profile.id)
+        }
+        .onChange(of: appState.memoryWipeSequence) { _, _ in
+            wipeAllMemory(nextProfileID: profile.id)
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            pairedTerminalStore.setLocked(locked)
+            if locked {
+                wipeAllMemory(nextProfileID: nil)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: MacNetworkPathObserver.networkDidChangeNotification)) { _ in
+            let online = appState.networkObserver.isOnline
+            if appState.isAuthenticated && !appState.isLocked && inspectorStore.selectedTab == .terminal {
+                pairedTerminalStore.handleNetworkPathChanged(isOnline: online, profile: profile)
+            } else {
+                pairedTerminalStore.recordNetworkReachability(isOnline: online)
+            }
         }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             if !authenticated {
@@ -215,6 +243,44 @@ public struct MacWorkspaceInspectorView: View {
                 Label("Inspector", systemImage: "sidebar.right")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
+                if let diffReq = activeDiffRequest,
+                   inspectorStore.selectedTab == .diff || inspectorStore.selectedTab == .artifacts {
+                    Button {
+                        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                        onOpenFullDiffViewer(DiffViewerOpenRequest(
+                            sessionId: diffReq.sessionId,
+                            hostId: diffReq.hostId,
+                            initialPath: diffReq.initialPath,
+                            kind: diffReq.kind,
+                            initialTab: inspectorStore.selectedTab == .artifacts ? .artifacts : .diff,
+                            transport: activeSessionItem?.isTerminal == true ? .terminal : .structured
+                        ))
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!appState.isAuthenticated || appState.isLocked)
+                    .help(inspectorStore.selectedTab == .artifacts ? "Open Artifacts in Full Viewer" : "Open Side-by-Side Diff Viewer (⌘⇧D)")
+                    .accessibilityLabel("Open Full Diff Viewer")
+                    .accessibilityIdentifier("macInspector.expandDiffButton")
+                } else if let fileReq = activeFileBrowserRequest,
+                          inspectorStore.selectedTab == .code {
+                    Button {
+                        guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }
+                        onOpenFullFileBrowser(FileBrowserOpenRequest(
+                            source: fileReq.source,
+                            initialPath: sessionState.selectedFilePath,
+                            initialLine: sessionState.selectedCodeLine
+                        ))
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!appState.isAuthenticated || appState.isLocked)
+                    .help("Open Full File Browser & Code Reader (⌘⇧O)")
+                    .accessibilityLabel("Open Full Code Reader")
+                    .accessibilityIdentifier("macInspector.expandFilesButton")
+                }
                 Button {
                     onOpenWorktreeManager(effectiveHostID)
                 } label: {
@@ -360,6 +426,23 @@ public struct MacWorkspaceInspectorView: View {
                             Text("Click any line to Ask Agent (pre-fill only)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                            if let diffReq = activeDiffRequest {
+                                Button {
+                                    guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                                    onOpenFullDiffViewer(DiffViewerOpenRequest(
+                                        sessionId: diffReq.sessionId,
+                                        hostId: diffReq.hostId,
+                                        kind: diffReq.kind,
+                                        initialTab: .diff,
+                                        transport: activeSessionItem?.isTerminal == true ? .terminal : .structured
+                                    ))
+                                } label: {
+                                    Label("Full Viewer", systemImage: "arrow.up.left.and.arrow.down.right")
+                                        .font(.caption2.weight(.medium))
+                                }
+                                .controlSize(.mini)
+                                .disabled(appState.isLocked)
+                            }
                         }
 
                         ForEach(sessionState.diffDocument.files) { file in
@@ -573,72 +656,26 @@ public struct MacWorkspaceInspectorView: View {
         }
     }
 
-    // MARK: - Tab 3: Paired PTY Terminal
+    // MARK: - Tab 3: Paired PTY Terminal (120 Hz CoreText)
 
     @ViewBuilder
     private var terminalTabView: some View {
         if let binding = inspectorStore.pairedTerminal {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(pairedTerminalStore.connectionState == .connected ? Color.green : Color.orange)
-                        .frame(width: 7, height: 7)
-                    Text(binding.title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("Web") {
-                        onOpenRouteInWindow(FastPathRouteBuilder.sessionHash(sessionID: binding.sessionID, hostID: binding.hostID))
-                    }
-                    .controlSize(.mini)
-                    Button("Detach") {
-                        pairedTerminalStore.disconnectAndWipe()
-                        inspectorStore.clearPairedTerminal()
-                    }
-                    .controlSize(.mini)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(Color(red: 0x14 / 255.0, green: 0x19 / 255.0, blue: 0x22 / 255.0))
-
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        let renderedText = pairedTerminalStore.engine.exportRecentPlainText(maxLines: 400)
-                        Text(renderedText.isEmpty ? "Connected to \(binding.title)…" : renderedText)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(Color(red: 0xE6 / 255.0, green: 0xED / 255.0, blue: 0xF3 / 255.0))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
-                            .id("terminalBottom")
-                    }
-                    .onChange(of: pairedTerminalStore.bufferRevision) { _, _ in
-                        proxy.scrollTo("terminalBottom", anchor: .bottom)
-                    }
-                }
-                .background(Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0))
-
-                HStack(spacing: 6) {
-                    TextField("Send command to shell…", text: $sessionState.terminalCommandDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.small)
-                        .font(.system(size: 12, design: .monospaced))
-                        .onSubmit { sendTerminalCommandDraft() }
-
-                    Button("Send") { sendTerminalCommandDraft() }
-                        .controlSize(.small)
-                        .disabled(!pairedTerminalStore.canSendInput)
-                    Button("^C") { pairedTerminalStore.sendSignal(.sigint) }
-                        .controlSize(.small)
-                        .disabled(!pairedTerminalStore.canSendInput)
-                    Button("Esc") { _ = pairedTerminalStore.sendInput("\u{1b}") }
-                        .controlSize(.small)
-                        .disabled(!pairedTerminalStore.canSendInput)
-                }
-                .padding(8)
-                .background(Color(nsColor: .controlBackgroundColor))
-            }
+            MacCompactTerminalView(
+                appState: appState,
+                terminalStore: pairedTerminalStore,
+                macroStore: .shared,
+                title: binding.title,
+                onOpenWeb: {
+                    onOpenRouteInWindow(FastPathRouteBuilder.sessionHash(sessionID: binding.sessionID, hostID: binding.hostID))
+                },
+                onDetach: {
+                    pairedTerminalStore.disconnectAndWipe()
+                    inspectorStore.clearPairedTerminal()
+                },
+                onToast: onToast
+            )
+            .id("\(profile.id.uuidString):\(binding.hostID ?? ""):\(binding.sessionID)")
             .task(id: "\(profile.id.uuidString):\(binding.hostID ?? ""):\(binding.sessionID)") {
                 attachPairedTerminal(binding)
             }
@@ -960,8 +997,9 @@ public struct MacWorkspaceInspectorView: View {
         }
     }
 
-    /// Pre-fills the adjacent `WKWebView` composer strictly via `pocketagent:native-diff-ask-agent`
-    /// (NEVER auto-sends), falling back to clipboard copy if the WebView cannot receive it.
+    /// Pre-fills the adjacent native chat composer (when Fast-Path is active) or
+    /// `WKWebView` composer via `pocketagent:native-diff-ask-agent` (NEVER auto-sends),
+    /// falling back to clipboard copy if no composer can receive it.
     private func deliverAskAgentPrefillOnly(_ payload: DiffViewerAskAgentPayload) {
         if bridgeController.dispatchDiffAskAgent(payload) {
             onToast(NativeToastPayload(kind: .success, message: "Pre-filled composer (not sent)"))
@@ -973,7 +1011,7 @@ public struct MacWorkspaceInspectorView: View {
     }
 
     private func attachPairedTerminal(_ binding: WorkspacePairedTerminalBinding) {
-        guard appState.isAuthenticated else { return }
+        guard appState.isAuthenticated, !appState.isLocked else { return }
         pairedTerminalStore.attach(
             profile: profile,
             sessionID: binding.sessionID,
@@ -987,61 +1025,39 @@ public struct MacWorkspaceInspectorView: View {
         )
     }
 
-    private func sendTerminalCommandDraft() {
-        let cmd = sessionState.terminalCommandDraft
-        guard !cmd.isEmpty else { return }
-        if pairedTerminalStore.sendInput(cmd + "\r") {
-            sessionState.terminalCommandDraft = ""
-        }
-    }
-
     private func openArtifactPreview(_ item: DiffViewerArtifactItem) async {
         guard appState.isAuthenticated,
-              let originGuard = OriginGuard(allowedURLString: profile.urlString),
-              let url = URL(string: item.fileURLString),
-              originGuard.isSameOriginNavigation(url: url) else {
-            sessionState.artifactsError = "Refused cross-origin or invalid artifact URL."
+              !appState.isLocked,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString) else {
+            sessionState.artifactsError = "Server origin is unavailable."
             return
         }
-        let previewToken = sessionState.currentContentToken(for: profile.id)
-        var req = URLRequest(url: url)
-        req.httpMethod = "GET"
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        if let cookie = await appState.cookieProvider.cookieHeader(for: url), !cookie.isEmpty {
-            req.setValue(cookie, forHTTPHeaderField: "Cookie")
-        }
-        do {
-            let (data, http) = try await transport.data(for: req, originGuard: originGuard)
-            guard sessionState.isContentTokenCurrent(previewToken, activeProfileID: profile.id),
-                  appState.isAuthenticated else {
-                return
-            }
-            guard (200...299).contains(http.statusCode) else {
-                sessionState.artifactsError = "Artifact fetch returned HTTP \(http.statusCode)."
-                return
-            }
+        switch MacOpsPolicy.resolveQuickLookRequest(for: item, profile: profile, requestIDPrefix: "insp_art_") {
+        case .failure(let error):
+            sessionState.artifactsError = error.message
+        case .success(let qlRequest):
+            sessionState.artifactsError = nil
             cleanupPreviewTempDir()
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("pa-mac-artifact-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let safeName = FilenameSanitizer.sanitize(item.displayName)
-            let dest = dir.appendingPathComponent(safeName)
-            try data.write(to: dest, options: .atomic)
-            previewTempDir = dir
-            NSWorkspace.shared.open(dest)
-        } catch {
-            guard sessionState.isContentTokenCurrent(previewToken, activeProfileID: profile.id) else {
-                return
+            let lockState = appState
+            activeQuickLookHandle = MacQuickLookPresenter.shared.present(
+                request: qlRequest,
+                originGuard: originGuard,
+                cookieProvider: appState.cookieProvider,
+                isLockedProvider: { [weak lockState] in lockState?.isLocked ?? true }
+            ) { result in
+                activeQuickLookHandle = nil
+                if result.status == "cancelled",
+                   let reason = result.reason,
+                   reason != .unmodified && reason != .user && reason != .dismissed {
+                    sessionState.artifactsError = "Could not preview \(item.displayName) (\(reason.rawValue))."
+                }
             }
-            sessionState.artifactsError = error.localizedDescription
         }
     }
 
     private func cleanupPreviewTempDir() {
-        if let dir = previewTempDir {
-            try? FileManager.default.removeItem(at: dir)
-            previewTempDir = nil
-        }
+        activeQuickLookHandle?.cancelAndDismiss(notifyReason: nil)
+        activeQuickLookHandle = nil
     }
 
     private func resetPerSessionSubstores() {

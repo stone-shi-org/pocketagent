@@ -107,11 +107,7 @@ public struct MacWorktreeManagerView: View {
                         hostID: effectiveHostID,
                         hostLabel: targetHostDisplayName
                     ) {
-                        Text(badge.label)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                        MacHostColorBadgePill(badge: badge, compact: true)
                     } else {
                         Text(targetHostDisplayName)
                             .font(.caption2.weight(.medium))
@@ -249,6 +245,17 @@ public struct MacWorktreeManagerView: View {
         .onChange(of: appState.authLogoutSequence) { _, _ in
             showCreateForm = false
             store.setAuthenticated(false)
+        }
+        .onChange(of: appState.memoryWipeSequence) { _, _ in
+            showCreateForm = false
+            store.clearAll()
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            store.setLocked(locked)
+            if locked {
+                showCreateForm = false
+                store.clearAll()
+            }
         }
         .onChange(of: appState.isAuthenticated) { _, authenticated in
             store.setAuthenticated(authenticated)

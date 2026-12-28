@@ -10,7 +10,9 @@ import SwiftUI
 /// ad-hoc or free Personal Team signing via `apps/ios/scripts/build-macos.sh`).
 @main
 struct PocketAgentMacApp: App {
+    @NSApplicationDelegateAdaptor(PocketAgentMacAppDelegate.self) private var appDelegate
     @StateObject private var appState: MacAppState
+    @ObservedObject private var pendingIntentRouter = MacPendingIntentRouter.shared
     private let quickCaptureController: MacQuickCapturePanelController
     private let commandPaletteController: MacCommandPalettePanelController
 
@@ -18,11 +20,63 @@ struct PocketAgentMacApp: App {
         let state = MacAppState()
         let qc = MacQuickCapturePanelController(appState: state)
         let cp = MacCommandPalettePanelController(appState: state)
-        state.openQuickCaptureAction = {
+        MacAppDelegateCoordinator.shared.appState = state
+        MacAppDelegateCoordinator.shared.onOpenQuickCaptureWithSelection = { [weak state] payload in
+            guard state?.isLocked != true else { return }
+            qc.show(
+                prefillDestination: payload.suggestedDestination,
+                prefillText: payload.text,
+                prefillURL: payload.urlString
+            )
+        }
+        state.openQuickCaptureAction = { [weak state] in
+            guard state?.isLocked != true else { return }
             qc.toggle()
         }
-        state.openCommandPaletteAction = {
+        state.openQuickCaptureForVaultAction = { [weak state] hostID, vaultID, destination in
+            guard state?.isLocked != true else { return }
+            qc.show(prefillHostID: hostID, prefillVaultID: vaultID, prefillDestination: destination)
+        }
+        state.openQuickCaptureWithSelectionAction = { [weak state] payload in
+            guard state?.isLocked != true else { return }
+            qc.show(
+                prefillDestination: payload.suggestedDestination,
+                prefillText: payload.text,
+                prefillURL: payload.urlString
+            )
+        }
+        state.openCommandPaletteAction = { [weak state] in
+            guard state?.isLocked != true else { return }
             cp.toggle()
+        }
+        state.onDidLockDismissPanels = {
+            qc.dismiss()
+            cp.dismiss()
+        }
+        state.onReplayDeferredUnlock = { [weak state] event in
+            guard let state, !state.isLocked else { return }
+            switch event {
+            case .deepLink(let link):
+                PocketAgentMacApp.dispatchDeepLink(link, appState: state, quickCaptureController: qc)
+            case .userActivity(let req):
+                state.openMainWindow(request: req)
+            case .spotlightActivity(let target):
+                state.applySpotlightTarget(target)
+            case .handoffActivity(let target):
+                state.applyHandoffTarget(target)
+            }
+        }
+        state.onConsumePendingLaunch = { [weak state] url in
+            guard let state, let parsed = PocketAgentDeepLink.parse(url) else { return }
+            let action = state.deferredUnlockBuffer.enqueue(.deepLink(parsed), isLocked: state.isLocked)
+            switch action {
+            case .allow:
+                PocketAgentMacApp.dispatchDeepLink(parsed, appState: state, quickCaptureController: qc)
+            case .deferUntilUnlocked:
+                state.openMainWindow()
+            case .deny:
+                break
+            }
         }
         _appState = StateObject(wrappedValue: state)
         self.quickCaptureController = qc
@@ -34,6 +88,17 @@ struct PocketAgentMacApp: App {
             MacShellWindowView(appState: appState, launchRequest: request)
                 .onOpenURL { url in
                     handleIncomingURL(url)
+                }
+                .onContinueUserActivity(SpotlightConstants.searchableItemActionType) { activity in
+                    _ = appState.handleContinueUserActivity(activity)
+                }
+                .onContinueUserActivity(HandoffConstants.activityType) { activity in
+                    _ = appState.handleContinueUserActivity(activity)
+                }
+                .onReceive(pendingIntentRouter.$pending) { incoming in
+                    guard let link = incoming else { return }
+                    _ = pendingIntentRouter.consume()
+                    handleParsedDeepLink(link)
                 }
         }
         .windowStyle(.hiddenTitleBar)
@@ -57,11 +122,85 @@ struct PocketAgentMacApp: App {
 
     private func handleIncomingURL(_ url: URL) {
         guard let parsed = PocketAgentDeepLink.parse(url) else { return }
+        handleParsedDeepLink(parsed)
+    }
+
+    private func handleParsedDeepLink(_ parsed: PocketAgentDeepLink) {
+        let action = appState.deferredUnlockBuffer.enqueue(.deepLink(parsed), isLocked: appState.isLocked)
+        switch action {
+        case .allow:
+            Self.dispatchDeepLink(parsed, appState: appState, quickCaptureController: quickCaptureController)
+        case .deferUntilUnlocked:
+            appState.openMainWindow()
+        case .deny:
+            break
+        }
+    }
+
+    @MainActor
+    private static func dispatchDeepLink(
+        _ parsed: PocketAgentDeepLink,
+        appState: MacAppState,
+        quickCaptureController: MacQuickCapturePanelController
+    ) {
+        guard !appState.isLocked else { return }
         switch parsed {
         case .quickAction(let action, let hostID):
             switch action {
             case .nativeCapture, .quickCapture:
                 quickCaptureController.show()
+            case .openInbox:
+                appState.openAttentionInboxInWindow()
+            case .voiceMode, .voiceAssist:
+                let profile = appState.serverStore.activeProfile
+                let hostLabel = hostID.flatMap { hid in
+                    appState.hubHosts.first(where: { $0.id == hid })?.label
+                } ?? profile?.name
+                appState.openVoiceModeInWindow(MacVoiceModeOpenPayload(
+                    mode: nil,
+                    hostLabel: hostLabel,
+                    triggerWebStart: true
+                ))
+            case .meetingRecorder:
+                appState.openMeetingRecorderInWindow(MacMeetingRecorderOpenRequest(hostID: hostID))
+            case .openDailyNote:
+                let profile = appState.serverStore.activeProfile
+                let hints = profile.flatMap { appState.hintsStore.load(forProfileID: $0.id) }
+                let resolvedHost = hostID ?? hints?.lastHostID
+                let hostKey = (profile?.kind == .hub ? resolvedHost : nil) ?? SharedCaptureHints.defaultHostKey
+                let hostVaults = hints?.vaultsByHost[hostKey] ?? []
+                let defaultVaultID = hints?.lastVaultID.flatMap { last in
+                    hostVaults.contains(where: { $0.id == last }) ? last : nil
+                } ?? hostVaults.first?.id
+                let ctx = DeepLinkContext(
+                    serverKind: profile?.kind ?? .unknown,
+                    defaultHostID: resolvedHost,
+                    defaultVaultID: defaultVaultID
+                )
+                let resolved = DeepLinkRouter.resolve(action: .openDailyNote, context: ctx, hostID: hostID)
+                if !resolved.hashRoute.isEmpty {
+                    appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: false)
+                }
+            case .openInkNotebook:
+                let profile = appState.serverStore.activeProfile
+                let ctx = DeepLinkContext(
+                    serverKind: profile?.kind ?? .unknown,
+                    lastInkBreakoutHash: profile.flatMap { appState.lastRouteStore.lastInkBreakoutHash(for: $0.id) }
+                )
+                let resolved = DeepLinkRouter.resolve(action: .openInkNotebook, context: ctx, hostID: hostID)
+                if !resolved.hashRoute.isEmpty {
+                    appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
+                }
+            case .openAgents:
+                if appState.fastPathRouter.isFastPathEnabled && hostID == nil {
+                    appState.openMissionControlInWindow()
+                } else {
+                    let ctx = DeepLinkContext(serverKind: appState.serverStore.activeProfile?.kind ?? .unknown)
+                    let resolved = DeepLinkRouter.resolve(action: action, context: ctx, hostID: hostID)
+                    if !resolved.hashRoute.isEmpty {
+                        appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
+                    }
+                }
             default:
                 let ctx = DeepLinkContext(serverKind: appState.serverStore.activeProfile?.kind ?? .unknown)
                 let resolved = DeepLinkRouter.resolve(action: action, context: ctx, hostID: hostID)
@@ -73,7 +212,23 @@ struct PocketAgentMacApp: App {
             let ctx = DeepLinkContext(serverKind: appState.serverStore.activeProfile?.kind ?? .unknown)
             if let resolved = DeepLinkRouter.resolve(rawRoute: rawRoute, context: ctx, hostID: hostID),
                !resolved.hashRoute.isEmpty {
-                appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
+                if appState.fastPathRouter.isFastPathEnabled,
+                   let parsedNote = MacNotesPolicy.parseNotesHashRoute(resolved.hashRoute),
+                   parsedNote.canOpenNatively {
+                    appState.openNotesInWindow(MacNotesOpenRequest(
+                        vaultID: parsedNote.vaultID,
+                        hostID: parsedNote.hostID,
+                        notePath: parsedNote.notePath
+                    ))
+                } else if appState.fastPathRouter.isFastPathEnabled,
+                          let parsedBrowser = MacBrowserPolicy.parseBrowserHashRoute(resolved.hashRoute) {
+                    appState.openSharedBrowserInWindow(
+                        parsedBrowser.openRequest,
+                        hostID: parsedBrowser.hostID
+                    )
+                } else {
+                    appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: resolved.prefersNewWindowOnIPad)
+                }
             }
         case .openSwitcher:
             appState.openServerSwitcherInWindow()
@@ -87,7 +242,15 @@ struct PocketAgentMacApp: App {
                 let ctx = DeepLinkContext(serverKind: existing.kind)
                 if let resolved = DeepLinkRouter.resolve(rawRoute: payload.hashRoute, context: ctx),
                    !resolved.hashRoute.isEmpty {
-                    appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: false)
+                    if appState.fastPathRouter.isFastPathEnabled,
+                       let parsedBrowser = MacBrowserPolicy.parseBrowserHashRoute(resolved.hashRoute) {
+                        appState.openSharedBrowserInWindow(
+                            parsedBrowser.openRequest,
+                            hostID: parsedBrowser.hostID
+                        )
+                    } else {
+                        appState.openRouteInWindow(resolved.hashRoute, preferNewWindow: false)
+                    }
                 } else {
                     appState.openMainWindow()
                 }
@@ -95,12 +258,7 @@ struct PocketAgentMacApp: App {
                 appState.openMainWindow()
             }
         case .openDiffViewer(let req):
-            let route = AttentionInboxRequestBuilder.buildSessionHashRoute(
-                agentKind: req.kind == .plannerChat ? .pocket : .coding,
-                sessionID: req.sessionId,
-                hostID: req.hostId
-            )
-            appState.openRouteInWindow(route, preferNewWindow: false)
+            appState.openDiffViewerInWindow(req)
         }
     }
 }
@@ -113,6 +271,7 @@ struct MacMenuCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Window") {
+                guard !appState.isLocked else { return }
                 if let active = appState.serverStore.activeProfile {
                     openWindow(
                         id: WindowLaunchRequest.sceneID,
@@ -127,11 +286,39 @@ struct MacMenuCommands: Commands {
                 }
             }
             .keyboardShortcut("n", modifiers: [.command])
+            .disabled(appState.isLocked)
+
+            Divider()
+
+            Button("New Session…") {
+                wireWindowOpenerIfNeeded()
+                appState.openNewSessionInWindow(kind: .codingSession)
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("New Pocket Agent Chat…") {
+                wireWindowOpenerIfNeeded()
+                appState.openNewSessionInWindow(kind: .pocketAgent)
+            }
+            .keyboardShortcut("n", modifiers: [.command, .option])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Divider()
 
             Button("Quick Capture") {
                 appState.openQuickCaptureAction?()
             }
             .keyboardShortcut(.space, modifiers: [.option])
+            .disabled(appState.isLocked)
+
+            Divider()
+
+            Button("Lock PocketAgent") {
+                appState.appLock.lockIfEnabled()
+            }
+            .keyboardShortcut("l", modifiers: [.command, .control])
+            .disabled(!appState.appLock.isEnabled || appState.isLocked)
         }
 
         CommandMenu("Navigation") {
@@ -139,43 +326,205 @@ struct MacMenuCommands: Commands {
                 appState.openCommandPaletteAction?()
             }
             .keyboardShortcut("k", modifiers: [.command])
+            .disabled(appState.isLocked)
 
             Button("Global Search") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacOpenGlobalSearchActiveWindow, object: nil)
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
+            .disabled(appState.isLocked)
 
             Button("Reload") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacReloadActiveWindow, object: nil)
             }
             .keyboardShortcut("r", modifiers: [.command])
+            .disabled(appState.isLocked)
 
             Button("Switch Server…") {
                 appState.openServerSwitcherInWindow()
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(appState.isLocked)
 
             Divider()
 
             Button("Back") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacGoBackActiveWindow, object: nil)
             }
             .keyboardShortcut("[", modifiers: [.command])
+            .disabled(appState.isLocked)
+
+            if appState.fastPathRouter.isFastPathEnabled {
+                Button("Return to Native Home") {
+                    guard !appState.isLocked else { return }
+                    NotificationCenter.default.post(name: .pocketAgentMacReturnToNativeHomeActiveWindow, object: nil)
+                }
+                .disabled(appState.isLocked)
+
+                Button("Open Full Web View") {
+                    guard !appState.isLocked else { return }
+                    NotificationCenter.default.post(name: .pocketAgentMacOpenFullWebActiveWindow, object: nil)
+                }
+                .disabled(appState.isLocked)
+            }
+
+            Button("Attention Inbox…") {
+                wireWindowOpenerIfNeeded()
+                appState.openAttentionInboxInWindow()
+            }
+            .keyboardShortcut("i", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Mission Control") {
+                wireWindowOpenerIfNeeded()
+                appState.openMissionControlInWindow()
+            }
+            .keyboardShortcut("m", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Notes") {
+                wireWindowOpenerIfNeeded()
+                appState.openNotesInWindow()
+            }
+            .keyboardShortcut("b", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Flashcard Study…") {
+                wireWindowOpenerIfNeeded()
+                appState.openFlashcardStudyInWindow()
+            }
+            .keyboardShortcut("l", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Offline Reader…") {
+                wireWindowOpenerIfNeeded()
+                appState.openOfflineReaderInWindow()
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Import Triage…") {
+                guard AppLockPolicy.allowsImportTriagePresentation(isLocked: appState.isLocked) else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacOpenImportTriageActiveWindow, object: nil)
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Document Workspaces…") {
+                wireWindowOpenerIfNeeded()
+                appState.openDocWorkspacesInWindow()
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Shared Browser…") {
+                wireWindowOpenerIfNeeded()
+                appState.openSharedBrowserInWindow()
+            }
+            .keyboardShortcut("b", modifiers: [.command, .option])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Voice Mode…") {
+                wireWindowOpenerIfNeeded()
+                appState.openVoiceModeInWindow()
+            }
+            .keyboardShortcut("v", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Meeting Recorder…") {
+                wireWindowOpenerIfNeeded()
+                appState.openMeetingRecorderInWindow()
+            }
+            .keyboardShortcut("r", modifiers: [.command, .option])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
 
             Button("Agents & Approvals") {
                 let route = appState.serverStore.activeProfile?.kind == .hub ? "#/hub/agents" : "#/agents"
                 appState.openRouteInWindow(route, preferNewWindow: false)
             }
+            .disabled(appState.isLocked)
 
             Divider()
 
             Button("Toggle Inspector") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacToggleInspectorActiveWindow, object: nil)
             }
             .keyboardShortcut("i", modifiers: [.command, .option])
+            .disabled(appState.isLocked)
+
+            Button("View Git Diff…") {
+                guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacOpenDiffActiveWindow, object: nil)
+            }
+            .keyboardShortcut("d", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Browse Workspace Files…") {
+                guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacOpenFilesActiveWindow, object: nil)
+            }
+            .keyboardShortcut("o", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Ops Console (Cron / Webhooks / CI)…") {
+                wireWindowOpenerIfNeeded()
+                appState.openOpsConsoleInWindow()
+            }
+            .keyboardShortcut("o", modifiers: [.command, .option])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
 
             Button("Git Worktrees…") {
+                guard !appState.isLocked else { return }
                 NotificationCenter.default.post(name: .pocketAgentMacOpenWorktreesActiveWindow, object: nil)
+            }
+            .disabled(appState.isLocked)
+
+            Divider()
+
+            Button("Share View as QR…") {
+                guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacShareRouteQRActiveWindow, object: nil)
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Diagnostics…") {
+                appState.openDiagnosticsInWindow()
+            }
+            .disabled(appState.isLocked)
+
+            Toggle(
+                "Keep Display Awake",
+                isOn: Binding(
+                    get: { appState.keepAwakeManager.isUserToggleEnabled },
+                    set: { appState.keepAwakeManager.setUserToggle($0) }
+                )
+            )
+            .disabled(appState.isLocked || !appState.keepAwakeManager.canEnable)
+
+            if appState.floatingMonitor.isFeatureEnabled {
+                Toggle(
+                    "Floating Mini-Monitor",
+                    isOn: Binding(
+                        get: { appState.floatingMonitor.isPanelVisible },
+                        set: { _ = appState.floatingMonitor.setPanelPinned($0) }
+                    )
+                )
+                .disabled(appState.isLocked || (!appState.floatingMonitor.canShowPanel && !appState.floatingMonitor.isPanelVisible))
+            }
+        }
+    }
+
+    @MainActor
+    private func wireWindowOpenerIfNeeded() {
+        if appState.openWindowAction == nil {
+            let opener = openWindow
+            appState.openWindowAction = { request in
+                if let request {
+                    opener(id: WindowLaunchRequest.sceneID, value: request)
+                } else {
+                    opener(id: WindowLaunchRequest.sceneID)
+                }
             }
         }
     }

@@ -86,6 +86,7 @@ final class AppGroupContainerTests: XCTestCase {
         XCTAssertEqual(paidSpec.account, "https://hub.example.com:8443")
         XCTAssertEqual(paidSpec.accessGroup, "ABCDE12345.com.shifamily.pocketagent.shared")
         XCTAssertTrue(paidSpec.accessibleAfterFirstUnlockThisDeviceOnly)
+        XCTAssertTrue(paidSpec.usesDataProtectionKeychainOnMacOS)
 
         let freeSpec = SharedKeychainQuerySpec.make(
             for: origin,
@@ -93,6 +94,15 @@ final class AppGroupContainerTests: XCTestCase {
             isPaidRelease: false
         )
         XCTAssertNil(freeSpec.accessGroup)
+        XCTAssertFalse(freeSpec.usesDataProtectionKeychainOnMacOS)
+
+        let unexpandedPaidSpec = SharedKeychainQuerySpec.make(
+            for: origin,
+            appIdentifierPrefix: "$(AppIdentifierPrefix)",
+            isPaidRelease: true
+        )
+        XCTAssertNil(unexpandedPaidSpec.accessGroup)
+        XCTAssertFalse(unexpandedPaidSpec.usesDataProtectionKeychainOnMacOS)
     }
 
     func testSharedSessionCookieRecordExpiry() {

@@ -10,33 +10,42 @@ This directory is a pure Swift project with **no `package.json`**, so `pnpm-work
 apps/ios/
 ├── Package.swift                 # SwiftPM package for xtool / x86sim and `swift test`
 ├── xtool.yml                     # xtool bundle ID, Info.plist, and AppIcon wiring
-├── project.yml                   # XcodeGen spec (FreeDev / FreeRelease / PaidRelease, PocketAgentPaid + extensions)
+├── project.yml                   # XcodeGen spec (FreeDev / FreeRelease / PaidRelease, PocketAgentPaid + PocketAgentMac/Paid)
 ├── scripts/
 │   ├── generate.sh               # Generates PocketAgent.xcodeproj via XcodeGen
 │   ├── install-device.sh         # macOS-only (mbp) CLI build + Wi-Fi/USB install via xcodebuild & devicectl
 │   ├── build-macos.sh            # macOS-only (mbp) PocketAgentMac build (ad-hoc or free Personal Team, zero paid entitlements)
+│   ├── test-macos.sh             # macOS-only (mbp) PocketAgentMac xcodebuild test + bundle/entitlements smoke verifier
+│   ├── archive-macos-release.sh  # macOS-only (mbp) PocketAgentMacPaid Developer ID archive, notarization & DMG script (PA-427/PA-428)
+│   ├── verify-macos-paid-config.sh # Cross-platform static lint/plist/entitlements/project.yml verifier for PA-427 & PA-428
 │   ├── archive-testflight.sh     # macOS-only (mbp) PaidRelease archive & TestFlight export/upload
 │   └── x86sim-qa.mjs             # PA-365 dependency-free x86sim visual/UI QA harness (scratch server, DOM/PNG probes, JSON report)
-├── MacApp/                       # PA-364 (macOS 14+ companion app; excluded from Package.swift & iOS targets)
+├── MacApp/                       # PA-364..PA-427 (macOS 14+ companion app; excluded from Package.swift & iOS targets)
 │   ├── PocketAgentMacApp.swift   # @main WindowGroup + MenuBarExtra + Settings + macOS menu commands (⌘N/⌘K/⌘R/⌘⇧S)
 │   ├── MacAppState.swift         # Shared store, live WidgetSummary/AttentionInbox polling, SMAppService Launch at Login
 │   ├── MacMenuBarView.swift      # MenuBarExtra popover: live counts, explicit Allow/Deny, CI failures, Hub hosts, quick links
-│   ├── MacGlobalHotkey.swift     # Opt-in Carbon RegisterEventHotKey manager (⌥Space / ⌥⌘K, zero Accessibility permission)
-│   ├── MacQuickCapturePanel.swift # Floating translucent NSPanel above full-screen apps (Quick Capture + Command Palette)
-│   ├── MacShellWindowView.swift  # Multi-window chromeless WKWebView shell (platform:'macos', NSSavePanel downloads)
-│   ├── MacPreferencesView.swift  # Settings window (Launch at Login, Global Shortcuts, Servers, Web Cache)
-│   └── Info.plist / Assets.xcassets/
+│   ├── MacShellWindowView.swift  # Multi-window chromeless WKWebView + Native Fast-Path shell
+│   ├── MacPreferencesView.swift  # Settings window (General, Shortcuts, Integrations, Servers, Fleet Admin)
+│   ├── FastPath/ Terminal/ Notes/ Ops/ Browser/ Voice/ Platform/ # Feature modules incl. Platform/MacSharedKeychain.swift
+│   ├── Info.plist                # Free PocketAgentMac Info.plist (zero paid placeholders)
+│   ├── Info-PaidRelease.plist    # PaidRelease PocketAgentMacPaid Info.plist (adds $(AppIdentifierPrefix) & export flag)
+│   ├── PocketAgentMac-PaidRelease.entitlements # Hardened Runtime, App Sandbox, App Group, Keychain access group (PaidRelease only)
+│   ├── PrivacyInfo.xcprivacy     # macOS PaidRelease privacy manifest (CA92.1/1C8F.1 UserDefaults, C617.1 timestamps, 35F9.1 uptime)
+│   └── Assets.xcassets/
 ├── Resources/
 │   ├── Info.plist                # Multiple scenes, ATS local networking, Live Activities, pocketagent://
 │   ├── Info-PaidRelease.plist    # PaidRelease Info.plist (adds $(AppIdentifierPrefix) & version vars)
 │   ├── PocketAgent-PaidRelease.entitlements  # APNs, App Group, Keychain access group, iCloud KVS (PaidRelease only)
-│   ├── ExportOptions-TestFlight.plist.template # Template rendered into build/ (no Team ID or secrets)
+│   ├── ExportOptions-TestFlight.plist.template # iOS TestFlight template rendered into build/ (no Team ID or secrets)
+│   ├── ExportOptions-MacPaidRelease.plist.template # macOS Developer ID template rendered into build/macos-release/ (PA-427)
 │   ├── PrivacyInfo.xcprivacy     # Apple required-reason API manifest (CA92.1 UserDefaults, C617.1 file timestamps)
 │   └── Assets.xcassets/          # AccentColor (#0a66ff) and 1024x1024 opaque AppIcon
-├── Extensions/                   # Wired only into `PocketAgentPaid` (PaidRelease); excluded from Package.swift
-│   ├── ShareExtension/           # com.shifamily.pocketagent.share (capture, offline queue, PrivacyInfo.xcprivacy)
-│   └── WidgetExtension/          # com.shifamily.pocketagent.widgets (interactive widgets, StandBy desk monitor,
-│                                 #   iOS 18 controls, Live Activities, PrivacyInfo.xcprivacy)
+├── Extensions/                   # Wired only into `PocketAgentPaid` / `PocketAgentMacPaid` (PaidRelease); excluded from Package.swift
+│   ├── ShareExtension/           # com.shifamily.pocketagent.share (iOS capture, offline queue, PrivacyInfo.xcprivacy)
+│   ├── WidgetExtension/          # com.shifamily.pocketagent.widgets (iOS interactive widgets, StandBy desk monitor,
+│   │                             #   iOS 18 controls, Live Activities, PrivacyInfo.xcprivacy)
+│   ├── MacWidgetExtension/       # com.shifamily.pocketagent.macos.widgets (PA-428 macOS Desktop & Notification Center widgets)
+│   └── MacShareExtension/        # com.shifamily.pocketagent.macos.share (PA-428 macOS Safari/Finder Share Extension)
 ├── WatchApp/                     # PA-354 (PaidRelease only; excluded from Package.swift & FreeDev)
 │   ├── PocketAgentWatchApp.swift # com.shifamily.pocketagent.watchkitapp (watchOS 10+, pure SwiftUI, zero WebView)
 │   ├── WatchSessionManager.swift # Watch-side WCSession client & counts-only complication store updater
@@ -449,7 +458,25 @@ Installing onto a physical iPhone or iPad uses Xcode on macOS with the XcodeGen 
   - **Multi-Window Chromeless `WKWebView` Shell (`MacShellWindowView.swift`):** Dedicated macOS windows sharing persistent `WKWebsiteDataStore.default()` cookies (`⌘N`, breakouts `#/breakout/notes`, `#/breakout/ink`, `/code/`), origin-scoped `BridgeScript.js` (`platform: 'macos'`, tagging `html.macos-native` instead of `html.ios-native`), native macOS menu bar commands (`⌘N`, `⌘K`, `⌘R`, `⌘⇧S`, `⌘[`), `NSSavePanel` download handling, and `NSOpenPanel` uploads. Never persists terminal output or raw chat transcripts to disk, iCloud, Spotlight, or logs.
   - **Strict separation from `helpers/macos-desktop/`:** `PocketAgentMac` (`apps/ios/MacApp/`, bundle ID `com.shifamily.pocketagent.macos`) is solely the user-facing macOS menu-bar and window companion client. `helpers/macos-desktop/` (`com.pocketagent.desktophelper`) remains the separate headless MCP stdio desktop-control helper spawned by `apps/server` — they do not share binaries, build scripts, or TCC permissions.
 
-### Building & running on macOS (`mbp`, PA-364)
+### Building & running on macOS (`mbp`, PA-364 / PA-427 / PA-428 / PA-429)
+
+#### macOS Free vs Paid Build Matrix
+
+| Dimension | Free (`PocketAgentMac`) | Paid (`PocketAgentMacPaid`, PA-427 / PA-428 / PA-429) |
+| --- | --- | --- |
+| **Target / Scheme** | `PocketAgentMac` | `PocketAgentMacPaid` |
+| **Configurations** | `FreeDev`, `FreeRelease` | `PaidRelease` (`-D PAID_RELEASE`) |
+| **Apple Account** | None (`--ad-hoc`) or free Personal Team | Paid $99/yr Apple Developer Program |
+| **Hardened Runtime** | `NO` | `YES` (app + embedded `.appex` extensions) |
+| **App Sandbox** | `NO` (`ENABLE_APP_SANDBOX: NO`) | `YES` (`com.apple.security.app-sandbox`) |
+| **Entitlements** | None (zero paid entitlements) | `MacApp/PocketAgentMac-PaidRelease.entitlements` (Sandbox, network client, App Group `group.com.shifamily.pocketagent`, shared Keychain `$(AppIdentifierPrefix)com.shifamily.pocketagent.shared`, `com.apple.developer.aps-environment = production`, `com.apple.developer.usernotifications.time-sensitive`, `com.apple.developer.ubiquity-kvstore-identifier = $(TeamIdentifierPrefix)com.shifamily.pocketagent`) + per-extension `.entitlements` (Sandbox/App Group/Keychain only) |
+| **Embedded Extensions** | None (zero WidgetKit/Share targets) | `PocketAgentMacWidgetsExtension` (`com.shifamily.pocketagent.macos.widgets`) & `PocketAgentMacShareExtension` (`com.shifamily.pocketagent.macos.share`) |
+| **iCloud KVS & APNs Push** | Excluded (zero `NSUbiquitousKeyValueStore` or APNs calls) | Opt-in default-OFF iCloud KVS non-secret server/macro sync (shared with iOS) + native macOS APNs push (`com.shifamily.pocketagent.macos`, lock-gated explicit Allow/Deny actions) |
+| **App Group / Keychain** | Local `Application Support/PocketAgentShared` + app-private Keychain | `group.com.shifamily.pocketagent` (with safe fallback) + macOS Data Protection Keychain access group |
+| **Info.plist / Privacy** | `MacApp/Info.plist` + `Resources/PrivacyInfo.xcprivacy` | `MacApp/Info-PaidRelease.plist` + `MacApp/PrivacyInfo.xcprivacy` + per-extension `Info.plist` & `PrivacyInfo.xcprivacy` |
+| **Build / Release Script** | `./scripts/build-macos.sh [--ad-hoc]` & `./scripts/test-macos.sh` | `./scripts/archive-macos-release.sh` (Developer ID sign, optional `APNS_RELAY_URL`, app + `.appex` verification, Apple notarization, stapled DMG) |
+
+#### Free local builds (`FreeDev` / `FreeRelease`, zero paid account)
 
 ```bash
 cd apps/ios
@@ -465,6 +492,49 @@ swift test --filter PocketAgentCoreTests
 
 # Optional: copy built app to ~/Applications/PocketAgent.app:
 ./scripts/build-macos.sh --install
+```
+
+#### Paid Developer ID release, notarization & DMG (`PaidRelease`, macOS `mbp` ONLY, PA-427 / PA-428 / PA-429)
+
+> **Strictly macOS (`mbp`) only.** Requires a paid $99/yr Apple Developer Program membership, a **Developer ID
+> Application** signing certificate, and three macOS App IDs sharing App Group `group.com.shifamily.pocketagent`
+> in the Apple Developer Portal (`com.shifamily.pocketagent.macos` with Push Notifications, Time Sensitive
+> Notifications, iCloud Key-Value Storage sharing `$(TeamIdentifierPrefix)com.shifamily.pocketagent`, App Groups,
+> and Keychain Sharing; plus `com.shifamily.pocketagent.macos.widgets` and `com.shifamily.pocketagent.macos.share`
+> with App Groups and Keychain Sharing only). Direct server/Hub APNs automatically accepts both
+> `com.shifamily.pocketagent` and `com.shifamily.pocketagent.macos` under a single team `.p8` key (override via
+> optional `POCKETAGENT_APNS_MACOS_BUNDLE_ID` / `POCKETAGENT_HUB_APNS_MACOS_BUNDLE_ID`, or pass optional
+> `APNS_RELAY_URL=https://...` to `archive-macos-release.sh`). Never commit Team IDs, certificates, notary
+> keychain profiles, passwords, or `.p8` keys.
+
+```bash
+cd apps/ios
+
+# One-time setup on mbp to store notarytool credentials in your login Keychain:
+xcrun notarytool store-credentials "pocketagent-notary" \
+  --apple-id "<you@example.com>" \
+  --team-id "<10-CHAR-TEAM-ID>" \
+  --password "<app-specific-password>"
+
+# Archive, Developer ID sign, verify entitlements/Hardened Runtime, notarize & staple .app + .dmg:
+DEVELOPMENT_TEAM=<10-CHAR-TEAM-ID> \
+NOTARY_KEYCHAIN_PROFILE=pocketagent-notary \
+./scripts/archive-macos-release.sh
+
+# Headless / CI notarization using an App Store Connect API key (never committed):
+DEVELOPMENT_TEAM=<10-CHAR-TEAM-ID> \
+MARKETING_VERSION=1.0.0 \
+CURRENT_PROJECT_VERSION=42 \
+ASC_API_KEY_PATH=~/secrets/AuthKey_XXXXXXXXXX.p8 \
+ASC_API_KEY_ID=XXXXXXXXXX \
+ASC_API_ISSUER_ID=00000000-0000-0000-0000-000000000000 \
+./scripts/archive-macos-release.sh
+
+# Archive + Developer ID export + local verification without submitting to Apple Notary:
+DEVELOPMENT_TEAM=<10-CHAR-TEAM-ID> ./scripts/archive-macos-release.sh --skip-notarize
+
+# Cross-platform static verification of plists, entitlements, project.yml, and script syntax:
+./scripts/verify-macos-paid-config.sh
 ```
 
 ---

@@ -427,13 +427,20 @@ public struct QuickLookTempStaging: Sendable {
         guard fileURL.deletingLastPathComponent() == dirURL else {
             throw QuickLookStagingError.unsafePath
         }
-        try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        try MacFileProtection.createProtectedDirectory(at: baseDirectoryURL, fileManager: FileManager.default)
+        try MacFileProtection.createProtectedDirectory(at: dirURL, fileManager: FileManager.default)
         #if os(iOS)
         let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         #else
         let options: Data.WritingOptions = [.atomic]
         #endif
-        try data.write(to: fileURL, options: options)
+        do {
+            try data.write(to: fileURL, options: options)
+        } catch {
+            cleanup(directoryURL: dirURL)
+            throw error
+        }
+        MacFileProtection.protectFile(at: fileURL, fileManager: FileManager.default)
         return (dirURL, fileURL)
     }
 
@@ -442,6 +449,13 @@ public struct QuickLookTempStaging: Sendable {
         let resolvedDir = directoryURL.resolvingSymlinksInPath().standardizedFileURL.path
         guard resolvedDir.hasPrefix(resolvedBase + "/") else { return }
         try? FileManager.default.removeItem(at: directoryURL)
+    }
+
+    /// Removes every staged preview directory immediately (used on App Lock, logout,
+    /// server switch, deletion, or application termination).
+    @discardableResult
+    public func removeAll() -> Int {
+        pruneStaleDirectories(maxAgeSeconds: 0)
     }
 
     /// Sweeps stale preview directories left behind if the app was force-quit while Quick Look was open.

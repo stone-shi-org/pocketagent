@@ -216,6 +216,7 @@ const RawEnv = z.object({
   POCKETAGENT_APNS_KEY_ID: z.string().optional(),
   POCKETAGENT_APNS_TEAM_ID: z.string().optional(),
   POCKETAGENT_APNS_BUNDLE_ID: z.string().optional(),
+  POCKETAGENT_APNS_MACOS_BUNDLE_ID: z.string().optional(),
   POCKETAGENT_APNS_RELAY_URL: z.string().optional(),
   /** PA-371: Boot-time-only Android push settings (FCM HTTP v1 service-account JSON or UnifiedPush/ntfy relay). */
   POCKETAGENT_FCM_SERVICE_ACCOUNT_PATH: z.string().optional(),

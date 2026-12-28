@@ -2046,6 +2046,11 @@ public final class NativeChatStore: ObservableObject {
                 requiresWebLogin = true
                 onUnauthorized?()
                 return false
+            } catch let err as NativeChatError where Self.isRequiresInApp(err) || Self.isBusyError(err) {
+                guard !isLocked, stateGeneration == capturedGen else { return false }
+                isStreaming = false
+                onRequiresFullView?(target.fullWebHashRoute)
+                return false
             } catch {
                 guard !isLocked, stateGeneration == capturedGen else { return false }
                 isStreaming = false
@@ -2072,7 +2077,7 @@ public final class NativeChatStore: ObservableObject {
                 requiresWebLogin = true
                 onUnauthorized?()
                 return false
-            } catch let err as NativeChatError where Self.isRequiresInApp(err) {
+            } catch let err as NativeChatError where Self.isRequiresInApp(err) || Self.isBusyError(err) {
                 guard !isLocked, stateGeneration == capturedGen else { return false }
                 onRequiresFullView?(target.fullWebHashRoute)
                 return false

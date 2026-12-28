@@ -203,7 +203,16 @@ public struct StudyFlashcard: Identifiable, Equatable, Hashable, Sendable {
     /// Back-of-card rendered Markdown excerpt/body.
     public var answerMarkdown: String?
     public var isContentLoaded: Bool
+    public var isLoadingContent: Bool
+    public var contentLoadError: String?
     public var isOfflineCard: Bool
+
+    /// True strictly when this card carries a validated note `version` suitable for
+    /// `baseVersion` optimistic concurrency on `PATCH /learning/mastery`. Rating is refused
+    /// until a valid version is loaded so newer server edits are never silently overwritten.
+    public var canRate: Bool {
+        OfflineNoteRequestValidator.sanitizeVersion(version) != nil
+    }
 
     public init(
         vaultID: String,
@@ -224,6 +233,8 @@ public struct StudyFlashcard: Identifiable, Equatable, Hashable, Sendable {
         promptCues: [String] = [],
         answerMarkdown: String? = nil,
         isContentLoaded: Bool = false,
+        isLoadingContent: Bool = false,
+        contentLoadError: String? = nil,
         isOfflineCard: Bool = false
     ) {
         self.id = "\(hostID ?? "local"):\(vaultID):\(path)"
@@ -245,6 +256,8 @@ public struct StudyFlashcard: Identifiable, Equatable, Hashable, Sendable {
         self.promptCues = promptCues
         self.answerMarkdown = answerMarkdown
         self.isContentLoaded = isContentLoaded
+        self.isLoadingContent = isLoadingContent
+        self.contentLoadError = contentLoadError
         self.isOfflineCard = isOfflineCard
     }
 
@@ -900,7 +913,8 @@ public final class NativeStudyDeckStore: ObservableObject {
 
             // Hydrate immediately from opt-in OfflineNotesCache if available (zero network delay).
             if offlineCache.isEnabled {
-                let cached = offlineCache.notes(forServerID: profile.id.uuidString.lowercased())
+                let serverID = profile.id.uuidString.lowercased()
+                let cached = offlineCache.notes(forServerID: serverID)
                 let cachedByPath = Dictionary(
                     uniqueKeysWithValues: cached
                         .filter { $0.vaultId == vaultID && $0.hostId == hostID }
@@ -912,12 +926,15 @@ public final class NativeStudyDeckStore: ObservableObject {
                             from: hit.markdown,
                             fallbackPrereqs: deck[idx].prereqs
                         )
-                        deck[idx].version = hit.version
+                        deck[idx].version = OfflineNoteRequestValidator.sanitizeVersion(hit.version)
                         deck[idx].promptCues = extracted.promptCues
                         deck[idx].answerMarkdown = extracted.answerMarkdown
                         deck[idx].isContentLoaded = true
+                        deck[idx].isLoadingContent = false
+                        deck[idx].contentLoadError = nil
                     }
                 }
+                self.queuedOfflineCount = studyQueue.pendingCount(forServerID: serverID)
             }
 
             self.cards = deck
@@ -985,14 +1002,26 @@ public final class NativeStudyDeckStore: ObservableObject {
             asOfDate: today
         )
         let serverID = profile.id.uuidString.lowercased()
-        let effectiveBaseVersion = card.version ?? (offlineCache.isEnabled
-            ? offlineCache.cachedVersion(
-                forServerID: serverID,
-                hostId: card.hostID,
-                vaultId: card.vaultID,
-                path: card.path
+        let effectiveBaseVersion = OfflineNoteRequestValidator.sanitizeVersion(card.version) ?? (offlineCache.isEnabled
+            ? OfflineNoteRequestValidator.sanitizeVersion(
+                offlineCache.cachedVersion(
+                    forServerID: serverID,
+                    hostId: card.hostID,
+                    vaultId: card.vaultID,
+                    path: card.path
+                )
             )
             : nil)
+
+        guard let effectiveBaseVersion else {
+            let message = "Cannot rate until the latest note version is loaded."
+            if currentIndex < cards.count, cards[currentIndex].id == card.id, !cards[currentIndex].isLoadingContent {
+                cards[currentIndex].contentLoadError = cards[currentIndex].contentLoadError
+                    ?? "Note version unavailable — click Retry before rating."
+            }
+            errorMessage = message
+            return .failed(message)
+        }
 
         let update = QueuedMasteryUpdate(
             serverId: serverID,
@@ -1012,9 +1041,9 @@ public final class NativeStudyDeckStore: ObservableObject {
         if !effectiveOnline {
             isOfflineMode = true
             let persisted = enqueueOfflineRating(update: update, card: card, profile: profile)
-            advanceDeckAfterRating(rating: rating, schedule: schedule, newVersion: card.version)
+            advanceDeckAfterRating(rating: rating, schedule: schedule, newVersion: effectiveBaseVersion)
             if persisted {
-                queuedOfflineCount += 1
+                queuedOfflineCount = studyQueue.pendingCount(forServerID: serverID)
                 statusBanner = "Saved offline (\(queuedOfflineCount) queued on disk for sync)."
             } else {
                 statusBanner = memoryOnlyBannerMessage()
@@ -1034,9 +1063,17 @@ public final class NativeStudyDeckStore: ObservableObject {
         switch outcome {
         case .succeeded(let newVersion, let confirmedMastery, let confirmedLast, let confirmedNext):
             isOfflineMode = false
-            // Drop any superseded in-memory retry for this exact note since the server now has
-            // this newer confirmed mastery + version.
+            // Drop any superseded in-memory retry AND any stale disk-queued entry (including
+            // parked 409 conflicts) for this exact note BEFORE flushing remaining pending items
+            // so an older offline rating can never trigger a spurious conflict or clobber mastery.
             memoryOnlyUnsyncedUpdates.removeAll { $0.noteKey == update.noteKey }
+            studyQueue.removeForNote(
+                serverId: serverID,
+                hostId: card.hostID,
+                vaultId: card.vaultID,
+                path: card.path
+            )
+            queuedOfflineCount = offlineCache.isEnabled ? studyQueue.pendingCount(forServerID: serverID) : 0
             updateCardVersionInDeck(noteKey: update.noteKey, serverID: serverID, newVersion: newVersion)
             if offlineCache.isEnabled {
                 offlineCache.updateLessonMetadata(
@@ -1094,6 +1131,7 @@ public final class NativeStudyDeckStore: ObservableObject {
                     message: message
                 )
                 queuedID = enqueued.id
+                queuedOfflineCount = studyQueue.pendingCount(forServerID: serverID)
             }
             let conflict = StudyDeckConflictState(
                 card: card,
@@ -1120,12 +1158,12 @@ public final class NativeStudyDeckStore: ObservableObject {
             isOfflineMode = true
             let persisted = enqueueOfflineRating(update: update, card: card, profile: profile)
             if persisted {
-                queuedOfflineCount += 1
+                queuedOfflineCount = studyQueue.pendingCount(forServerID: serverID)
                 statusBanner = "Connection lost — queued rating offline (\(queuedOfflineCount) pending on disk)."
             } else {
                 statusBanner = memoryOnlyBannerMessage(prefix: "Connection lost — ")
             }
-            advanceDeckAfterRating(rating: rating, schedule: schedule, newVersion: card.version)
+            advanceDeckAfterRating(rating: rating, schedule: schedule, newVersion: effectiveBaseVersion)
             return .queuedOffline(schedule, persistedToDisk: persisted)
 
         case .permanentFailure(let msg):
@@ -1144,6 +1182,11 @@ public final class NativeStudyDeckStore: ObservableObject {
         guard let profile, let conflict = pendingConflict else {
             return .failed("No active mastery conflict to resolve.")
         }
+        guard let confirmedVersion = OfflineNoteRequestValidator.sanitizeVersion(conflict.serverVersion) else {
+            let msg = "Server did not return a current note version. Choose Keep Server to reload before retrying."
+            errorMessage = msg
+            return .failed(msg)
+        }
         let startGen = stateGeneration
         let serverID = profile.id.uuidString.lowercased()
 
@@ -1157,7 +1200,7 @@ public final class NativeStudyDeckStore: ObservableObject {
             mastery: conflict.schedule.mastery,
             lastReviewed: conflict.schedule.lastReviewed,
             nextReview: conflict.schedule.nextReview,
-            baseVersion: conflict.serverVersion,
+            baseVersion: confirmedVersion,
             originSerialized: profile.origin?.serialized,
             serverLabel: profile.name
         )
@@ -1174,10 +1217,14 @@ public final class NativeStudyDeckStore: ObservableObject {
             isOfflineMode = false
             if let qid = conflict.queuedUpdateID {
                 studyQueue.remove(id: qid)
-                if !conflict.advanceDeckOnResolve {
-                    queuedOfflineCount = max(0, queuedOfflineCount - 1)
-                }
             }
+            studyQueue.removeForNote(
+                serverId: serverID,
+                hostId: conflict.card.hostID,
+                vaultId: conflict.card.vaultID,
+                path: conflict.card.path
+            )
+            queuedOfflineCount = offlineCache.isEnabled ? studyQueue.pendingCount(forServerID: serverID) : 0
             if let memID = conflict.memoryUpdateID {
                 memoryOnlyUnsyncedUpdates.removeAll { $0.id == memID || $0.noteKey == retryUpdate.noteKey }
             } else {
@@ -1224,7 +1271,7 @@ public final class NativeStudyDeckStore: ObservableObject {
                 if let qid = conflict.queuedUpdateID {
                     persisted = studyQueue.resolveConflictApplyMine(
                         id: qid,
-                        confirmedServerVersion: conflict.serverVersion
+                        confirmedServerVersion: confirmedVersion
                     ) != nil
                 } else {
                     persisted = studyQueue.enqueue(
@@ -1236,7 +1283,7 @@ public final class NativeStudyDeckStore: ObservableObject {
                         mastery: retryUpdate.mastery,
                         lastReviewed: retryUpdate.lastReviewed,
                         nextReview: retryUpdate.nextReview,
-                        baseVersion: conflict.serverVersion,
+                        baseVersion: confirmedVersion,
                         originSerialized: retryUpdate.originSerialized,
                         serverLabel: retryUpdate.serverLabel
                     ) != nil
@@ -1251,9 +1298,7 @@ public final class NativeStudyDeckStore: ObservableObject {
                         lastReviewed: retryUpdate.lastReviewed,
                         nextReview: retryUpdate.nextReview
                     )
-                    if conflict.advanceDeckOnResolve {
-                        queuedOfflineCount += 1
-                    }
+                    queuedOfflineCount = studyQueue.pendingCount(forServerID: serverID)
                     statusBanner = "Connection lost — confirmed rating queued offline (\(queuedOfflineCount) pending on disk)."
                 } else {
                     upsertMemoryOnlyUpdate(retryUpdate, overrideBaseVersion: true)
@@ -1261,13 +1306,13 @@ public final class NativeStudyDeckStore: ObservableObject {
                 }
             } else {
                 // Opt-in Offline Cache is OFF: never write to disk, and NEVER drop the confirmed
-                // rating — hold it in memory with `conflict.serverVersion` preserved for retry.
+                // rating — hold it in memory with `confirmedVersion` preserved for retry.
                 upsertMemoryOnlyUpdate(retryUpdate, overrideBaseVersion: true)
                 persisted = false
                 statusBanner = memoryOnlyBannerMessage(prefix: "Connection lost — ")
             }
             if conflict.advanceDeckOnResolve {
-                advanceDeckAfterRating(rating: conflict.rating, schedule: conflict.schedule, newVersion: conflict.serverVersion)
+                advanceDeckAfterRating(rating: conflict.rating, schedule: conflict.schedule, newVersion: confirmedVersion)
             }
             return .queuedOffline(conflict.schedule, persistedToDisk: persisted)
 
@@ -1390,6 +1435,12 @@ public final class NativeStudyDeckStore: ObservableObject {
                 errorMessage = "Discarded unsynced rating for a different server origin."
                 continue
             }
+            guard OfflineNoteRequestValidator.sanitizeVersion(sentItem.baseVersion) != nil else {
+                memoryOnlyUnsyncedUpdates.removeAll { $0.id == itemID }
+                permanentFailures += 1
+                errorMessage = "Skipped unsynced rating missing a note version."
+                continue
+            }
 
             let sentRevision = sentItem.revision
             attempted += 1
@@ -1413,6 +1464,12 @@ public final class NativeStudyDeckStore: ObservableObject {
                 isOfflineMode = false
                 succeeded += 1
                 syncedOnlineCount += 1
+                studyQueue.removeForNote(
+                    serverId: serverID,
+                    hostId: sentItem.hostId,
+                    vaultId: sentItem.vaultId,
+                    path: sentItem.path
+                )
                 updateCardVersionInDeck(noteKey: sentItem.noteKey, serverID: serverID, newVersion: newVersion)
                 if let idx = memoryOnlyUnsyncedUpdates.firstIndex(where: { $0.id == sentItem.id }) {
                     if memoryOnlyUnsyncedUpdates[idx].revision == sentRevision {
@@ -1600,15 +1657,31 @@ public final class NativeStudyDeckStore: ObservableObject {
     public func handleNetworkAvailabilityChanged(isOnline: Bool, profile: ServerProfile?) async {
         lastKnownOnline = isOnline
         guard !isLocked, isOnline, let profile else { return }
+        let startGen = stateGeneration
+        let currentNeedsVersion = currentCard?.canRate == false
         if hasPendingRetryableUpdates {
             _ = await flushPendingUpdates(profile: profile)
+            guard !isLocked, stateGeneration == startGen else { return }
         } else if isOfflineMode {
             isOfflineMode = false
             if statusBanner?.localizedCaseInsensitiveContains("offline") == true {
                 statusBanner = "Back online — ratings will sync immediately."
             }
-            await prefetchCardContents(around: currentIndex, profile: profile, startGen: stateGeneration)
         }
+        if isOfflineMode || currentNeedsVersion || currentCard?.isContentLoaded == false {
+            isOfflineMode = false
+            await prefetchCardContents(around: currentIndex, profile: profile, startGen: startGen, retryFailed: true)
+        }
+    }
+
+    /// Retries fetching the current flashcard's note body and `baseVersion` after a slow or
+    /// failed load (or when an offline-cached note was missing a version).
+    public func retryCurrentCardLoad(profile: ServerProfile?) async {
+        guard !isLocked, let profile, currentIndex >= 0, currentIndex < cards.count else { return }
+        let startGen = stateGeneration
+        cards[currentIndex].contentLoadError = nil
+        errorMessage = nil
+        await hydrateCard(at: currentIndex, profile: profile, startGen: startGen)
     }
 
     /// Restarts the current study deck from card 0 (useful after finishing a session).
@@ -1835,10 +1908,14 @@ public final class NativeStudyDeckStore: ObservableObject {
                 due: isDue,
                 overdueDays: 0,
                 unlocked: true,
-                version: note.version,
+                version: OfflineNoteRequestValidator.sanitizeVersion(note.version),
                 promptCues: extracted.promptCues,
                 answerMarkdown: extracted.answerMarkdown,
                 isContentLoaded: true,
+                isLoadingContent: false,
+                contentLoadError: OfflineNoteRequestValidator.sanitizeVersion(note.version) == nil
+                    ? "Cached lesson is missing a note version. Reconnect and retry before rating."
+                    : nil,
                 isOfflineCard: true
             )
         }
@@ -1856,19 +1933,22 @@ public final class NativeStudyDeckStore: ObservableObject {
 
         cards = built
         initialDeckSize = built.count
+        queuedOfflineCount = studyQueue.pendingCount(forServerID: profile.id.uuidString.lowercased())
         statusBanner = built.isEmpty ? "No cached study lessons available offline yet." : banner
     }
 
     private func prefetchCardContents(
         around index: Int,
         profile: ServerProfile,
-        startGen: UInt64
+        startGen: UInt64,
+        retryFailed: Bool = false
     ) async {
         guard !isLocked, !isOfflineMode, stateGeneration == startGen else { return }
         let targetIndices = [index, index + 1].filter { $0 >= 0 && $0 < cards.count }
         for i in targetIndices {
             guard !isLocked, stateGeneration == startGen else { return }
-            if !cards[i].isContentLoaded {
+            let card = cards[i]
+            if (!card.isContentLoaded || !card.canRate) && !card.isLoadingContent && (retryFailed || card.contentLoadError == nil) {
                 await hydrateCard(at: i, profile: profile, startGen: startGen)
             }
         }
@@ -1881,6 +1961,9 @@ public final class NativeStudyDeckStore: ObservableObject {
     ) async {
         guard index >= 0 && index < cards.count else { return }
         let card = cards[index]
+        guard !card.isLoadingContent else { return }
+        cards[index].isLoadingContent = true
+        cards[index].contentLoadError = nil
         do {
             let doc = try await service.fetchLessonNote(
                 profile: profile,
@@ -1896,10 +1979,18 @@ public final class NativeStudyDeckStore: ObservableObject {
                 from: doc.content,
                 fallbackPrereqs: card.prereqs
             )
-            cards[index].version = doc.version
-            cards[index].promptCues = extracted.promptCues
-            cards[index].answerMarkdown = extracted.answerMarkdown
-            cards[index].isContentLoaded = true
+            let safeVersion = OfflineNoteRequestValidator.sanitizeVersion(doc.version)
+            let versionError = safeVersion == nil
+                ? "Server returned no version for this lesson. Retry before rating."
+                : nil
+            for idx in cards.indices where idx == index || cards[idx].id == card.id {
+                cards[idx].version = safeVersion
+                cards[idx].promptCues = extracted.promptCues
+                cards[idx].answerMarkdown = extracted.answerMarkdown
+                cards[idx].isContentLoaded = true
+                cards[idx].isLoadingContent = false
+                cards[idx].contentLoadError = versionError
+            }
 
             // Persist to opt-in OfflineNotesCache ONLY when toggle is explicitly ON.
             if offlineCache.isEnabled && !isLocked && isAuthenticated {
@@ -1913,7 +2004,7 @@ public final class NativeStudyDeckStore: ObservableObject {
                     path: card.path,
                     title: String(card.title.prefix(OfflineNotesLimits.maxTitleLength)),
                     markdown: trimmedBody,
-                    version: doc.version.count >= OfflineNotesLimits.minVersionLength ? doc.version : nil,
+                    version: safeVersion,
                     mastery: card.mastery,
                     lastReviewed: card.lastReviewed,
                     nextReview: card.nextReview,
@@ -1924,8 +2015,18 @@ public final class NativeStudyDeckStore: ObservableObject {
                 )
                 _ = offlineCache.upsert(req, forServerID: serverID)
             }
+        } catch let err as NativeNotesError where err == .unauthorized {
+            guard !isLocked, stateGeneration == startGen else { return }
+            clearAll()
+            isAuthenticated = false
+            errorMessage = err.errorDescription
+            onUnauthorized?()
         } catch {
-            // Leave card playable with its metadata & prompt cues even if note body fetch fails.
+            guard !isLocked, stateGeneration == startGen, index < cards.count, cards[index].id == card.id else {
+                return
+            }
+            cards[index].isLoadingContent = false
+            cards[index].contentLoadError = "Could not load note version (\(error.localizedDescription))."
         }
     }
 }
@@ -1934,6 +2035,9 @@ private struct StudyDeckServiceMasteryTransport: StudyMasteryTransport, Sendable
     let service: NativeStudyDeckService
 
     func sync(update: QueuedMasteryUpdate, profile: ServerProfile) async -> StudyMasterySyncOutcome {
-        await service.syncMastery(profile: profile, update: update)
+        guard OfflineNoteRequestValidator.sanitizeVersion(update.baseVersion) != nil else {
+            return .permanentFailure("Skipped queued rating missing a note version.")
+        }
+        return await service.syncMastery(profile: profile, update: update)
     }
 }

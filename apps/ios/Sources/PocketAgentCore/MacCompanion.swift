@@ -893,6 +893,79 @@ public final class MacHotkeyConfigurationStore: @unchecked Sendable {
     }
 }
 
+// MARK: - macOS App Lock Idle Timeout Policy (PA-417)
+
+/// Closed set of inactivity timeouts for optional macOS Touch ID / account password App Lock.
+public enum MacAppLockIdleTimeout: Int, Codable, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+    case never = 0
+    case oneMinute = 60
+    case fiveMinutes = 300
+    case fifteenMinutes = 900
+    case thirtyMinutes = 1800
+
+    public static let defaultTimeout: MacAppLockIdleTimeout = .fiveMinutes
+
+    public var id: Int { rawValue }
+
+    public var seconds: TimeInterval { TimeInterval(rawValue) }
+
+    public var displayName: String {
+        switch self {
+        case .never: return "Never"
+        case .oneMinute: return "1 minute"
+        case .fiveMinutes: return "5 minutes"
+        case .fifteenMinutes: return "15 minutes"
+        case .thirtyMinutes: return "30 minutes"
+        }
+    }
+}
+
+/// Pure Foundation evaluator determining whether macOS App Lock should engage
+/// based on reported HID idle duration.
+public enum MacAppLockIdleEvaluator {
+    public static func shouldLock(
+        isEnabled: Bool,
+        isLocked: Bool,
+        timeout: MacAppLockIdleTimeout,
+        idleSeconds: TimeInterval
+    ) -> Bool {
+        guard isEnabled, !isLocked, timeout != .never else { return false }
+        guard idleSeconds.isFinite, idleSeconds >= 0 else { return false }
+        return idleSeconds >= timeout.seconds
+    }
+}
+
+/// Persists `MacAppLockIdleTimeout` and `lockOnDisplaySleep` in `UserDefaults`.
+public struct MacAppLockPreferencesStore: Sendable {
+    public static let idleTimeoutDefaultsKey = "com.shifamily.pocketagent.macos.appLock.idleTimeoutSeconds"
+    public static let lockOnDisplaySleepDefaultsKey = "com.shifamily.pocketagent.macos.appLock.lockOnDisplaySleep"
+
+    public init() {}
+
+    public func loadIdleTimeout(from defaults: UserDefaults = .standard) -> MacAppLockIdleTimeout {
+        guard defaults.object(forKey: Self.idleTimeoutDefaultsKey) != nil else {
+            return .defaultTimeout
+        }
+        let raw = defaults.integer(forKey: Self.idleTimeoutDefaultsKey)
+        return MacAppLockIdleTimeout(rawValue: raw) ?? .defaultTimeout
+    }
+
+    public func saveIdleTimeout(_ timeout: MacAppLockIdleTimeout, to defaults: UserDefaults = .standard) {
+        defaults.set(timeout.rawValue, forKey: Self.idleTimeoutDefaultsKey)
+    }
+
+    public func loadLockOnDisplaySleep(from defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: Self.lockOnDisplaySleepDefaultsKey) != nil else {
+            return true
+        }
+        return defaults.bool(forKey: Self.lockOnDisplaySleepDefaultsKey)
+    }
+
+    public func saveLockOnDisplaySleep(_ enabled: Bool, to defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: Self.lockOnDisplaySleepDefaultsKey)
+    }
+}
+
 // MARK: - macOS Bridge Capabilities & Window Routing Policy
 
 public extension BridgeCapabilities {
@@ -902,23 +975,23 @@ public extension BridgeCapabilities {
             localNotify: true,
             apns: false,
             multiWindow: true,
-            audioSession: false,
+            audioSession: true,
             pencilKit: false,
             liveActivities: false,
             documentScanner: false,
-            spotlight: false,
+            spotlight: true,
             haptics: false,
-            nativeChrome: false,
-            quickLook: false,
+            nativeChrome: true,
+            quickLook: true,
             commandPalette: true,
-            nativeDrop: false,
-            offlineNotes: false,
-            voiceMode: false,
-            spokenCues: false,
-            attentionInbox: false,
+            nativeDrop: true,
+            offlineNotes: true,
+            voiceMode: true,
+            spokenCues: true,
+            attentionInbox: true,
             liveTextScanner: false,
-            pipStatusMonitor: false,
-            diffViewer: false,
+            pipStatusMonitor: true,
+            diffViewer: true,
             terminalControls: false
         )
     }
@@ -1102,5 +1175,257 @@ public enum MacWindowRoutingPolicy {
             return .openNewWindow
         }
         return .reuseWindow(best.element.windowID)
+    }
+}
+
+// MARK: - macOS Native Fast-Path Routing & Inspector Coordination Policy (PA-418)
+
+/// Result of routing a line-level **Ask Agent** request from the docked macOS
+/// `MacWorkspaceInspectorView` while Native Fast-Path is active.
+/// Strictly pre-fills the composer — never auto-sends.
+public enum MacFastPathAskAgentResolution: Equatable, Sendable {
+    /// The currently open native chat matches the payload; append directly to its draft.
+    case appendToActive
+    /// Another structured session or Pocket Agent chat matches; pre-fill its in-memory
+    /// draft and select it in `FastPathRouter` without sending.
+    case prefillAndSelect(FastPathTargetSelection)
+    /// Target is a terminal session, not currently loaded as a native chat, or locked;
+    /// caller should fall back to copying the reference (never auto-sending).
+    case fallbackCopyOrWeb
+}
+
+/// Pure Foundation-only policy helpers for `PocketAgentMac` Native Fast-Path (PA-418).
+public enum MacFastPathPolicy {
+    /// Determines whether a newly opened macOS `WindowGroup` should start in `WKWebView`
+    /// even when Native Fast-Path is enabled.
+    ///
+    /// - `nil` or a bare server root URL (e.g. `⌘N` New Window `https://hub.example.com`,
+    ///   `https://hub.example.com/`, or `https://hub.example.com/#/`) stays on Native Home.
+    /// - Breakout windows (`isBreakout == true`) or deep routes (non-root fragment such as
+    ///   `#/s/<id>`, `#/planner/<id>`, `#/notes/<id>`, or non-root path such as `/code/...`)
+    ///   open directly in `WKWebView`.
+    public static func shouldStartInWebView(
+        launchRequest: WindowLaunchRequest?,
+        profile: ServerProfile?
+    ) -> Bool {
+        guard let launchRequest else { return false }
+        if launchRequest.isBreakout { return true }
+        guard let reqURL = launchRequest.url else { return false }
+
+        if URLRoutingPolicy.isBreakoutOrMultiWindowURL(reqURL) {
+            return true
+        }
+
+        if let fragment = reqURL.fragment {
+            let trimmed = fragment.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != "/" {
+                return true
+            }
+        }
+
+        if let query = reqURL.query, !query.isEmpty {
+            return true
+        }
+
+        let reqPath = reqURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let basePath = profile?.url?.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
+        if reqPath != basePath && !reqPath.isEmpty {
+            return true
+        }
+
+        return false
+    }
+
+    /// Suppresses `WKWebView` load error banners while the WebView is silently pre-warming
+    /// off-screen behind `MacNativeHomeView` or while App Lock is active.
+    public static func shouldShowWebLoadError(
+        isHiddenForFastPath: Bool,
+        isLocked: Bool,
+        error: String?
+    ) -> Bool {
+        guard !isHiddenForFastPath, !isLocked, let error else { return false }
+        return !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Computes the macOS window title when Native Fast-Path is visible, always redacting
+    /// to `"PocketAgent"` while locked via `AppLockPolicy`.
+    public static func effectiveNativeWindowTitle(
+        profileName: String?,
+        selectedTarget: FastPathTargetSelection?,
+        isLocked: Bool,
+        isShowingMissionControl: Bool = false
+    ) -> WindowTitlePayload {
+        guard !isLocked else { return .defaultTitle }
+        let raw: WindowTitlePayload
+        if isShowingMissionControl {
+            let subtitle = (profileName?.isEmpty == false) ? profileName : nil
+            raw = WindowTitlePayload(title: "Mission Control", subtitle: subtitle)
+        } else if let selectedTarget {
+            let subtitle: String?
+            if let profileName, !profileName.isEmpty {
+                subtitle = "\(profileName) · \(selectedTarget.subtitle)"
+            } else {
+                subtitle = selectedTarget.subtitle
+            }
+            raw = WindowTitlePayload(title: selectedTarget.displayTitle, subtitle: subtitle)
+        } else if let profileName, !profileName.isEmpty {
+            raw = WindowTitlePayload(title: WindowTitleConstants.defaultTitle, subtitle: profileName)
+        } else {
+            raw = .defaultTitle
+        }
+        return AppLockPolicy.effectiveWindowTitle(raw, isLocked: isLocked)
+    }
+
+    /// True when handing off from Native Fast-Path to `WKWebView` on HTTP 401 should
+    /// reload an already-ready WebView (so a stale authenticated SPA transitions to login)
+    /// without triggering reload loops when already unauthenticated or freshly mounted.
+    public static func shouldReloadWebViewOnUnauthorized(
+        wasAuthenticated: Bool,
+        warmupState: FastPathWebWarmupState,
+        isLocked: Bool
+    ) -> Bool {
+        !isLocked && wasAuthenticated && warmupState == .ready
+    }
+
+    /// Resolves where an **Ask Agent** diff/code line pre-fill should land while Native
+    /// Fast-Path is visible. Strictly pre-fill only — never auto-sends.
+    public static func resolveAskAgentTarget(
+        payload: DiffViewerAskAgentPayload,
+        activeTarget: FastPathTargetSelection?,
+        sessions: [FleetSessionItem],
+        plannerChats: [FleetPlannerChatItem],
+        isLocked: Bool
+    ) -> MacFastPathAskAgentResolution {
+        guard !isLocked else { return .fallbackCopyOrWeb }
+
+        if let activeTarget {
+            switch activeTarget {
+            case .codingSession(let sid, let hid, _, _, _, _, _):
+                if payload.kind == .session && sid == payload.sessionId && hid == payload.hostId {
+                    return .appendToActive
+                }
+            case .plannerChat(let cid, let hid, _, _, _):
+                if payload.kind == .plannerChat && cid == payload.sessionId && hid == payload.hostId {
+                    return .appendToActive
+                }
+            case .conversation, .terminalSession, .notesVault, .docWorkspace:
+                break
+            }
+        }
+
+        switch payload.kind {
+        case .session:
+            if let matched = sessions.first(where: {
+                $0.sessionID == payload.sessionId && $0.hostID == payload.hostId && !$0.isTerminal
+            }), let target = matched.nativeChatTarget {
+                return .prefillAndSelect(target)
+            }
+        case .plannerChat:
+            if let matched = plannerChats.first(where: {
+                $0.chatID == payload.sessionId && $0.hostID == payload.hostId
+            }) {
+                return .prefillAndSelect(matched.nativeChatTarget)
+            }
+        }
+
+        return .fallbackCopyOrWeb
+    }
+
+    /// Concise human-readable label for the persistent `< Native Home` return bar.
+    public static func handoffReasonLabel(_ reason: WebViewHandoffReason) -> String {
+        switch reason {
+        case .fullWebView: return "Full Web"
+        case .terminal: return "Terminal (Web)"
+        case .notes: return "Notes (Web)"
+        case .compose: return "New Session (Web)"
+        case .route: return "Web View"
+        case .authRequired: return "Sign In"
+        case .fastPathDisabled: return "Web View"
+        }
+    }
+
+    // MARK: - M1C Mission Control, Launcher & Usage Policy (PA-419)
+
+    /// Merges partial-fetch warnings from `NativeMissionControlStore` with deterministic
+    /// notices for any enabled Hub hosts that are currently offline (unless all enabled
+    /// hosts are already offline and covered by the store's summary warning).
+    public static func effectiveMissionControlWarnings(
+        storeWarnings: [String],
+        hosts: [FleetHostItem],
+        isHub: Bool
+    ) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        func appendUnique(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            result.append(trimmed)
+        }
+        for warning in storeWarnings {
+            appendUnique(warning)
+        }
+        guard isHub else { return result }
+        let enabledHosts = hosts.filter(\.enabled)
+        let offlineHosts = enabledHosts.filter { !$0.online }
+        // If every enabled host is offline, `NativeMissionControlClient` already emits
+        // an aggregate warning; only emit per-host offline notices for partial outages.
+        if !offlineHosts.isEmpty && offlineHosts.count == enabledHosts.count && result.isEmpty {
+            appendUnique("All Hub hosts are currently offline.")
+        } else if !offlineHosts.isEmpty && offlineHosts.count < enabledHosts.count {
+            let sortedLabels = offlineHosts
+                .map { host -> String in
+                    let trimmed = host.label.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return trimmed.isEmpty ? host.id : trimmed
+                }
+                .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            for label in sortedLabels {
+                let alreadyMentioned = result.contains {
+                    $0.localizedCaseInsensitiveContains(label)
+                }
+                if !alreadyMentioned {
+                    appendUnique("\(label): host is offline (not included in board).")
+                }
+            }
+        }
+        return result
+    }
+
+    /// Resolves where `MacShellWindowView` should route immediately after creating a
+    /// coding session or Pocket Agent chat in `MacNewSessionSheet`.
+    ///
+    /// When Native Fast-Path is disabled, routes directly to the pre-warmed `WKWebView`
+    /// so the newly created session is visible immediately rather than hidden behind WebView.
+    /// When Fast-Path is enabled, delegates to `NativeSessionLaunchResult.destination(useNativeTerminal:)`.
+    public static func resolveNewSessionDestination(
+        result: NativeSessionLaunchResult,
+        isFastPathEnabled: Bool,
+        useNativeTerminal: Bool
+    ) -> NativeSessionLaunchDestination {
+        guard isFastPathEnabled else {
+            return .webView(
+                hashRoute: result.hashRoute,
+                reason: result.isTerminal ? .terminal : .route
+            )
+        }
+        return result.destination(useNativeTerminal: useNativeTerminal)
+    }
+
+    /// True when `MacNewSessionSheet` can safely hand off an optional initial prompt
+    /// strictly in memory to `NativeChatStore.queueInitialPromptForLaunch` upon creation.
+    public static func canQueueInitialPromptOnLaunch(
+        isFastPathEnabled: Bool,
+        isLocked: Bool
+    ) -> Bool {
+        isFastPathEnabled && !isLocked && AppLockPolicy.allowsSessionLauncherPresentation(isLocked: isLocked)
+    }
+
+    /// True when the compact concentric Usage & Quota ring bar should render in `MacNativeHomeView`.
+    public static func shouldPresentUsageRings(
+        renderableCount: Int,
+        isLoading: Bool,
+        isLocked: Bool
+    ) -> Bool {
+        guard AppLockPolicy.allowsUsagePresentation(isLocked: isLocked) else { return false }
+        return renderableCount > 0 || isLoading
     }
 }

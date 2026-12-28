@@ -90,6 +90,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
     @Published var errorMessage: String?
 
     private let stagingStore: VoiceMemoStagingStore
+    private let audioLeaseID = UUID()
     private var recorder: AVAudioRecorder?
     private var activeRecordingID: UUID?
     private var activeRecordingURL: URL?
@@ -100,17 +101,37 @@ final class MacVoiceMemoRecorder: ObservableObject {
         self.stagingStore = stagingStore
     }
 
+    deinit {
+        let leaseID = audioLeaseID
+        Task { @MainActor in
+            MacAudioCoordinator.shared.releaseMicLease(for: leaseID)
+        }
+    }
+
     func startRecording() async {
         guard !isRecording else { return }
         errorMessage = nil
 
-        let granted = await Self.requestMicrophoneAccess()
+        let granted = await MacAudioCoordinator.requestMicrophonePermission()
         guard granted else {
             errorMessage = "Microphone access is required to record a voice memo."
             return
         }
 
-        discardRecording()
+        let leaseResult = MacAudioCoordinator.shared.acquireMicLease(
+            for: audioLeaseID,
+            owner: .voiceMemo
+        )
+        guard leaseResult.isAcquired else {
+            if case .busy(let owner) = leaseResult {
+                errorMessage = OnDeviceSpeechBlockReason.micBusy(owner).userMessage
+            } else {
+                errorMessage = "Microphone is currently in use."
+            }
+            return
+        }
+
+        discardRecording(releaseLease: false)
 
         do {
             let target = try stagingStore.prepareRecordingTarget()
@@ -125,6 +146,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
             avRecorder.isMeteringEnabled = true
             guard avRecorder.record() else {
                 stagingStore.cleanup(fileURL: target.fileURL)
+                MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
                 errorMessage = "Could not start microphone recording."
                 return
             }
@@ -153,6 +175,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
                 }
             }
         } catch {
+            MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
             errorMessage = "Could not start recording: \(error.localizedDescription)"
         }
     }
@@ -163,6 +186,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
 
         guard isRecording, let avRecorder = recorder else {
             isRecording = false
+            MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
             return
         }
         let duration = max(elapsedSeconds, avRecorder.currentTime)
@@ -170,6 +194,7 @@ final class MacVoiceMemoRecorder: ObservableObject {
         self.recorder = nil
         self.isRecording = false
         self.normalizedLevel = 0
+        MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
 
         guard let id = activeRecordingID,
               let fileURL = activeRecordingURL,
@@ -198,12 +223,22 @@ final class MacVoiceMemoRecorder: ObservableObject {
         return try stagingStore.readAttachmentPayload(for: memo)
     }
 
-    func discardRecording() {
+    func cleanupCommittedMemo(id: UUID) {
+        if let memo = recordedMemo, memo.id == id {
+            stagingStore.cleanup(memo: memo)
+            recordedMemo = nil
+        }
+    }
+
+    func discardRecording(releaseLease: Bool = true) {
         meterTask?.cancel()
         meterTask = nil
         if let avRecorder = recorder {
             avRecorder.stop()
             recorder = nil
+        }
+        if releaseLease {
+            MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
         }
         if let activeURL = activeRecordingURL {
             stagingStore.cleanup(fileURL: activeURL)
@@ -218,23 +253,6 @@ final class MacVoiceMemoRecorder: ObservableObject {
         isRecording = false
         elapsedSeconds = 0
         normalizedLevel = 0
-    }
-
-    private nonisolated static func requestMicrophoneAccess() async -> Bool {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            return true
-        case .denied, .restricted:
-            return false
-        case .notDetermined:
-            return await withCheckedContinuation { continuation in
-                AVCaptureDevice.requestAccess(for: .audio) { granted in
-                    continuation.resume(returning: granted)
-                }
-            }
-        @unknown default:
-            return false
-        }
     }
 }
 
@@ -263,12 +281,20 @@ final class MacSpeechDictationController: ObservableObject {
 
     var onTranscriptUpdate: ((String) -> Void)?
 
+    private let audioLeaseID = UUID()
     private var generation: UInt64 = 0
     #if canImport(Speech)
     private var audioEngine: AVAudioEngine?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     #endif
+
+    deinit {
+        let leaseID = audioLeaseID
+        Task { @MainActor in
+            MacAudioCoordinator.shared.releaseMicLease(for: leaseID)
+        }
+    }
 
     func start(allowCloudFallback: Bool = false) async {
         guard !isListening else { return }
@@ -299,8 +325,21 @@ final class MacSpeechDictationController: ObservableObject {
             return
         }
 
+        let leaseResult = MacAudioCoordinator.shared.acquireMicLease(
+            for: audioLeaseID,
+            owner: .onDeviceDictation
+        )
+        guard leaseResult.isAcquired else {
+            if case .busy(let owner) = leaseResult {
+                errorMessage = OnDeviceSpeechBlockReason.micBusy(owner).userMessage
+            } else {
+                errorMessage = "Microphone is currently in use."
+            }
+            return
+        }
+
         do {
-            teardown()
+            teardown(releaseLease: false)
             let request = SFSpeechAudioBufferRecognitionRequest()
             request.shouldReportPartialResults = true
             request.requiresOnDeviceRecognition = supportsOnDevice
@@ -333,7 +372,7 @@ final class MacSpeechDictationController: ObservableObject {
                 }
             }
         } catch {
-            teardown()
+            teardown(releaseLease: true)
             isListening = false
             errorMessage = "Could not start dictation: \(error.localizedDescription)"
         }
@@ -344,20 +383,20 @@ final class MacSpeechDictationController: ObservableObject {
 
     func stop() {
         generation &+= 1
-        teardown()
+        teardown(releaseLease: true)
         isListening = false
     }
 
     func cancel() {
         generation &+= 1
-        teardown()
+        teardown(releaseLease: true)
         isListening = false
         transcript = ""
         cloudDisclosureMessage = nil
         errorMessage = nil
     }
 
-    private func teardown() {
+    private func teardown(releaseLease: Bool) {
         #if canImport(Speech)
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
@@ -369,6 +408,9 @@ final class MacSpeechDictationController: ObservableObject {
             audioEngine = nil
         }
         #endif
+        if releaseLease {
+            MacAudioCoordinator.shared.releaseMicLease(for: audioLeaseID)
+        }
     }
 
     #if canImport(Speech)
@@ -474,15 +516,46 @@ final class MacQuickCaptureViewModel: ObservableObject {
         return vaultsByHost[key] ?? []
     }
 
-    func prepareForPresentation() {
+    func prepareForPresentation(
+        prefillHostID: String? = nil,
+        prefillVaultID: String? = nil,
+        prefillDestination: CaptureDestination? = nil,
+        prefillText: String? = nil,
+        prefillURL: String? = nil
+    ) {
         errorMessage = nil
         statusBanner = nil
         loadCachedHints()
+        applyPrefill(hostID: prefillHostID, vaultID: prefillVaultID, destination: prefillDestination)
+        if let prefillURL, !prefillURL.isEmpty {
+            urlText = prefillURL
+        }
+        if let prefillText, !prefillText.isEmpty {
+            noteText = prefillText
+        }
         Task { @MainActor in
             if let profile = appState.serverStore.activeProfile {
                 await appState.refreshCaptureHints(for: profile)
                 loadCachedHints()
+                applyPrefill(hostID: prefillHostID, vaultID: prefillVaultID, destination: prefillDestination)
             }
+        }
+    }
+
+    private func applyPrefill(
+        hostID: String?,
+        vaultID: String?,
+        destination: CaptureDestination?
+    ) {
+        if let destination {
+            self.destination = destination
+        }
+        if let hostID, appState.serverStore.activeProfile?.kind == .hub,
+           hosts.contains(where: { $0.id == hostID }) {
+            selectedHostID = hostID
+        }
+        if let vaultID, availableVaults.contains(where: { $0.id == vaultID }) {
+            selectedVaultID = vaultID
         }
     }
 
@@ -627,7 +700,7 @@ final class MacQuickCaptureViewModel: ObservableObject {
         }
         let input = CaptureSubmissionInput(
             destination: destination,
-            isLocked: false,
+            isLocked: appState.isLocked,
             hasServerProfile: appState.serverStore.activeProfile != nil,
             hasVault: selectedVaultID != nil && !availableVaults.isEmpty,
             urlText: urlText,
@@ -641,6 +714,10 @@ final class MacQuickCaptureViewModel: ObservableObject {
     }
 
     func submit() async -> Bool {
+        guard !appState.isLocked else {
+            errorMessage = CaptureSubmissionBlocker.locked.userMessage
+            return false
+        }
         guard let profile = appState.serverStore.activeProfile else {
             errorMessage = CaptureSubmissionBlocker.noServerConfigured.userMessage
             return false
@@ -708,6 +785,17 @@ final class MacQuickCaptureViewModel: ObservableObject {
         switch result {
         case .succeeded, .deduplicated:
             applyCleanup(CaptureDestinationPolicy.postCommitCleanup(for: plan, outcome: .delivered))
+            if plan.destination.requiresVault {
+                NotificationCenter.default.post(
+                    name: .pocketAgentMacQuickCaptureCommitted,
+                    object: MacQuickCaptureCommittedEvent(
+                        profileID: profile.id,
+                        hostID: hostID,
+                        vaultID: vaultID,
+                        destination: plan.destination
+                    )
+                )
+            }
             statusBanner = plan.destination.shortSuccessToast
             return true
 
@@ -803,9 +891,25 @@ public final class MacQuickCapturePanelController {
         }
     }
 
-    public func show() {
+    public func show(
+        prefillHostID: String? = nil,
+        prefillVaultID: String? = nil,
+        prefillDestination: CaptureDestination? = nil,
+        prefillText: String? = nil,
+        prefillURL: String? = nil
+    ) {
+        guard !appState.isLocked else {
+            dismiss()
+            return
+        }
         let panel = ensurePanel()
-        viewModel.prepareForPresentation()
+        viewModel.prepareForPresentation(
+            prefillHostID: prefillHostID,
+            prefillVaultID: prefillVaultID,
+            prefillDestination: prefillDestination,
+            prefillText: prefillText,
+            prefillURL: prefillURL
+        )
         centerPanelUpperThird(panel)
         panel.makeKeyAndOrderFront(nil)
     }
@@ -1061,6 +1165,10 @@ public final class MacCommandPalettePanelController {
     }
 
     public func show() {
+        guard !appState.isLocked else {
+            dismiss()
+            return
+        }
         let panel = ensurePanel()
         centerPanelUpperThird(panel)
         panel.makeKeyAndOrderFront(nil)
@@ -1196,6 +1304,13 @@ private struct MacCommandPaletteView: View {
         .onChange(of: query) { _, _ in
             selectedIndex = 0
         }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked {
+                query = ""
+                selectedIndex = 0
+                onDismiss()
+            }
+        }
         .onKeyPress(.upArrow) {
             if !results.isEmpty {
                 selectedIndex = max(0, selectedIndex - 1)
@@ -1247,7 +1362,7 @@ private struct MacCommandPaletteView: View {
             case .openApprovals:
                 appState.openRouteInWindow(item.route, preferNewWindow: openInNewWindow)
             case .openOfflineReader:
-                appState.openMainWindow()
+                appState.openOfflineReaderInWindow()
             }
             return
         }

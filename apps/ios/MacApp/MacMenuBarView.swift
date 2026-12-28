@@ -41,6 +41,35 @@ public struct MacMenuBarView: View {
 
     public var body: some View {
         let status = appState.menuBarStatus
+        Group {
+            if appState.isLocked {
+                VStack(spacing: 0) {
+                    MacLockScreenView(appLock: appState.appLock, compact: true)
+                    Divider()
+                    menuRow(title: "Quit PocketAgent", systemImage: "power", shortcut: "⌘Q") {
+                        NSApp.terminate(nil)
+                    }
+                    .padding(8)
+                }
+                .frame(width: 300)
+            } else {
+                unlockedBody(status: status)
+            }
+        }
+        .onAppear {
+            wireWindowOpener()
+            if !appState.isLocked {
+                Task { @MainActor in
+                    await appState.refreshAll()
+                }
+            }
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked { actionFeedback = nil }
+        }
+    }
+
+    private func unlockedBody(status: MacMenuBarStatusModel) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection(status: status)
             Divider()
@@ -57,6 +86,14 @@ public struct MacMenuBarView: View {
                             .padding(.vertical, 4)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 6))
+                    }
+
+                    if appState.meetingRecorder.isRecording || appState.meetingRecorder.isPaused {
+                        activeMeetingBanner
+                    }
+
+                    if !appState.attentionInboxStore.browserHelps.isEmpty {
+                        browserHelpsSection
                     }
 
                     if !appState.attentionInboxStore.approvals.isEmpty {
@@ -92,12 +129,6 @@ public struct MacMenuBarView: View {
             quickLinksFooter
         }
         .frame(width: 360)
-        .onAppear {
-            wireWindowOpener()
-            Task { @MainActor in
-                await appState.refreshAll()
-            }
-        }
     }
 
     private func wireWindowOpener() {
@@ -123,6 +154,10 @@ public struct MacMenuBarView: View {
                     Text(appState.serverStore.activeProfile?.name ?? "PocketAgent")
                         .font(.headline)
                         .lineLimit(1)
+                    if let profile = appState.serverStore.activeProfile,
+                       let tag = profile.colorTag {
+                        MacHostColorBadgePill(tag: tag, label: tag.displayName, compact: true)
+                    }
                     if let kind = appState.serverStore.activeProfile?.kind, kind != .unknown {
                         Text(kind == .hub ? "Hub" : "Server")
                             .font(.caption2.weight(.medium))
@@ -172,24 +207,47 @@ public struct MacMenuBarView: View {
 
     private func summaryPills(status: MacMenuBarStatusModel) -> some View {
         HStack(spacing: 8) {
-            statusMetricTile(
-                title: "Agents",
-                value: "\(status.runningAgents)",
-                icon: "bolt.fill",
-                tint: status.runningAgents > 0 ? .blue : .secondary
-            )
-            statusMetricTile(
-                title: "Approvals",
-                value: "\(status.pendingApprovals)",
-                icon: "exclamationmark.shield.fill",
-                tint: status.pendingApprovals > 0 ? .red : .secondary
-            )
-            statusMetricTile(
-                title: "CI",
-                value: status.ciSummaryText ?? "—",
-                icon: status.ciFailedCount > 0 ? "xmark.octagon.fill" : "checkmark.circle",
-                tint: status.ciFailedCount > 0 ? .red : (status.ciStatusKnown ? .green : .secondary)
-            )
+            Button {
+                wireWindowOpener()
+                appState.openMissionControlInWindow()
+            } label: {
+                statusMetricTile(
+                    title: "Agents",
+                    value: "\(status.runningAgents)",
+                    icon: "bolt.fill",
+                    tint: status.runningAgents > 0 ? .blue : .secondary
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            Button {
+                wireWindowOpener()
+                appState.openAttentionInboxInWindow(section: .approvals)
+            } label: {
+                statusMetricTile(
+                    title: "Approvals",
+                    value: "\(status.pendingApprovals)",
+                    icon: "exclamationmark.shield.fill",
+                    tint: status.pendingApprovals > 0 ? .red : .secondary
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            Button {
+                wireWindowOpener()
+                appState.openAttentionInboxInWindow(section: .ci)
+            } label: {
+                statusMetricTile(
+                    title: "CI",
+                    value: status.ciSummaryText ?? "—",
+                    icon: status.ciFailedCount > 0 ? "xmark.octagon.fill" : "checkmark.circle",
+                    tint: status.ciFailedCount > 0 ? .red : (status.ciStatusKnown ? .green : .secondary)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.serverStore.activeProfile == nil)
         }
     }
 
@@ -211,6 +269,57 @@ public struct MacMenuBarView: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Shared Browser Help Needed
+
+    private var browserHelpsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Browser Help Needed", systemImage: "globe.badge.chevron.backward")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+
+            ForEach(appState.attentionInboxStore.browserHelps.prefix(4)) { item in
+                VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(item.chatTitle)
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                            if let host = item.hostLabel, !host.isEmpty {
+                                Text("· \(host)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(item.reason)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    HStack(spacing: 8) {
+                        Button("Take Over") {
+                            wireWindowOpener()
+                            appState.openSharedBrowserInWindow(item.openRequest)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.small)
+
+                        Spacer()
+
+                        Button("Full Web") {
+                            wireWindowOpener()
+                            appState.openRouteInWindow(item.route, preferNewWindow: false)
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(8)
+                .background(.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
     }
 
     // MARK: - Pending Approvals (Explicit Click Required — Never Auto-Approves)
@@ -238,9 +347,17 @@ public struct MacMenuBarView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                 if let host = item.hostLabel, !host.isEmpty {
-                                    Text("· \(host)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    if let badge = HostColorTagResolver.resolveBadge(
+                                        for: appState.serverStore.activeProfile,
+                                        hostID: item.hostID,
+                                        hostLabel: host
+                                    ) {
+                                        MacHostColorBadgePill(badge: badge, compact: true)
+                                    } else {
+                                        Text("· \(host)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                 }
                             }
                         }
@@ -317,6 +434,14 @@ public struct MacMenuBarView: View {
                     }
                     Spacer()
 
+                    Button("Logs") {
+                        wireWindowOpener()
+                        appState.openCiLogViewerInWindow(MacOpsPolicy.ciLogRequest(from: item))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Inspect CI build logs")
+
                     Button("Send") {
                         Task { @MainActor in
                             _ = await appState.sendCIFailureToAgent(itemID: item.id)
@@ -356,9 +481,16 @@ public struct MacMenuBarView: View {
                         Circle()
                             .fill(host.isHealthy ? Color.green : Color.orange)
                             .frame(width: 7, height: 7)
-                        Text(host.label)
-                            .font(.subheadline)
-                            .lineLimit(1)
+                        if let tag = HostColorTagResolver.resolveTag(
+                            for: appState.serverStore.activeProfile,
+                            hostID: host.id
+                        ) {
+                            MacHostColorBadgePill(tag: tag, label: host.label, compact: true)
+                        } else {
+                            Text(host.label)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                        }
                         Spacer()
                         if host.pendingApprovals > 0 {
                             Text("\(host.pendingApprovals) approval")
@@ -412,6 +544,43 @@ public struct MacMenuBarView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: - Active Meeting Recording Banner
+
+    private var activeMeetingBanner: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(appState.meetingRecorder.isRecording ? Color.red : Color.orange)
+                .frame(width: 8, height: 8)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(
+                    appState.meetingRecorder.isRecording
+                        ? "Recording Meeting · \(appState.meetingRecorder.formattedElapsedTotal)"
+                        : "Meeting Paused · \(appState.meetingRecorder.formattedElapsedTotal)"
+                )
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                if let title = appState.meetingRecorder.activeSession?.title {
+                    Text(title)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            Button("Open") {
+                wireWindowOpener()
+                appState.openMeetingRecorderInWindow()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(8)
+        .background(
+            (appState.meetingRecorder.isRecording ? Color.red : Color.orange).opacity(0.10),
+            in: RoundedRectangle(cornerRadius: 8)
+        )
+    }
+
     // MARK: - Pending Offline Captures
 
     private var offlineCapturesBanner: some View {
@@ -449,6 +618,99 @@ public struct MacMenuBarView: View {
                 wireWindowOpener()
                 appState.openMainWindow()
             }
+
+            Button {
+                wireWindowOpener()
+                appState.openAttentionInboxInWindow()
+            } label: {
+                HStack {
+                    Label("Attention Inbox…", systemImage: "tray.full")
+                        .font(.subheadline)
+                    if appState.attentionInboxStore.totalBadgeCount > 0 {
+                        Text("\(appState.attentionInboxStore.totalBadgeCount)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                appState.attentionInboxStore.approvals.isEmpty ? Color.accentColor : Color.red,
+                                in: Capsule()
+                            )
+                    }
+                    Spacer()
+                    Text("⌘⇧I")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "Mission Control", systemImage: "rectangle.split.3x1", shortcut: "⌘⇧M") {
+                wireWindowOpener()
+                appState.openMissionControlInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "Notes", systemImage: "book.closed", shortcut: "⌘⇧B") {
+                wireWindowOpener()
+                appState.openNotesInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "Flashcard Study", systemImage: "rectangle.stack", shortcut: "⌘⇧L") {
+                wireWindowOpener()
+                appState.openFlashcardStudyInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            if appState.offlineNotesStore.isEnabled {
+                menuRow(title: "Offline Reader…", systemImage: "book.pages", shortcut: nil) {
+                    wireWindowOpener()
+                    appState.openOfflineReaderInWindow()
+                }
+                .disabled(appState.serverStore.activeProfile == nil)
+            }
+
+            menuRow(title: "Ops Console…", systemImage: "clock.badge.checkmark", shortcut: "⌘⌥O") {
+                wireWindowOpener()
+                appState.openOpsConsoleInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "Shared Browser…", systemImage: "globe", shortcut: "⌘⌥B") {
+                wireWindowOpener()
+                appState.openSharedBrowserInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "Voice Mode…", systemImage: "waveform.circle", shortcut: "⌘⇧V") {
+                wireWindowOpener()
+                appState.openVoiceModeInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            let pendingMeetings = appState.meetingRecorder.pendingUploadCount(
+                forProfileID: appState.serverStore.activeProfileID
+            )
+            menuRow(
+                title: pendingMeetings > 0 ? "Meeting Recorder (\(pendingMeetings) pending)…" : "Meeting Recorder…",
+                systemImage: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform.badge.mic",
+                shortcut: "⌘⌥R"
+            ) {
+                wireWindowOpener()
+                appState.openMeetingRecorderInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            menuRow(title: "New Session…", systemImage: "plus.circle", shortcut: "⌘⇧N") {
+                wireWindowOpener()
+                appState.openNewSessionInWindow(kind: .codingSession)
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
 
             menuRow(
                 title: "Quick Capture",
@@ -508,6 +770,37 @@ public struct MacMenuBarView: View {
                 menuRow(title: "Switch Server…", systemImage: "server.rack", shortcut: "⌘⇧S") {
                     wireWindowOpener()
                     appState.openServerSwitcherInWindow()
+                }
+            }
+
+            menuRow(
+                title: appState.keepAwakeManager.isAssertionActive ? "Keep Display Awake (On)" : "Keep Display Awake",
+                systemImage: appState.keepAwakeManager.isAssertionActive ? "sun.max.fill" : "sun.max",
+                shortcut: nil
+            ) {
+                appState.keepAwakeManager.setUserToggle(!appState.keepAwakeManager.isUserToggleEnabled)
+            }
+            .disabled(!appState.keepAwakeManager.canEnable)
+
+            if appState.floatingMonitor.isFeatureEnabled
+                && (appState.floatingMonitor.canShowPanel || appState.floatingMonitor.isPanelVisible) {
+                menuRow(
+                    title: appState.floatingMonitor.isPanelVisible ? "Hide Floating Mini-Monitor" : "Show Floating Mini-Monitor",
+                    systemImage: appState.floatingMonitor.isPanelVisible ? "pip.exit" : "pip.enter",
+                    shortcut: nil
+                ) {
+                    appState.floatingMonitor.togglePanel()
+                }
+            }
+
+            menuRow(title: "Diagnostics…", systemImage: "stethoscope", shortcut: nil) {
+                wireWindowOpener()
+                appState.openDiagnosticsInWindow()
+            }
+
+            if appState.appLock.isEnabled {
+                menuRow(title: "Lock Now", systemImage: "lock.fill", shortcut: "⌃⌘L") {
+                    appState.appLock.lockIfEnabled()
                 }
             }
 

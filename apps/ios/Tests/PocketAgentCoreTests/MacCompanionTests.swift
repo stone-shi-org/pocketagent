@@ -369,8 +369,12 @@ final class MacCompanionTests: XCTestCase {
         XCTAssertTrue(config.capabilities.commandPalette)
         XCTAssertFalse(config.capabilities.apns)
         XCTAssertFalse(config.capabilities.haptics)
-        XCTAssertFalse(config.capabilities.nativeChrome)
-        XCTAssertFalse(config.capabilities.audioSession)
+        XCTAssertTrue(config.capabilities.nativeChrome)
+        XCTAssertTrue(config.capabilities.audioSession)
+        XCTAssertTrue(config.capabilities.voiceMode)
+        XCTAssertTrue(config.capabilities.spokenCues)
+        XCTAssertTrue(config.capabilities.spotlight)
+        XCTAssertTrue(config.capabilities.pipStatusMonitor)
 
         // Codable round-trip preserves `macos`.
         let encoded = try JSONEncoder().encode(config)

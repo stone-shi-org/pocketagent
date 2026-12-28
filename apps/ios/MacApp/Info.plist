@@ -38,12 +38,32 @@
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PocketAgent searches your local network to discover nearby PocketAgent servers and Hubs during setup.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>PocketAgent uses the microphone for Quick Capture voice memos, dictation, and voice sessions on your configured server.</string>
+	<string>PocketAgent uses the microphone for Voice Mode, crash-safe Meeting Recorder, Quick Capture voice memos, and on-device dictation on your configured server.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>PocketAgent uses on-device speech recognition for Quick Capture dictation.</string>
 	<key>NSUserActivityTypes</key>
 	<array>
 		<string>com.shifamily.pocketagent.view-route</string>
+	</array>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Send to PocketAgent (Quick Capture)</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>captureSelectionToPocketAgent</string>
+			<key>NSPortName</key>
+			<string>PocketAgent</string>
+			<key>NSSendTypes</key>
+			<array>
+				<string>public.utf8-plain-text</string>
+				<string>public.url</string>
+				<string>NSStringPboardType</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleURLTypes</key>
 	<array>
