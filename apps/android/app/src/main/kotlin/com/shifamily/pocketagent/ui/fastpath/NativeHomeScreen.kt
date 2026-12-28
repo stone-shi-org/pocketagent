@@ -8,6 +8,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,15 +30,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Language
@@ -96,6 +101,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
+import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.AttentionApprovalActionOutcome
 import com.shifamily.pocketagent.core.DeviceLayoutKind
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
@@ -116,12 +122,16 @@ import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
+import com.shifamily.pocketagent.core.NativeSessionLaunchKind
 import com.shifamily.pocketagent.core.NativeTerminalStore
 import com.shifamily.pocketagent.core.NativeToastPayload
+import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
 import com.shifamily.pocketagent.core.OfflineCachedNote
+import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.WebViewHandoffReason
@@ -145,7 +155,7 @@ import kotlinx.coroutines.launch
  *   persistent dual-pane ListDetail layout with Home/Fleet sidebar on the left and
  *   [NativeChatScreen] on the right.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun NativeHomeScreen(
     activity: FragmentActivity,
@@ -168,6 +178,13 @@ fun NativeHomeScreen(
     onRequestLiveTextOcrForComposer: () -> Unit,
     notesStore: NativeNotesBrowserStore? = null,
     terminalStore: NativeTerminalStore? = null,
+    missionControlStore: NativeMissionControlStore? = null,
+    usageStore: NativeUsageStore? = null,
+    isShowingMissionControl: Boolean = false,
+    onOpenMissionControl: (() -> Unit)? = null,
+    onCloseMissionControl: (() -> Unit)? = null,
+    onOpenNewSession: ((NativeSessionLaunchKind, String?, String?) -> Unit)? = null,
+    onOpenUsageDetail: (() -> Unit)? = null,
     macroStore: TerminalMacroStore? = null,
     keepAwakeManager: KeepAwakeManager? = null,
     isNativeTerminalEnabled: Boolean = false,
@@ -188,6 +205,8 @@ fun NativeHomeScreen(
     modifier: Modifier = Modifier,
 ) {
     val homeState by homeStore.state.collectAsState()
+    val usageStateState = usageStore?.state?.collectAsState()
+    val usageState = usageStateState?.value
     val scope = rememberCoroutineScope()
     var confirmingStopSession by remember { mutableStateOf<FleetSessionItem?>(null) }
     var editingHostColor by remember { mutableStateOf<FleetHostItem?>(null) }
@@ -210,7 +229,46 @@ fun NativeHomeScreen(
     LaunchedEffect(profile.id, isLocked) {
         if (!isLocked) {
             homeStore.refresh(profile = profile)
+            usageStore?.refresh(
+                profile = profile,
+                knownHosts = homeStore.currentState.hosts,
+                silent = true,
+            )
+        } else {
+            usageStore?.clearAll()
         }
+    }
+
+    if (isShowingMissionControl &&
+        missionControlStore != null &&
+        AppLockPolicy.allowsMissionControlPresentation(isLocked = isLocked)
+    ) {
+        NativeMissionControlScreen(
+            missionStore = missionControlStore,
+            profile = profile,
+            knownHosts = homeState.hosts,
+            layoutProfile = layoutProfile,
+            useNativeTerminal = canUseNativeTerminal,
+            isLocked = isLocked,
+            onBackToHome = { onCloseMissionControl?.invoke() },
+            onOpenNativeTarget = { target -> onSelectTarget(target) },
+            onOpenWebRoute = onOpenWebViewRoute,
+            onOpenDiffViewer = onOpenDiffViewer,
+            onOpenNewSession = { kind, hostId ->
+                val resolvedHost = hostId ?: homeState.selectedHostId
+                if (onOpenNewSession != null) {
+                    onOpenNewSession(kind, resolvedHost, null)
+                } else {
+                    onOpenWebViewRoute(
+                        FastPathRouteBuilder.composeHash(hostId = resolvedHost),
+                        WebViewHandoffReason.COMPOSE,
+                    )
+                }
+            },
+            onHaptic = onHaptic,
+            modifier = modifier.fillMaxSize(),
+        )
+        return
     }
 
     // Back press on single-pane compact screens (or full-width tabletop terminal) pops back to list.
@@ -331,7 +389,7 @@ fun NativeHomeScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Surface(
                     shape = RoundedCornerShape(12.dp),
@@ -410,6 +468,7 @@ fun NativeHomeScreen(
                         },
                         enabled = !isLocked,
                         modifier = Modifier
+                            .size(36.dp)
                             .testTag("fastpath.home.opsConsoleButton")
                             .semantics { contentDescription = "Cron, Webhooks and CI Ops Console" },
                     ) {
@@ -423,7 +482,9 @@ fun NativeHomeScreen(
 
                 IconButton(
                     onClick = onOpenInbox,
-                    modifier = Modifier.testTag("fastpath.home.inboxButton"),
+                    modifier = Modifier
+                        .size(36.dp)
+                        .testTag("fastpath.home.inboxButton"),
                 ) {
                     val approvalCount = homeState.pendingApprovals.size
                     BadgedBox(
@@ -445,10 +506,15 @@ fun NativeHomeScreen(
 
                 IconButton(
                     onClick = {
-                        scope.launch { homeStore.refresh(profile = profile) }
+                        scope.launch {
+                            homeStore.refresh(profile = profile)
+                            usageStore?.refresh(profile = profile, knownHosts = homeStore.currentState.hosts, silent = true)
+                        }
                         onHaptic(NativeHapticStyle.LIGHT)
                     },
-                    modifier = Modifier.testTag("fastpath.home.refreshButton"),
+                    modifier = Modifier
+                        .size(36.dp)
+                        .testTag("fastpath.home.refreshButton"),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
@@ -479,6 +545,78 @@ fun NativeHomeScreen(
                     )
                     Spacer(Modifier.width(4.dp))
                     Text("Web", style = MaterialTheme.typography.labelMedium, color = PocketColors.Text)
+                }
+            }
+
+            // Primary launcher toolbar (+ New Session / + New Chat)
+            if (onOpenNewSession != null && AppLockPolicy.allowsSessionLauncherPresentation(isLocked = isLocked)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onOpenNewSession(NativeSessionLaunchKind.CODING_SESSION, homeState.selectedHostId, null)
+                        },
+                        enabled = !isLocked,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .testTag("fastpath.home.newSessionButton"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "New Session",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onOpenNewSession(NativeSessionLaunchKind.POCKET_AGENT, homeState.selectedHostId, null)
+                        },
+                        enabled = !isLocked,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.45f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(36.dp)
+                            .testTag("fastpath.home.newChatButton"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = PocketColors.Accent,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = "New Chat",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PocketColors.Accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
 
@@ -524,10 +662,25 @@ fun NativeHomeScreen(
 
             HorizontalDivider(color = PocketColors.Border)
 
+            val vaults = remember(homeState.filteredVaults, offlineCachedNotes, homeState.searchQuery, isLocked) {
+                if (isLocked) {
+                    emptyList()
+                } else if (homeState.filteredVaults.isNotEmpty()) {
+                    homeState.filteredVaults
+                } else {
+                    val synthetic = NativeVaultTreeBuilder.syntheticFleetVaults(offlineCachedNotes)
+                    val q = homeState.searchQuery.trim().lowercase()
+                    if (q.isEmpty()) synthetic else synthetic.filter { it.name.lowercase().contains(q) }
+                }
+            }
+
             PullToRefreshBox(
                 isRefreshing = homeState.isLoading,
                 onRefresh = {
-                    scope.launch { homeStore.refresh(profile = profile) }
+                    scope.launch {
+                        homeStore.refresh(profile = profile)
+                        usageStore?.refresh(profile = profile, knownHosts = homeStore.currentState.hosts, silent = true)
+                    }
                 },
                 modifier = Modifier
                     .weight(1f)
@@ -538,17 +691,6 @@ fun NativeHomeScreen(
                 val sessions = homeState.filteredSessions
                 val shells = homeState.filteredShells
                 val plannerChats = homeState.filteredPlannerChats
-                val vaults = remember(homeState.filteredVaults, offlineCachedNotes, homeState.searchQuery, isLocked) {
-                    if (isLocked) {
-                        emptyList()
-                    } else if (homeState.filteredVaults.isNotEmpty()) {
-                        homeState.filteredVaults
-                    } else {
-                        val synthetic = NativeVaultTreeBuilder.syntheticFleetVaults(offlineCachedNotes)
-                        val q = homeState.searchQuery.trim().lowercase()
-                        if (q.isEmpty()) synthetic else synthetic.filter { it.name.lowercase().contains(q) }
-                    }
-                }
                 val projects = homeState.filteredProjects
 
                 LazyColumn(
@@ -582,6 +724,110 @@ fun NativeHomeScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = PocketColors.Danger,
                                         modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 0. Header summary cards (Mission Control Kanban + 120 Hz Usage & Quota rings)
+                    if (!isLocked) {
+                        if (onOpenMissionControl != null && AppLockPolicy.allowsMissionControlPresentation(isLocked = false)) {
+                            val runningCount = homeState.sessions.count { it.isLive && it.isBusy } +
+                                homeState.plannerChats.count { it.isBusy }
+                            val approvalCount = homeState.pendingApprovals.size
+                            item(key = "header.missionControl") {
+                                Surface(
+                                    onClick = {
+                                        onHaptic(NativeHapticStyle.SELECTION)
+                                        onOpenMissionControl()
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = PocketColors.Background,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (approvalCount > 0) PocketColors.Warn.copy(alpha = 0.5f) else PocketColors.Border,
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("nativeHome.missionControlCard"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(32.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(PocketColors.Accent),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Dashboard,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "Agent Mission Control",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = PocketColors.Text,
+                                            )
+                                            Text(
+                                                text = when {
+                                                    approvalCount > 0 -> "$approvalCount need you · $runningCount running"
+                                                    runningCount > 0 -> "$runningCount running · Kanban board"
+                                                    else -> "Kanban board for live agents"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (approvalCount > 0) PocketColors.Warn else PocketColors.TextDim,
+                                            )
+                                        }
+                                        if (approvalCount > 0) {
+                                            Surface(shape = CircleShape, color = PocketColors.Warn) {
+                                                Text(
+                                                    text = approvalCount.toString(),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = Color.White,
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                )
+                                            }
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Rounded.ChevronRight,
+                                            contentDescription = null,
+                                            tint = PocketColors.TextDim,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (usageState != null &&
+                            onOpenUsageDetail != null &&
+                            AppLockPolicy.allowsUsagePresentation(isLocked = false)
+                        ) {
+                            val usageProviders = usageState.renderableProvidersForHost(
+                                if (profile.kind == ServerKind.HUB) homeState.selectedHostId else null,
+                            )
+                            if (usageProviders.isNotEmpty()) {
+                                item(key = "header.usage") {
+                                    NativeUsageSummaryCard(
+                                        providers = usageProviders,
+                                        hostLabel = if (profile.kind == ServerKind.HUB) homeState.selectedHostLabel else null,
+                                        isLoading = usageState.isLoading,
+                                        onTapExpand = {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            onOpenUsageDetail()
+                                        },
                                     )
                                 }
                             }
@@ -849,6 +1095,16 @@ fun NativeHomeScreen(
                                         cb(projectFileBrowserRequest(project))
                                     }
                                 },
+                                onNewSessionHere = onOpenNewSession?.let { cb ->
+                                    {
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        cb(
+                                            NativeSessionLaunchKind.CODING_SESSION,
+                                            project.hostId ?: homeState.selectedHostId,
+                                            project.cwd,
+                                        )
+                                    }
+                                },
                             )
                         }
                     }
@@ -871,18 +1127,103 @@ fun NativeHomeScreen(
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = PocketColors.TextDim,
                                 )
-                                OutlinedButton(
-                                    onClick = {
-                                        onOpenWebViewRoute(
-                                            FastPathRouteBuilder.composeHash(hostId = homeState.selectedHostId),
-                                            WebViewHandoffReason.COMPOSE,
-                                        )
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                ) {
-                                    Text("Start New Session in Full View")
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (onOpenNewSession != null) {
+                                        Button(
+                                            onClick = {
+                                                onOpenNewSession(
+                                                    NativeSessionLaunchKind.CODING_SESSION,
+                                                    homeState.selectedHostId,
+                                                    null,
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                                        ) {
+                                            Text("New Session", color = Color.White)
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            onOpenWebViewRoute(
+                                                FastPathRouteBuilder.composeHash(hostId = homeState.selectedHostId),
+                                                WebViewHandoffReason.COMPOSE,
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                    ) {
+                                        Text("Full View")
+                                    }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            // Compact non-overlapping bottom navigation bar (Home / Agents / Notes)
+            if (!isLocked && (onOpenMissionControl != null || (notesStore != null && vaults.isNotEmpty()))) {
+                HorizontalDivider(color = PocketColors.Border)
+                Surface(
+                    color = PocketColors.Background,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("fastpath.home.bottomBar"),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        NativeHomeDockTab(
+                            icon = Icons.Rounded.Home,
+                            label = "Home",
+                            selected = selectedTarget == null || selectedTarget !is FastPathTargetSelection.NotesVault,
+                            badgeCount = 0,
+                            onClick = {
+                                onHaptic(NativeHapticStyle.SELECTION)
+                                if (selectedTarget is FastPathTargetSelection.NotesVault) {
+                                    onSelectTarget(null)
+                                }
+                            },
+                            tag = "fastpath.home.tab.home",
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (onOpenMissionControl != null) {
+                            NativeHomeDockTab(
+                                icon = Icons.Rounded.Dashboard,
+                                label = "Agents",
+                                selected = false,
+                                badgeCount = homeState.pendingApprovals.size,
+                                onClick = {
+                                    onHaptic(NativeHapticStyle.SELECTION)
+                                    onOpenMissionControl()
+                                },
+                                tag = "fastpath.home.tab.agents",
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        if (notesStore != null && captureQueueCoordinator != null && vaults.isNotEmpty()) {
+                            NativeHomeDockTab(
+                                icon = Icons.AutoMirrored.Rounded.MenuBook,
+                                label = "Notes",
+                                selected = selectedTarget is FastPathTargetSelection.NotesVault,
+                                badgeCount = 0,
+                                onClick = {
+                                    onHaptic(NativeHapticStyle.SELECTION)
+                                    val first = vaults.first()
+                                    onSelectTarget(
+                                        FastPathTargetSelection.NotesVault(
+                                            vaultId = first.vaultId,
+                                            hostId = first.hostId,
+                                            name = first.name,
+                                        ),
+                                    )
+                                },
+                                tag = "fastpath.home.tab.notes",
+                                modifier = Modifier.weight(1f),
+                            )
                         }
                     }
                 }
@@ -1006,27 +1347,71 @@ fun NativeHomeScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = PocketColors.TextDim,
                         )
-                        if (onOpenOpsConsole != null) {
-                            Spacer(Modifier.height(14.dp))
-                            OutlinedButton(
-                                onClick = {
-                                    if (!isLocked) {
-                                        onHaptic(NativeHapticStyle.LIGHT)
-                                        onOpenOpsConsole(NativeOpsConsoleTab.CRON, homeState.selectedHostId)
-                                    }
-                                },
-                                enabled = !isLocked,
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.testTag("fastpath.home.detailOpsConsoleButton"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Schedule,
-                                    contentDescription = null,
-                                    tint = PocketColors.Accent,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("Ops Console", color = PocketColors.Text)
+                        Spacer(Modifier.height(14.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (onOpenNewSession != null) {
+                                Button(
+                                    onClick = {
+                                        if (!isLocked) {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            onOpenNewSession(
+                                                NativeSessionLaunchKind.CODING_SESSION,
+                                                homeState.selectedHostId,
+                                                null,
+                                            )
+                                        }
+                                    },
+                                    enabled = !isLocked,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                                    modifier = Modifier.testTag("fastpath.home.detailNewSessionButton"),
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("New Session", color = Color.White, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            if (onOpenMissionControl != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (!isLocked) {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            onOpenMissionControl()
+                                        }
+                                    },
+                                    enabled = !isLocked,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.testTag("fastpath.home.detailMissionControlButton"),
+                                ) {
+                                    Icon(Icons.Rounded.Dashboard, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Mission Control", color = PocketColors.Text, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            if (onOpenOpsConsole != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (!isLocked) {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            onOpenOpsConsole(NativeOpsConsoleTab.CRON, homeState.selectedHostId)
+                                        }
+                                    },
+                                    enabled = !isLocked,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.testTag("fastpath.home.detailOpsConsoleButton"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Schedule,
+                                        contentDescription = null,
+                                        tint = PocketColors.Accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Ops Console", color = PocketColors.Text, maxLines = 1, softWrap = false)
+                                }
                             }
                         }
                     }
@@ -1905,8 +2290,10 @@ private fun HomeProjectRow(
     onOpenAdjacent: (String) -> Unit,
     onViewDiff: (DiffViewerOpenRequest) -> Unit,
     onBrowseFiles: (() -> Unit)? = null,
+    onNewSessionHere: (() -> Unit)? = null,
 ) {
     var expanded by remember(project.id) { mutableStateOf(false) }
+    var menuExpanded by remember(project.id) { mutableStateOf(false) }
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1924,13 +2311,13 @@ private fun HomeProjectRow(
                         onClick = {
                             if (project.chats.isNotEmpty()) {
                                 expanded = !expanded
+                            } else if (onNewSessionHere != null) {
+                                onNewSessionHere()
                             } else {
                                 onOpenWebRoute(project.composeHashRoute, WebViewHandoffReason.COMPOSE)
                             }
                         },
-                        onLongClick = {
-                            onOpenWebRoute(project.composeHashRoute, WebViewHandoffReason.COMPOSE)
-                        },
+                        onLongClick = { menuExpanded = true },
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1983,12 +2370,65 @@ private fun HomeProjectRow(
                         )
                     }
                 }
-                Icon(
-                    imageVector = Icons.Rounded.ChevronRight,
-                    contentDescription = null,
-                    tint = PocketColors.TextDim,
-                    modifier = Modifier.size(18.dp),
-                )
+                Box {
+                    IconButton(
+                        onClick = { menuExpanded = true },
+                        enabled = !isLocked,
+                        modifier = Modifier
+                            .size(32.dp)
+                            .testTag("fastpath.home.project.menu.${project.name}"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreVert,
+                            contentDescription = "Project options",
+                            tint = PocketColors.TextDim,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false },
+                    ) {
+                        if (onNewSessionHere != null) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                                text = { Text("New Session Here…") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onNewSessionHere()
+                                },
+                            )
+                        }
+                        if (onBrowseFiles != null && project.cwd.isNotBlank()) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
+                                text = { Text("Browse Files") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onBrowseFiles()
+                                },
+                            )
+                        }
+                        DropdownMenuItem(
+                            leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
+                            text = { Text("New Session in Web View") },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenWebRoute(project.composeHashRoute, WebViewHandoffReason.COMPOSE)
+                            },
+                        )
+                        if (supportsMultiWindow) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
+                                text = { Text("Open Adjacent Multi-Window") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenAdjacent(project.composeHashRoute)
+                                },
+                            )
+                        }
+                    }
+                }
             }
 
             if (expanded && project.chats.isNotEmpty()) {
@@ -2053,6 +2493,57 @@ private fun HomeProjectRow(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun NativeHomeDockTab(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    badgeCount: Int,
+    onClick: () -> Unit,
+    tag: String,
+    modifier: Modifier = Modifier,
+) {
+    val tint = if (selected) PocketColors.Accent else PocketColors.TextDim
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) PocketColors.Accent.copy(alpha = 0.10f) else Color.Transparent,
+        modifier = modifier.testTag(tag),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            BadgedBox(
+                badge = {
+                    if (badgeCount > 0) {
+                        Badge(containerColor = PocketColors.Warn) {
+                            Text(badgeCount.toString(), color = Color.White)
+                        }
+                    }
+                },
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = tint,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            Spacer(Modifier.width(if (badgeCount > 0) 9.dp else 5.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

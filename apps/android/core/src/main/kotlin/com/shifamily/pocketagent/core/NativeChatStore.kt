@@ -409,6 +409,39 @@ data class NativeChatUiState(
                 -> false
             }
         }
+
+    /** Strictly memory-only sum of cost and tokens observed in the active chat timeline (`PA-406`). */
+    val observedSessionSpend: NativeUsageSpendBreakdown?
+        get() {
+            if (isLocked) return null
+            var totalCost = 0.0
+            var hasCost = false
+            var totalIn = 0L
+            var hasIn = false
+            var totalOut = 0L
+            var hasOut = false
+            for (item in timeline) {
+                val stats = (item as? NativeChatTimelineItem.TurnFooter)?.stats ?: continue
+                stats.costUsd?.takeIf { it.isFinite() && it >= 0.0 }?.let {
+                    totalCost += it
+                    hasCost = true
+                }
+                stats.inputTokens?.takeIf { it >= 0 }?.let {
+                    totalIn += it.toLong()
+                    hasIn = true
+                }
+                stats.outputTokens?.takeIf { it >= 0 }?.let {
+                    totalOut += it.toLong()
+                    hasOut = true
+                }
+            }
+            if (!hasCost && !hasIn && !hasOut) return null
+            return NativeUsageSpendBreakdown(
+                spendUsd = if (hasCost) totalCost else null,
+                inputTokens = if (hasIn) totalIn else null,
+                outputTokens = if (hasOut) totalOut else null,
+            ).takeIf { it.hasAnyMetric }
+        }
 }
 
 /**
@@ -469,6 +502,7 @@ class NativeChatStore(
     private var isNetworkOnline: Boolean = true
     private var isStreamClosedForSessionEnd: Boolean = false
     private var pendingAskAgentPrefill: PendingAskAgentPrefill? = null
+    private var pendingLaunchInitialPrompt: PendingLaunchInitialPrompt? = null
 
     val activeSessionKey: NativePromptSessionKey?
         get() = synchronized(lock) { activeSessionKeyLocked() }
@@ -584,6 +618,33 @@ class NativeChatStore(
             profileId = profileId,
             targetId = target.id,
             payload = payload,
+        )
+        true
+    }
+
+    /**
+     * Stages a strictly memory-only initial prompt entered in `NativeNewSessionSheet` (`PA-406`)
+     * bound to `(profileId, targetId)`. Delivered automatically when [open] finishes connecting
+     * to the matching structured session or Pocket Agent chat; preserved in the composer draft
+     * if delivery fails; wiped immediately on App Lock, logout, server switch, or server delete.
+     */
+    fun queueInitialPromptForLaunch(
+        prompt: String,
+        profileId: String,
+        targetId: String,
+    ): Boolean = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)) {
+            return@synchronized false
+        }
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty() || profileId.isBlank() || targetId.isBlank()) {
+            return@synchronized false
+        }
+        pendingLaunchInitialPrompt = PendingLaunchInitialPrompt(
+            profileId = profileId,
+            targetId = targetId,
+            text = trimmed,
         )
         true
     }
@@ -793,6 +854,12 @@ class NativeChatStore(
                     target.matchesDiffAskAgentPayload(pending.payload)
             }
             pendingAskAgentPrefill = null
+            val matchedLaunchPrompt = pendingLaunchInitialPrompt?.takeIf { pending ->
+                pending.profileId == resolvedProfile.id && pending.targetId == target.id
+            }
+            if (matchedLaunchPrompt == null) {
+                pendingLaunchInitialPrompt = null
+            }
             val restoredDraft = promptQueueStore.draft(sessionKey)
             val prefillText = matchedPrefill?.payload?.promptText?.trim().orEmpty()
             val combinedDraft = when {
@@ -800,20 +867,25 @@ class NativeChatStore(
                 prefillText.isEmpty() -> restoredDraft
                 else -> "$restoredDraft\n$prefillText"
             }
+            val initialDraft = if (combinedDraft.trim().isEmpty() && matchedLaunchPrompt != null) {
+                matchedLaunchPrompt.text
+            } else {
+                combinedDraft
+            }
             val queued = promptQueueStore.queuedPrompts(sessionKey)
             _state.value = NativeChatUiState(
                 target = target,
                 isLoadingHistory = true,
                 sessionIsLive = live,
                 isLocked = cur.isLocked,
-                draftText = combinedDraft,
+                draftText = initialDraft,
                 draftRecoveredBanner = restoredDraft.trim().isNotEmpty(),
                 queuedPrompts = queued,
                 queuedPromptCount = queued.size,
                 isMutatingQueue = promptQueueStore.isMutatingQueue,
             )
-            if (prefillText.isNotEmpty()) {
-                promptQueueStore.saveDraft(combinedDraft, sessionKey)
+            if (prefillText.isNotEmpty() || matchedLaunchPrompt != null) {
+                promptQueueStore.saveDraft(initialDraft, sessionKey)
             }
             stateGeneration
         }
@@ -861,6 +933,11 @@ class NativeChatStore(
                         true
                     }
                     is NativeChatError.NotFound -> {
+                        if (pendingLaunchInitialPrompt?.profileId == resolvedProfile.id &&
+                            pendingLaunchInitialPrompt?.targetId == target.id
+                        ) {
+                            pendingLaunchInitialPrompt = null
+                        }
                         isStreamClosedForSessionEnd = true
                         _state.value = cur.copy(isLoadingHistory = false, errorMessage = err.userMessage)
                         return
@@ -887,13 +964,20 @@ class NativeChatStore(
         }
 
         when (target) {
-            is FastPathTargetSelection.PlannerChat -> startPlannerObserver(
-                profile = resolvedProfile,
-                chatId = target.chatId,
-                hostId = target.hostId,
-                generation = capturedGen,
-                refetchHistoryFirst = false,
-            )
+            is FastPathTargetSelection.PlannerChat -> {
+                startPlannerObserver(
+                    profile = resolvedProfile,
+                    chatId = target.chatId,
+                    hostId = target.hostId,
+                    generation = capturedGen,
+                    refetchHistoryFirst = false,
+                )
+                consumePendingLaunchInitialPromptIfMatching(
+                    profile = resolvedProfile,
+                    targetId = target.id,
+                    generation = capturedGen,
+                )
+            }
 
             is FastPathTargetSelection.CodingSession -> if (target.isLive) {
                 startStructuredSessionStream(
@@ -902,18 +986,117 @@ class NativeChatStore(
                     hostId = target.hostId,
                     generation = capturedGen,
                 )
+                consumePendingLaunchInitialPromptIfMatching(
+                    profile = resolvedProfile,
+                    targetId = target.id,
+                    generation = capturedGen,
+                )
+            } else {
+                restoreUnconsumedLaunchPromptToDraftIfMatching(
+                    profile = resolvedProfile,
+                    targetId = target.id,
+                    generation = capturedGen,
+                )
             }
 
             is FastPathTargetSelection.Conversation,
             is FastPathTargetSelection.NotesVault,
             is FastPathTargetSelection.TerminalSession,
-            -> Unit
+            -> restoreUnconsumedLaunchPromptToDraftIfMatching(
+                profile = resolvedProfile,
+                targetId = target.id,
+                generation = capturedGen,
+            )
+        }
+    }
+
+    private suspend fun consumePendingLaunchInitialPromptIfMatching(
+        profile: ServerProfile,
+        targetId: String,
+        generation: Long,
+    ) {
+        val pending = synchronized(lock) {
+            val cur = _state.value
+            val p = pendingLaunchInitialPrompt
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                stateGeneration != generation ||
+                p == null ||
+                p.profileId != profile.id ||
+                p.targetId != targetId
+            ) {
+                null
+            } else {
+                p
+            }
+        } ?: return
+        sendDraftInternal(profile = profile, launchPrompt = pending)
+    }
+
+    private fun restoreUnconsumedLaunchPromptToDraftIfMatching(
+        profile: ServerProfile,
+        targetId: String,
+        generation: Long,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        val p = pendingLaunchInitialPrompt ?: return@synchronized
+        if (cur.isLocked ||
+            !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked) ||
+            stateGeneration != generation ||
+            p.profileId != profile.id ||
+            p.targetId != targetId
+        ) {
+            return@synchronized
+        }
+        val key = activeSessionKeyLocked() ?: NativePromptSessionKey(profileId = profile.id, targetId = targetId)
+        restoreFailedDraftInMemoryLocked(text = p.text, sessionKey = key, generation = generation)
+        pendingLaunchInitialPrompt = null
+    }
+
+    private fun clearPendingLaunchPromptIfMatchingLocked(launchPrompt: PendingLaunchInitialPrompt?) {
+        val lp = launchPrompt ?: return
+        val current = pendingLaunchInitialPrompt ?: return
+        if (current.profileId == lp.profileId && current.targetId == lp.targetId && current.text == lp.text) {
+            pendingLaunchInitialPrompt = null
+        }
+    }
+
+    private fun restoreFailedDraftInMemoryLocked(
+        text: String,
+        attachments: List<NativeChatComposerAttachment> = emptyList(),
+        sessionKey: NativePromptSessionKey?,
+        generation: Long,
+    ) {
+        val cur = _state.value
+        if (cur.isLocked ||
+            !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked) ||
+            stateGeneration != generation
+        ) {
+            return
+        }
+        if (text.trim().isNotEmpty()) {
+            if (cur.draftText.trim().isEmpty()) {
+                _state.value = cur.copy(draftText = text)
+            }
+            if (sessionKey != null && promptQueueStore.draft(sessionKey).trim().isEmpty()) {
+                promptQueueStore.saveDraft(text, sessionKey)
+            }
+        }
+        if (attachments.isNotEmpty() && _state.value.stagedAttachments.isEmpty()) {
+            _state.value = _state.value.copy(stagedAttachments = attachments)
         }
     }
 
     // ---- Send Message / Prompt ----
 
     suspend fun sendDraft(profile: ServerProfile?) {
+        sendDraftInternal(profile = profile, launchPrompt = null)
+    }
+
+    private suspend fun sendDraftInternal(
+        profile: ServerProfile?,
+        launchPrompt: PendingLaunchInitialPrompt?,
+    ) {
         val (target, text, attachmentsToSend, capturedGen) = synchronized(lock) {
             val cur = _state.value
             if (cur.isLocked ||
@@ -923,9 +1106,14 @@ class NativeChatStore(
             ) {
                 return
             }
-            val trimmed = cur.draftText.trim()
+            val rawText = if (launchPrompt != null && cur.draftText.trim().isEmpty()) {
+                launchPrompt.text
+            } else {
+                cur.draftText
+            }
+            val trimmed = rawText.trim()
             if (trimmed.isEmpty() && cur.stagedAttachments.isEmpty()) return
-            _state.value = cur.copy(isSending = true, errorMessage = null)
+            _state.value = cur.copy(draftText = rawText, isSending = true, errorMessage = null)
             SendSnapshot(cur.target, trimmed, cur.stagedAttachments, stateGeneration)
         }
 
@@ -1005,6 +1193,7 @@ class NativeChatStore(
                                 queuedPromptCount = maxOf(1, snapshot.size),
                                 isSending = false,
                             )
+                            clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                             if (key != null) syncPublishedQueueFromStoreLocked()
                         }
                     } catch (ce: CancellationException) {
@@ -1017,7 +1206,9 @@ class NativeChatStore(
                                 clearLocked(cur.isLocked, requiresWebLogin = true)
                                 true
                             } else {
-                                _state.value = cur.copy(isSending = false, errorMessage = err.userMessage)
+                                restoreFailedDraftInMemoryLocked(text, attachmentsToSend, activeSessionKeyLocked(), capturedGen)
+                                clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
+                                _state.value = _state.value.copy(isSending = false, errorMessage = err.userMessage)
                                 false
                             }
                         }
@@ -1026,7 +1217,9 @@ class NativeChatStore(
                         synchronized(lock) {
                             val cur = _state.value
                             if (cur.isLocked || stateGeneration != capturedGen) return
-                            _state.value = cur.copy(isSending = false, errorMessage = err.message)
+                            restoreFailedDraftInMemoryLocked(text, attachmentsToSend, activeSessionKeyLocked(), capturedGen)
+                            clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
+                            _state.value = _state.value.copy(isSending = false, errorMessage = err.message)
                         }
                     }
                     return
@@ -1045,6 +1238,7 @@ class NativeChatStore(
                 activeTurnJob?.cancel()
                 activeTurnJob = scope.launch {
                     var clearedComposer = false
+                    var didConfirmDelivery = false
                     try {
                         service.sendPlannerMessage(
                             profile = profile!!,
@@ -1056,11 +1250,13 @@ class NativeChatStore(
                                 synchronized(lock) {
                                     val cur = _state.value
                                     if (cur.isLocked || stateGeneration != capturedGen) return@synchronized
+                                    didConfirmDelivery = true
                                     if (!clearedComposer) {
                                         clearedComposer = true
                                         activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+                                        clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                         _state.value = cur.copy(
-                                            draftText = "",
+                                            draftText = if (cur.draftText.trim() == text) "" else cur.draftText,
                                             draftRecoveredBanner = false,
                                             stagedAttachments = emptyList(),
                                             isSending = false,
@@ -1073,10 +1269,12 @@ class NativeChatStore(
                         synchronized(lock) {
                             val cur = _state.value
                             if (cur.isLocked || stateGeneration != capturedGen) return@synchronized
+                            didConfirmDelivery = true
                             if (!clearedComposer) {
                                 activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+                                clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                 _state.value = cur.copy(
-                                    draftText = "",
+                                    draftText = if (cur.draftText.trim() == text) "" else cur.draftText,
                                     draftRecoveredBanner = false,
                                     stagedAttachments = emptyList(),
                                 )
@@ -1123,6 +1321,7 @@ class NativeChatStore(
                                                 stagedAttachments = emptyList(),
                                                 queuedPromptCount = maxOf(1, snapshot.size),
                                             )
+                                            clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                             if (key != null) syncPublishedQueueFromStoreLocked()
                                         }
                                     }
@@ -1130,7 +1329,9 @@ class NativeChatStore(
                                     synchronized(lock) {
                                         val cur = _state.value
                                         if (!cur.isLocked && stateGeneration == capturedGen) {
-                                            _state.value = cur.copy(errorMessage = err.userMessage)
+                                            restoreFailedDraftInMemoryLocked(text, attachmentsToSend, activeSessionKeyLocked(), capturedGen)
+                                            clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
+                                            _state.value = _state.value.copy(isStreaming = false, errorMessage = err.userMessage)
                                         }
                                     }
                                 }
@@ -1138,6 +1339,10 @@ class NativeChatStore(
                             else -> synchronized(lock) {
                                 val cur = _state.value
                                 if (!cur.isLocked && stateGeneration == capturedGen) {
+                                    if (!didConfirmDelivery) {
+                                        restoreFailedDraftInMemoryLocked(text, attachmentsToSend, activeSessionKeyLocked(), capturedGen)
+                                    }
+                                    clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                     finishOpenStreamingMessagesLocked()
                                     _state.value = _state.value.copy(
                                         isStreaming = false,
@@ -1150,6 +1355,10 @@ class NativeChatStore(
                         synchronized(lock) {
                             val cur = _state.value
                             if (!cur.isLocked && stateGeneration == capturedGen) {
+                                if (!didConfirmDelivery) {
+                                    restoreFailedDraftInMemoryLocked(text, attachmentsToSend, activeSessionKeyLocked(), capturedGen)
+                                }
+                                clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                 finishOpenStreamingMessagesLocked()
                                 _state.value = _state.value.copy(
                                     isStreaming = false,
@@ -1180,7 +1389,9 @@ class NativeChatStore(
                     synchronized(lock) {
                         val cur = _state.value
                         if (!cur.isLocked && stateGeneration == capturedGen) {
-                            _state.value = cur.copy(
+                            restoreFailedDraftInMemoryLocked(text, attachmentsToSend, sessionKey, capturedGen)
+                            clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
+                            _state.value = _state.value.copy(
                                 isSending = false,
                                 errorMessage = cur.errorMessage
                                     ?: "Session stream is not connected. Open Full View to continue.",
@@ -1205,6 +1416,7 @@ class NativeChatStore(
                             val cur = _state.value
                             if (!cur.isLocked && stateGeneration == capturedGen) {
                                 promptQueueStore.clearDraft(sessionKey)
+                                clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                 _state.value = cur.copy(
                                     draftText = "",
                                     draftRecoveredBanner = false,
@@ -1224,8 +1436,9 @@ class NativeChatStore(
                         val cur = _state.value
                         if (!cur.isLocked && stateGeneration == capturedGen) {
                             sessionKey?.let { promptQueueStore.clearDraft(it) }
+                            clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                             _state.value = cur.copy(
-                                draftText = "",
+                                draftText = if (cur.draftText.trim() == text) "" else cur.draftText,
                                 draftRecoveredBanner = false,
                                 stagedAttachments = emptyList(),
                                 isStreaming = true,
@@ -1239,7 +1452,10 @@ class NativeChatStore(
                     synchronized(lock) {
                         val cur = _state.value
                         if (!cur.isLocked && stateGeneration == capturedGen) {
-                            _state.value = cur.copy(
+                            lastSubmittedCodingPromptText = null
+                            restoreFailedDraftInMemoryLocked(text, attachmentsToSend, sessionKey, capturedGen)
+                            clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
+                            _state.value = _state.value.copy(
                                 isSending = false,
                                 errorMessage = err.message ?: "Prompt send failed.",
                             )
@@ -1254,7 +1470,9 @@ class NativeChatStore(
             -> synchronized(lock) {
                 val cur = _state.value
                 if (!cur.isLocked && stateGeneration == capturedGen) {
-                    _state.value = cur.copy(
+                    restoreFailedDraftInMemoryLocked(text, attachmentsToSend, activeSessionKeyLocked(), capturedGen)
+                    clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
+                    _state.value = _state.value.copy(
                         isSending = false,
                         errorMessage = "Finished transcript — tap Full View to resume.",
                     )
@@ -2809,6 +3027,7 @@ class NativeChatStore(
         lastSubmittedCodingPromptText = null
         isStreamClosedForSessionEnd = false
         pendingAskAgentPrefill = null
+        pendingLaunchInitialPrompt = null
         _state.value = NativeChatUiState(
             isLocked = locked,
             requiresWebLogin = requiresWebLogin,
@@ -2862,6 +3081,12 @@ class NativeChatStore(
         val profileId: String,
         val targetId: String,
         val payload: DiffViewerAskAgentPayload,
+    )
+
+    private data class PendingLaunchInitialPrompt(
+        val profileId: String,
+        val targetId: String,
+        val text: String,
     )
 
     private data class QueueEditContext(

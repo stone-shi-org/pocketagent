@@ -128,10 +128,16 @@ import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeMissionControlClient
+import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
+import com.shifamily.pocketagent.core.NativeSessionLauncherClient
+import com.shifamily.pocketagent.core.NativeSessionLauncherStore
 import com.shifamily.pocketagent.core.NativeStudyDeckClient
 import com.shifamily.pocketagent.core.NativeStudyDeckStore
+import com.shifamily.pocketagent.core.NativeUsageClient
+import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
@@ -466,6 +472,39 @@ fun RootShellScreen(
         NativeOpsConsoleStore(
             service = NativeOpsClient(
                 transport = OkHttpSameOriginTransport(maxResponseBytes = 2 * 1024 * 1024),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeSessionLauncherStore: NativeSessionLauncherStore = remember(sessionCookieMirror) {
+        NativeSessionLauncherStore(
+            service = NativeSessionLauncherClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeMissionControlStore: NativeMissionControlStore = remember(sessionCookieMirror) {
+        NativeMissionControlStore(
+            service = NativeMissionControlClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeUsageStore: NativeUsageStore = remember(sessionCookieMirror) {
+        NativeUsageStore(
+            service = NativeUsageClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
                 cookieHeaderProvider = { origin ->
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                 },
@@ -932,12 +971,26 @@ fun RootShellScreen(
         return true
     }
 
+    fun tryOpenNativeAgentsTabInFastPath(hostId: String? = null): Boolean {
+        if (!fastPathRouter.currentState.isFastPathEnabled ||
+            !AppLockPolicy.allowsMissionControlPresentation(isLocked = appLockManager.isLocked)
+        ) {
+            return false
+        }
+        hostId?.let { nativeMissionControlStore.setSelectedHostFilterId(it) }
+        fastPathRouter.openMissionControl()
+        return true
+    }
+
     fun selectDockTabNow(tab: com.shifamily.pocketagent.core.NativeDockTab): Boolean {
         if (appLockManager.isLocked) return false
         val profile = latestActiveProfile ?: return false
         val isHub = chromeStore.dock.nav.isHub || profile.kind == ServerKind.HUB
         if (tab == com.shifamily.pocketagent.core.NativeDockTab.HUB && !isHub) {
             return false
+        }
+        if (tab == com.shifamily.pocketagent.core.NativeDockTab.AGENTS && tryOpenNativeAgentsTabInFastPath()) {
+            return true
         }
         if (tab == com.shifamily.pocketagent.core.NativeDockTab.NOTES && tryOpenNativeNotesTabInFastPath()) {
             return true
@@ -1230,6 +1283,12 @@ fun RootShellScreen(
                         hostId = link.hostId,
                         triggerWebStart = true,
                     )
+                    return
+                }
+                if (link is PocketAgentDeepLink.RunQuickAction &&
+                    link.action == QuickAction.OPEN_AGENTS &&
+                    tryOpenNativeAgentsTabInFastPath(hostId = link.hostId)
+                ) {
                     return
                 }
                 val profile = latestActiveProfile ?: return
@@ -1594,6 +1653,7 @@ fun RootShellScreen(
                             nativeFileBrowserStore.setAuthenticated(false)
                             nativeCiLogStore.setAuthenticated(false)
                             nativeOpsConsoleStore.setAuthenticated(false)
+                            syncMissionControlStoresAuth(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore, false)
                             activeDiffViewerRequest = null
                             codeOpsState.clearAll()
                             activeFlashcardStudyRequest = null
@@ -1622,6 +1682,7 @@ fun RootShellScreen(
                             nativeFileBrowserStore.setAuthenticated(true)
                             nativeCiLogStore.setAuthenticated(true)
                             nativeOpsConsoleStore.setAuthenticated(true)
+                            syncMissionControlStoresAuth(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore, true)
                             fastPathRouter.handleAuthenticatedChanged(true)
                         }
                     }
@@ -2272,6 +2333,7 @@ fun RootShellScreen(
             nativeFileBrowserStore.handleServerSwitched()
             nativeCiLogStore.handleServerSwitched()
             nativeOpsConsoleStore.handleServerSwitched()
+            syncMissionControlStoresSwitched(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -2407,6 +2469,7 @@ fun RootShellScreen(
             nativeFileBrowserStore.setLocked(true)
             nativeCiLogStore.setLocked(true)
             nativeOpsConsoleStore.setLocked(true)
+            syncMissionControlStoresLocked(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore, true)
             showingSwitcher = false
             showingDiagnostics = false
             showingShortcutHud = false
@@ -2596,6 +2659,9 @@ fun RootShellScreen(
         nativeFileBrowserStore,
         nativeCiLogStore,
         nativeOpsConsoleStore,
+        nativeSessionLauncherStore,
+        nativeMissionControlStore,
+        nativeUsageStore,
         terminalMacroStore,
         keepAwakeManager,
         toastPresenter,
@@ -2633,6 +2699,9 @@ fun RootShellScreen(
             nativeFileBrowserStore = nativeFileBrowserStore,
             nativeCiLogStore = nativeCiLogStore,
             nativeOpsConsoleStore = nativeOpsConsoleStore,
+            nativeSessionLauncherStore = nativeSessionLauncherStore,
+            nativeMissionControlStore = nativeMissionControlStore,
+            nativeUsageStore = nativeUsageStore,
             terminalMacroStore = terminalMacroStore,
             keepAwakeManager = keepAwakeManager,
             toastPresenter = toastPresenter,
@@ -2674,6 +2743,7 @@ fun RootShellScreen(
                     activeQuickLookRequest != null ||
                     activeLiveTextRequest != null ||
                     activeDiffViewerRequest != null ||
+                    codeOpsState.hasAny ||
                     activeFlashcardStudyRequest != null ||
                     activeRouteHandoffPayload != null ||
                     showingOnDeviceSummary ||
@@ -2707,7 +2777,9 @@ fun RootShellScreen(
                 )
             }
             val handleDockTabTap: (com.shifamily.pocketagent.core.NativeDockTab) -> Unit = { tab ->
-                if (tab == com.shifamily.pocketagent.core.NativeDockTab.NOTES && tryOpenNativeNotesTabInFastPath()) {
+                if (tab == com.shifamily.pocketagent.core.NativeDockTab.AGENTS && tryOpenNativeAgentsTabInFastPath()) {
+                    triggerChromeHaptic(NativeHapticStyle.LIGHT)
+                } else if (tab == com.shifamily.pocketagent.core.NativeDockTab.NOTES && tryOpenNativeNotesTabInFastPath()) {
                     triggerChromeHaptic(NativeHapticStyle.LIGHT)
                 } else {
                     chromeStore.dock.actionForTabTap(tab)?.let { action ->

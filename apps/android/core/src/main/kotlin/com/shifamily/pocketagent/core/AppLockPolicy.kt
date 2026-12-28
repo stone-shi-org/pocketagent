@@ -949,4 +949,49 @@ object AppLockPolicy {
      * is active (`PA-407`).
      */
     fun allowsNativeTerminalClipboardWrite(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native New Session / New Chat launcher (`PA-406`, mirroring iOS PA-393) must stay
+     * hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsSessionLauncherPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Session Launcher metadata fetches and creation POSTs are strictly refused
+     * while App Lock is active (`PA-406`).
+     */
+    fun allowsSessionLauncherNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native 120 Hz Agents Mission Control / Kanban (`PA-406`, mirroring iOS PA-393) must
+     * stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsMissionControlPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Mission Control polling, stop/interrupt, and approval fetches are strictly
+     * refused while App Lock is active (`PA-406`).
+     */
+    fun allowsMissionControlNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Mission Control inline Allow / Deny decisions require explicit human action
+     * and are strictly refused while App Lock is active (`PA-406`).
+     */
+    fun allowsMissionControlApprovalDecision(isLocked: Boolean): Boolean =
+        allows(NativeChromeActionKind.APPROVAL_ALLOW, isLocked = isLocked)
+
+    /**
+     * Native 120 Hz Usage & Quota rings and detail sheet (`PA-406`, mirroring iOS PA-393)
+     * must stay hidden and wiped from memory while App Lock is active.
+     */
+    fun allowsUsagePresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Usage & Quota API fetches are strictly refused while App Lock is active (`PA-406`).
+     */
+    fun allowsUsageNetworkActivity(isLocked: Boolean): Boolean = !isLocked
 }

@@ -28,14 +28,20 @@ import com.shifamily.pocketagent.core.NativeFileBrowserClient
 import com.shifamily.pocketagent.core.NativeFileBrowserStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeMissionControlClient
+import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
 import com.shifamily.pocketagent.core.NativeOpsClient
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
+import com.shifamily.pocketagent.core.NativeSessionLauncherClient
+import com.shifamily.pocketagent.core.NativeSessionLauncherStore
 import com.shifamily.pocketagent.core.NativeStudyDeckClient
 import com.shifamily.pocketagent.core.NativeStudyDeckStore
 import com.shifamily.pocketagent.core.NativeTerminalClient
 import com.shifamily.pocketagent.core.NativeTerminalStore
+import com.shifamily.pocketagent.core.NativeUsageClient
+import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.QuickLookLimits
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
@@ -200,6 +206,15 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var nativeOpsConsoleStore: NativeOpsConsoleStore
+        private set
+
+    lateinit var nativeSessionLauncherStore: NativeSessionLauncherStore
+        private set
+
+    lateinit var nativeMissionControlStore: NativeMissionControlStore
+        private set
+
+    lateinit var nativeUsageStore: NativeUsageStore
         private set
 
     lateinit var profileBackupManager: ProfileBackupManager
@@ -514,6 +529,33 @@ class PocketAgentApplication : Application() {
             service = opsService,
             initialLocked = appLockManager.isLocked,
         )
+        nativeSessionLauncherStore = NativeSessionLauncherStore(
+            service = NativeSessionLauncherClient(
+                transport = fastPathTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
+        nativeMissionControlStore = NativeMissionControlStore(
+            service = NativeMissionControlClient(
+                transport = fastPathTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
+        nativeUsageStore = NativeUsageStore(
+            service = NativeUsageClient(
+                transport = fastPathTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
         onDeviceSummaryManager = OnDeviceSummaryManager(
             context = this,
             initialLocked = appLockManager.isLocked,
@@ -575,6 +617,9 @@ class PocketAgentApplication : Application() {
                     nativeFileBrowserStore.setLocked(state.isLocked)
                     nativeCiLogStore.setLocked(state.isLocked)
                     nativeOpsConsoleStore.setLocked(state.isLocked)
+                    nativeSessionLauncherStore.setLocked(state.isLocked)
+                    nativeMissionControlStore.setLocked(state.isLocked)
+                    nativeUsageStore.setLocked(state.isLocked)
                     onDeviceSummaryManager.setLocked(state.isLocked)
                     if (state.isLocked) {
                         appScope.launch(Dispatchers.IO) {
@@ -610,6 +655,9 @@ class PocketAgentApplication : Application() {
             nativeFileBrowserStore = nativeFileBrowserStore,
             nativeCiLogStore = nativeCiLogStore,
             nativeOpsConsoleStore = nativeOpsConsoleStore,
+            nativeSessionLauncherStore = nativeSessionLauncherStore,
+            nativeMissionControlStore = nativeMissionControlStore,
+            nativeUsageStore = nativeUsageStore,
             onDeviceSummaryManager = onDeviceSummaryManager,
         )
 
@@ -653,6 +701,9 @@ class PocketAgentApplication : Application() {
                         nativeFileBrowserStore.handleServerSwitched()
                         nativeCiLogStore.handleServerSwitched()
                         nativeOpsConsoleStore.handleServerSwitched()
+                        nativeSessionLauncherStore.handleServerSwitched()
+                        nativeMissionControlStore.handleServerSwitched()
+                        nativeUsageStore.handleServerSwitched()
                         onDeviceSummaryManager.clearAll()
                     }
                     if (deleted) {
@@ -666,6 +717,9 @@ class PocketAgentApplication : Application() {
                         nativeFileBrowserStore.handleServerDeleted()
                         nativeCiLogStore.handleServerDeleted()
                         nativeOpsConsoleStore.handleServerDeleted()
+                        nativeSessionLauncherStore.handleServerDeleted()
+                        nativeMissionControlStore.handleServerDeleted()
+                        nativeUsageStore.handleServerDeleted()
                         onDeviceSummaryManager.clearAll()
                     }
                 }
@@ -726,6 +780,9 @@ class PocketAgentApplication : Application() {
             nativeFileBrowserStore: NativeFileBrowserStore? = null,
             nativeCiLogStore: NativeCiLogStore? = null,
             nativeOpsConsoleStore: NativeOpsConsoleStore? = null,
+            nativeSessionLauncherStore: NativeSessionLauncherStore? = null,
+            nativeMissionControlStore: NativeMissionControlStore? = null,
+            nativeUsageStore: NativeUsageStore? = null,
             onDeviceSummaryManager: OnDeviceSummaryManager? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
@@ -741,6 +798,9 @@ class PocketAgentApplication : Application() {
                     nativeFileBrowserStore?.setLocked(true)
                     nativeCiLogStore?.setLocked(true)
                     nativeOpsConsoleStore?.setLocked(true)
+                    nativeSessionLauncherStore?.setLocked(true)
+                    nativeMissionControlStore?.setLocked(true)
+                    nativeUsageStore?.setLocked(true)
                     onDeviceSummaryManager?.setLocked(true)
                 } else {
                     diffViewerStoreRegistry?.setLocked(false)
@@ -753,6 +813,9 @@ class PocketAgentApplication : Application() {
                     nativeFileBrowserStore?.setLocked(false)
                     nativeCiLogStore?.setLocked(false)
                     nativeOpsConsoleStore?.setLocked(false)
+                    nativeSessionLauncherStore?.setLocked(false)
+                    nativeMissionControlStore?.setLocked(false)
+                    nativeUsageStore?.setLocked(false)
                     onDeviceSummaryManager?.setLocked(false)
                 }
                 entityCoordinator?.onAppLockChanged(effectivelyLocked)

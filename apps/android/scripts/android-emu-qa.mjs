@@ -947,9 +947,17 @@ function extractWebTargetGroups(nodes, nativeNodeSet, { screenWidth = null, scre
     const rid = n.resourceId;
     return rid.includes('nativeTerminal.canvas') || rid.includes('nativeTerminal.viewport');
   });
+  const hasNativeMissionControl = nonNative.some((n) => {
+    const rid = n.resourceId;
+    return rid.includes('missionControl.root') || rid.includes('missionControl.backHomeButton');
+  });
   const webViewPane = nonNative.filter((n) => {
     const rid = n.resourceId;
     const cls = n.className;
+    if (hasNativeMissionControl) {
+      // Ignore occluded background pre-warmed WebView while native Mission Control Kanban is shown.
+      return rid.includes('missionControl.wideBoard') || rid.includes('missionControl.compactPager');
+    }
     if (hasNativeTerminalPane) {
       // When the native PTY terminal is mounted in the foreground, ignore the occluded
       // pre-warmed background android.webkit.WebView kept alive by RootShellScreen.
@@ -1005,6 +1013,8 @@ function extractWebTargetGroups(nodes, nativeNodeSet, { screenWidth = null, scre
       !rid.includes('terminalQuickKeyBar.') &&
       !rid.includes('terminalTrackpad.') &&
       !rid.includes('nativeTerminal.') &&
+      !rid.includes('missionControl.') &&
+      !rid.includes('fastpath.home.bottomBar') &&
       !rid.includes('approvalBanner.') &&
       !rid.includes('voiceHud.') &&
       (/^(Search chats|New chat|Shell|Agents|Running|Pinned|Capture|Files|Search|Tags|Edit|Split|Outline|Stickers|LIVE|CX|AG|Backlinks|Remote|Notes|Pocket Agents|Workspaces)$/i.test(
@@ -1253,6 +1263,15 @@ function runOverlapSelfTests() {
     { resourceId: 'nativeTerminal.viewport', bounds: '[0,245][2152,1066]' },
     { resourceId: 'tabletop.postureBadge', bounds: '[58,1070][2118,1187]' },
   ];
+  const cleanMissionControlWithOccludedWebView = [
+    { className: 'android.webkit.WebView', text: 'PocketAgent', bounds: '[0,136][2560,1520]' },
+    { resourceId: 'missionControl.root', bounds: '[0,80][2560,1520]' },
+    { resourceId: 'missionControl.toolbar', bounds: '[0,80][2560,200]' },
+    { resourceId: 'missionControl.wideBoard', bounds: '[0,200][2560,1520]' },
+    { resourceId: 'missionControl.column.needsYou', bounds: '[24,224][830,1496]' },
+    { resourceId: 'missionControl.column.running', bounds: '[854,224][1706,1496]' },
+    { resourceId: 'missionControl.column.idleRecent', bounds: '[1730,224][2536,1496]' },
+  ];
 
   const clean = checkLayoutOverlaps(cleanNotesLayout, {
     device: 'pixel',
@@ -1354,6 +1373,12 @@ function runOverlapSelfTests() {
     mode: 'tabletop-deck',
     requireNodes: true,
   });
+  const missionControlClean = checkLayoutOverlaps(cleanMissionControlWithOccludedWebView, {
+    device: 'tablet',
+    posture: 'tablet',
+    mode: 'agents-kanban',
+    requireNodes: false,
+  });
 
   const passed =
     clean.passed === true &&
@@ -1381,7 +1406,8 @@ function runOverlapSelfTests() {
     nativeTerminalTabletopClean.passed === true &&
     nativeTerminalTabletopBad.passed === false &&
     nativeTerminalTabletopBad.collisionCount >= 1 &&
-    nativeTerminalOccludedWebView.passed === true;
+    nativeTerminalOccludedWebView.passed === true &&
+    missionControlClean.passed === true;
 
   return {
     passed,
@@ -1404,6 +1430,7 @@ function runOverlapSelfTests() {
       cleanNativeTerminalTabletop: nativeTerminalTabletopClean.passed,
       collidingNativeTerminalTabletopDetected: !nativeTerminalTabletopBad.passed,
       occludedWebViewIgnoredForNativeTerminalTabletop: nativeTerminalOccludedWebView.passed,
+      missionControlOccludedWebViewClean: missionControlClean.passed,
     },
   };
 }

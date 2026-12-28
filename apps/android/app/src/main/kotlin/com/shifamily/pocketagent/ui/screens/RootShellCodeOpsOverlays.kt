@@ -58,12 +58,18 @@ import com.shifamily.pocketagent.core.NativeCiLogStore
 import com.shifamily.pocketagent.core.NativeFileBrowserStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
+import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
+import com.shifamily.pocketagent.core.NativeSessionLaunchDestination
+import com.shifamily.pocketagent.core.NativeSessionLaunchKind
+import com.shifamily.pocketagent.core.NativeSessionLaunchResult
+import com.shifamily.pocketagent.core.NativeSessionLauncherStore
 import com.shifamily.pocketagent.core.NativeStudyDeckStore
 import com.shifamily.pocketagent.core.NativeTerminalStore
 import com.shifamily.pocketagent.core.NativeToastPayload
+import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
 import com.shifamily.pocketagent.core.OpsConsoleOpenRequest
@@ -102,6 +108,8 @@ import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.code.NativeCodeReaderScreen
 import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
+import com.shifamily.pocketagent.ui.fastpath.NativeNewSessionSheet
+import com.shifamily.pocketagent.ui.fastpath.NativeUsageDetailSheet
 import com.shifamily.pocketagent.ui.handoff.RouteHandoffQRDialog
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.notes.NativeFlashcardStudyScreen
@@ -118,8 +126,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import java.util.UUID
 
+/** Launch request opening `NativeNewSessionSheet` (`PA-406`). */
+internal data class NewSessionSheetRequest(
+    val id: String = UUID.randomUUID().toString(),
+    val kind: NativeSessionLaunchKind = NativeSessionLaunchKind.CODING_SESSION,
+    val hostId: String? = null,
+    val prefillCwd: String? = null,
+)
+
 /**
- * Single state holder for PA-408 modal overlays inside `RootShellScreen` so the outer
+ * Single state holder for PA-408 & PA-406 modal overlays inside `RootShellScreen` so the outer
  * composable lambda captures one object instead of separate `MutableState` slots.
  */
 @Stable
@@ -127,16 +143,22 @@ internal class RootShellCodeOpsState {
     var activeFileBrowserRequest by mutableStateOf<FileBrowserOpenRequest?>(null)
     var activeCiLogRequest by mutableStateOf<CiLogViewerRequest?>(null)
     var activeOpsConsoleRequest by mutableStateOf<OpsConsoleOpenRequest?>(null)
+    var activeNewSessionRequest by mutableStateOf<NewSessionSheetRequest?>(null)
+    var showingUsageDetail by mutableStateOf(false)
 
     val hasAny: Boolean
         get() = activeFileBrowserRequest != null ||
             activeCiLogRequest != null ||
-            activeOpsConsoleRequest != null
+            activeOpsConsoleRequest != null ||
+            activeNewSessionRequest != null ||
+            showingUsageDetail
 
     fun clearAll() {
         activeFileBrowserRequest = null
         activeCiLogRequest = null
         activeOpsConsoleRequest = null
+        activeNewSessionRequest = null
+        showingUsageDetail = false
     }
 }
 
@@ -162,6 +184,9 @@ internal class RootShellOverlayServices(
     val nativeFileBrowserStore: NativeFileBrowserStore,
     val nativeCiLogStore: NativeCiLogStore,
     val nativeOpsConsoleStore: NativeOpsConsoleStore,
+    val nativeSessionLauncherStore: NativeSessionLauncherStore,
+    val nativeMissionControlStore: NativeMissionControlStore,
+    val nativeUsageStore: NativeUsageStore,
     val terminalMacroStore: TerminalMacroStore,
     val keepAwakeManager: KeepAwakeManager,
     val toastPresenter: ToastPresenter,
@@ -189,6 +214,7 @@ internal fun isNativeTerminalFullScreen(
     layoutProfile: DeviceLayoutProfile,
 ): Boolean {
     if (!fastPathState.shouldShowNativeSurface ||
+        fastPathState.isShowingMissionControl ||
         !fastPathState.shouldUseNativeTerminal ||
         fastPathState.selectedTarget !is FastPathTargetSelection.TerminalSession
     ) {
@@ -332,6 +358,41 @@ internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServic
     services.nativeFileBrowserStore.handleServerDeleted()
     services.nativeCiLogStore.handleServerDeleted()
     services.nativeOpsConsoleStore.handleServerDeleted()
+    services.nativeSessionLauncherStore.handleServerDeleted()
+    services.nativeMissionControlStore.handleServerDeleted()
+    services.nativeUsageStore.handleServerDeleted()
+}
+
+internal fun syncMissionControlStoresAuth(
+    launcher: NativeSessionLauncherStore,
+    mission: NativeMissionControlStore,
+    usage: NativeUsageStore,
+    authenticated: Boolean,
+) {
+    launcher.setAuthenticated(authenticated)
+    mission.setAuthenticated(authenticated)
+    usage.setAuthenticated(authenticated)
+}
+
+internal fun syncMissionControlStoresSwitched(
+    launcher: NativeSessionLauncherStore,
+    mission: NativeMissionControlStore,
+    usage: NativeUsageStore,
+) {
+    launcher.handleServerSwitched()
+    mission.handleServerSwitched()
+    usage.handleServerSwitched()
+}
+
+internal fun syncMissionControlStoresLocked(
+    launcher: NativeSessionLauncherStore,
+    mission: NativeMissionControlStore,
+    usage: NativeUsageStore,
+    locked: Boolean,
+) {
+    launcher.setLocked(locked)
+    mission.setLocked(locked)
+    usage.setLocked(locked)
 }
 
 @Composable
@@ -536,6 +597,37 @@ internal fun RootShellNativeHomeSlot(
         },
         notesStore = services.nativeNotesStore,
         terminalStore = services.nativeTerminalStore,
+        missionControlStore = services.nativeMissionControlStore,
+        usageStore = services.nativeUsageStore,
+        isShowingMissionControl = fastPathState.isShowingMissionControl,
+        onOpenMissionControl = {
+            if (!isLockedLiveProvider() &&
+                AppLockPolicy.allowsMissionControlPresentation(isLocked = false)
+            ) {
+                services.fastPathRouter.openMissionControl()
+            }
+        },
+        onCloseMissionControl = {
+            services.fastPathRouter.closeMissionControl()
+        },
+        onOpenNewSession = { kind, hostId, prefillCwd ->
+            if (!isLockedLiveProvider() &&
+                AppLockPolicy.allowsSessionLauncherPresentation(isLocked = false)
+            ) {
+                services.codeOpsState.activeNewSessionRequest = NewSessionSheetRequest(
+                    kind = kind,
+                    hostId = hostId,
+                    prefillCwd = prefillCwd,
+                )
+            }
+        },
+        onOpenUsageDetail = {
+            if (!isLockedLiveProvider() &&
+                AppLockPolicy.allowsUsagePresentation(isLocked = false)
+            ) {
+                services.codeOpsState.showingUsageDetail = true
+            }
+        },
         macroStore = services.terminalMacroStore,
         keepAwakeManager = services.keepAwakeManager,
         isNativeTerminalEnabled = fastPathState.shouldUseNativeTerminal,
@@ -811,6 +903,19 @@ internal fun RootShellSecondaryOverlays(
             coroutineScope = coroutineScope,
             onHaptic = onHaptic,
         )
+
+        RootShellMissionControlOverlays(
+            services = services,
+            activeProfile = activeProfile,
+            isLocked = isLocked,
+            isLockedLiveProvider = isLockedLiveProvider,
+            fastPathState = fastPathState,
+            onOpenWebRoute = { hashRoute, prof ->
+                onDispatchResolvedRoute(hashRoute, null, false, prof)
+            },
+            coroutineScope = coroutineScope,
+            onHaptic = onHaptic,
+        )
     }
 
     if (showingMacroEditor && !isLocked) {
@@ -930,6 +1035,100 @@ internal fun RootShellSecondaryOverlays(
             onDismiss = {
                 onDismissOnDeviceSummary()
                 summaryMgr.clearAll()
+            },
+        )
+    }
+}
+
+@Composable
+private fun RootShellMissionControlOverlays(
+    services: RootShellOverlayServices,
+    activeProfile: ServerProfile,
+    isLocked: Boolean,
+    isLockedLiveProvider: () -> Boolean,
+    fastPathState: FastPathRouterState,
+    onOpenWebRoute: (hashRoute: String, profile: ServerProfile) -> Unit,
+    coroutineScope: CoroutineScope,
+    onHaptic: (NativeHapticStyle) -> Unit,
+) {
+    val homeSnapshot by services.nativeHomeStore.state.collectAsState()
+    val chatSnapshot by services.nativeChatStore.state.collectAsState()
+
+    val launchReq = services.codeOpsState.activeNewSessionRequest
+    if (launchReq != null && AppLockPolicy.allowsSessionLauncherPresentation(isLocked = isLocked)) {
+        NativeNewSessionSheet(
+            store = services.nativeSessionLauncherStore,
+            profile = activeProfile,
+            initialKind = launchReq.kind,
+            initialHostId = launchReq.hostId,
+            prefillCwd = launchReq.prefillCwd,
+            knownHosts = homeSnapshot.hosts,
+            isLocked = isLocked,
+            onCreated = { result: NativeSessionLaunchResult ->
+                services.codeOpsState.activeNewSessionRequest = null
+                services.nativeSessionLauncherStore.clearAll()
+                if (isLockedLiveProvider()) return@NativeNewSessionSheet
+
+                when (val dest = result.destination(useNativeTerminal = fastPathState.shouldUseNativeTerminal)) {
+                    is NativeSessionLaunchDestination.NativeChat -> {
+                        services.nativeTerminalStore.disconnectAndWipe()
+                        val launchPrompt = dest.initialPrompt
+                        if (!launchPrompt.isNullOrEmpty()) {
+                            services.nativeChatStore.queueInitialPromptForLaunch(
+                                prompt = launchPrompt,
+                                profileId = activeProfile.id,
+                                targetId = dest.target.id,
+                            )
+                        }
+                        services.fastPathRouter.selectNativeTarget(dest.target)
+                    }
+
+                    is NativeSessionLaunchDestination.NativeTerminal -> {
+                        services.nativeChatStore.closeActiveTarget()
+                        services.fastPathRouter.selectNativeTarget(dest.target)
+                    }
+
+                    is NativeSessionLaunchDestination.WebView -> {
+                        services.fastPathRouter.handoffToWebView(dest.reason)
+                        onOpenWebRoute(dest.hashRoute, activeProfile)
+                    }
+                }
+
+                coroutineScope.launch {
+                    services.nativeHomeStore.refresh(profile = activeProfile)
+                    if (services.fastPathRouter.currentState.isShowingMissionControl) {
+                        services.nativeMissionControlStore.refresh(
+                            profile = activeProfile,
+                            knownHosts = services.nativeHomeStore.currentState.hosts,
+                            silent = true,
+                        )
+                    }
+                }
+            },
+            onOpenWebCompose = { route ->
+                services.codeOpsState.activeNewSessionRequest = null
+                services.nativeSessionLauncherStore.clearAll()
+                services.fastPathRouter.handoffToWebView(WebViewHandoffReason.COMPOSE)
+                onOpenWebRoute(route, activeProfile)
+            },
+            onHaptic = onHaptic,
+            onDismiss = {
+                services.codeOpsState.activeNewSessionRequest = null
+                services.nativeSessionLauncherStore.clearAll()
+            },
+        )
+    }
+
+    if (services.codeOpsState.showingUsageDetail && AppLockPolicy.allowsUsagePresentation(isLocked = isLocked)) {
+        NativeUsageDetailSheet(
+            usageStore = services.nativeUsageStore,
+            profile = activeProfile,
+            knownHosts = homeSnapshot.hosts,
+            observedSessionSpend = chatSnapshot.observedSessionSpend,
+            isLocked = isLocked,
+            onHaptic = onHaptic,
+            onDismiss = {
+                services.codeOpsState.showingUsageDetail = false
             },
         )
     }

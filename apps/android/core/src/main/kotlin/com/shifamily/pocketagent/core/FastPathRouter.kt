@@ -369,6 +369,8 @@ data class FastPathRouterState(
     val isNativeTerminalEnabled: Boolean = true,
     val activeSurface: FastPathSurface = FastPathSurface.WebView(WebViewHandoffReason.FAST_PATH_DISABLED),
     val selectedTarget: FastPathTargetSelection? = null,
+    /** True when the full-width 120 Hz Native Agent Mission Control Kanban board is active (`PA-406`). */
+    val isShowingMissionControl: Boolean = false,
     val warmupState: FastPathWebWarmupState = FastPathWebWarmupState.IDLE,
     val isLocked: Boolean = false,
 ) {
@@ -489,9 +491,29 @@ class FastPathRouter(
             cur.copy(
                 isFastPathEnabled = false,
                 selectedTarget = null,
+                isShowingMissionControl = false,
                 activeSurface = FastPathSurface.WebView(WebViewHandoffReason.FAST_PATH_DISABLED),
             )
         }
+    }
+
+    /** Opens the full-width native 120 Hz Agent Mission Control Kanban board (`PA-406`). */
+    fun openMissionControl() = synchronized(lock) {
+        val cur = _state.value
+        if (!cur.isFastPathEnabled || !AppLockPolicy.allowsMissionControlPresentation(isLocked = cur.isLocked)) {
+            return@synchronized
+        }
+        _state.value = cur.copy(
+            activeSurface = FastPathSurface.Native,
+            isShowingMissionControl = true,
+        )
+    }
+
+    /** Closes Mission Control and returns to the Native Home sidebar/detail view (`PA-406`). */
+    fun closeMissionControl() = synchronized(lock) {
+        val cur = _state.value
+        if (!cur.isShowingMissionControl) return@synchronized
+        _state.value = cur.copy(isShowingMissionControl = false)
     }
 
     /**
@@ -518,11 +540,12 @@ class FastPathRouter(
     fun selectNativeTarget(target: FastPathTargetSelection?) = synchronized(lock) {
         val cur = _state.value
         if (!AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)) {
-            _state.value = cur.copy(selectedTarget = null)
+            _state.value = cur.copy(selectedTarget = null, isShowingMissionControl = false)
             return@synchronized
         }
         _state.value = cur.copy(
             selectedTarget = target,
+            isShowingMissionControl = if (target != null) false else cur.isShowingMissionControl,
             activeSurface = if (cur.isFastPathEnabled) FastPathSurface.Native else cur.activeSurface,
         )
     }
@@ -543,6 +566,7 @@ class FastPathRouter(
         }
         _state.value = cur.copy(
             warmupState = nextWarmup,
+            isShowingMissionControl = false,
             activeSurface = FastPathSurface.WebView(reason),
         )
     }
@@ -569,6 +593,7 @@ class FastPathRouter(
         }
         _state.value = cur.copy(
             selectedTarget = null,
+            isShowingMissionControl = false,
             warmupState = nextWarmup,
             activeSurface = FastPathSurface.WebView(WebViewHandoffReason.AUTH_REQUIRED),
         )
@@ -580,6 +605,7 @@ class FastPathRouter(
         if (!authenticated) {
             _state.value = cur.copy(
                 selectedTarget = null,
+                isShowingMissionControl = false,
                 activeSurface = if (cur.isFastPathEnabled) {
                     FastPathSurface.WebView(WebViewHandoffReason.AUTH_REQUIRED)
                 } else {
@@ -600,6 +626,7 @@ class FastPathRouter(
         _state.value = cur.copy(
             isLocked = locked,
             selectedTarget = if (locked) null else cur.selectedTarget,
+            isShowingMissionControl = if (locked) false else cur.isShowingMissionControl,
         )
     }
 
@@ -608,6 +635,7 @@ class FastPathRouter(
         val cur = _state.value
         _state.value = cur.copy(
             selectedTarget = null,
+            isShowingMissionControl = false,
             warmupState = FastPathWebWarmupState.IDLE,
             activeSurface = if (cur.isFastPathEnabled) {
                 FastPathSurface.Native
@@ -622,6 +650,7 @@ class FastPathRouter(
         val cur = _state.value
         _state.value = cur.copy(
             selectedTarget = null,
+            isShowingMissionControl = false,
             warmupState = FastPathWebWarmupState.IDLE,
             activeSurface = if (remainingEmpty || !cur.isFastPathEnabled) {
                 FastPathSurface.WebView(WebViewHandoffReason.FAST_PATH_DISABLED)
