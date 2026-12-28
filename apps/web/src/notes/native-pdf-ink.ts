@@ -10,7 +10,10 @@ import {
   MAX_INK_STROKES,
   buildNewInkNotebookPaths,
   generateUlid,
+  parseInkNotebookFrontmatter,
+  type CreateInkNotebookFromPdfRequest,
   type CreateNoteAnnotationRequest,
+  type InkNotebookCreateResponse,
   type InkNotebookPageData,
   type InkNotebookPoint,
   type InkNotebookStroke,
@@ -21,8 +24,10 @@ import {
   type NoteAnnotationInkPoint,
   type NoteAnnotationInkStroke,
   type NoteAnnotationsListResponse,
+  type NoteDocumentResponse,
   type UpdateNoteAnnotationRequest,
 } from '@pocketagent/protocol';
+import { ApiError } from '../api/client.js';
 import type {
   NativePdfInkActionPayload,
   NativePdfInkPageResult,
@@ -299,6 +304,240 @@ export function resolveStandalonePdfCompanionPaths(pdfRelPath: string): {
     title: planned.title,
     notebookPath: planned.notebookPath,
   };
+}
+
+const MAX_STANDALONE_COMPANION_ATTEMPTS = 50;
+
+function normalizeVaultRelPath(raw: string): string {
+  return raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+}
+
+/**
+ * Generates deterministic suffixed notebook titles (`<base>`, `<base> (2)`, `<base> (3)`, ...)
+ * while keeping total length <= 120 chars so `buildNewInkNotebookPaths` never truncates the suffix.
+ */
+export function buildSuffixedCompanionTitle(baseTitle: string, attempt: number): string {
+  const clean = baseTitle.trim() || 'Untitled Notebook';
+  if (attempt <= 1) return clean.slice(0, 120);
+  const suffix = ` (${attempt})`;
+  const maxPrefixLen = Math.max(1, 120 - suffix.length);
+  return `${clean.slice(0, maxPrefixLen).trimEnd()}${suffix}`;
+}
+
+/**
+ * Returns `true` ONLY when `markdown` is a valid `.ink.md` manifest whose
+ * `background.kind === 'pdf'` AND whose resolved background path matches
+ * `targetPdfPath` (exact vault-relative path).
+ *
+ * Refuses paper notebooks, generated planner notebooks, notebooks backed by a
+ * different PDF, and unreadable/invalid manifests.
+ */
+export function isNotebookBackedByPdf(
+  markdown: string,
+  notebookPath: string,
+  targetPdfPath: string,
+): boolean {
+  const cleanNotebook = normalizeVaultRelPath(notebookPath);
+  const cleanTarget = normalizeVaultRelPath(targetPdfPath);
+  if (!cleanNotebook || !cleanTarget) return false;
+  const parsed = parseInkNotebookFrontmatter(markdown, cleanNotebook);
+  if (!parsed.ok) return false;
+  if (parsed.metadata.background.kind !== 'pdf') return false;
+  if (!parsed.backgroundPath) return false;
+  return normalizeVaultRelPath(parsed.backgroundPath) === cleanTarget;
+}
+
+export interface StandalonePdfCompanionLookupEntry {
+  readonly path: string;
+  readonly isDir: boolean;
+}
+
+export interface StandalonePdfCompanionApi {
+  readNote: (vaultId: string, notePath: string) => Promise<Pick<NoteDocumentResponse, 'path' | 'content'>>;
+  createInkNotebookFromPdf: (
+    vaultId: string,
+    body: CreateInkNotebookFromPdfRequest,
+  ) => Promise<Pick<InkNotebookCreateResponse, 'notebook'>>;
+}
+
+export interface VerifiedStandalonePdfCompanionLookup {
+  readonly companion: ReturnType<typeof resolveStandalonePdfCompanionPaths>;
+  /** Exact path of an existing `.ink.md` verified to back `cleanPdfPath`, or `null` if none exists yet. */
+  readonly verifiedNotebookPath: string | null;
+  /** Lowercased paths of existing `.ink.md` files in the candidate sequence that belong to something else. */
+  readonly occupiedPathsLower: ReadonlySet<string>;
+}
+
+function isNotFoundApiError(err: unknown): boolean {
+  if (err instanceof ApiError) return err.status === 404;
+  if (err && typeof err === 'object') {
+    const rec = err as { status?: unknown };
+    return rec.status === 404;
+  }
+  return false;
+}
+
+function isAlreadyExistsApiError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.status === 409 || /already exists/i.test(err.message);
+  }
+  if (err && typeof err === 'object') {
+    const rec = err as { status?: unknown; message?: unknown };
+    return (
+      rec.status === 409 ||
+      (typeof rec.message === 'string' && /already exists/i.test(rec.message))
+    );
+  }
+  return false;
+}
+
+/**
+ * Inspects candidate `.ink.md` entries in `entries` for `pdfRelPath` (checking the base
+ * name first — exact casing, then case-insensitive — followed by suffixed companions
+ * `<title> (2).ink.md`, `<title> (3).ink.md`, ...), reads each candidate's manifest, and
+ * accepts it ONLY if `background.kind === 'pdf'` and its resolved background file equals
+ * `cleanPdfPath`. Always returns the existing entry's exact `path` (never recomputed casing).
+ */
+export async function findVerifiedStandalonePdfCompanion(
+  api: Pick<StandalonePdfCompanionApi, 'readNote'>,
+  opts: {
+    vaultId: string;
+    pdfRelPath: string;
+    entries: readonly StandalonePdfCompanionLookupEntry[];
+  },
+): Promise<VerifiedStandalonePdfCompanionLookup> {
+  const companion = resolveStandalonePdfCompanionPaths(opts.pdfRelPath);
+  const occupiedPathsLower = new Set<string>();
+
+  // Index non-dir `.ink.md` entries by lowercased path (preserving exact paths in case a
+  // case-sensitive filesystem holds multiple casing variants like `Report.ink.md` + `report.ink.md`).
+  const entriesByLower = new Map<string, string[]>();
+  for (const e of opts.entries) {
+    if (e.isDir) continue;
+    const clean = normalizeVaultRelPath(e.path);
+    if (!clean.toLowerCase().endsWith('.ink.md')) continue;
+    const key = clean.toLowerCase();
+    const list = entriesByLower.get(key);
+    if (list) {
+      if (!list.includes(clean)) list.push(clean);
+    } else {
+      entriesByLower.set(key, [clean]);
+    }
+  }
+
+  const candidatePaths: string[] = [];
+  const queuedExact = new Set<string>();
+
+  for (let attempt = 1; attempt <= MAX_STANDALONE_COMPANION_ATTEMPTS; attempt += 1) {
+    const candidateTitle = buildSuffixedCompanionTitle(companion.title, attempt);
+    const planned = buildNewInkNotebookPaths(companion.dir, candidateTitle);
+    const matchingEntries = entriesByLower.get(planned.notebookPath.toLowerCase());
+    if (!matchingEntries || matchingEntries.length === 0) continue;
+
+    // Prefer exact-case entry before case-variant entries on case-sensitive filesystems.
+    const sorted = [...matchingEntries].sort((a, b) => {
+      if (a === planned.notebookPath && b !== planned.notebookPath) return -1;
+      if (b === planned.notebookPath && a !== planned.notebookPath) return 1;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+    for (const exactPath of sorted) {
+      if (queuedExact.has(exactPath)) continue;
+      queuedExact.add(exactPath);
+      candidatePaths.push(exactPath);
+    }
+  }
+
+  for (const candidatePath of candidatePaths) {
+    try {
+      const note = await api.readNote(opts.vaultId, candidatePath);
+      const actualPath = normalizeVaultRelPath(note.path || candidatePath);
+      if (isNotebookBackedByPdf(note.content, actualPath, companion.cleanPdfPath)) {
+        return {
+          companion,
+          verifiedNotebookPath: actualPath,
+          occupiedPathsLower,
+        };
+      }
+      occupiedPathsLower.add(candidatePath.toLowerCase());
+      occupiedPathsLower.add(actualPath.toLowerCase());
+    } catch (err) {
+      if (!isNotFoundApiError(err)) {
+        // Conservatively treat unreadable/errored candidate as occupied so we never
+        // risk writing into an unrelated or broken notebook.
+        occupiedPathsLower.add(candidatePath.toLowerCase());
+      }
+    }
+  }
+
+  return {
+    companion,
+    verifiedNotebookPath: null,
+    occupiedPathsLower,
+  };
+}
+
+/**
+ * Ensures a verified PDF-backed companion `.ink.md` exists for `lookup.companion.cleanPdfPath`:
+ * - If `lookup.verifiedNotebookPath` is already verified, returns it directly.
+ * - Otherwise iterates `<title>`, `<title> (2)`, `<title> (3)`, ... skipping occupied/mismatched
+ *   paths, and calls `createInkNotebookFromPdf`.
+ * - On `409 already exists` (e.g. stale file tree or concurrent creation), reads and verifies
+ *   the existing notebook's manifest BEFORE accepting it; if it belongs to a paper/planner/other-PDF
+ *   notebook (or cannot be verified), skips it and advances to the next suffixed name.
+ */
+export async function ensureVerifiedStandalonePdfCompanion(
+  api: StandalonePdfCompanionApi,
+  opts: {
+    vaultId: string;
+    lookup: VerifiedStandalonePdfCompanionLookup;
+  },
+): Promise<{ notebookPath: string; created: boolean }> {
+  if (opts.lookup.verifiedNotebookPath) {
+    return { notebookPath: opts.lookup.verifiedNotebookPath, created: false };
+  }
+
+  const { companion } = opts.lookup;
+  const occupied = new Set<string>(opts.lookup.occupiedPathsLower);
+
+  for (let attempt = 1; attempt <= MAX_STANDALONE_COMPANION_ATTEMPTS; attempt += 1) {
+    const candidateTitle = buildSuffixedCompanionTitle(companion.title, attempt);
+    const planned = buildNewInkNotebookPaths(companion.dir, candidateTitle);
+    const plannedLower = planned.notebookPath.toLowerCase();
+    if (occupied.has(plannedLower)) continue;
+
+    try {
+      const created = await api.createInkNotebookFromPdf(opts.vaultId, {
+        kind: 'pdf',
+        name: candidateTitle,
+        ...(companion.dir ? { dir: companion.dir } : {}),
+        existingPdfPath: companion.cleanPdfPath,
+      });
+      return {
+        notebookPath: normalizeVaultRelPath(created.notebook.path),
+        created: true,
+      };
+    } catch (err) {
+      if (!isAlreadyExistsApiError(err)) {
+        throw err;
+      }
+      // 409 already exists: verify the existing notebook actually backs THIS exact PDF
+      // before reusing it; otherwise mark it occupied and try the next suffix.
+      try {
+        const existingNote = await api.readNote(opts.vaultId, planned.notebookPath);
+        const actualPath = normalizeVaultRelPath(existingNote.path || planned.notebookPath);
+        if (isNotebookBackedByPdf(existingNote.content, actualPath, companion.cleanPdfPath)) {
+          return { notebookPath: actualPath, created: false };
+        }
+      } catch {
+        // Could not verify the colliding notebook; refuse to reuse it and try next suffix.
+      }
+      occupied.add(plannedLower);
+    }
+  }
+
+  throw new Error(
+    `Could not find or create a unique PDF ink companion notebook for "${companion.cleanPdfPath}" after ${MAX_STANDALONE_COMPANION_ATTEMPTS} attempts.`,
+  );
 }
 
 export interface SaveNativePdfPagesResult {

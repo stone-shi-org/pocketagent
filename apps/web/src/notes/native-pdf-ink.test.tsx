@@ -8,8 +8,10 @@ import {
   NoteAnnotation,
   NoteAnnotationInkData,
   buildNewInkNotebookPaths,
+  createInkNotebookMarkdown,
   generateUlid,
   normalizeCreateNoteAnnotationInput,
+  type CreateInkNotebookFromPdfRequest,
   type InkNotebookPageReadResponse,
   type NoteAnnotationsListResponse,
   type SaveInkNotebookPageRequest,
@@ -31,8 +33,12 @@ import {
   applyNativePdfPagesToNotebookState,
   buildNativePdfAskAiPrompt,
   buildNativePdfHighlightAnnotationRequest,
+  buildSuffixedCompanionTitle,
   describeNativePdfInkCancelReason,
+  ensureVerifiedStandalonePdfCompanion,
+  findVerifiedStandalonePdfCompanion,
   inkNotebookPageToNativePdfSeed,
+  isNotebookBackedByPdf,
   loadNativePdfSeedsFromAnnotations,
   nativePdfCropToPngFile,
   nativePdfPageToAnnotationInkData,
@@ -45,6 +51,7 @@ import {
   saveNativePdfResultToAnnotations,
   type NativePdfAnnotationsApi,
   type NotebookPageCacheEntry,
+  type StandalonePdfCompanionApi,
 } from './native-pdf-ink.js';
 
 // Minimal valid 1x1 transparent PNG (67 bytes).
@@ -983,5 +990,262 @@ describe('PA-355 native-pdf-ink round-trip & non-destructive .annotations/ persi
     expect(p3Saved!.data.textBoxes).toEqual(page3DiskData.textBoxes);
     expect(p3Saved!.data.stickerTombstones).toEqual(page3DiskData.stickerTombstones);
     expect(p3Saved!.data.textBoxTombstones).toEqual(page3DiskData.textBoxTombstones);
+  });
+
+  it('verifies standalone PDF companion manifests against collisions (paper, planner, other PDF, normalized-name, case mismatch) and 409 fallback (Review Round 2)', async () => {
+    const makePdfManifest = (title: string, fileRef: string): string =>
+      createInkNotebookMarkdown({
+        title,
+        background: {
+          kind: 'pdf',
+          file: fileRef,
+          pageCount: 4,
+          defaultSize: [612, 792],
+        },
+      });
+
+    const makePaperManifest = (title: string): string =>
+      createInkNotebookMarkdown({
+        title,
+        background: {
+          kind: 'paper',
+          defaultTemplate: 'lined',
+          defaultSize: [595.28, 841.89],
+          pageCount: 2,
+          pages: [{ id: 'p_1' }, { id: 'p_2' }],
+        },
+      });
+
+    const makePlannerManifest = (title: string): string =>
+      createInkNotebookMarkdown({
+        title,
+        background: {
+          kind: 'planner',
+          template: 'pro-daily',
+          startYear: 2027,
+          weekStart: 'sunday',
+          defaultSize: [595.28, 841.89],
+        },
+      });
+
+    // Helper backed by an in-memory case-sensitive vault (simulating Linux server).
+    function createVaultMock(initialFiles: Record<string, string>) {
+      const files = new Map<string, string>(Object.entries(initialFiles));
+      const createdRequests: CreateInkNotebookFromPdfRequest[] = [];
+      const api: StandalonePdfCompanionApi = {
+        readNote: vi.fn(async (_vaultId, notePath) => {
+          const content = files.get(notePath);
+          if (content === undefined) {
+            throw new ApiError(`Note not found: ${notePath}`, 404, 'not_found');
+          }
+          return { path: notePath, content };
+        }),
+        createInkNotebookFromPdf: vi.fn(async (_vaultId, body) => {
+          createdRequests.push(body);
+          const dir = (body.dir ?? '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+          const planned = buildNewInkNotebookPaths(dir, body.name);
+          if (files.has(planned.notebookPath)) {
+            throw new ApiError(`Notebook already exists: ${planned.notebookPath}`, 409, 'already_exists');
+          }
+          const pdfRel = body.existingPdfPath ?? planned.pdfPath;
+          const fileRef =
+            dir && pdfRel.startsWith(`${dir}/`) ? pdfRel.slice(dir.length + 1) : `/${pdfRel}`;
+          const md = makePdfManifest(planned.title, fileRef);
+          files.set(planned.notebookPath, md);
+          return {
+            notebook: {
+              path: planned.notebookPath,
+              name: planned.notebookPath.split('/').pop() ?? planned.notebookPath,
+              content: md,
+              version: 'sha_created',
+              size: md.length,
+              mtimeMs: 1_766_900_000_000,
+              frontmatter: null,
+            },
+          };
+        }),
+      };
+      const entries = () => [...files.keys()].map((p) => ({ path: p, isDir: false }));
+      return { files, api, entries, createdRequests };
+    }
+
+    // 1. Paper-notebook collision: `Papers/Lecture.ink.md` (paper) beside `Papers/Lecture.pdf`.
+    {
+      const vault = createVaultMock({
+        'Papers/Lecture.ink.md': makePaperManifest('Lecture'),
+      });
+      const lookup = await findVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Papers/Lecture.pdf',
+        entries: vault.entries(),
+      });
+      expect(lookup.verifiedNotebookPath).toBeNull();
+      expect(lookup.occupiedPathsLower.has('papers/lecture.ink.md')).toBe(true);
+
+      const ensured = await ensureVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        lookup,
+      });
+      expect(ensured).toEqual({ notebookPath: 'Papers/Lecture (2).ink.md', created: true });
+      expect(
+        isNotebookBackedByPdf(
+          vault.files.get('Papers/Lecture (2).ink.md')!,
+          'Papers/Lecture (2).ink.md',
+          'Papers/Lecture.pdf',
+        ),
+      ).toBe(true);
+
+      // Next session discovers the verified suffixed companion without creating `(3)`.
+      const lookup2 = await findVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Papers/Lecture.pdf',
+        entries: vault.entries(),
+      });
+      expect(lookup2.verifiedNotebookPath).toBe('Papers/Lecture (2).ink.md');
+    }
+
+    // 2. Planner-notebook collision: `Planner/2027.ink.md` (planner) beside `Planner/2027.pdf`.
+    {
+      const vault = createVaultMock({
+        'Planner/2027.ink.md': makePlannerManifest('2027'),
+      });
+      const lookup = await findVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Planner/2027.pdf',
+        entries: vault.entries(),
+      });
+      expect(lookup.verifiedNotebookPath).toBeNull();
+      const ensured = await ensureVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        lookup,
+      });
+      expect(ensured).toEqual({ notebookPath: 'Planner/2027 (2).ink.md', created: true });
+    }
+
+    // 3. Different-PDF collision: `Papers/Spec.ink.md` backed by `Papers/OtherSpec.pdf` beside `Papers/Spec.pdf`.
+    {
+      const vault = createVaultMock({
+        'Papers/Spec.ink.md': makePdfManifest('Spec', 'OtherSpec.pdf'),
+      });
+      const lookup = await findVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Papers/Spec.pdf',
+        entries: vault.entries(),
+      });
+      expect(lookup.verifiedNotebookPath).toBeNull();
+      const ensured = await ensureVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        lookup,
+      });
+      expect(ensured).toEqual({ notebookPath: 'Papers/Spec (2).ink.md', created: true });
+    }
+
+    // 4. Normalized-name collision (`Docs/a:b.pdf` vs `Docs/a?b.pdf` both normalize to `Docs/a b.ink.md`).
+    {
+      const vault = createVaultMock({
+        'Docs/a b.ink.md': makePdfManifest('a b', 'a:b.pdf'),
+      });
+      // `Docs/a:b.pdf` matches `Docs/a b.ink.md`.
+      const lookupA = await findVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Docs/a:b.pdf',
+        entries: vault.entries(),
+      });
+      expect(lookupA.verifiedNotebookPath).toBe('Docs/a b.ink.md');
+
+      // `Docs/a?b.pdf` MUST NOT reuse `Docs/a b.ink.md`; creates `Docs/a b (2).ink.md` instead.
+      const lookupB = await findVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Docs/a?b.pdf',
+        entries: vault.entries(),
+      });
+      expect(lookupB.verifiedNotebookPath).toBeNull();
+      const ensuredB = await ensureVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        lookup: lookupB,
+      });
+      expect(ensuredB).toEqual({ notebookPath: 'Docs/a b (2).ink.md', created: true });
+
+      // Next session for `Docs/a?b.pdf` finds `Docs/a b (2).ink.md`, while `Docs/a:b.pdf` keeps `Docs/a b.ink.md`.
+      const lookupB2 = await findVerifiedStandalonePdfCompanion(vault.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Docs/a?b.pdf',
+        entries: vault.entries(),
+      });
+      expect(lookupB2.verifiedNotebookPath).toBe('Docs/a b (2).ink.md');
+    }
+
+    // 5. Case mismatch on case-sensitive FS (`Papers/report.ink.md` beside `Papers/Report.pdf`).
+    {
+      // 5a: `Papers/report.ink.md` IS backed by `Papers/Report.pdf` -> must return exact casing `Papers/report.ink.md`.
+      const vaultMatch = createVaultMock({
+        'Papers/report.ink.md': makePdfManifest('report', 'Report.pdf'),
+      });
+      const lookupMatch = await findVerifiedStandalonePdfCompanion(vaultMatch.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Papers/Report.pdf',
+        entries: vaultMatch.entries(),
+      });
+      expect(lookupMatch.verifiedNotebookPath).toBe('Papers/report.ink.md');
+
+      // 5b: `Papers/report.ink.md` is an unrelated paper notebook -> must reject it AND avoid case collision.
+      const vaultMismatch = createVaultMock({
+        'Papers/report.ink.md': makePaperManifest('report'),
+      });
+      const lookupMismatch = await findVerifiedStandalonePdfCompanion(vaultMismatch.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Papers/Report.pdf',
+        entries: vaultMismatch.entries(),
+      });
+      expect(lookupMismatch.verifiedNotebookPath).toBeNull();
+      const ensuredMismatch = await ensureVerifiedStandalonePdfCompanion(vaultMismatch.api, {
+        vaultId: 'v1',
+        lookup: lookupMismatch,
+      });
+      expect(ensuredMismatch).toEqual({ notebookPath: 'Papers/Report (2).ink.md', created: true });
+    }
+
+    // 6. Stale file tree + 409 "already exists" fallback verifies the colliding notebook!
+    {
+      // 6a: Disk already has an unrelated paper notebook at `Papers/Notes.ink.md`, omitted from stale `entries`.
+      const vaultStalePaper = createVaultMock({
+        'Papers/Notes.ink.md': makePaperManifest('Notes'),
+      });
+      const lookupStale = await findVerifiedStandalonePdfCompanion(vaultStalePaper.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Papers/Notes.pdf',
+        entries: [], // stale tree
+      });
+      expect(lookupStale.verifiedNotebookPath).toBeNull();
+      const ensured = await ensureVerifiedStandalonePdfCompanion(vaultStalePaper.api, {
+        vaultId: 'v1',
+        lookup: lookupStale,
+      });
+      // Attempt 1 hit 409, verified manifest was paper (mismatch!), advanced to attempt 2!
+      expect(ensured).toEqual({ notebookPath: 'Papers/Notes (2).ink.md', created: true });
+      expect(vaultStalePaper.createdRequests.map((r) => r.name)).toEqual(['Notes', 'Notes (2)']);
+
+      // 6b: Disk concurrently received the REAL companion for `Papers/Notes.pdf`, omitted from stale `entries`.
+      const vaultStaleReal = createVaultMock({
+        'Papers/Notes.ink.md': makePdfManifest('Notes', 'Notes.pdf'),
+      });
+      const lookupReal = await findVerifiedStandalonePdfCompanion(vaultStaleReal.api, {
+        vaultId: 'v1',
+        pdfRelPath: 'Papers/Notes.pdf',
+        entries: [], // stale tree
+      });
+      const ensuredReal = await ensureVerifiedStandalonePdfCompanion(vaultStaleReal.api, {
+        vaultId: 'v1',
+        lookup: lookupReal,
+      });
+      expect(ensuredReal).toEqual({ notebookPath: 'Papers/Notes.ink.md', created: false });
+    }
+
+    // 7. >120-char filename suffix keeps total length <= 120 so `buildNewInkNotebookPaths` never drops `(2)`.
+    const longBase = 'A'.repeat(120);
+    const suffixed = buildSuffixedCompanionTitle(longBase, 2);
+    expect(suffixed.length).toBeLessThanOrEqual(120);
+    expect(suffixed.endsWith(' (2)')).toBe(true);
+    expect(buildNewInkNotebookPaths('Papers', suffixed).notebookPath).toContain(' (2).ink.md');
   });
 });

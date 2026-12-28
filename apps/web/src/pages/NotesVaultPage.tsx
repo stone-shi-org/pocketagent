@@ -327,9 +327,10 @@ import { toNoteSelectionAnchor, type NoteSelectionAnchor } from '../components/a
 import {
   buildNativePdfAskAiPrompt,
   describeNativePdfInkCancelReason,
+  ensureVerifiedStandalonePdfCompanion,
+  findVerifiedStandalonePdfCompanion,
   inkNotebookPageToNativePdfSeed,
   nativePdfCropToPngFile,
-  resolveStandalonePdfCompanionPaths,
   saveNativePdfPagesToNotebook,
   saveNativePdfResultToAnnotations,
 } from '../notes/native-pdf-ink.js';
@@ -5849,20 +5850,25 @@ export function NotesVaultPage({
   const handleOpenPdfNativeInk = useCallback(
     (relPath: string) => {
       if (!nativeBridge.capabilities.pdfInk) return;
-      const companion = resolveStandalonePdfCompanionPaths(relPath);
-      const existingCompanion = entries.some(
-        (e) => !e.isDir && e.path.toLowerCase() === companion.notebookPath.toLowerCase(),
-      );
-      const pdfUrl = api.docWorkspaceFileDownloadUrl(vaultId, companion.cleanPdfPath, true);
 
       void (async () => {
         try {
-          // Pre-seed page 1 best-effort when a companion notebook already exists so
-          // page 1 displays existing strokes immediately without waiting for remote fetch.
+          // Verify any existing same-stem / suffixed `.ink.md` manifest actually has
+          // `background.kind === 'pdf'` pointing to this exact PDF (using its exact
+          // on-disk path casing) before seeding or passing `notebookPath`.
+          const lookup = await findVerifiedStandalonePdfCompanion(api, {
+            vaultId,
+            pdfRelPath: relPath,
+            entries,
+          });
+          const { companion, verifiedNotebookPath } = lookup;
+          const pdfUrl = api.docWorkspaceFileDownloadUrl(vaultId, companion.cleanPdfPath, true);
+
+          // Pre-seed page 1 best-effort ONLY when a verified PDF-backed companion exists.
           let inlineSeeds;
-          if (existingCompanion) {
+          if (verifiedNotebookPath) {
             try {
-              const p1 = await api.readInkNotebookPage(vaultId, companion.notebookPath, 1);
+              const p1 = await api.readInkNotebookPage(vaultId, verifiedNotebookPath, 1);
               if (p1.state === 'ok' && p1.exists && p1.data && p1.data.strokes.length > 0) {
                 inlineSeeds = [
                   inkNotebookPageToNativePdfSeed(
@@ -5886,8 +5892,8 @@ export function NotesVaultPage({
             allowAnnotations: true,
             vaultId,
             ...(hubHostId ? { hostId: hubHostId } : {}),
-            ...(existingCompanion
-              ? { notebookPath: companion.notebookPath, notePath: companion.notebookPath }
+            ...(verifiedNotebookPath
+              ? { notebookPath: verifiedNotebookPath, notePath: verifiedNotebookPath }
               : {}),
             ...(inlineSeeds ? { pages: inlineSeeds } : {}),
           });
@@ -5900,36 +5906,26 @@ export function NotesVaultPage({
 
           const needsSidecar =
             result.pages.length > 0 || result.action?.kind === 'highlight-annotate';
-          let notebookPath = existingCompanion ? companion.notebookPath : null;
+          let notebookPath: string | null = verifiedNotebookPath;
           if (needsSidecar && !notebookPath) {
             try {
-              const created = await api.createInkNotebookFromPdf(vaultId, {
-                kind: 'pdf',
-                name: companion.title,
-                ...(companion.dir ? { dir: companion.dir } : {}),
-                existingPdfPath: companion.cleanPdfPath,
+              const ensured = await ensureVerifiedStandalonePdfCompanion(api, {
+                vaultId,
+                lookup,
               });
-              notebookPath = created.notebook.path;
+              notebookPath = ensured.notebookPath;
               scheduleTreeRefresh();
             } catch (err) {
-              // If the companion notebook already exists on disk (e.g., stale file tree or
-              // created concurrently on another device), reuse its canonical path instead of
-              // dropping the session's ink.
-              if (
-                err instanceof ApiError &&
-                (err.status === 409 || /already exists/i.test(err.message))
-              ) {
-                notebookPath = companion.notebookPath;
-                scheduleTreeRefresh();
-              } else {
-                onApiError(err);
-                setNoteError(
-                  err instanceof Error
-                    ? err.message
-                    : 'Could not create non-destructive ink sidecar for PDF.',
-                );
-                return;
-              }
+              onApiError(err);
+              const detail =
+                err instanceof Error
+                  ? err.message
+                  : 'Could not create non-destructive ink sidecar for PDF.';
+              setNoteError(
+                `${detail} Your annotations from this session were not saved.`,
+              );
+              nativeBridge.haptic('error');
+              return;
             }
           }
 
@@ -5945,7 +5941,7 @@ export function NotesVaultPage({
             });
             savedPageCount = saveRes.savedPages.length;
             for (const f of saveRes.failedPages) {
-              failureMessages.push(`Page ${f.page}: ${f.error}`);
+              failureMessages.push(`Page ${f.page} (unsaved): ${f.error}`);
             }
           }
 
@@ -5962,14 +5958,14 @@ export function NotesVaultPage({
               onApiError(err);
               failureMessages.push(
                 err instanceof Error
-                  ? `Annotation: ${err.message}`
-                  : 'Annotation: failed to save highlight.',
+                  ? `Annotation (unsaved): ${err.message}`
+                  : 'Annotation (unsaved): failed to save highlight.',
               );
             }
           }
 
           if (failureMessages.length > 0) {
-            const summary = failureMessages.join('; ');
+            const summary = `Could not save some PDF annotations — ${failureMessages.join('; ')}`;
             setNoteError(summary);
             nativeBridge.haptic('error');
             const totalAttempted =
@@ -6014,7 +6010,9 @@ export function NotesVaultPage({
           }
         } catch (err) {
           onApiError(err);
-          setNoteError(err instanceof Error ? err.message : 'Failed to save PDF annotations.');
+          const detail = err instanceof Error ? err.message : 'Failed to save PDF annotations.';
+          setNoteError(`${detail} Your annotations from this session were not saved.`);
+          nativeBridge.haptic('error');
         }
       })();
     },
