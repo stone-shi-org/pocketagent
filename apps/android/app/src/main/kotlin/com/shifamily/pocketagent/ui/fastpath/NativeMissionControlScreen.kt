@@ -527,6 +527,53 @@ fun NativeMissionControlScreen(
             }
         }
 
+        // Partial-source warnings banner (e.g. one host offline or only /api/sessions failed)
+        if (state.partialWarnings.isNotEmpty() && !state.requiresWebLogin) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PocketColors.Warn.copy(alpha = 0.14f))
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+                    .testTag("missionControl.partialWarningsBanner"),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = "Partial data warning",
+                    tint = PocketColors.Warn,
+                    modifier = Modifier
+                        .padding(top = 1.dp)
+                        .size(16.dp),
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    state.partialWarnings.forEach { warning ->
+                        Text(
+                            text = warning,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.Text,
+                        )
+                    }
+                }
+                Text(
+                    text = "Retry",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = PocketColors.Accent,
+                    modifier = Modifier
+                        .clickable(enabled = !state.isLoading && !isLocked) {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            scope.launch { missionStore.refresh(profile = profile, knownHosts = knownHosts) }
+                        }
+                        .testTag("missionControl.partialWarningsRetry"),
+                )
+            }
+            HorizontalDivider(color = PocketColors.Warn.copy(alpha = 0.25f))
+        }
+
         // Adaptive board body
         if (isWideBoard) {
             Row(
@@ -552,6 +599,8 @@ fun NativeMissionControlScreen(
                             cards = buckets.cardsFor(column),
                             showColumnHeader = true,
                             isLoading = state.isLoading,
+                            hasLoadedOnce = state.hasLoadedOnce,
+                            hasIncompleteSources = state.hasIncompleteSources,
                             inFlightCardIds = state.inFlightCardIds,
                             profile = profile,
                             isLocked = isLocked,
@@ -691,6 +740,8 @@ fun NativeMissionControlScreen(
                         cards = buckets.cardsFor(column),
                         showColumnHeader = false,
                         isLoading = state.isLoading,
+                        hasLoadedOnce = state.hasLoadedOnce,
+                        hasIncompleteSources = state.hasIncompleteSources,
                         inFlightCardIds = state.inFlightCardIds,
                         profile = profile,
                         isLocked = isLocked,
@@ -796,6 +847,8 @@ private fun ColumnBody(
     cards: List<MissionControlCard>,
     showColumnHeader: Boolean,
     isLoading: Boolean,
+    hasLoadedOnce: Boolean,
+    hasIncompleteSources: Boolean,
     inFlightCardIds: Set<String>,
     profile: ServerProfile,
     isLocked: Boolean,
@@ -874,22 +927,67 @@ private fun ColumnBody(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 32.dp, horizontal = 12.dp)
-                                .testTag("missionControl.empty.${column.wireValue}"),
+                                .testTag(
+                                    if (hasIncompleteSources) {
+                                        "missionControl.incomplete.${column.wireValue}"
+                                    } else {
+                                        "missionControl.empty.${column.wireValue}"
+                                    },
+                                ),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Icon(
-                                imageVector = emptyColumnIcon(column),
-                                contentDescription = null,
-                                tint = PocketColors.TextDim.copy(alpha = 0.7f),
-                                modifier = Modifier.size(24.dp),
-                            )
-                            Text(
-                                text = emptyColumnCopy(column),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
-                                textAlign = TextAlign.Center,
-                            )
+                            when {
+                                !hasLoadedOnce && isLoading -> {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = PocketColors.Accent,
+                                    )
+                                    Text(
+                                        text = "Loading agents…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PocketColors.TextDim,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+
+                                hasIncompleteSources -> {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WarningAmber,
+                                        contentDescription = null,
+                                        tint = PocketColors.Warn,
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                    Text(
+                                        text = incompleteColumnCopy(column),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PocketColors.Text,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                    TextButton(
+                                        onClick = onRefresh,
+                                        enabled = !isLoading && !isLocked,
+                                    ) {
+                                        Text("Retry", color = PocketColors.Accent, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+
+                                else -> {
+                                    Icon(
+                                        imageVector = emptyColumnIcon(column),
+                                        contentDescription = null,
+                                        tint = PocketColors.TextDim.copy(alpha = 0.7f),
+                                        modifier = Modifier.size(24.dp),
+                                    )
+                                    Text(
+                                        text = emptyColumnCopy(column),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = PocketColors.TextDim,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
                         }
                     }
                 } else {
@@ -1549,4 +1647,10 @@ private fun emptyColumnCopy(column: MissionControlColumn): String = when (column
     MissionControlColumn.NEEDS_YOU -> "No pending approvals right now."
     MissionControlColumn.RUNNING -> "No agents actively running."
     MissionControlColumn.IDLE_RECENT -> "No idle or recent agents."
+}
+
+private fun incompleteColumnCopy(column: MissionControlColumn): String = when (column) {
+    MissionControlColumn.NEEDS_YOU -> "Some sources could not be loaded — pending approvals may be hidden."
+    MissionControlColumn.RUNNING -> "Some sources could not be loaded — active agents may be missing."
+    MissionControlColumn.IDLE_RECENT -> "Some sources could not be loaded — some agents may be missing."
 }

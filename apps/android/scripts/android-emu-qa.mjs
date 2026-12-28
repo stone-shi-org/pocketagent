@@ -1990,13 +1990,58 @@ async function setFastPathToggleViaSwitcher(serial, desiredChecked) {
   const dims = getDisplayDimensions(serial);
   const cx = Math.round(dims.width / 2);
 
+  const findToggleIn = (nodes) =>
+    findNode(nodes, (n) => n.resourceId.includes('switcher.fastPathToggle')) ||
+    findNode(nodes, (n) => /^Native Fast-Path Home & Chat/i.test(n.contentDesc));
+
+  const readCheckedState = (nodes, node) => {
+    const descNode = findNode(nodes, (n) => /^Native Fast-Path Home & Chat\s*\((On|Off)\)/i.test(n.contentDesc));
+    const desc = (descNode && descNode.contentDesc) || (node && node.contentDesc) || '';
+    if (/\(On\)$/i.test(desc)) return true;
+    if (/\(Off\)$/i.test(desc)) return false;
+    return Boolean(node && node.state.some((s) => /^(checked|on)$/i.test(String(s))));
+  };
+
+  const isComfortablyVisible = (node) =>
+    Boolean(
+      node &&
+        node.bounds &&
+        node.bounds.height >= 40 &&
+        node.bounds.top >= Math.round(dims.height * 0.14) &&
+        node.bounds.bottom <= Math.round(dims.height * 0.84)
+    );
+
+  let lastLayout = dumpAndroidLayout(serial);
   let toggleNode = null;
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const layout = dumpAndroidLayout(serial);
-    toggleNode =
-      findNode(layout.nodes, (n) => n.resourceId.includes('switcher.fastPathToggle')) ||
-      findNode(layout.nodes, (n) => /^Native Fast-Path Home & Chat/i.test(n.contentDesc));
-    if (toggleNode) break;
+  let lastBottom = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    lastLayout = dumpAndroidLayout(serial);
+    const found = findToggleIn(lastLayout.nodes);
+    if (found) {
+      toggleNode = found;
+      if (isComfortablyVisible(found)) break;
+      // Stop if the sheet reached the end of scroll and stopped moving.
+      if (lastBottom !== null && Math.abs(found.bounds.bottom - lastBottom) < 8) break;
+      lastBottom = found.bounds.bottom;
+      // Toggle is clipped near the bottom (e.g. behind the navigation bar on fold-closed) or top;
+      // nudge it into the middle without overshooting.
+      const fromY = found.bounds.bottom > Math.round(dims.height * 0.84) ? 0.72 : 0.32;
+      const toY = found.bounds.bottom > Math.round(dims.height * 0.84) ? 0.40 : 0.64;
+      runCmd('adb', [
+        '-s',
+        serial,
+        'shell',
+        'input',
+        'swipe',
+        String(cx),
+        String(Math.round(dims.height * fromY)),
+        String(cx),
+        String(Math.round(dims.height * toY)),
+        '350',
+      ]);
+      await sleep(600);
+      continue;
+    }
     runCmd('adb', [
       '-s',
       serial,
@@ -2015,18 +2060,19 @@ async function setFastPathToggleViaSwitcher(serial, desiredChecked) {
     runCmd('adb', ['-s', serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK'], { allowFail: true });
     return false;
   }
-  const desc = toggleNode.contentDesc || '';
-  const hasExplicitOn = /\(On\)$/i.test(desc);
-  const hasExplicitOff = /\(Off\)$/i.test(desc);
-  const currentlyChecked = hasExplicitOn
-    ? true
-    : hasExplicitOff
-      ? false
-      : toggleNode.state.some((s) => /^(checked|on)$/i.test(String(s)));
 
-  if (currentlyChecked !== desiredChecked) {
+  for (let tapAttempt = 0; tapAttempt < 2; tapAttempt++) {
+    const currentlyChecked = readCheckedState(lastLayout.nodes, toggleNode);
+    if (currentlyChecked === desiredChecked) break;
     tapNode(serial, toggleNode);
     await sleep(900);
+    lastLayout = dumpAndroidLayout(serial);
+    const updatedToggle = findToggleIn(lastLayout.nodes);
+    if (!updatedToggle) {
+      // Enabling Fast-Path auto-dismisses ServerSwitcherSheet.
+      break;
+    }
+    toggleNode = updatedToggle;
   }
   // Turning Fast-Path OFF keeps ServerSwitcherSheet open (and scrolling down may have moved
   // the top "Servers & Security" header off-screen). Dismiss until no switcher nodes remain.

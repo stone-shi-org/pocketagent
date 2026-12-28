@@ -528,6 +528,18 @@ object NativeSessionLauncherRequestBuilder {
         cookieHeader = cookieHeader,
     )
 
+    fun deleteWorktreeRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cwd: String,
+        cookieHeader: String,
+    ): HttpRequest? = makeJsonPost(
+        baseUrlString = baseUrlString,
+        path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/projects/worktree/delete",
+        bodyJson = Json.encodeToString(buildJsonObject { put("cwd", cwd) }),
+        cookieHeader = cookieHeader,
+    )
+
     fun createSessionRequest(
         baseUrlString: String,
         hostId: String?,
@@ -806,15 +818,26 @@ class NativeSessionLauncherClient(
             }
 
             val enabledHosts = hosts.filter { it.enabled }
-            resolvedHostId = enabledHosts.firstOrNull { hostId != null && it.id == hostId }?.id
-                ?: enabledHosts.firstOrNull { it.isDefault && it.online }?.id
-                ?: enabledHosts.firstOrNull { it.online }?.id
-                ?: (enabledHosts.firstOrNull { it.isDefault } ?: enabledHosts.firstOrNull())?.id
+            val trimmedRequestedHost = hostId?.trim()?.takeIf { it.isNotEmpty() }
+            resolvedHostId = if (trimmedRequestedHost != null) {
+                // Never silently fall back to a different Hub host when one was explicitly requested.
+                enabledHosts.firstOrNull { it.id == trimmedRequestedHost }?.id
+            } else {
+                enabledHosts.firstOrNull { it.isDefault && it.online }?.id
+                    ?: enabledHosts.firstOrNull { it.online }?.id
+                    ?: (enabledHosts.firstOrNull { it.isDefault } ?: enabledHosts.firstOrNull())?.id
+            }
 
             if (resolvedHostId == null) {
+                val msg = if (trimmedRequestedHost != null) {
+                    "Selected host \"$trimmedRequestedHost\" is unavailable on this Hub."
+                } else {
+                    "No enabled hosts available on this Hub."
+                }
                 return NativeLaunchOptionsSnapshot(
                     hosts = hosts,
-                    partialWarnings = listOf("No enabled hosts available on this Hub."),
+                    selectedHostId = null,
+                    partialWarnings = listOf(msg),
                 )
             }
         }
@@ -950,11 +973,17 @@ class NativeSessionLauncherClient(
         draft: NativeCodingSessionLaunchDraft,
         agentOption: NativeLaunchAgentOption?,
     ): NativeSessionLaunchResult {
+        val hostId = if (profile.kind == ServerKind.HUB) {
+            draft.hostId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw NativeSessionLauncherError.InvalidPayload("Select a target Hub host before starting.")
+        } else {
+            null
+        }
         val validated = NativeSessionLauncherValidator.validateCodingSession(draft, agentOption)
         val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
-        val hostId = if (profile.kind == ServerKind.HUB) draft.hostId else null
 
         var targetCwd = validated.sessionPayload.cwd
+        var createdWorktreeCwd: String? = null
         val wtPayload = validated.worktreePayload
         if (wtPayload != null) {
             val wtReq = NativeSessionLauncherRequestBuilder.createWorktreeRequest(
@@ -970,17 +999,34 @@ class NativeSessionLauncherClient(
                 throw NativeSessionLauncherError.DecodingError("Could not decode created worktree response.")
             }
             targetCwd = createdWt.cwd
+            createdWorktreeCwd = createdWt.cwd
         }
 
         val finalPayload = validated.sessionPayload.copy(cwd = targetCwd)
-        val req = NativeSessionLauncherRequestBuilder.createSessionRequest(
-            baseUrlString = normalized,
-            hostId = hostId,
-            payload = finalPayload,
-            cookieHeader = cookieHeader,
-        ) ?: throw NativeSessionLauncherError.NotConfigured
-
-        val resp = perform(req, originGuard)
+        val resp = try {
+            val req = NativeSessionLauncherRequestBuilder.createSessionRequest(
+                baseUrlString = normalized,
+                hostId = hostId,
+                payload = finalPayload,
+                cookieHeader = cookieHeader,
+            ) ?: throw NativeSessionLauncherError.NotConfigured
+            perform(req, originGuard)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            val orphanCwd = createdWorktreeCwd
+            if (orphanCwd != null) {
+                runCatching {
+                    NativeSessionLauncherRequestBuilder.deleteWorktreeRequest(
+                        baseUrlString = normalized,
+                        hostId = hostId,
+                        cwd = orphanCwd,
+                        cookieHeader = cookieHeader,
+                    )?.let { perform(it, originGuard) }
+                }
+            }
+            throw err
+        }
         val created = try {
             json.decodeFromString<LauncherCreatedSessionDto>(resp.body.toString(Charsets.UTF_8))
         } catch (_: Exception) {
@@ -1017,9 +1063,14 @@ class NativeSessionLauncherClient(
         draft: NativePocketChatLaunchDraft,
         workspaceNameFallback: String?,
     ): NativeSessionLaunchResult {
+        val hostId = if (profile.kind == ServerKind.HUB) {
+            draft.hostId?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw NativeSessionLauncherError.InvalidPayload("Select a target Hub host before starting.")
+        } else {
+            null
+        }
         val validated = NativeSessionLauncherValidator.validatePocketChat(draft)
         val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
-        val hostId = if (profile.kind == ServerKind.HUB) draft.hostId else null
 
         val req = NativeSessionLauncherRequestBuilder.createPlannerChatRequest(
             baseUrlString = normalized,
@@ -1234,8 +1285,11 @@ class NativeSessionLauncherClient(
 
 data class NativeSessionLauncherUiState(
     val launchKind: NativeSessionLaunchKind = NativeSessionLaunchKind.CODING_SESSION,
+    val isHub: Boolean = false,
     val hosts: List<FleetHostItem> = emptyList(),
     val selectedHostId: String? = null,
+    val hasLoadedOptions: Boolean = false,
+    val loadedHostId: String? = null,
     val workspaces: List<NativeLaunchWorkspaceOption> = emptyList(),
     val agents: List<NativeLaunchAgentOption> = emptyList(),
     val pocketAgents: List<NativeLaunchPocketAgentOption> = emptyList(),
@@ -1277,9 +1331,26 @@ data class NativeSessionLauncherUiState(
                 selectedTransport == FleetSessionTransport.STRUCTURED && selectedAgentId != "shell"
         }
 
+    /**
+     * True only after options have loaded cleanly for the currently selected target host
+     * (and when on a Hub, a non-blank explicit [selectedHostId] is set and matches [loadedHostId]).
+     */
+    val hasLoadedSelectedHost: Boolean
+        get() {
+            if (!hasLoadedOptions) return false
+            return if (isHub) {
+                val target = selectedHostId?.trim().orEmpty()
+                target.isNotEmpty() && loadedHostId == target
+            } else {
+                loadedHostId == null
+            }
+        }
+
     val canSubmit: Boolean
         get() {
             if (isLocked || isLoading || isSubmitting) return false
+            if (!hasLoadedSelectedHost) return false
+            if (isHub && selectedHostId.isNullOrBlank()) return false
             return when (launchKind) {
                 NativeSessionLaunchKind.CODING_SESSION -> {
                     val agent = selectedAgent ?: return false
@@ -1296,6 +1367,39 @@ data class NativeSessionLauncherUiState(
                 NativeSessionLaunchKind.POCKET_AGENT -> true
             }
         }
+
+    internal fun withoutHostScopedOptions(
+        selectedHostId: String?,
+        isHub: Boolean,
+        isLoading: Boolean = this.isLoading,
+        errorMessage: String? = this.errorMessage,
+        launchKind: NativeSessionLaunchKind = this.launchKind,
+        requiresWebLogin: Boolean = this.requiresWebLogin,
+    ): NativeSessionLauncherUiState = copy(
+        launchKind = launchKind,
+        isHub = isHub,
+        selectedHostId = selectedHostId,
+        hasLoadedOptions = false,
+        loadedHostId = null,
+        workspaces = emptyList(),
+        agents = emptyList(),
+        pocketAgents = emptyList(),
+        pocketModels = emptyList(),
+        selectedAgentId = "",
+        selectedWorkspacePath = "",
+        selectedTransport = FleetSessionTransport.STRUCTURED,
+        selectedModelValue = "",
+        skipPermissions = false,
+        worktreeMode = NativeLaunchWorktreeMode.MAIN,
+        branchMode = NativeLaunchBranchMode.NEW,
+        branchName = "",
+        selectedPocketAgentId = "",
+        selectedPocketModelId = "",
+        partialWarnings = emptyList(),
+        isLoading = isLoading,
+        errorMessage = errorMessage,
+        requiresWebLogin = requiresWebLogin,
+    )
 }
 
 class NativeSessionLauncherStore(
@@ -1313,6 +1417,7 @@ class NativeSessionLauncherStore(
 
     private var stateGeneration: Long = 0L
     private var loadToken: Long = 0L
+    private var loadedProfileId: String? = null
 
     // ---- Lifecycle & Privacy Wipes ----
 
@@ -1351,6 +1456,7 @@ class NativeSessionLauncherStore(
     ) {
         stateGeneration += 1
         loadToken += 1
+        loadedProfileId = null
         _state.value = NativeSessionLauncherUiState(
             isLocked = locked,
             requiresWebLogin = requiresWebLogin,
@@ -1443,6 +1549,7 @@ class NativeSessionLauncherStore(
         prefillCwd: String? = null,
         knownHosts: List<FleetHostItem> = emptyList(),
     ) {
+        val isHub = profile?.kind == ServerKind.HUB
         val (capturedGen, myToken, requestedHostId) = synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsSessionLauncherPresentation(isLocked = cur.isLocked) ||
@@ -1454,15 +1561,46 @@ class NativeSessionLauncherStore(
             }
             loadToken += 1
             val token = loadToken
-            val reqHost = if (profile.kind == ServerKind.HUB) (hostId ?: cur.selectedHostId) else null
-            _state.value = cur.copy(
-                launchKind = initialKind ?: cur.launchKind,
-                // Always start every launch sheet with skipPermissions OFF.
-                skipPermissions = false,
-                isLoading = true,
-                errorMessage = null,
-                requiresWebLogin = false,
-            )
+            val reqHost = if (isHub) {
+                (hostId ?: cur.selectedHostId)?.trim()?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
+            val targetChanged = loadedProfileId != profile.id ||
+                cur.isHub != isHub ||
+                reqHost != cur.selectedHostId ||
+                reqHost != cur.loadedHostId ||
+                !cur.hasLoadedOptions
+            val nextKind = initialKind ?: cur.launchKind
+            _state.value = if (targetChanged) {
+                cur.withoutHostScopedOptions(
+                    selectedHostId = reqHost,
+                    isHub = isHub,
+                    isLoading = true,
+                    errorMessage = null,
+                    launchKind = nextKind,
+                    requiresWebLogin = false,
+                ).let { cleared ->
+                    if (loadedProfileId != null && loadedProfileId != profile.id) {
+                        cleared.copy(hosts = if (isHub) knownHosts else emptyList())
+                    } else {
+                        cleared
+                    }
+                }
+            } else {
+                cur.copy(
+                    launchKind = nextKind,
+                    isHub = isHub,
+                    selectedHostId = reqHost,
+                    hasLoadedOptions = false,
+                    loadedHostId = null,
+                    // Always start every launch sheet with skipPermissions OFF.
+                    skipPermissions = false,
+                    isLoading = true,
+                    errorMessage = null,
+                    requiresWebLogin = false,
+                )
+            }
             Triple(stateGeneration, token, reqHost)
         }
 
@@ -1475,6 +1613,35 @@ class NativeSessionLauncherStore(
             synchronized(lock) {
                 val cur = _state.value
                 if (cur.isLocked || stateGeneration != capturedGen || loadToken != myToken) return
+
+                val resolvedHostId = if (isHub) {
+                    snapshot.selectedHostId?.trim()?.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+                if (isHub && resolvedHostId == null) {
+                    val keptSelection = requestedHostId?.takeIf { req -> snapshot.hosts.any { it.id == req } }
+                    _state.value = cur.withoutHostScopedOptions(
+                        selectedHostId = keptSelection,
+                        isHub = true,
+                        isLoading = false,
+                        errorMessage = snapshot.partialWarnings.firstOrNull()
+                            ?: "No enabled hosts available on this Hub.",
+                    ).copy(
+                        hosts = snapshot.hosts,
+                        partialWarnings = snapshot.partialWarnings,
+                    )
+                    return
+                }
+                if (isHub && requestedHostId != null && resolvedHostId != requestedHostId) {
+                    _state.value = cur.withoutHostScopedOptions(
+                        selectedHostId = requestedHostId,
+                        isHub = true,
+                        isLoading = false,
+                        errorMessage = "Selected host \"$requestedHostId\" could not be loaded.",
+                    ).copy(hosts = snapshot.hosts)
+                    return
+                }
 
                 val workspaces = snapshot.workspaces.toMutableList()
                 var nextWorkspacePath = cur.selectedWorkspacePath
@@ -1536,9 +1703,13 @@ class NativeSessionLauncherStore(
                     nextPocketModelId = defaultPa?.defaultModelId.orEmpty()
                 }
 
+                loadedProfileId = profile.id
                 _state.value = cur.copy(
+                    isHub = isHub,
                     hosts = snapshot.hosts,
-                    selectedHostId = snapshot.selectedHostId,
+                    selectedHostId = resolvedHostId,
+                    hasLoadedOptions = true,
+                    loadedHostId = resolvedHostId,
                     workspaces = workspaces,
                     agents = snapshot.agents,
                     pocketAgents = snapshot.pocketAgents,
@@ -1568,7 +1739,12 @@ class NativeSessionLauncherStore(
                     clearLocked(cur.isLocked, requiresWebLogin = true, errorMessage = err.userMessage)
                     true
                 } else {
-                    _state.value = cur.copy(isLoading = false, errorMessage = err.userMessage)
+                    _state.value = cur.withoutHostScopedOptions(
+                        selectedHostId = if (isHub) requestedHostId else null,
+                        isHub = isHub,
+                        isLoading = false,
+                        errorMessage = err.userMessage,
+                    )
                     false
                 }
             }
@@ -1577,7 +1753,12 @@ class NativeSessionLauncherStore(
             synchronized(lock) {
                 val cur = _state.value
                 if (cur.isLocked || stateGeneration != capturedGen || loadToken != myToken) return
-                _state.value = cur.copy(isLoading = false, errorMessage = err.message ?: "Failed to load options.")
+                _state.value = cur.withoutHostScopedOptions(
+                    selectedHostId = if (isHub) requestedHostId else null,
+                    isHub = isHub,
+                    isLoading = false,
+                    errorMessage = err.message ?: "Failed to load options.",
+                )
             }
         }
     }
@@ -1588,7 +1769,13 @@ class NativeSessionLauncherStore(
             if (cur.isLocked || !AppLockPolicy.allowsSessionLauncherNetworkActivity(isLocked = cur.isLocked)) {
                 return
             }
-            _state.value = cur.copy(selectedHostId = hostId, skipPermissions = false)
+            val nextHost = hostId.trim().takeIf { it.isNotEmpty() }
+            _state.value = cur.withoutHostScopedOptions(
+                selectedHostId = nextHost,
+                isHub = profile?.kind == ServerKind.HUB || cur.isHub,
+                isLoading = true,
+                errorMessage = null,
+            )
             cur.hosts
         }
         loadOptions(profile = profile, hostId = hostId, knownHosts = currentHosts)
@@ -1597,10 +1784,15 @@ class NativeSessionLauncherStore(
     suspend fun submit(profile: ServerProfile?): NativeSessionLaunchResult? {
         val (capturedGen, snapshotState) = synchronized(lock) {
             val cur = _state.value
+            val isHubProfile = profile?.kind == ServerKind.HUB
             if (cur.isLocked ||
                 !AppLockPolicy.allowsSessionLauncherPresentation(isLocked = cur.isLocked) ||
                 !AppLockPolicy.allowsSessionLauncherNetworkActivity(isLocked = cur.isLocked) ||
                 profile == null ||
+                loadedProfileId != profile.id ||
+                cur.isHub != isHubProfile ||
+                (isHubProfile && cur.selectedHostId.isNullOrBlank()) ||
+                !cur.canSubmit ||
                 cur.isSubmitting
             ) {
                 return null

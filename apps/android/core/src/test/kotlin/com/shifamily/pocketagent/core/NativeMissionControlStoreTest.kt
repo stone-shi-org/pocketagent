@@ -307,4 +307,188 @@ class NativeMissionControlStoreTest {
         assertTrue(store.currentState.allCards.isEmpty())
         assertFalse(store.currentState.isLoading)
     }
+
+    @Test
+    fun partialFailuresEmitWarningsWhenEitherListFailsAndSuppressAllClear() = runTest {
+        var sessionsOk = false
+        var chatsOk = true
+        val transport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse = when {
+                request.url.endsWith("/api/sessions") -> if (sessionsOk) {
+                    HttpResponse(200, """{"sessions":[{"id":"s1","title":"Build","status":"running"}]}""".toByteArray())
+                } else {
+                    HttpResponse(503, """{"error":{"message":"timeout"}}""".toByteArray())
+                }
+                request.url.endsWith("/api/planner/chats") -> if (chatsOk) {
+                    HttpResponse(200, """{"chats":[{"id":"c1","title":"Plan"}]}""".toByteArray())
+                } else {
+                    HttpResponse(503, """{"error":{"message":"timeout"}}""".toByteArray())
+                }
+                request.url.endsWith("/api/projects") -> HttpResponse(200, """{"projects":[]}""".toByteArray())
+                else -> HttpResponse(404, ByteArray(0))
+            }
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int = 200
+        }
+
+        val client = NativeMissionControlClient(transport = transport, cookieHeaderProvider = { "pocketagent_sid=ok" })
+        val store = NativeMissionControlStore(service = client)
+
+        // Only /api/sessions fails -> warning emitted, chat still returned, hasIncompleteSources == true
+        store.refresh(profile)
+        assertEquals(1, store.currentState.allCards.size)
+        assertEquals(1, store.currentState.partialWarnings.size)
+        assertTrue(store.currentState.partialWarnings.single().contains("coding sessions"))
+        assertTrue(store.currentState.hasIncompleteSources)
+
+        // Only /api/planner/chats fails -> warning emitted, session still returned, hasIncompleteSources == true
+        sessionsOk = true
+        chatsOk = false
+        store.refresh(profile)
+        assertEquals(1, store.currentState.allCards.size)
+        assertEquals(1, store.currentState.partialWarnings.size)
+        assertTrue(store.currentState.partialWarnings.single().contains("Pocket Agent chats"))
+        assertTrue(store.currentState.hasIncompleteSources)
+
+        // Both fail -> single combined warning, hasIncompleteSources == true
+        sessionsOk = false
+        chatsOk = false
+        store.refresh(profile)
+        assertTrue(store.currentState.allCards.isEmpty())
+        assertEquals(1, store.currentState.partialWarnings.size)
+        assertTrue(store.currentState.hasIncompleteSources)
+
+        // Both succeed -> warnings cleared, all-clear allowed
+        sessionsOk = true
+        chatsOk = true
+        store.refresh(profile)
+        assertEquals(2, store.currentState.allCards.size)
+        assertTrue(store.currentState.partialWarnings.isEmpty())
+        assertFalse(store.currentState.hasIncompleteSources)
+    }
+
+    @Test
+    fun hubOfflineOrFailingHostAndPocketModelUuidResolutionWorkCorrectly() = runTest {
+        val hubProfile = ServerProfile(
+            id = "hub-1",
+            name = "Fleet Hub",
+            urlString = "https://hub.example.com",
+            kind = ServerKind.HUB,
+            createdAtEpochMs = 1_700_000_000_000L,
+        )
+        val knownUuid = "550e8400-e29b-41d4-a716-446655440000"
+        val unknownUuid = "11111111-2222-3333-4444-555555555555"
+        val transport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse = when {
+                request.url.endsWith("/api/hub/hosts") -> HttpResponse(
+                    200,
+                    """{"hosts":[
+                        {"id":"h1","label":"Alpha","enabled":true,"status":{"online":true}},
+                        {"id":"h2","label":"Beta","enabled":true,"status":{"online":true}},
+                        {"id":"h3","label":"Gamma","enabled":true,"status":{"online":false}}
+                    ]}""".toByteArray(),
+                )
+                request.url.endsWith("/h/h1/api/sessions") -> HttpResponse(200, """{"sessions":[]}""".toByteArray())
+                request.url.endsWith("/h/h1/api/planner/chats") -> HttpResponse(
+                    200,
+                    """{"chats":[
+                        {"id":"c-known","title":"Known","lastModelId":"$knownUuid"},
+                        {"id":"c-unknown","title":"Unknown","lastModelId":"$unknownUuid"},
+                        {"id":"c-slug","title":"Slug","lastModelId":"claude-sonnet-4-5"}
+                    ]}""".toByteArray(),
+                )
+                request.url.endsWith("/h/h1/api/planner/models") -> HttpResponse(
+                    200,
+                    """{"models":[{"id":"$knownUuid","modelId":"claude-sonnet-4-5","label":"Claude Sonnet 4.5"}]}""".toByteArray(),
+                )
+                request.url.endsWith("/h/h1/api/projects") -> HttpResponse(200, """{"projects":[]}""".toByteArray())
+                request.url.endsWith("/h/h2/api/sessions") -> HttpResponse(504, ByteArray(0))
+                request.url.endsWith("/h/h2/api/planner/chats") -> HttpResponse(200, """{"chats":[]}""".toByteArray())
+                request.url.endsWith("/h/h2/api/projects") -> HttpResponse(200, """{"projects":[]}""".toByteArray())
+                else -> HttpResponse(404, ByteArray(0))
+            }
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int = 200
+        }
+
+        val client = NativeMissionControlClient(transport = transport, cookieHeaderProvider = { "pocketagent_sid=ok" })
+        val snap = client.fetchBoardSnapshot(hubProfile)
+        assertTrue(snap.partialWarnings.any { it.contains("Beta") })
+        assertTrue(snap.partialWarnings.any { it.contains("Gamma") })
+
+        val byId = snap.cards.associateBy { it.itemId }
+        assertEquals("Claude Sonnet 4.5", byId["c-known"]?.model)
+        assertNull("Unresolved model row UUID must be suppressed", byId["c-unknown"]?.model)
+        assertEquals("claude-sonnet-4-5", byId["c-slug"]?.model)
+    }
+
+    @Test
+    fun failedApprovalSurfacesErrorMessageWithoutFlaggingIncompleteSources() = runTest {
+        var shouldFailRefresh = true
+        var nextOutcome: AttentionApprovalActionOutcome = AttentionApprovalActionOutcome.Failed("HTTP 502 Bad Gateway")
+        val pending = card(
+            "s1",
+            awaitingApproval = true,
+            pendingApprovalId = "req-1",
+            approvalInputPreview = "ls",
+            isPreviewLoaded = true,
+        )
+        val service = object : NativeMissionControlService {
+            override suspend fun fetchBoardSnapshot(profile: ServerProfile, knownHosts: List<FleetHostItem>): MissionControlSnapshot {
+                if (shouldFailRefresh) throw MissionControlError.NetworkError("offline")
+                return MissionControlSnapshot(cards = listOf(pending))
+            }
+
+            override suspend fun resolveApproval(
+                profile: ServerProfile,
+                card: MissionControlCard,
+                expectedApprovalId: String,
+                allow: Boolean,
+            ): AttentionApprovalActionOutcome = nextOutcome
+
+            override suspend fun stopCard(profile: ServerProfile, card: MissionControlCard) = Unit
+        }
+
+        val store = NativeMissionControlStore(service = service)
+        store.refresh(profile)
+        assertTrue(store.currentState.lastRefreshFailed)
+        assertTrue(store.currentState.hasIncompleteSources)
+
+        shouldFailRefresh = false
+        store.refresh(profile)
+        assertFalse(store.currentState.lastRefreshFailed)
+        assertFalse(store.currentState.hasIncompleteSources)
+
+        val failed = store.resolveApproval(
+            cardId = pending.id,
+            expectedApprovalId = "req-1",
+            allow = false,
+            explicitUserAction = true,
+            profile = profile,
+        )
+        assertTrue(failed is AttentionApprovalActionOutcome.Failed)
+        assertEquals("HTTP 502 Bad Gateway", store.currentState.errorMessage)
+        assertFalse(store.currentState.hasIncompleteSources)
+
+        nextOutcome = AttentionApprovalActionOutcome.Resolved("req-1", AttentionApprovalDecision.DENY)
+        val ok = store.resolveApproval(
+            cardId = pending.id,
+            expectedApprovalId = "req-1",
+            allow = false,
+            explicitUserAction = true,
+            profile = profile,
+        )
+        assertTrue(ok is AttentionApprovalActionOutcome.Resolved)
+        assertNull(store.currentState.errorMessage)
+    }
 }

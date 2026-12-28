@@ -473,44 +473,267 @@ class NativeSessionLauncherTest {
         assertEquals("", chatStore.currentState.draftText)
     }
 
+    @Test
+    fun switchHostClearsPreviousOptionsAndBlocksSubmitWhenTargetHostFails() = runTest {
+        val hosts = listOf(
+            FleetHostItem(id = "h1", label = "Host A", online = true, isDefault = true),
+            FleetHostItem(id = "h2", label = "Host B", online = true),
+        )
+        val service = FakeLauncherService(
+            snapshot = NativeLaunchOptionsSnapshot(
+                hosts = hosts,
+                selectedHostId = "h1",
+                workspaces = listOf(NativeLaunchWorkspaceOption("/host-a/repo", "repo-a", isGitRepo = true)),
+                agents = listOf(claudeAgent),
+                pocketAgents = listOf(NativeLaunchPocketAgentOption("pa-a", "Planner A", defaultModelId = "pm-a")),
+                pocketModels = listOf(NativeLaunchModelOption("pm-a", "Model A")),
+                partialWarnings = listOf("warn-a"),
+            ),
+            failingHosts = setOf("h2"),
+        )
+        val store = NativeSessionLauncherStore(service = service)
+        store.loadOptions(hubProfile, knownHosts = hosts)
+        assertTrue(store.currentState.canSubmit)
+        assertTrue(store.currentState.hasLoadedSelectedHost)
+        assertEquals("h1", store.currentState.selectedHostId)
+        assertEquals("/host-a/repo", store.currentState.selectedWorkspacePath)
+        assertEquals("claude", store.currentState.selectedAgentId)
+        store.setInitialPrompt("Do not send to Host B")
+        store.setSkipPermissions(true)
+
+        // Switching to failing Host B must clear all Host A options and block submit in both modes.
+        store.switchHost("h2", hubProfile)
+        val afterFail = store.currentState
+        assertEquals("h2", afterFail.selectedHostId)
+        assertEquals(hosts, afterFail.hosts)
+        assertTrue(afterFail.workspaces.isEmpty())
+        assertTrue(afterFail.agents.isEmpty())
+        assertTrue(afterFail.pocketAgents.isEmpty())
+        assertTrue(afterFail.pocketModels.isEmpty())
+        assertEquals("", afterFail.selectedWorkspacePath)
+        assertEquals("", afterFail.selectedAgentId)
+        assertEquals("", afterFail.selectedModelValue)
+        assertEquals("", afterFail.selectedPocketAgentId)
+        assertEquals("", afterFail.selectedPocketModelId)
+        assertTrue(afterFail.partialWarnings.isEmpty())
+        assertFalse(afterFail.skipPermissions)
+        assertFalse(afterFail.hasLoadedSelectedHost)
+        assertFalse(afterFail.canSubmit)
+        assertNotNull(afterFail.errorMessage)
+        assertEquals("Do not send to Host B", afterFail.initialPrompt)
+
+        assertNull(store.submit(hubProfile))
+        assertTrue(service.launchedCodingDrafts.isEmpty())
+
+        // Switching to Pocket Agent while Host B is failed must still stay blocked.
+        store.setLaunchKind(NativeSessionLaunchKind.POCKET_AGENT)
+        assertFalse(store.currentState.canSubmit)
+        assertNull(store.submit(hubProfile))
+        assertTrue(service.launchedPocketDrafts.isEmpty())
+    }
+
+    @Test
+    fun initialHubLoadFailureAndMissingExplicitHostBlockSubmitAndPocketChat() = runTest {
+        val failingService = FakeLauncherService(
+            snapshot = NativeLaunchOptionsSnapshot(),
+            failAll = true,
+        )
+        val store = NativeSessionLauncherStore(service = failingService)
+        assertFalse(store.currentState.canSubmit)
+
+        store.loadOptions(hubProfile, initialKind = NativeSessionLaunchKind.POCKET_AGENT)
+        store.setInitialPrompt("Secret prompt")
+        assertNull(store.currentState.selectedHostId)
+        assertTrue(store.currentState.isHub)
+        assertFalse(store.currentState.hasLoadedSelectedHost)
+        assertFalse(store.currentState.canSubmit)
+        assertNotNull(store.currentState.errorMessage)
+        assertNull(store.submit(hubProfile))
+        assertTrue(failingService.launchedPocketDrafts.isEmpty())
+
+        // Hub snapshot with no enabled hosts (selectedHostId == null) must also block submit.
+        val noHostService = FakeLauncherService(
+            snapshot = NativeLaunchOptionsSnapshot(
+                hosts = listOf(FleetHostItem(id = "h1", label = "Disabled", enabled = false, online = false)),
+                selectedHostId = null,
+                partialWarnings = listOf("No enabled hosts available on this Hub."),
+            ),
+        )
+        val noHostStore = NativeSessionLauncherStore(service = noHostService)
+        noHostStore.loadOptions(hubProfile, initialKind = NativeSessionLaunchKind.POCKET_AGENT)
+        assertNull(noHostStore.currentState.selectedHostId)
+        assertFalse(noHostStore.currentState.canSubmit)
+        assertNull(noHostStore.submit(hubProfile))
+        assertTrue(noHostService.launchedPocketDrafts.isEmpty())
+    }
+
+    @Test
+    fun hubExplicitDisabledHostDoesNotSilentlyFallBackAndClientRequiresHostId() = runTest {
+        val requestedUrls = mutableListOf<String>()
+        val transport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse {
+                requestedUrls.add("${request.method} ${request.url}")
+                return when {
+                    request.url.endsWith("/api/hub/hosts") -> HttpResponse(
+                        200,
+                        """{"hosts":[{"id":"h1","label":"Box A","enabled":true,"isDefault":true,"status":{"online":true}},{"id":"h2","label":"Box B","enabled":false,"status":{"online":false}}]}""".toByteArray(),
+                    )
+                    else -> HttpResponse(404, ByteArray(0))
+                }
+            }
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int = 200
+        }
+        val client = NativeSessionLauncherClient(transport = transport, cookieHeaderProvider = { "pocketagent_sid=tok" })
+        val snap = client.fetchLaunchOptions(hubProfile, hostId = "h2")
+        assertNull(snap.selectedHostId)
+        assertTrue(snap.partialWarnings.any { it.contains("h2") })
+        assertFalse("Must not fetch h1 options when h2 was requested", requestedUrls.any { it.contains("/h/h1/") })
+
+        requestedUrls.clear()
+        try {
+            client.launchCodingSession(
+                profile = hubProfile,
+                draft = NativeCodingSessionLaunchDraft(hostId = null, agent = "claude", cwd = "/repo"),
+                agentOption = claudeAgent,
+            )
+            fail("Expected missing Hub hostId to be rejected for coding session")
+        } catch (_: NativeSessionLauncherError.InvalidPayload) {
+            // expected
+        }
+        try {
+            client.launchPocketChat(
+                profile = hubProfile,
+                draft = NativePocketChatLaunchDraft(hostId = "   ", initialPrompt = "hi"),
+                workspaceNameFallback = null,
+            )
+            fail("Expected blank Hub hostId to be rejected for Pocket chat")
+        } catch (_: NativeSessionLauncherError.InvalidPayload) {
+            // expected
+        }
+        assertTrue("Rejected Hub launches must make zero HTTP calls", requestedUrls.isEmpty())
+    }
+
+    @Test
+    fun failedSessionCreateCleansUpNewlyCreatedWorktree() = runTest {
+        val deleteBodies = mutableListOf<String>()
+        var failSessionCreate = true
+        val transport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse = when {
+                request.url.endsWith("/api/projects/worktree") -> HttpResponse(
+                    201,
+                    """{"cwd":"/repo/.worktrees/feat-cleanup","branch":"feat/cleanup"}""".toByteArray(),
+                )
+                request.url.endsWith("/api/sessions") -> if (failSessionCreate) {
+                    HttpResponse(500, """{"error":{"message":"spawn failed"}}""".toByteArray())
+                } else {
+                    HttpResponse(
+                        201,
+                        """{"id":"s-ok","agent":"claude","cwd":"/repo/.worktrees/feat-cleanup","transport":"structured"}""".toByteArray(),
+                    )
+                }
+                request.url.endsWith("/api/projects/worktree/delete") -> {
+                    deleteBodies.add(request.body?.toString(Charsets.UTF_8).orEmpty())
+                    HttpResponse(200, """{"ok":true,"branch":"feat/cleanup","mainCwd":"/repo","remote":null}""".toByteArray())
+                }
+                else -> HttpResponse(404, ByteArray(0))
+            }
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int = 200
+        }
+        val client = NativeSessionLauncherClient(transport = transport, cookieHeaderProvider = { "pocketagent_sid=tok" })
+        val draft = NativeCodingSessionLaunchDraft(
+            agent = "claude",
+            cwd = "/repo",
+            worktreeMode = NativeLaunchWorktreeMode.NEW_WORKTREE,
+            branchMode = NativeLaunchBranchMode.NEW,
+            branchName = "feat/cleanup",
+        )
+        try {
+            client.launchCodingSession(standaloneProfile, draft, claudeAgent)
+            fail("Expected session creation failure to propagate")
+        } catch (_: NativeSessionLauncherError.ServerError) {
+            // expected
+        }
+        assertEquals(1, deleteBodies.size)
+        assertTrue(deleteBodies.single().contains("/repo/.worktrees/feat-cleanup"))
+
+        // Successful launch must NOT delete the worktree.
+        deleteBodies.clear()
+        failSessionCreate = false
+        val created = client.launchCodingSession(standaloneProfile, draft, claudeAgent)
+        assertEquals("s-ok", created.id)
+        assertTrue(deleteBodies.isEmpty())
+    }
+
     private class FakeLauncherService(
         val snapshot: NativeLaunchOptionsSnapshot,
+        val failingHosts: Set<String> = emptySet(),
+        val failAll: Boolean = false,
     ) : NativeSessionLauncherService {
+        val launchedCodingDrafts = mutableListOf<NativeCodingSessionLaunchDraft>()
+        val launchedPocketDrafts = mutableListOf<NativePocketChatLaunchDraft>()
+
         override suspend fun fetchLaunchOptions(
             profile: ServerProfile,
             hostId: String?,
             knownHosts: List<FleetHostItem>,
-        ): NativeLaunchOptionsSnapshot = snapshot
+        ): NativeLaunchOptionsSnapshot {
+            if (failAll || (hostId != null && hostId in failingHosts)) {
+                throw NativeSessionLauncherError.NetworkError("Host ${hostId ?: "hub"} unreachable")
+            }
+            return if (hostId != null && snapshot.selectedHostId != null) {
+                snapshot.copy(selectedHostId = hostId)
+            } else {
+                snapshot
+            }
+        }
 
         override suspend fun launchCodingSession(
             profile: ServerProfile,
             draft: NativeCodingSessionLaunchDraft,
             agentOption: NativeLaunchAgentOption?,
-        ): NativeSessionLaunchResult = NativeSessionLaunchResult(
-            kind = NativeSessionLaunchKind.CODING_SESSION,
-            id = "s-created",
-            hostId = draft.hostId,
-            title = draft.title ?: "Session",
-            agentDisplayName = agentOption?.displayName ?: draft.agent,
-            cwd = draft.cwd,
-            transport = draft.transport,
-            skipPermissionsEnabled = draft.skipPermissions,
-            hashRoute = "#/s/s-created",
-            initialPrompt = draft.initialPrompt.trim().ifEmpty { null },
-        )
+        ): NativeSessionLaunchResult {
+            launchedCodingDrafts.add(draft)
+            return NativeSessionLaunchResult(
+                kind = NativeSessionLaunchKind.CODING_SESSION,
+                id = "s-created",
+                hostId = draft.hostId,
+                title = draft.title ?: "Session",
+                agentDisplayName = agentOption?.displayName ?: draft.agent,
+                cwd = draft.cwd,
+                transport = draft.transport,
+                skipPermissionsEnabled = draft.skipPermissions,
+                hashRoute = "#/s/s-created",
+                initialPrompt = draft.initialPrompt.trim().ifEmpty { null },
+            )
+        }
 
         override suspend fun launchPocketChat(
             profile: ServerProfile,
             draft: NativePocketChatLaunchDraft,
             workspaceNameFallback: String?,
-        ): NativeSessionLaunchResult = NativeSessionLaunchResult(
-            kind = NativeSessionLaunchKind.POCKET_AGENT,
-            id = "p-created",
-            hostId = draft.hostId,
-            title = draft.title ?: "Chat",
-            agentDisplayName = workspaceNameFallback ?: "Pocket Agent",
-            hashRoute = "#/planner/p-created",
-            initialPrompt = draft.initialPrompt.trim().ifEmpty { null },
-        )
+        ): NativeSessionLaunchResult {
+            launchedPocketDrafts.add(draft)
+            return NativeSessionLaunchResult(
+                kind = NativeSessionLaunchKind.POCKET_AGENT,
+                id = "p-created",
+                hostId = draft.hostId,
+                title = draft.title ?: "Chat",
+                agentDisplayName = workspaceNameFallback ?: "Pocket Agent",
+                hashRoute = "#/planner/p-created",
+                initialPrompt = draft.initialPrompt.trim().ifEmpty { null },
+            )
+        }
     }
 }

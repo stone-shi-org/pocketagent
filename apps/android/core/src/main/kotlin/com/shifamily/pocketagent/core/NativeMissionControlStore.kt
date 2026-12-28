@@ -521,6 +521,21 @@ private data class MissionProjectsDto(val projects: List<ProjectDto> = emptyList
     )
 }
 
+@Serializable
+private data class MissionPlannerModelsDto(val models: List<ModelDto> = emptyList()) {
+    @Serializable
+    data class ModelDto(
+        val id: String,
+        val modelId: String? = null,
+        val label: String? = null,
+    )
+}
+
+private data class HostFetchOutcome(
+    val cards: List<MissionControlCard>,
+    val warnings: List<String>,
+)
+
 /**
  * Origin-scoped, cookie-authenticated Mission Control client supporting both
  * standalone servers and multi-host Hub fleets (`PA-406`, mirroring iOS PA-393).
@@ -563,16 +578,29 @@ class NativeMissionControlClient(
                             error = entry.status?.error,
                         )
                     }
+                } else {
+                    warnings.add("Hub host list could not be decoded; some hosts may be missing.")
                 }
             }
-            val onlineHosts = hosts.filter { it.enabled && it.online }.take(MAX_CONCURRENT_HUB_HOSTS)
+            val enabledHosts = hosts.filter { it.enabled }
+            val allOnlineHosts = enabledHosts.filter { it.online }
+            val offlineHosts = enabledHosts.filter { !it.online }
+            val onlineHosts = allOnlineHosts.take(MAX_CONCURRENT_HUB_HOSTS)
             targets = onlineHosts.map { it.id to it.label }
             if (targets.isEmpty()) {
                 return MissionControlSnapshot(
                     hosts = hosts,
                     cards = emptyList(),
-                    partialWarnings = if (hosts.isEmpty()) emptyList() else listOf("All Hub hosts are currently offline."),
+                    partialWarnings = if (hosts.isEmpty()) warnings else warnings + "All Hub hosts are currently offline.",
                     refreshedAtMs = clockMs(),
+                )
+            }
+            for (offline in offlineHosts) {
+                warnings.add("${offline.label}: offline — pending approvals could not be checked.")
+            }
+            if (allOnlineHosts.size > MAX_CONCURRENT_HUB_HOSTS) {
+                warnings.add(
+                    "Showing $MAX_CONCURRENT_HUB_HOSTS of ${allOnlineHosts.size} online hosts; remaining hosts were not checked.",
                 )
             }
         } else {
@@ -595,8 +623,8 @@ class NativeMissionControlClient(
 
         val collectedCards = mutableListOf<MissionControlCard>()
         for (outcome in outcomes) {
-            collectedCards.addAll(outcome.first)
-            outcome.second?.let { warnings.add(it) }
+            collectedCards.addAll(outcome.cards)
+            warnings.addAll(outcome.warnings)
         }
 
         val enriched = enrichPendingApprovalCards(
@@ -736,7 +764,7 @@ class NativeMissionControlClient(
         hostLabel: String?,
         cookieHeader: String,
         originGuard: OriginGuard,
-    ): Pair<List<MissionControlCard>, String?> {
+    ): HostFetchOutcome {
         val (sessions, chats, projects) = coroutineScope {
             val s = async { fetchOptional<MissionSessionsDto>(NativeFleetRequestBuilder.sessionsRequest(baseUrlString, hostId, cookieHeader), originGuard) }
             val c = async { fetchOptional<MissionPlannerChatsDto>(NativeFleetRequestBuilder.plannerChatsRequest(baseUrlString, hostId, cookieHeader), originGuard) }
@@ -744,8 +772,35 @@ class NativeMissionControlClient(
             Triple(s.await(), c.await(), p.await())
         }
 
-        if (sessions == null && chats == null) {
-            return emptyList<MissionControlCard>() to "${hostLabel ?: "Server"}: could not fetch active sessions."
+        val sourceLabel = hostLabel?.trim()?.takeIf { it.isNotEmpty() } ?: "Server"
+        val hostWarnings = mutableListOf<String>()
+        when {
+            sessions == null && chats == null -> {
+                return HostFetchOutcome(
+                    cards = emptyList(),
+                    warnings = listOf("$sourceLabel: could not fetch coding sessions or Pocket Agent chats."),
+                )
+            }
+            sessions == null -> {
+                hostWarnings.add("$sourceLabel: could not fetch coding sessions; pending approvals may be hidden.")
+            }
+            chats == null -> {
+                hostWarnings.add("$sourceLabel: could not fetch Pocket Agent chats; pending approvals may be hidden.")
+            }
+        }
+
+        val plannerModelLabels: Map<String, String> = if (chats?.chats?.any { !it.lastModelId.isNullOrBlank() } == true) {
+            fetchOptional<MissionPlannerModelsDto>(
+                NativeSessionLauncherRequestBuilder.plannerModelsRequest(baseUrlString, hostId, cookieHeader),
+                originGuard,
+            )?.models.orEmpty().mapNotNull { entry ->
+                val display = entry.label?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: entry.modelId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapNotNull null
+                entry.id to display
+            }.toMap()
+        } else {
+            emptyMap()
         }
 
         val projectContextByCwd = mutableMapOf<String, Pair<String, String?>>()
@@ -806,6 +861,7 @@ class NativeMissionControlClient(
             val unread = row.unread ?: false
             val updatedAt = row.lastActivityAt ?: row.createdAt ?: 0L
 
+            val resolvedModel = resolvePocketModelBadge(row.lastModelId, plannerModelLabels)
             cards.add(
                 MissionControlCard(
                     kind = MissionControlCardKind.POCKET_AGENT,
@@ -817,7 +873,7 @@ class NativeMissionControlClient(
                     agentDisplayName = row.workspaceName ?: "Pocket Agent",
                     projectName = row.workspaceName,
                     workspaceLabel = row.workspaceName ?: "Pocket Agent",
-                    model = row.lastModelId,
+                    model = resolvedModel,
                     transport = null,
                     isLive = busy || awaiting || unread,
                     isBusy = busy,
@@ -834,7 +890,7 @@ class NativeMissionControlClient(
             )
         }
 
-        return cards to null
+        return HostFetchOutcome(cards = cards, warnings = hostWarnings)
     }
 
     private suspend fun enrichPendingApprovalCards(
@@ -1013,6 +1069,24 @@ class NativeMissionControlClient(
         const val MAX_CONCURRENT_HUB_HOSTS: Int = 12
         const val MAX_APPROVAL_ENRICHMENTS: Int = 8
 
+        private val UUID_REGEX = Regex(
+            "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+        )
+
+        /**
+         * Resolves a PA-148 `PlannerChat.lastModelId` (row UUID) to its display label from
+         * `/api/planner/models`, suppressing raw UUIDs when the catalog entry is unavailable
+         * so cards never display an opaque UUID as a model badge.
+         */
+        internal fun resolvePocketModelBadge(
+            lastModelId: String?,
+            labelsById: Map<String, String>,
+        ): String? {
+            val trimmed = lastModelId?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            labelsById[trimmed]?.let { return it }
+            return if (UUID_REGEX.matches(trimmed)) null else trimmed
+        }
+
         internal fun findPendingApproval(
             events: List<NativeChatEvent>,
             exactApprovalId: String,
@@ -1045,6 +1119,7 @@ data class NativeMissionControlUiState(
     val includeTerminals: Boolean = true,
     val isLoading: Boolean = false,
     val hasLoadedOnce: Boolean = false,
+    val lastRefreshFailed: Boolean = false,
     val errorMessage: String? = null,
     val partialWarnings: List<String> = emptyList(),
     val requiresWebLogin: Boolean = false,
@@ -1052,6 +1127,13 @@ data class NativeMissionControlUiState(
     val isLocked: Boolean = false,
     val inFlightCardIds: Set<String> = emptySet(),
 ) {
+    /**
+     * True while any host or list source (`/api/sessions`, `/api/planner/chats`) failed to
+     * load, or the latest board refresh errored / requires login. Used to suppress the normal
+     * "all clear / empty" copy so pending approvals on an unreachable source are never hidden.
+     */
+    val hasIncompleteSources: Boolean
+        get() = partialWarnings.isNotEmpty() || lastRefreshFailed || requiresWebLogin
     val buckets: MissionControlBuckets
         get() = if (isLocked || !AppLockPolicy.allowsMissionControlPresentation(isLocked = isLocked)) {
             MissionControlBuckets()
@@ -1197,6 +1279,7 @@ class NativeMissionControlStore(
                     partialWarnings = snapshot.partialWarnings,
                     selectedHostFilterId = validFilter,
                     hasLoadedOnce = true,
+                    lastRefreshFailed = false,
                     lastRefreshedAtMs = snapshot.refreshedAtMs,
                     isLoading = false,
                 )
@@ -1211,7 +1294,11 @@ class NativeMissionControlStore(
                     clearLocked(cur.isLocked, requiresWebLogin = true, errorMessage = err.userMessage)
                     true
                 } else {
-                    _state.value = cur.copy(isLoading = false, errorMessage = err.userMessage)
+                    _state.value = cur.copy(
+                        isLoading = false,
+                        lastRefreshFailed = true,
+                        errorMessage = err.userMessage,
+                    )
                     false
                 }
             }
@@ -1220,7 +1307,11 @@ class NativeMissionControlStore(
             synchronized(lock) {
                 val cur = _state.value
                 if (cur.isLocked || stateGeneration != capturedGen || activeRefreshToken != myToken) return
-                _state.value = cur.copy(isLoading = false, errorMessage = err.message ?: "Refresh failed.")
+                _state.value = cur.copy(
+                    isLoading = false,
+                    lastRefreshFailed = true,
+                    errorMessage = err.message ?: "Refresh failed.",
+                )
             }
         }
     }
@@ -1349,11 +1440,29 @@ class NativeMissionControlStore(
                                         approvalInputTotalChars = null,
                                         approvalHasQuestions = false,
                                     )
-                                    _state.value = cur.copy(allCards = updated)
+                                    _state.value = cur.copy(allCards = updated, errorMessage = null)
                                 } else {
+                                    _state.value = cur.copy(errorMessage = null)
                                     shouldRefreshForRemaining = true
                                 }
+                            } else {
+                                _state.value = cur.copy(errorMessage = null)
                             }
+                        }
+
+                        is AttentionApprovalActionOutcome.Failed -> {
+                            _state.value = cur.copy(
+                                errorMessage = outcome.message.ifBlank {
+                                    if (allow) "Failed to approve request." else "Failed to deny request."
+                                },
+                            )
+                        }
+
+                        AttentionApprovalActionOutcome.StaleGeneration -> {
+                            _state.value = cur.copy(
+                                errorMessage = "Approval request changed before your tap — refreshed. Please review before deciding.",
+                            )
+                            shouldRefreshForRemaining = true
                         }
 
                         AttentionApprovalActionOutcome.NeedsReauth -> {
