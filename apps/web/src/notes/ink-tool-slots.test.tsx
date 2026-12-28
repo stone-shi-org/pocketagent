@@ -243,6 +243,7 @@ describe('PA-302: Goodnotes single-row toolbar, customizable slots, status bar n
       expect(html).toContain('data-testid="ink-nb-zoom-out"');
       expect(html).toContain('data-testid="ink-nb-zoom-reset"');
       expect(html).toContain('data-testid="ink-nb-zoom-in"');
+      expect(html).toContain('data-testid="ink-nb-zoom-fit"');
       expect(html).toContain('data-testid="ink-nb-save-status"');
 
       // Floating round Start-Menu launcher present

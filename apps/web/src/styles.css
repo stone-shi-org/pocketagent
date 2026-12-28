@@ -35047,6 +35047,16 @@ input.ink-nb-page-input {
   background: color-mix(in srgb, var(--text) 7%, transparent);
 }
 
+.ink-nb-status-view-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.ink-nb-status-fit-btn:not(:disabled) {
+  border-color: var(--border);
+  color: var(--text);
+}
+
 .ink-nb-status-view-btn.active {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 14%, transparent);

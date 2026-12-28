@@ -2756,6 +2756,17 @@ export default function InkNotebookView({
         >
           <Icon name="plus" size={12} />
         </button>
+        <button
+          type="button"
+          className="ink-nb-status-view-btn ink-nb-status-fit-btn"
+          title="Fit page to width (100%)"
+          aria-label="Fit page to width"
+          data-testid="ink-nb-zoom-fit"
+          disabled={zoom === 1}
+          onClick={() => applyZoom(1)}
+        >
+          Fit
+        </button>
       </div>
 
       <span className="ink-nb-status-sep" aria-hidden="true" />
