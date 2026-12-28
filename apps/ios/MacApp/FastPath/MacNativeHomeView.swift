@@ -29,6 +29,7 @@ public struct MacNativeHomeView: View {
     @ObservedObject var notesStore: NativeNotesBrowserStore
     @ObservedObject var noteEditorStore: NativeNoteEditorStore
     @ObservedObject var annotationsStore: NativeAnnotationsStore
+    @ObservedObject var docWorkspacesStore: NativeDocWorkspacesStore
     @ObservedObject var bridgeController: MacShellWindowBridgeController
 
     public let profile: ServerProfile
@@ -47,6 +48,9 @@ public struct MacNativeHomeView: View {
     public let onOpenAttentionInbox: (AttentionInboxSection?) -> Void
     public let onOpenNewSession: (NativeSessionLaunchKind, String?, String?) -> Void
     public let onAskVaultAI: (String, String, String?) -> Void
+    public let onStartFlashcardStudy: (MacFlashcardStudyRequest) -> Void
+    public let onOpenOfflineReader: () -> Void
+    public let onOpenImportTriage: (MacImportTriageRequest) -> Void
     public let onShareRouteQR: (RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void
     public let onToast: (NativeToastPayload) -> Void
     public let onTurnCompleted: () -> Void
@@ -68,6 +72,7 @@ public struct MacNativeHomeView: View {
         notesStore: NativeNotesBrowserStore,
         noteEditorStore: NativeNoteEditorStore,
         annotationsStore: NativeAnnotationsStore,
+        docWorkspacesStore: NativeDocWorkspacesStore,
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
         isInspectorOpen: Bool,
@@ -85,6 +90,9 @@ public struct MacNativeHomeView: View {
         onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
         onOpenNewSession: @escaping (NativeSessionLaunchKind, String?, String?) -> Void,
         onAskVaultAI: @escaping (String, String, String?) -> Void,
+        onStartFlashcardStudy: @escaping (MacFlashcardStudyRequest) -> Void,
+        onOpenOfflineReader: @escaping () -> Void,
+        onOpenImportTriage: @escaping (MacImportTriageRequest) -> Void,
         onShareRouteQR: @escaping (RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void,
         onToast: @escaping (NativeToastPayload) -> Void,
         onTurnCompleted: @escaping () -> Void
@@ -99,6 +107,7 @@ public struct MacNativeHomeView: View {
         self.notesStore = notesStore
         self.noteEditorStore = noteEditorStore
         self.annotationsStore = annotationsStore
+        self.docWorkspacesStore = docWorkspacesStore
         self.bridgeController = bridgeController
         self.profile = profile
         self.isInspectorOpen = isInspectorOpen
@@ -116,6 +125,9 @@ public struct MacNativeHomeView: View {
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenNewSession = onOpenNewSession
         self.onAskVaultAI = onAskVaultAI
+        self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onOpenOfflineReader = onOpenOfflineReader
+        self.onOpenImportTriage = onOpenImportTriage
         self.onShareRouteQR = onShareRouteQR
         self.onToast = onToast
         self.onTurnCompleted = onTurnCompleted
@@ -201,12 +213,20 @@ public struct MacNativeHomeView: View {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appState.isLocked) else {
                 homeStore.clearAll()
                 usageStore.clearAll()
+                docWorkspacesStore.clearAll()
                 return
             }
             await homeStore.refresh(for: profile)
             guard !Task.isCancelled, !appState.isLocked else { return }
             if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
                 await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+            }
+            if AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked: appState.isLocked) {
+                await docWorkspacesStore.refreshWorkspaces(
+                    profile: profile,
+                    hostID: homeStore.selectedHostID,
+                    hostLabel: homeStore.selectedHostLabel
+                )
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacReloadActiveWindow)) { _ in
@@ -216,10 +236,26 @@ public struct MacNativeHomeView: View {
                 if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
                     await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
                 }
+                if AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked: appState.isLocked) {
+                    await docWorkspacesStore.refreshWorkspaces(
+                        profile: profile,
+                        hostID: homeStore.selectedHostID,
+                        hostLabel: homeStore.selectedHostLabel
+                    )
+                }
             }
         }
         .onChange(of: homeStore.selectedHostID) { _, newHostID in
             noteEditorStore.handleHostChanged(newHostID)
+            guard !appState.isLocked,
+                  AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked: appState.isLocked) else { return }
+            Task { @MainActor in
+                await docWorkspacesStore.refreshWorkspaces(
+                    profile: profile,
+                    hostID: newHostID,
+                    hostLabel: homeStore.selectedHostLabel
+                )
+            }
         }
         .alert(
             "Discard Unsaved Note Draft?",
@@ -329,6 +365,10 @@ public struct MacNativeHomeView: View {
 
                 if !effectiveVaults.isEmpty {
                     notesVaultsSection
+                }
+
+                if !filteredDocWorkspaces.isEmpty {
+                    docWorkspacesSection
                 }
 
                 if !homeStore.filteredProjects.isEmpty {
@@ -592,6 +632,74 @@ public struct MacNativeHomeView: View {
             .buttonStyle(.plain)
             .disabled(appState.isLocked)
             .accessibilityIdentifier("macNativeHome.opsConsoleRow")
+
+            if !effectiveVaults.isEmpty || !appState.attentionInboxStore.dueReviews.isEmpty {
+                let dueCount = appState.attentionInboxStore.dueReviews.count
+                Button {
+                    guard AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appState.isLocked) else { return }
+                    if let firstDue = appState.attentionInboxStore.dueReviews.first {
+                        onStartFlashcardStudy(MacNotesPolicy.flashcardRequest(from: firstDue))
+                    } else if let firstVault = effectiveVaults.first {
+                        onStartFlashcardStudy(MacFlashcardStudyRequest(
+                            vaultID: firstVault.vaultID,
+                            vaultName: firstVault.name,
+                            hostID: firstVault.hostID
+                        ))
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "rectangle.stack.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 14)
+                        Text("Flashcard Study")
+                            .font(.subheadline.weight(.medium))
+                        Spacer(minLength: 4)
+                        if dueCount > 0 {
+                            Text("\(dueCount) due")
+                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor, in: Capsule())
+                        } else {
+                            Text("⌘⇧L")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("macNativeHome.flashcardsRow")
+            }
+
+            if appState.offlineNotesStore.isEnabled {
+                Button {
+                    guard AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else { return }
+                    onOpenOfflineReader()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "book.pages")
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 14)
+                        Text("Offline Reader")
+                            .font(.subheadline.weight(.medium))
+                        Spacer(minLength: 4)
+                        if appState.offlineNotesStore.stats.noteCount > 0 {
+                            Text("\(appState.offlineNotesStore.stats.noteCount)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("macNativeHome.offlineReaderRow")
+            }
         }
     }
 
@@ -1447,6 +1555,25 @@ public struct MacNativeHomeView: View {
                         Label("Open Native Notes", systemImage: "book.pages")
                     }
                     Button {
+                        onStartFlashcardStudy(MacFlashcardStudyRequest(
+                            vaultID: vault.vaultID,
+                            vaultName: vault.name,
+                            hostID: vault.hostID
+                        ))
+                    } label: {
+                        Label("Flashcard Study", systemImage: "rectangle.stack.fill")
+                    }
+                    Button {
+                        onOpenImportTriage(MacImportTriageRequest(
+                            vaultID: vault.vaultID,
+                            vaultName: vault.name,
+                            hostID: vault.hostID
+                        ))
+                    } label: {
+                        Label("Import Triage Queue", systemImage: "tray.and.arrow.down")
+                    }
+                    Divider()
+                    Button {
                         let inkRoute = MacNotesPolicy.resolveInkBreakoutHashRoute(
                             vaultID: vault.vaultID,
                             hostID: vault.hostID
@@ -1467,6 +1594,57 @@ public struct MacNativeHomeView: View {
                     }
                 }
                 .accessibilityIdentifier("macNativeHome.vault.\(vault.vaultID)")
+            }
+        }
+    }
+
+    private var filteredDocWorkspaces: [NativeDocWorkspace] {
+        docWorkspacesStore.filteredWorkspaces(matching: homeStore.searchQuery)
+    }
+
+    private var docWorkspacesSection: some View {
+        Section("Document Workspaces") {
+            ForEach(filteredDocWorkspaces) { ws in
+                let target = FastPathTargetSelection.docWorkspace(
+                    workspaceID: ws.workspaceID,
+                    hostID: ws.hostID,
+                    name: ws.name
+                )
+                NavigationLink(value: target) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.on.doc.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 14)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(ws.name)
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                            if !ws.path.isEmpty {
+                                Text(ws.path)
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.vertical, 2)
+                }
+                .contextMenu {
+                    Button {
+                        router.selectNativeTarget(target)
+                    } label: {
+                        Label("Browse Documents", systemImage: "doc.on.doc")
+                    }
+                    Button {
+                        onOpenWebRoute(target.fullWebHashRoute, .fullWebView)
+                    } label: {
+                        Label("Open Full Web", systemImage: "safari")
+                    }
+                }
+                .accessibilityIdentifier("macNativeHome.docWorkspace.\(ws.workspaceID)")
             }
         }
     }
@@ -1786,28 +1964,27 @@ public struct MacNativeHomeView: View {
                             vaultName: draftVaultName,
                             notePath: draftNotePath
                         )
-                    }
+                    },
+                    onStartFlashcardStudy: onStartFlashcardStudy,
+                    onOpenImportTriage: onOpenImportTriage,
+                    onOpenOfflineReader: onOpenOfflineReader
                 )
                 .id(target.id)
 
-            case .docWorkspace:
-                VStack(spacing: 12) {
-                    Image(systemName: "safari")
-                        .font(.system(size: 32, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Text(target.displayTitle)
-                        .font(.headline)
-                    Text("This view opens in the pre-warmed full web view.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button {
+            case .docWorkspace(let workspaceID, let hostID, let name):
+                MacDocWorkspacesView(
+                    appState: appState,
+                    docsStore: docWorkspacesStore,
+                    profile: profile,
+                    workspaceID: workspaceID,
+                    workspaceName: name,
+                    hostID: hostID,
+                    isPresentedAsSheet: false,
+                    onOpenWebHome: {
                         onOpenWebRoute(target.fullWebHashRoute, .fullWebView)
-                    } label: {
-                        Label("Open Full Web", systemImage: "safari")
                     }
-                    .buttonStyle(.borderedProminent)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                )
+                .id(target.id)
             }
         } else {
             emptyDetailView

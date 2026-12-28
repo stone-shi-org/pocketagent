@@ -52,6 +52,7 @@ private struct MacGeneralPreferencesTab: View {
     @ObservedObject private var loginItem: MacLoginItemManager
     @ObservedObject private var appLock: MacAppLockManager
     @ObservedObject private var keepAwake: MacKeepAwakeManager
+    @ObservedObject private var offlineNotes: MacOfflineNotesStore
     @State private var cacheNotice: String?
     @State private var showDiagnostics = false
 
@@ -60,6 +61,7 @@ private struct MacGeneralPreferencesTab: View {
         self._loginItem = ObservedObject(wrappedValue: appState.loginItemManager)
         self._appLock = ObservedObject(wrappedValue: appState.appLock)
         self._keepAwake = ObservedObject(wrappedValue: appState.keepAwakeManager)
+        self._offlineNotes = ObservedObject(wrappedValue: appState.offlineNotesStore)
     }
 
     var body: some View {
@@ -201,6 +203,75 @@ private struct MacGeneralPreferencesTab: View {
                 .foregroundStyle(.secondary)
             }
 
+            Section("Offline Notes & Knowledge Studio") {
+                Toggle(
+                    "Cache Recent Notes Offline",
+                    isOn: Binding(
+                        get: { offlineNotes.isEnabled },
+                        set: { enabled in
+                            appState.setOfflineNotesEnabled(enabled)
+                            cacheNotice = enabled
+                                ? "Offline note caching enabled for recently opened Markdown notes."
+                                : "Offline note caching disabled — all cached notes and queued mastery edits wiped from disk."
+                        }
+                    )
+                )
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("preferences.offlineNotesToggle")
+
+                Text("Stores up to 50 recently opened Markdown notes (10 MiB LRU per server) in app-private storage with 0600 POSIX permissions and Time Machine / iCloud backup exclusion. Never stores terminal logs, chat transcripts, or secrets. Wiped immediately when turned off, logged out, or server deleted. Defaults to Off.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if offlineNotes.isEnabled && !appState.isLocked {
+                    HStack(spacing: 8) {
+                        Text(MacOfflineCachePolicy.formatUsageSummary(stats: offlineNotes.stats))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Offline Reader…") {
+                            appState.openOfflineReaderInWindow()
+                        }
+                        .controlSize(.small)
+                        .disabled(appState.serverStore.activeProfile == nil)
+                        .accessibilityIdentifier("preferences.openOfflineReaderButton")
+
+                        Button("Clear Cached Notes", role: .destructive) {
+                            offlineNotes.clearCachedNotes(for: appState.serverStore.activeProfile)
+                            cacheNotice = "Cleared cached offline notes for the active server."
+                        }
+                        .controlSize(.small)
+                        .disabled(offlineNotes.stats.noteCount == 0)
+                        .accessibilityIdentifier("preferences.clearOfflineNotesButton")
+                    }
+
+                    if offlineNotes.pendingMasteryCount > 0 || offlineNotes.conflictMasteryCount > 0 {
+                        HStack(spacing: 8) {
+                            Text(
+                                offlineNotes.conflictMasteryCount > 0
+                                    ? "\(offlineNotes.conflictMasteryCount) mastery conflict(s) pending review"
+                                    : "\(offlineNotes.pendingMasteryCount) queued mastery update(s)"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(offlineNotes.conflictMasteryCount > 0 ? .orange : .secondary)
+                            Spacer()
+                            if offlineNotes.pendingMasteryCount > 0 {
+                                Button("Sync Mastery Queue") {
+                                    Task { @MainActor in
+                                        await offlineNotes.flushStudySyncQueue(
+                                            for: appState.serverStore.activeProfile,
+                                            isLocked: appState.isLocked
+                                        )
+                                    }
+                                }
+                                .controlSize(.small)
+                                .disabled(offlineNotes.isFlushingStudySync)
+                            }
+                        }
+                    }
+                }
+            }
+
             Section("Cache, Offline Queue & Diagnostics") {
                 HStack {
                     Button("Clear Web Cache") {
@@ -238,6 +309,7 @@ private struct MacGeneralPreferencesTab: View {
         .onAppear {
             loginItem.refreshStatus()
             appLock.refreshAvailability()
+            offlineNotes.refresh(for: appState.serverStore.activeProfile)
         }
         .sheet(isPresented: $showDiagnostics) {
             MacDiagnosticsView(appState: appState) {

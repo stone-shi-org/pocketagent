@@ -35,6 +35,9 @@ public struct MacNotesBrowserView: View {
     public let onAskVaultAI: ((String, String, String?) -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let onResumeUnsavedDraft: ((String, String?, String, String) -> Void)?
+    public let onStartFlashcardStudy: ((MacFlashcardStudyRequest) -> Void)?
+    public let onOpenImportTriage: ((MacImportTriageRequest) -> Void)?
+    public let onOpenOfflineReader: (() -> Void)?
     public let onDismissSheet: (() -> Void)?
 
     @State private var expandedFolderPaths: Set<String> = []
@@ -60,6 +63,9 @@ public struct MacNotesBrowserView: View {
         onAskVaultAI: ((String, String, String?) -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         onResumeUnsavedDraft: ((String, String?, String, String) -> Void)? = nil,
+        onStartFlashcardStudy: ((MacFlashcardStudyRequest) -> Void)? = nil,
+        onOpenImportTriage: ((MacImportTriageRequest) -> Void)? = nil,
+        onOpenOfflineReader: (() -> Void)? = nil,
         onDismissSheet: (() -> Void)? = nil
     ) {
         self.appState = appState
@@ -78,6 +84,9 @@ public struct MacNotesBrowserView: View {
         self.onAskVaultAI = onAskVaultAI
         self.onShareRouteQR = onShareRouteQR
         self.onResumeUnsavedDraft = onResumeUnsavedDraft
+        self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onOpenImportTriage = onOpenImportTriage
+        self.onOpenOfflineReader = onOpenOfflineReader
         self.onDismissSheet = onDismissSheet
     }
 
@@ -135,7 +144,17 @@ public struct MacNotesBrowserView: View {
                             notesStore.searchQuery = "#\(tag)"
                             showTreeSidebar = true
                         },
-                        onAskVaultAI: onAskVaultAI
+                        onAskVaultAI: onAskVaultAI,
+                        onStartFlashcardStudy: onStartFlashcardStudy.map { handler in
+                            {
+                                handler(MacFlashcardStudyRequest(
+                                    vaultID: vaultID,
+                                    vaultName: notesStore.activeVault?.name ?? vaultName,
+                                    hostID: hostID,
+                                    focusPath: notesStore.activeDocument?.path
+                                ))
+                            }
+                        }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -160,6 +179,9 @@ public struct MacNotesBrowserView: View {
             autoExpandTopFolders()
             if let initialNotePath, !initialNotePath.isEmpty {
                 expandAncestors(of: initialNotePath)
+            }
+            if appState.offlineNotesCache.isEnabled && !appState.isLocked {
+                appState.offlineNotesStore.refresh(for: profile)
             }
         }
         .onChange(of: notesStore.searchQuery) { _, _ in
@@ -319,6 +341,43 @@ public struct MacNotesBrowserView: View {
             .help("Refresh vault tree")
             .accessibilityLabel("Refresh vault tree")
 
+            if let onStartFlashcardStudy {
+                Button {
+                    onStartFlashcardStudy(MacFlashcardStudyRequest(
+                        vaultID: vaultID,
+                        vaultName: effectiveVaultName,
+                        hostID: hostID,
+                        focusPath: notesStore.activeDocument?.path
+                    ))
+                } label: {
+                    Label("Study", systemImage: "rectangle.stack.fill")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked)
+                .help("Open Knowledge Studio Flashcard Study (⌘⇧L)")
+                .accessibilityIdentifier("macNotes.toolbarStudyButton")
+            }
+
+            if let onOpenImportTriage {
+                Button {
+                    onOpenImportTriage(MacImportTriageRequest(
+                        vaultID: vaultID,
+                        vaultName: effectiveVaultName,
+                        hostID: hostID
+                    ))
+                } label: {
+                    Label("Imports", systemImage: "tray.and.arrow.down")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked)
+                .help("Open Knowledge Studio Import Triage Queue")
+                .accessibilityIdentifier("macNotes.toolbarImportsButton")
+            }
+
             Button {
                 onOpenFullWebView(inkRoute)
             } label: {
@@ -460,6 +519,13 @@ public struct MacNotesBrowserView: View {
                     )
                     .font(.caption2.weight(.medium))
                     Spacer()
+                    if appState.offlineNotesCache.isEnabled, let onOpenOfflineReader {
+                        Button("Offline Reader") {
+                            onOpenOfflineReader()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
@@ -723,6 +789,9 @@ public struct MacNotesBrowserView: View {
                 pushHistory: false,
                 isOnline: isOnline
             )
+            if appState.offlineNotesCache.isEnabled && !appState.isLocked {
+                appState.offlineNotesStore.refresh(for: profile)
+            }
         }
     }
 

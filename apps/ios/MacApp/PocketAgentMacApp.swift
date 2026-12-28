@@ -309,6 +309,31 @@ struct MacMenuCommands: Commands {
             .keyboardShortcut("b", modifiers: [.command, .shift])
             .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
 
+            Button("Flashcard Study…") {
+                wireWindowOpenerIfNeeded()
+                appState.openFlashcardStudyInWindow()
+            }
+            .keyboardShortcut("l", modifiers: [.command, .shift])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Offline Reader…") {
+                wireWindowOpenerIfNeeded()
+                appState.openOfflineReaderInWindow()
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Import Triage…") {
+                guard AppLockPolicy.allowsImportTriagePresentation(isLocked: appState.isLocked) else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacOpenImportTriageActiveWindow, object: nil)
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
+            Button("Document Workspaces…") {
+                wireWindowOpenerIfNeeded()
+                appState.openDocWorkspacesInWindow()
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
             Button("Agents & Approvals") {
                 let route = appState.serverStore.activeProfile?.kind == .hub ? "#/hub/agents" : "#/agents"
                 appState.openRouteInWindow(route, preferNewWindow: false)

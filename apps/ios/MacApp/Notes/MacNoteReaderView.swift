@@ -653,6 +653,7 @@ public struct MacNoteReaderView: View {
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let onTapTag: ((String) -> Void)?
     public let onAskVaultAI: ((String, String, String?) -> Void)?
+    public let onStartFlashcardStudy: (() -> Void)?
 
     @State private var showAnnotationsPanel: Bool = false
     @State private var dictationBaseText: String = ""
@@ -670,7 +671,8 @@ public struct MacNoteReaderView: View {
         onOpenInNewWindow: ((String) -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil,
-        onAskVaultAI: ((String, String, String?) -> Void)? = nil
+        onAskVaultAI: ((String, String, String?) -> Void)? = nil,
+        onStartFlashcardStudy: (() -> Void)? = nil
     ) {
         self.appState = appState
         self.notesStore = notesStore
@@ -687,6 +689,7 @@ public struct MacNoteReaderView: View {
         self.onShareRouteQR = onShareRouteQR
         self.onTapTag = onTapTag
         self.onAskVaultAI = onAskVaultAI
+        self.onStartFlashcardStudy = onStartFlashcardStudy
     }
 
     private var resolvedColorBadge: HostColorBadgeInfo? {
@@ -1016,6 +1019,20 @@ public struct MacNoteReaderView: View {
             }
 
             Spacer(minLength: 4)
+
+            if let onStartFlashcardStudy {
+                Button {
+                    guard !appState.isLocked else { return }
+                    onStartFlashcardStudy()
+                } label: {
+                    Label("Study", systemImage: "rectangle.stack.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Study flashcards for this lesson")
+                .accessibilityIdentifier("macNotes.readerStudyButton")
+            }
 
             if canEdit {
                 Button {

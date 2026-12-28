@@ -148,6 +148,10 @@ public struct MacDiagnosticsView: View {
         )
 
         let scoped = appState.queueStore.scopedCounts(forActiveProfileID: profile?.id)
+        let offlineEnabled = !appState.isLocked && appState.offlineNotesCache.isEnabled
+        let offlineStats = (offlineEnabled && profile != nil)
+            ? appState.offlineNotesCache.stats(forServerID: profile!.id.uuidString)
+            : OfflineNotesCacheStats()
         let cache = DiagnosticsCacheSnapshot(
             urlCacheMemoryUsageBytes: urlCacheMemoryUsed,
             urlCacheMemoryCapacityBytes: urlCacheMemoryCapacity,
@@ -158,9 +162,9 @@ public struct MacDiagnosticsView: View {
             pendingCaptureCount: scoped.activePending,
             failedCaptureCount: scoped.activeFailed,
             otherServersCaptureCount: scoped.otherServersTotal,
-            offlineNotesEnabled: false,
-            offlineNotesCount: 0,
-            offlineNotesBytes: 0
+            offlineNotesEnabled: offlineEnabled,
+            offlineNotesCount: offlineStats.noteCount,
+            offlineNotesBytes: offlineStats.totalBytes
         )
 
         let push = DiagnosticsPushSnapshot(

@@ -711,7 +711,7 @@ private struct MacTerminalRenderState {
 // MARK: - CoreText NSView Canvas + NSTextInputClient (CJK IME) + Selection + Tokens
 
 @MainActor
-private final class MacTerminalCanvasView: NSView, NSTextInputClient, NSUserInterfaceValidations {
+private final class MacTerminalCanvasView: NSView, @preconcurrency NSTextInputClient, NSUserInterfaceValidations {
     private var store: NativeTerminalStore
     var renderState: MacTerminalRenderState?
     var optionAsMeta: Bool = false

@@ -488,4 +488,189 @@ public enum MacNotesPolicy {
         let wordLabel = wordCount == 1 ? "word" : "words"
         return "\(lineCount) \(lineLabel) · \(wordCount) \(wordLabel)"
     }
+
+    // MARK: - M2B Knowledge Studio Flashcards, Offline Reader, Import Triage & Doc Workspaces (PA-423)
+
+    /// Builds a `MacFlashcardStudyRequest` from an Attention Inbox due-review row.
+    public static func flashcardRequest(from dueReview: AttentionDueReviewItem) -> MacFlashcardStudyRequest {
+        MacFlashcardStudyRequest(
+            vaultID: dueReview.vaultID,
+            vaultName: dueReview.vaultName,
+            hostID: dueReview.hostID,
+            focusPath: dueReview.path
+        )
+    }
+
+    /// Builds a `MacFlashcardStudyRequest` from a cached offline note.
+    public static func flashcardRequest(from note: OfflineCachedNote) -> MacFlashcardStudyRequest {
+        MacFlashcardStudyRequest(
+            vaultID: note.vaultId,
+            vaultName: (note.vaultName?.isEmpty == false) ? note.vaultName! : "Offline Study",
+            hostID: note.hostId,
+            focusPath: note.path
+        )
+    }
+}
+
+// MARK: - macOS M2B Requests & Policies (PA-423)
+
+/// Launch request for `MacFlashcardStudyView` from Notes, Attention Inbox (Due Reviews),
+/// Offline Reader, or macOS menu commands.
+public struct MacFlashcardStudyRequest: Identifiable, Equatable, Hashable, Sendable {
+    public let vaultID: String?
+    public let vaultName: String
+    public let hostID: String?
+    public let focusPath: String?
+
+    public var id: String {
+        "\(hostID ?? "local"):\(vaultID ?? "all"):\(focusPath ?? "")"
+    }
+
+    public init(
+        vaultID: String? = nil,
+        vaultName: String = "Knowledge Studio",
+        hostID: String? = nil,
+        focusPath: String? = nil
+    ) {
+        let trimmedVault = vaultID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.vaultID = (trimmedVault?.isEmpty == false) ? trimmedVault : nil
+        let trimmedName = vaultName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.vaultName = trimmedName.isEmpty ? "Knowledge Studio" : trimmedName
+        let trimmedHost = hostID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.hostID = (trimmedHost?.isEmpty == false) ? trimmedHost : nil
+        let trimmedFocus = focusPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.focusPath = (trimmedFocus?.isEmpty == false) ? trimmedFocus : nil
+    }
+}
+
+/// Launch request for `MacImportTriageView` from Notes, Attention Inbox, or menu commands.
+public struct MacImportTriageRequest: Identifiable, Equatable, Hashable, Sendable {
+    public let vaultID: String
+    public let vaultName: String
+    public let hostID: String?
+
+    public var id: String {
+        "\(hostID ?? "local"):\(vaultID)"
+    }
+
+    public init(vaultID: String, vaultName: String, hostID: String? = nil) {
+        self.vaultID = vaultID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = vaultName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.vaultName = trimmedName.isEmpty ? self.vaultID : trimmedName
+        let trimmedHost = hostID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.hostID = (trimmedHost?.isEmpty == false) ? trimmedHost : nil
+    }
+}
+
+/// Launch request for `MacDocWorkspacesView` (sheet when Fast-Path is off, or inline selection).
+public struct MacDocWorkspaceOpenRequest: Identifiable, Equatable, Hashable, Sendable {
+    public let workspaceID: String?
+    public let workspaceName: String?
+    public let hostID: String?
+
+    public var id: String {
+        "\(hostID ?? "local"):\(workspaceID ?? "picker")"
+    }
+
+    public init(workspaceID: String? = nil, workspaceName: String? = nil, hostID: String? = nil) {
+        let trimmedID = workspaceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.workspaceID = (trimmedID?.isEmpty == false) ? trimmedID : nil
+        let trimmedName = workspaceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.workspaceName = (trimmedName?.isEmpty == false) ? trimmedName : nil
+        let trimmedHost = hostID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.hostID = (trimmedHost?.isEmpty == false) ? trimmedHost : nil
+    }
+}
+
+/// Keyboard command resolved by `MacFlashcardKeyboardRouter` inside `MacFlashcardStudyView`.
+public enum MacFlashcardKeyboardAction: Equatable, Hashable, Sendable {
+    case flip
+    case rate(StudyCardRating)
+}
+
+/// Pure Foundation-only keyboard router for `MacFlashcardStudyView` (`Space` flip, `1`–`4` rate).
+///
+/// Enforces App Lock, conflict pause, `baseVersion` availability (`canRate`), flipped-card
+/// gating for numeric ratings, and ignores modified key chords (`⌘`/`⌃`/`⌥`).
+public enum MacFlashcardKeyboardRouter {
+    public static func resolve(
+        characters: String,
+        hasPrimaryModifier: Bool,
+        isLocked: Bool,
+        hasActiveCard: Bool,
+        isCardFlipped: Bool,
+        canRateCurrentCard: Bool,
+        isSubmitting: Bool,
+        hasPendingConflict: Bool
+    ) -> MacFlashcardKeyboardAction? {
+        guard AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: isLocked),
+              !hasPrimaryModifier,
+              hasActiveCard,
+              !isSubmitting,
+              !hasPendingConflict else {
+            return nil
+        }
+
+        if characters == " " {
+            return .flip
+        }
+
+        guard isCardFlipped, canRateCurrentCard else {
+            return nil
+        }
+
+        switch characters {
+        case "1": return .rate(.again)
+        case "2": return .rate(.hard)
+        case "3": return .rate(.good)
+        case "4": return .rate(.easy)
+        default: return nil
+        }
+    }
+}
+
+/// Pure Foundation-only helpers for macOS opt-in Offline Notes Cache & Reader (`PA-423`).
+public enum MacOfflineCachePolicy {
+    /// True when the Offline Reader may present cached notes (requires unlocked + opt-in enabled).
+    public static func canPresentOfflineReader(isLocked: Bool, isCacheEnabled: Bool) -> Bool {
+        AppLockPolicy.allowsNativeNotesPresentation(isLocked: isLocked) && isCacheEnabled
+    }
+
+    /// Validates whether a cached note can safely queue a mastery update from `MacOfflineReaderView`
+    /// without violating `baseVersion` optimistic concurrency.
+    public static func validatedBaseVersion(
+        cachedVersion: String?,
+        fallbackNoteVersion: String?
+    ) -> String? {
+        OfflineNoteRequestValidator.sanitizeVersion(cachedVersion)
+            ?? OfflineNoteRequestValidator.sanitizeVersion(fallbackNoteVersion)
+    }
+
+    /// Formats a compact human-readable cache footprint summary for Preferences & Offline Reader.
+    public static func formatUsageSummary(
+        stats: OfflineNotesCacheStats,
+        maxNotes: Int = OfflineNotesLimits.maxNotesPerServer,
+        maxBytes: Int = OfflineNotesLimits.maxBytesPerServer
+    ) -> String {
+        let noteNoun = stats.noteCount == 1 ? "note" : "notes"
+        let lessonSuffix = stats.lessonCount > 0
+            ? " (\(stats.lessonCount) \(stats.lessonCount == 1 ? "lesson" : "lessons"))"
+            : ""
+        let used = formatBytes(stats.totalBytes)
+        let cap = formatBytes(maxBytes)
+        return "\(stats.noteCount)/\(maxNotes) \(noteNoun)\(lessonSuffix) · \(used) / \(cap)"
+    }
+
+    public static func formatBytes(_ bytes: Int) -> String {
+        let clamped = max(0, bytes)
+        if clamped < 1024 {
+            return "\(clamped) B"
+        }
+        let kb = Double(clamped) / 1024.0
+        if kb < 1024.0 {
+            return String(format: "%.1f KB", kb)
+        }
+        let mb = kb / 1024.0
+        return String(format: "%.1f MB", mb)
+    }
 }

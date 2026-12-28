@@ -985,7 +985,7 @@ public extension BridgeCapabilities {
             quickLook: true,
             commandPalette: true,
             nativeDrop: true,
-            offlineNotes: false,
+            offlineNotes: true,
             voiceMode: false,
             spokenCues: false,
             attentionInbox: true,

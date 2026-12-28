@@ -565,6 +565,20 @@ public struct MacMenuBarView: View {
             }
             .disabled(appState.serverStore.activeProfile == nil)
 
+            menuRow(title: "Flashcard Study", systemImage: "rectangle.stack", shortcut: "⌘⇧L") {
+                wireWindowOpener()
+                appState.openFlashcardStudyInWindow()
+            }
+            .disabled(appState.serverStore.activeProfile == nil)
+
+            if appState.offlineNotesStore.isEnabled {
+                menuRow(title: "Offline Reader…", systemImage: "book.pages", shortcut: nil) {
+                    wireWindowOpener()
+                    appState.openOfflineReaderInWindow()
+                }
+                .disabled(appState.serverStore.activeProfile == nil)
+            }
+
             menuRow(title: "Ops Console…", systemImage: "clock.badge.checkmark", shortcut: "⌘⌥O") {
                 wireWindowOpener()
                 appState.openOpsConsoleInWindow()

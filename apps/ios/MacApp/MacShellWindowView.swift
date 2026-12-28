@@ -793,6 +793,22 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                     )
                 }
             })
+
+            observers.append(nc.addObserver(
+                forName: .pocketAgentMacOfflineNotesResync,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let rawReason = note.userInfo?["reason"] as? String
+                let reason = rawReason.flatMap(OfflineNotesResyncReason.init(rawValue:)) ?? .enabled
+                Task { @MainActor [weak self] in
+                    guard let self, !self.appState.isLocked, self.appState.offlineNotesStore.isEnabled else { return }
+                    self.dispatchEvent(
+                        name: "pocketagent:native-offline-notes-resync",
+                        payload: OfflineNotesResyncEventPayload(reason: reason)
+                    )
+                }
+            })
         }
 
         func canAcceptDrop() -> Bool {
@@ -962,6 +978,9 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             case .openQuickLook(let request):
                 handleOpenQuickLook(request)
 
+            case .syncOfflineNote(let request):
+                appState.receiveOfflineNote(request, for: profile)
+
             case .setAudioActive,
                  .setTerminalFocused,
                  .openNativeInkSheet,
@@ -975,7 +994,6 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                  .showApprovalBanner,
                  .dismissApprovalBanner,
                  .syncVoiceState,
-                 .syncOfflineNote,
                  .openVoiceMode,
                  .announceStatusCue,
                  .openLiveTextScanner,
@@ -1325,6 +1343,9 @@ public struct MacShellWindowView: View {
     @StateObject private var notesBrowserStore: NativeNotesBrowserStore
     @StateObject private var noteEditorStore: NativeNoteEditorStore
     @StateObject private var noteAnnotationsStore: NativeAnnotationsStore
+    @StateObject private var studyDeckStore: NativeStudyDeckStore
+    @StateObject private var importTriageStore: NativeImportTriageStore
+    @StateObject private var docWorkspacesStore: NativeDocWorkspacesStore
     @State private var showServerSwitcher = false
     @State private var showWorktreeManager = false
     @State private var worktreeManagerInitialHostID: String?
@@ -1339,6 +1360,10 @@ public struct MacShellWindowView: View {
     @State private var ciLogViewerRequest: CiLogViewerRequest?
     @State private var opsConsoleRequest: MacOpsConsoleRequest?
     @State private var notesBrowserSheetRequest: MacNotesOpenRequest?
+    @State private var flashcardStudyRequest: MacFlashcardStudyRequest?
+    @State private var showOfflineReader = false
+    @State private var importTriageRequest: MacImportTriageRequest?
+    @State private var docWorkspacesSheetRequest: MacDocWorkspaceOpenRequest?
     @State private var inspectedMissionCardURL: URL?
     @State private var routeHandoffItem: MacRouteHandoffSheetItem?
     @State private var loadError: String?
@@ -1409,6 +1434,21 @@ public struct MacShellWindowView: View {
             service: NativeAnnotationsClient(cookieProvider: appState.cookieProvider)
         )
         noteAnnotations.setLocked(appState.isLocked)
+        let studyDeck = NativeStudyDeckStore(
+            service: NativeStudyDeckClient(cookieProvider: appState.cookieProvider),
+            offlineCache: appState.offlineNotesCache,
+            studyQueue: appState.offlineStudySyncQueue
+        )
+        studyDeck.setLocked(appState.isLocked)
+        studyDeck.configureNetworkOnlineProvider { netObserver.isOnline }
+        let importTriage = NativeImportTriageStore(
+            service: NativeImportTriageClient(cookieProvider: appState.cookieProvider)
+        )
+        importTriage.setLocked(appState.isLocked)
+        let docWorkspaces = NativeDocWorkspacesStore(
+            service: NativeDocWorkspacesClient(cookieProvider: appState.cookieProvider)
+        )
+        docWorkspaces.setLocked(appState.isLocked)
         _fastPathRouter = StateObject(wrappedValue: router)
         _nativeHomeStore = StateObject(wrappedValue: home)
         _nativeChatStore = StateObject(wrappedValue: chat)
@@ -1423,6 +1463,9 @@ public struct MacShellWindowView: View {
         _notesBrowserStore = StateObject(wrappedValue: notesBrowser)
         _noteEditorStore = StateObject(wrappedValue: noteEditor)
         _noteAnnotationsStore = StateObject(wrappedValue: noteAnnotations)
+        _studyDeckStore = StateObject(wrappedValue: studyDeck)
+        _importTriageStore = StateObject(wrappedValue: importTriage)
+        _docWorkspacesStore = StateObject(wrappedValue: docWorkspaces)
     }
 
     private var activeProfile: ServerProfile? {
@@ -1474,6 +1517,15 @@ public struct MacShellWindowView: View {
     }
 
     public var body: some View {
+        applyLifecycleHandlers(
+            to: applyNotificationObservers(
+                to: applyM2BSheets(to: rootShellBody)
+            )
+        )
+    }
+
+    @ViewBuilder
+    private var rootShellBody: some View {
         ZStack(alignment: .top) {
             ZStack(alignment: .top) {
                 if let profile = activeProfile, let url = targetURL {
@@ -1554,6 +1606,7 @@ public struct MacShellWindowView: View {
                                         notesStore: notesBrowserStore,
                                         noteEditorStore: noteEditorStore,
                                         annotationsStore: noteAnnotationsStore,
+                                        docWorkspacesStore: docWorkspacesStore,
                                         bridgeController: bridgeController,
                                         profile: profile,
                                         isInspectorOpen: inspectorStore.isInspectorOpen,
@@ -1612,6 +1665,15 @@ public struct MacShellWindowView: View {
                                                 hostID: hostID,
                                                 profile: profile
                                             )
+                                        },
+                                        onStartFlashcardStudy: { req in
+                                            presentFlashcardStudy(req)
+                                        },
+                                        onOpenOfflineReader: {
+                                            presentOfflineReader()
+                                        },
+                                        onOpenImportTriage: { req in
+                                            presentImportTriage(req)
                                         },
                                         onShareRouteQR: { payload, serverName, badge in
                                             guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
@@ -1721,6 +1783,12 @@ public struct MacShellWindowView: View {
                         .font(.caption)
                         .lineLimit(1)
                     Spacer()
+                    if appState.offlineNotesStore.isEnabled {
+                        Button("Offline Reader") {
+                            presentOfflineReader()
+                        }
+                        .controlSize(.small)
+                    }
                     Button("Quick Capture") {
                         appState.openQuickCaptureAction?()
                     }
@@ -2034,6 +2102,20 @@ public struct MacShellWindowView: View {
                         presentOpsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID))
                     }
                 },
+                onStartFlashcardStudy: { req in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentFlashcardStudy(req)
+                    }
+                },
+                onOpenImportTriage: { req in
+                    showAttentionInbox = false
+                    attentionInboxInitialSection = nil
+                    scheduleSheetTransition {
+                        presentImportTriage(req)
+                    }
+                },
                 onInboxWebEvent: { payload in
                     handleInboxWebEvent(payload, profile: activeProfile)
                 },
@@ -2318,6 +2400,24 @@ public struct MacShellWindowView: View {
                             notePath: draftNotePath
                         )
                     },
+                    onStartFlashcardStudy: { studyReq in
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            presentFlashcardStudy(studyReq)
+                        }
+                    },
+                    onOpenImportTriage: { triageReq in
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            presentImportTriage(triageReq)
+                        }
+                    },
+                    onOpenOfflineReader: {
+                        notesBrowserSheetRequest = nil
+                        scheduleSheetTransition {
+                            presentOfflineReader()
+                        }
+                    },
                     onDismissSheet: {
                         notesBrowserSheetRequest = nil
                     }
@@ -2325,362 +2425,550 @@ public struct MacShellWindowView: View {
                 .frame(minWidth: 960, idealWidth: 1180, minHeight: 620, idealHeight: 760)
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, !appState.isLocked else { return }
-            if let profile = activeProfile {
-                syncInspectorTargetURL(for: profile)
-            }
-            inspectorStore.toggleInspector(isLocked: appState.isLocked)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacReturnToNativeHomeActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, !appState.isLocked, fastPathRouter.canReturnToNativeHome else { return }
-            fastPathRouter.returnToNativeHome()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenFullWebActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, !appState.isLocked, let profile = activeProfile else { return }
-            let route = fastPathRouter.selectedTarget?.fullWebHashRoute
-                ?? FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
-            handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: MacNetworkPathObserver.networkDidChangeNotification)) { _ in
-            let online = appState.networkObserver.isOnline
-            if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
-                nativeChatStore.handleNetworkPathChanged(isOnline: online, profile: profile)
-                nativeTerminalStore.handleNetworkPathChanged(isOnline: online, profile: profile)
-                if online {
-                    Task { @MainActor in
-                        await nativeHomeStore.refresh(for: profile)
-                        if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
-                            await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+    }
+
+    // MARK: - Factored M2B Sheets, Notifications & Lifecycle (Keeps Body Type-Check Fast)
+
+    @ViewBuilder
+    private func applyM2BSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(item: $flashcardStudyRequest, onDismiss: {
+                studyDeckStore.clearAll()
+            }) { req in
+                MacFlashcardStudyView(
+                    appState: appState,
+                    deckStore: studyDeckStore,
+                    profile: activeProfile,
+                    request: req,
+                    onOpenNoteInReader: { vID, vName, hID, path in
+                        flashcardStudyRequest = nil
+                        studyDeckStore.clearAll()
+                        scheduleSheetTransition {
+                            presentNotes(MacNotesOpenRequest(
+                                vaultID: vID,
+                                hostID: hID,
+                                vaultName: vName,
+                                notePath: path
+                            ))
                         }
-                        if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
-                            await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                    },
+                    onOpenInWebView: { hashRoute in
+                        flashcardStudyRequest = nil
+                        studyDeckStore.clearAll()
+                        if let profile = activeProfile {
+                            handoffToWebView(hashRoute: hashRoute, reason: .notes, profile: profile)
                         }
-                        if notesBrowserStore.isOfflineMode,
-                           let vault = notesBrowserStore.activeVault,
-                           !noteEditorStore.hasUnsavedChanges {
-                            await notesBrowserStore.openVault(
-                                profile: profile,
-                                vaultID: vault.vaultID,
-                                vaultName: vault.name,
-                                hostID: vault.hostID,
-                                initialNotePath: notesBrowserStore.activeDocument?.path,
-                                isOnline: true
-                            )
-                        }
+                    },
+                    onDismiss: {
+                        flashcardStudyRequest = nil
+                        studyDeckStore.clearAll()
                     }
-                }
-            } else {
-                nativeChatStore.recordNetworkReachability(isOnline: online)
-                nativeTerminalStore.recordNetworkReachability(isOnline: online)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            nativeChatStore.handleSceneDidEnterBackground()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
-                nativeChatStore.handleSceneDidBecomeActive(profile: profile)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, !appState.isLocked,
-                  AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
-            worktreeManagerInitialHostID = MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
-                ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil)
-            showWorktreeManager = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, !appState.isLocked,
-                  AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else { return }
-            showGlobalSearch = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenDiagnosticsActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow,
-                  AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appState.isLocked) else { return }
-            showDiagnostics = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacShareRouteQRActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, let profile = activeProfile else { return }
-            presentRouteHandoffQR(for: profile)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenDiffActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
-                  AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
-            if let req = MacOpsPolicy.resolveDiffRequest(
-                fromInspectorURL: bridgeController.effectiveInspectorURL,
-                selectedTarget: fastPathRouter.selectedTarget,
-                isShowingNativeFastPath: isShowingNativeFastPath
-            ) {
-                presentDiffViewer(req)
-            } else {
-                showToast(NativeToastPayload(kind: .info, message: "Open a session to view its Git diff or artifacts."))
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenFilesActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
-                  AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }
-            if let req = MacOpsPolicy.resolveFileBrowserRequest(
-                fromInspectorURL: bridgeController.effectiveInspectorURL,
-                selectedTarget: fastPathRouter.selectedTarget,
-                isShowingNativeFastPath: isShowingNativeFastPath
-            ) {
-                presentFileBrowser(req)
-            } else {
-                showToast(NativeToastPayload(kind: .info, message: "Open a coding session to browse workspace files."))
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenOpsConsoleActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
-                  AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else { return }
-            let hostID = isShowingNativeFastPath
-                ? nativeHomeStore.selectedHostID
-                : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
-            presentOpsConsole(MacOpsConsoleRequest(tab: .cron, hostID: hostID))
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenNotesActiveWindow)) { _ in
-            guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
-                  AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else { return }
-            presentNotes(MacNotesOpenRequest())
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacQuickCaptureCommitted)) { note in
-            guard let event = note.object as? MacQuickCaptureCommittedEvent,
-                  let profile = activeProfile,
-                  let vault = notesBrowserStore.activeVault,
-                  MacNotesPolicy.shouldRefreshAfterQuickCapture(
-                      committedProfileID: event.profileID,
-                      committedHostID: event.hostID,
-                      committedVaultID: event.vaultID,
-                      destination: event.destination,
-                      activeProfileID: profile.id,
-                      activeVault: vault,
-                      isLocked: appState.isLocked
-                  ) else { return }
-            let reopenPath = noteEditorStore.isEditing ? nil : notesBrowserStore.activeDocument?.path
-            Task { @MainActor in
-                await notesBrowserStore.openVault(
-                    profile: profile,
-                    vaultID: vault.vaultID,
-                    vaultName: vault.name,
-                    hostID: vault.hostID,
-                    initialNotePath: reopenPath,
-                    isOnline: appState.networkObserver.isOnline
                 )
             }
-        }
-        .onChange(of: activeProfile?.id) { _, newID in
-            dismissTransientOverlaysAndClearInspector()
-            bridgeController.pendingNavigation = nil
-            bridgeController.nativeTargetURL = nil
-            if newID == nil {
-                fastPathRouter.handleServerDeleted(remainingEmpty: appState.serverStore.profiles.isEmpty)
-                nativeHomeStore.handleServerDeleted()
-                nativeChatStore.handleServerDeleted()
-                nativeTerminalStore.handleServerDeleted()
-                missionControlStore.handleServerDeleted()
-                sessionLauncherStore.handleServerDeleted()
-                usageStore.handleServerDeleted()
-                diffViewerStore.handleServerDeleted()
-                fileBrowserStore.handleServerDeleted()
-                ciLogStore.handleServerDeleted()
-                opsConsoleStore.handleServerDeleted()
-                notesBrowserStore.handleServerDeleted()
-                noteEditorStore.handleServerDeleted()
-                noteAnnotationsStore.handleServerDeleted()
-            } else {
-                fastPathRouter.handleServerSwitched()
-                nativeHomeStore.handleServerSwitched()
-                nativeChatStore.handleServerSwitched()
-                nativeTerminalStore.handleServerSwitched()
-                missionControlStore.handleServerSwitched()
-                sessionLauncherStore.handleServerSwitched()
-                usageStore.handleServerSwitched()
-                diffViewerStore.handleServerSwitched()
-                fileBrowserStore.handleServerSwitched()
-                ciLogStore.handleServerSwitched()
-                opsConsoleStore.handleServerSwitched()
-                notesBrowserStore.handleServerSwitched()
-                noteEditorStore.handleServerSwitched()
-                noteAnnotationsStore.handleServerSwitched()
+            .sheet(isPresented: $showOfflineReader) {
+                MacOfflineReaderView(
+                    appState: appState,
+                    notesStore: appState.offlineNotesStore,
+                    profile: activeProfile,
+                    onOpenInWebView: { hashRoute in
+                        showOfflineReader = false
+                        if let profile = activeProfile {
+                            handoffToWebView(hashRoute: hashRoute, reason: .notes, profile: profile)
+                        }
+                    },
+                    onStartFlashcardStudy: { studyReq in
+                        showOfflineReader = false
+                        scheduleSheetTransition {
+                            presentFlashcardStudy(studyReq)
+                        }
+                    },
+                    onDismiss: {
+                        showOfflineReader = false
+                    }
+                )
             }
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: activeProfile?.urlString) { _, _ in
-            bridgeController.pendingNavigation = nil
-            bridgeController.nativeTargetURL = nil
-            inspectedMissionCardURL = nil
-            nativeHomeStore.handleServerSwitched()
-            nativeChatStore.handleServerSwitched()
-            nativeTerminalStore.handleServerSwitched()
-            missionControlStore.handleServerSwitched()
-            sessionLauncherStore.handleServerSwitched()
-            usageStore.handleServerSwitched()
-            diffViewerStore.handleServerSwitched()
-            fileBrowserStore.handleServerSwitched()
-            ciLogStore.handleServerSwitched()
-            opsConsoleStore.handleServerSwitched()
-            notesBrowserStore.handleServerSwitched()
-            noteEditorStore.handleServerSwitched()
-            noteAnnotationsStore.handleServerSwitched()
-            dismissTransientOverlaysAndClearInspector()
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: appState.fastPathRouter.isFastPathEnabled) { _, enabled in
-            fastPathRouter.setFastPathEnabled(enabled)
-            if !enabled {
-                nativeHomeStore.clearAll()
-                nativeChatStore.clearAll()
-                nativeChatStore.promptQueueStore.clearAll()
-                nativeTerminalStore.disconnectAndWipe()
-                missionControlStore.clearAll()
-                usageStore.clearAll()
-                notesBrowserStore.clearAll()
-                noteEditorStore.clearAll()
-                noteAnnotationsStore.clearAll()
-                bridgeController.nativeTargetURL = nil
-                inspectedMissionCardURL = nil
+            .sheet(item: $importTriageRequest, onDismiss: {
+                importTriageStore.clearAll()
+            }) { req in
+                MacImportTriageView(
+                    appState: appState,
+                    triageStore: importTriageStore,
+                    profile: activeProfile,
+                    request: req,
+                    onOpenLandedNote: { landedPath in
+                        importTriageRequest = nil
+                        importTriageStore.clearAll()
+                        scheduleSheetTransition {
+                            presentNotes(MacNotesOpenRequest(
+                                vaultID: req.vaultID,
+                                hostID: req.hostID,
+                                vaultName: req.vaultName,
+                                notePath: landedPath
+                            ))
+                        }
+                    },
+                    onDismiss: {
+                        importTriageRequest = nil
+                        importTriageStore.clearAll()
+                    }
+                )
             }
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: appState.fastPathRouter.isNativeTerminalEnabled) { _, enabled in
-            fastPathRouter.setNativeTerminalEnabled(enabled)
-            if !enabled {
-                nativeTerminalStore.disconnectAndWipe()
+            .sheet(item: $docWorkspacesSheetRequest, onDismiss: {
+                if !fastPathRouter.isFastPathEnabled || fastPathRouter.selectedTarget?.isDocWorkspace != true {
+                    docWorkspacesStore.clearAll()
+                }
+            }) { req in
+                if let profile = activeProfile {
+                    MacDocWorkspacesView(
+                        appState: appState,
+                        docsStore: docWorkspacesStore,
+                        profile: profile,
+                        workspaceID: req.workspaceID,
+                        workspaceName: req.workspaceName,
+                        hostID: req.hostID,
+                        isPresentedAsSheet: true,
+                        onOpenWebHome: {
+                            docWorkspacesSheetRequest = nil
+                            handoffToWebView(
+                                hashRoute: FastPathRouteBuilder.homeHash(hostID: req.hostID),
+                                reason: .fullWebView,
+                                profile: profile
+                            )
+                        },
+                        onDismissSheet: {
+                            docWorkspacesSheetRequest = nil
+                        }
+                    )
+                    .frame(minWidth: 860, idealWidth: 1020, minHeight: 560, idealHeight: 680)
+                }
             }
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: fastPathRouter.activeSurface) { _, _ in
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: fastPathRouter.selectedTarget) { _, _ in
-            inspectedMissionCardURL = nil
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: notesBrowserStore.activeDocument?.path) { _, _ in
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: fastPathRouter.isShowingMissionControl) { _, showing in
-            if !showing {
-                inspectedMissionCardURL = nil
+    }
+
+    @ViewBuilder
+    private func applyNotificationObservers<Content: View>(to content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked else { return }
+                if let profile = activeProfile {
+                    syncInspectorTargetURL(for: profile)
+                }
+                inspectorStore.toggleInspector(isLocked: appState.isLocked)
             }
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: inspectorStore.isInspectorOpen) { _, open in
-            if !open {
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacReturnToNativeHomeActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, fastPathRouter.canReturnToNativeHome else { return }
+                fastPathRouter.returnToNativeHome()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenFullWebActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, let profile = activeProfile else { return }
+                let route = fastPathRouter.selectedTarget?.fullWebHashRoute
+                    ?? FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+                handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: MacNetworkPathObserver.networkDidChangeNotification)) { _ in
+                handleWindowNetworkDidChange()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                nativeChatStore.handleSceneDidEnterBackground()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
+                    nativeChatStore.handleSceneDidBecomeActive(profile: profile)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked,
+                      AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
+                worktreeManagerInitialHostID = MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                    ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil)
+                showWorktreeManager = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenGlobalSearchActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked,
+                      AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else { return }
+                showGlobalSearch = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenDiagnosticsActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow,
+                      AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appState.isLocked) else { return }
+                showDiagnostics = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacShareRouteQRActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, let profile = activeProfile else { return }
+                presentRouteHandoffQR(for: profile)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenDiffActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                if let req = MacOpsPolicy.resolveDiffRequest(
+                    fromInspectorURL: bridgeController.effectiveInspectorURL,
+                    selectedTarget: fastPathRouter.selectedTarget,
+                    isShowingNativeFastPath: isShowingNativeFastPath
+                ) {
+                    presentDiffViewer(req)
+                } else {
+                    showToast(NativeToastPayload(kind: .info, message: "Open a session to view its Git diff or artifacts."))
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenFilesActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }
+                if let req = MacOpsPolicy.resolveFileBrowserRequest(
+                    fromInspectorURL: bridgeController.effectiveInspectorURL,
+                    selectedTarget: fastPathRouter.selectedTarget,
+                    isShowingNativeFastPath: isShowingNativeFastPath
+                ) {
+                    presentFileBrowser(req)
+                } else {
+                    showToast(NativeToastPayload(kind: .info, message: "Open a coding session to browse workspace files."))
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenOpsConsoleActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else { return }
+                let hostID = isShowingNativeFastPath
+                    ? nativeHomeStore.selectedHostID
+                    : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+                presentOpsConsole(MacOpsConsoleRequest(tab: .cron, hostID: hostID))
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenNotesActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else { return }
+                presentNotes(MacNotesOpenRequest())
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenImportTriageActiveWindow)) { _ in
+                handleOpenImportTriageNotification()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacQuickCaptureCommitted)) { note in
+                handleQuickCaptureCommittedNotification(note)
+            }
+    }
+
+    @ViewBuilder
+    private func applyLifecycleHandlers<Content: View>(to content: Content) -> some View {
+        content
+            .onChange(of: activeProfile?.id) { _, newID in
+                handleActiveProfileIDChanged(newID)
+            }
+            .onChange(of: activeProfile?.urlString) { _, _ in
+                handleActiveProfileURLChanged()
+            }
+            .onChange(of: appState.fastPathRouter.isFastPathEnabled) { _, enabled in
+                handleFastPathEnabledChanged(enabled)
+            }
+            .onChange(of: appState.fastPathRouter.isNativeTerminalEnabled) { _, enabled in
+                fastPathRouter.setNativeTerminalEnabled(enabled)
+                if !enabled {
+                    nativeTerminalStore.disconnectAndWipe()
+                }
+                syncFastPathBridgeAndTitle()
+            }
+            .onChange(of: fastPathRouter.activeSurface) { _, _ in
+                syncFastPathBridgeAndTitle()
+            }
+            .onChange(of: fastPathRouter.selectedTarget) { _, _ in
                 inspectedMissionCardURL = nil
                 syncFastPathBridgeAndTitle()
             }
-        }
-        .onChange(of: appState.authLogoutSequence) { _, _ in
-            dismissTransientOverlaysAndClearInspector()
-            handleFastPathSignedOut(shouldReloadWeb: false, profile: activeProfile)
-        }
-        .onChange(of: appState.authLoginSequence) { _, _ in
-            guard let profile = activeProfile,
-                  !appState.isLocked,
-                  appState.lastAuthenticatedProfileID == profile.id else {
-                return
+            .onChange(of: notesBrowserStore.activeDocument?.path) { _, _ in
+                syncFastPathBridgeAndTitle()
             }
-            nativeHomeStore.setAuthenticated(true)
-            nativeChatStore.setAuthenticated(true)
-            nativeTerminalStore.setAuthenticated(true)
-            missionControlStore.setAuthenticated(true)
-            sessionLauncherStore.setAuthenticated(true)
-            usageStore.setAuthenticated(true)
-            diffViewerStore.setAuthenticated(true)
-            fileBrowserStore.setAuthenticated(true)
-            ciLogStore.setAuthenticated(true)
-            opsConsoleStore.setAuthenticated(true)
-            notesBrowserStore.setAuthenticated(true)
-            noteEditorStore.setAuthenticated(true)
-            noteAnnotationsStore.setAuthenticated(true)
-            fastPathRouter.handleAuthenticatedChanged(true)
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: appState.memoryWipeSequence) { _, _ in
-            dismissTransientOverlaysAndClearInspector()
-            bridgeController.pendingNavigation = nil
-            bridgeController.nativeTargetURL = nil
-            nativeHomeStore.clearAll()
-            nativeTerminalStore.disconnectAndWipe()
-            missionControlStore.clearAll()
-            sessionLauncherStore.clearAll()
-            usageStore.clearAll()
-            diffViewerStore.clearAll()
-            fileBrowserStore.clearAll()
-            ciLogStore.clearAll()
-            opsConsoleStore.clearAll()
-            notesBrowserStore.clearAll()
-            noteEditorStore.clearAll()
-            noteAnnotationsStore.clearAll()
-            if appState.isLocked {
-                nativeChatStore.setLocked(true)
-                nativeTerminalStore.setLocked(true)
-                missionControlStore.setLocked(true)
-                sessionLauncherStore.setLocked(true)
-                usageStore.setLocked(true)
-                diffViewerStore.setLocked(true)
-                fileBrowserStore.setLocked(true)
-                ciLogStore.setLocked(true)
-                opsConsoleStore.setLocked(true)
-                notesBrowserStore.setLocked(true)
-                noteEditorStore.setLocked(true)
-                noteAnnotationsStore.setLocked(true)
-            } else {
-                nativeChatStore.clearAll()
-                nativeChatStore.promptQueueStore.clearAll()
+            .onChange(of: fastPathRouter.isShowingMissionControl) { _, showing in
+                if !showing {
+                    inspectedMissionCardURL = nil
+                }
+                syncFastPathBridgeAndTitle()
             }
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: appState.isLocked) { _, locked in
-            inspectorStore.setLocked(locked)
-            fastPathRouter.setLocked(locked)
-            nativeHomeStore.setLocked(locked)
-            nativeChatStore.setLocked(locked)
-            nativeTerminalStore.setLocked(locked)
-            missionControlStore.setLocked(locked)
-            sessionLauncherStore.setLocked(locked)
-            usageStore.setLocked(locked)
-            diffViewerStore.setLocked(locked)
-            fileBrowserStore.setLocked(locked)
-            ciLogStore.setLocked(locked)
-            opsConsoleStore.setLocked(locked)
-            notesBrowserStore.setLocked(locked)
-            noteEditorStore.setLocked(locked)
-            noteAnnotationsStore.setLocked(locked)
-            if locked {
-                dismissTransientOverlaysAndClearInspector()
-                bridgeController.pendingNavigation = nil
-                bridgeController.nativeTargetURL = nil
-                activeToast = nil
-                loadError = nil
+            .onChange(of: inspectorStore.isInspectorOpen) { _, open in
+                if !open {
+                    inspectedMissionCardURL = nil
+                    syncFastPathBridgeAndTitle()
+                }
             }
-            syncFastPathBridgeAndTitle()
-        }
-        .onChange(of: appState.isAuthenticated) { _, authenticated in
-            if !authenticated {
+            .onChange(of: appState.authLogoutSequence) { _, _ in
                 dismissTransientOverlaysAndClearInspector()
                 handleFastPathSignedOut(shouldReloadWeb: false, profile: activeProfile)
             }
+            .onChange(of: appState.authLoginSequence) { _, _ in
+                handleAuthLoginSequenceChanged()
+            }
+            .onChange(of: appState.memoryWipeSequence) { _, _ in
+                handleMemoryWipeSequenceChanged()
+            }
+            .onChange(of: appState.isLocked) { _, locked in
+                handleLockStateChanged(locked)
+            }
+            .onChange(of: appState.isAuthenticated) { _, authenticated in
+                if !authenticated {
+                    dismissTransientOverlaysAndClearInspector()
+                    handleFastPathSignedOut(shouldReloadWeb: false, profile: activeProfile)
+                }
+            }
+            .onDisappear {
+                clearAllWindowStores()
+                bridgeController.nativeDiffAskAgentHandler = nil
+                bridgeController.pendingNavigation = nil
+            }
+    }
+
+    private func handleWindowNetworkDidChange() {
+        let online = appState.networkObserver.isOnline
+        if let profile = activeProfile, !appState.isLocked, flashcardStudyRequest != nil {
+            Task { @MainActor in
+                await studyDeckStore.handleNetworkAvailabilityChanged(isOnline: online, profile: profile)
+            }
         }
-        .onDisappear {
+        if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
+            nativeChatStore.handleNetworkPathChanged(isOnline: online, profile: profile)
+            nativeTerminalStore.handleNetworkPathChanged(isOnline: online, profile: profile)
+            if online {
+                Task { @MainActor in
+                    await nativeHomeStore.refresh(for: profile)
+                    if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                        await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                    }
+                    if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
+                        await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                    }
+                    if notesBrowserStore.isOfflineMode,
+                       let vault = notesBrowserStore.activeVault,
+                       !noteEditorStore.hasUnsavedChanges {
+                        await notesBrowserStore.openVault(
+                            profile: profile,
+                            vaultID: vault.vaultID,
+                            vaultName: vault.name,
+                            hostID: vault.hostID,
+                            initialNotePath: notesBrowserStore.activeDocument?.path,
+                            isOnline: true
+                        )
+                    }
+                }
+            }
+        } else {
+            nativeChatStore.recordNetworkReachability(isOnline: online)
+            nativeTerminalStore.recordNetworkReachability(isOnline: online)
+        }
+    }
+
+    private func handleOpenImportTriageNotification() {
+        guard bridgeController.isKeyWindow, !appState.isLocked, let profile = activeProfile,
+              AppLockPolicy.allowsImportTriagePresentation(isLocked: appState.isLocked) else { return }
+        if let activeVault = notesBrowserStore.activeVault {
+            presentImportTriage(MacImportTriageRequest(
+                vaultID: activeVault.vaultID,
+                vaultName: activeVault.name,
+                hostID: activeVault.hostID
+            ))
+        } else if let defaultVault = resolveDefaultNotesVault(for: profile) {
+            presentImportTriage(MacImportTriageRequest(
+                vaultID: defaultVault.vaultID,
+                vaultName: defaultVault.name,
+                hostID: defaultVault.hostID
+            ))
+        } else {
+            showToast(NativeToastPayload(kind: .info, message: "No Notes vault available yet for Import Triage."))
+        }
+    }
+
+    private func handleQuickCaptureCommittedNotification(_ note: Notification) {
+        guard let event = note.object as? MacQuickCaptureCommittedEvent,
+              let profile = activeProfile,
+              let vault = notesBrowserStore.activeVault,
+              MacNotesPolicy.shouldRefreshAfterQuickCapture(
+                  committedProfileID: event.profileID,
+                  committedHostID: event.hostID,
+                  committedVaultID: event.vaultID,
+                  destination: event.destination,
+                  activeProfileID: profile.id,
+                  activeVault: vault,
+                  isLocked: appState.isLocked
+              ) else { return }
+        let reopenPath = noteEditorStore.isEditing ? nil : notesBrowserStore.activeDocument?.path
+        Task { @MainActor in
+            await notesBrowserStore.openVault(
+                profile: profile,
+                vaultID: vault.vaultID,
+                vaultName: vault.name,
+                hostID: vault.hostID,
+                initialNotePath: reopenPath,
+                isOnline: appState.networkObserver.isOnline
+            )
+        }
+    }
+
+    private func handleActiveProfileIDChanged(_ newID: UUID?) {
+        dismissTransientOverlaysAndClearInspector()
+        bridgeController.pendingNavigation = nil
+        bridgeController.nativeTargetURL = nil
+        if newID == nil {
+            fastPathRouter.handleServerDeleted(remainingEmpty: appState.serverStore.profiles.isEmpty)
+            handleAllWindowStoresServerDeleted()
+        } else {
+            fastPathRouter.handleServerSwitched()
+            handleAllWindowStoresServerSwitched()
+        }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleActiveProfileURLChanged() {
+        bridgeController.pendingNavigation = nil
+        bridgeController.nativeTargetURL = nil
+        inspectedMissionCardURL = nil
+        handleAllWindowStoresServerSwitched()
+        dismissTransientOverlaysAndClearInspector()
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleFastPathEnabledChanged(_ enabled: Bool) {
+        fastPathRouter.setFastPathEnabled(enabled)
+        if !enabled {
             nativeHomeStore.clearAll()
             nativeChatStore.clearAll()
             nativeChatStore.promptQueueStore.clearAll()
             nativeTerminalStore.disconnectAndWipe()
             missionControlStore.clearAll()
-            sessionLauncherStore.clearAll()
             usageStore.clearAll()
-            diffViewerStore.clearAll()
-            fileBrowserStore.clearAll()
-            ciLogStore.clearAll()
-            opsConsoleStore.clearAll()
             notesBrowserStore.clearAll()
             noteEditorStore.clearAll()
             noteAnnotationsStore.clearAll()
-            bridgeController.nativeDiffAskAgentHandler = nil
-            bridgeController.pendingNavigation = nil
+            studyDeckStore.clearAll()
+            importTriageStore.clearAll()
+            docWorkspacesStore.clearAll()
+            bridgeController.nativeTargetURL = nil
+            inspectedMissionCardURL = nil
         }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleAuthLoginSequenceChanged() {
+        guard let profile = activeProfile,
+              !appState.isLocked,
+              appState.lastAuthenticatedProfileID == profile.id else {
+            return
+        }
+        setAllWindowStoresAuthenticated(true)
+        fastPathRouter.handleAuthenticatedChanged(true)
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleMemoryWipeSequenceChanged() {
+        dismissTransientOverlaysAndClearInspector()
+        bridgeController.pendingNavigation = nil
+        bridgeController.nativeTargetURL = nil
+        clearAllWindowStores()
+        if appState.isLocked {
+            setAllWindowStoresLocked(true)
+        }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func handleLockStateChanged(_ locked: Bool) {
+        inspectorStore.setLocked(locked)
+        fastPathRouter.setLocked(locked)
+        setAllWindowStoresLocked(locked)
+        if locked {
+            dismissTransientOverlaysAndClearInspector()
+            bridgeController.pendingNavigation = nil
+            bridgeController.nativeTargetURL = nil
+            activeToast = nil
+            loadError = nil
+        }
+        syncFastPathBridgeAndTitle()
+    }
+
+    private func clearAllWindowStores() {
+        nativeHomeStore.clearAll()
+        nativeChatStore.clearAll()
+        nativeChatStore.promptQueueStore.clearAll()
+        nativeTerminalStore.disconnectAndWipe()
+        missionControlStore.clearAll()
+        sessionLauncherStore.clearAll()
+        usageStore.clearAll()
+        diffViewerStore.clearAll()
+        fileBrowserStore.clearAll()
+        ciLogStore.clearAll()
+        opsConsoleStore.clearAll()
+        notesBrowserStore.clearAll()
+        noteEditorStore.clearAll()
+        noteAnnotationsStore.clearAll()
+        studyDeckStore.clearAll()
+        importTriageStore.clearAll()
+        docWorkspacesStore.clearAll()
+    }
+
+    private func setAllWindowStoresLocked(_ locked: Bool) {
+        nativeHomeStore.setLocked(locked)
+        nativeChatStore.setLocked(locked)
+        nativeTerminalStore.setLocked(locked)
+        missionControlStore.setLocked(locked)
+        sessionLauncherStore.setLocked(locked)
+        usageStore.setLocked(locked)
+        diffViewerStore.setLocked(locked)
+        fileBrowserStore.setLocked(locked)
+        ciLogStore.setLocked(locked)
+        opsConsoleStore.setLocked(locked)
+        notesBrowserStore.setLocked(locked)
+        noteEditorStore.setLocked(locked)
+        noteAnnotationsStore.setLocked(locked)
+        studyDeckStore.setLocked(locked)
+        importTriageStore.setLocked(locked)
+        docWorkspacesStore.setLocked(locked)
+    }
+
+    private func setAllWindowStoresAuthenticated(_ authenticated: Bool) {
+        nativeHomeStore.setAuthenticated(authenticated)
+        nativeChatStore.setAuthenticated(authenticated)
+        nativeTerminalStore.setAuthenticated(authenticated)
+        missionControlStore.setAuthenticated(authenticated)
+        sessionLauncherStore.setAuthenticated(authenticated)
+        usageStore.setAuthenticated(authenticated)
+        diffViewerStore.setAuthenticated(authenticated)
+        fileBrowserStore.setAuthenticated(authenticated)
+        ciLogStore.setAuthenticated(authenticated)
+        opsConsoleStore.setAuthenticated(authenticated)
+        notesBrowserStore.setAuthenticated(authenticated)
+        noteEditorStore.setAuthenticated(authenticated)
+        noteAnnotationsStore.setAuthenticated(authenticated)
+        studyDeckStore.setAuthenticated(authenticated)
+        importTriageStore.setAuthenticated(authenticated)
+        docWorkspacesStore.setAuthenticated(authenticated)
+    }
+
+    private func handleAllWindowStoresServerSwitched() {
+        nativeHomeStore.handleServerSwitched()
+        nativeChatStore.handleServerSwitched()
+        nativeTerminalStore.handleServerSwitched()
+        missionControlStore.handleServerSwitched()
+        sessionLauncherStore.handleServerSwitched()
+        usageStore.handleServerSwitched()
+        diffViewerStore.handleServerSwitched()
+        fileBrowserStore.handleServerSwitched()
+        ciLogStore.handleServerSwitched()
+        opsConsoleStore.handleServerSwitched()
+        notesBrowserStore.handleServerSwitched()
+        noteEditorStore.handleServerSwitched()
+        noteAnnotationsStore.handleServerSwitched()
+        studyDeckStore.handleServerSwitched()
+        importTriageStore.handleServerSwitched()
+        docWorkspacesStore.handleServerSwitched()
+    }
+
+    private func handleAllWindowStoresServerDeleted() {
+        nativeHomeStore.handleServerDeleted()
+        nativeChatStore.handleServerDeleted()
+        nativeTerminalStore.handleServerDeleted()
+        missionControlStore.handleServerDeleted()
+        sessionLauncherStore.handleServerDeleted()
+        usageStore.handleServerDeleted()
+        diffViewerStore.handleServerDeleted()
+        fileBrowserStore.handleServerDeleted()
+        ciLogStore.handleServerDeleted()
+        opsConsoleStore.handleServerDeleted()
+        notesBrowserStore.handleServerDeleted()
+        noteEditorStore.handleServerDeleted()
+        noteAnnotationsStore.handleServerDeleted()
+        studyDeckStore.handleServerDeleted()
+        importTriageStore.handleServerDeleted()
+        docWorkspacesStore.handleServerDeleted()
     }
 
     // MARK: - Native Fast-Path Coordination
@@ -2752,6 +3040,15 @@ public struct MacShellWindowView: View {
         noteAnnotationsStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
+        studyDeckStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        importTriageStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
+        docWorkspacesStore.onUnauthorized = {
+            handleFastPathUnauthorized(for: activeProfile)
+        }
         bridgeController.nativeDiffAskAgentHandler = { payload in
             deliverAskAgentToNativeChat(payload)
         }
@@ -2788,6 +3085,9 @@ public struct MacShellWindowView: View {
         notesBrowserStore.setAuthenticated(false)
         noteEditorStore.setAuthenticated(false)
         noteAnnotationsStore.setAuthenticated(false)
+        studyDeckStore.setAuthenticated(false)
+        importTriageStore.setAuthenticated(false)
+        docWorkspacesStore.setAuthenticated(false)
         if fastPathRouter.isFastPathEnabled {
             fastPathRouter.handleUnauthorizedHandoff()
             if shouldReloadWeb && profile != nil {
@@ -3202,6 +3502,105 @@ public struct MacShellWindowView: View {
 
     // MARK: - M1C Attention Inbox, Mission Control & New Session (PA-419)
 
+    private func resolveDefaultNotesVault(for profile: ServerProfile) -> FleetVaultItem? {
+        let offlineEnabled = appState.offlineNotesCache.isEnabled
+        let cachedNotes = offlineEnabled
+            ? appState.offlineNotesCache.notes(forServerID: profile.id.uuidString)
+            : []
+        let hints = appState.hintsStore.load(forProfileID: profile.id)
+        let currentHostID = isShowingNativeFastPath
+            ? nativeHomeStore.selectedHostID
+            : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+        return MacNotesPolicy.resolveDefaultVault(
+            onlineVaults: nativeHomeStore.vaults,
+            offlineNotes: cachedNotes,
+            isOfflineCacheEnabled: offlineEnabled,
+            hints: hints,
+            selectedHostID: currentHostID,
+            isHub: profile.kind == .hub,
+            isLocked: appState.isLocked
+        )
+    }
+
+    private func presentFlashcardStudy(_ request: MacFlashcardStudyRequest) {
+        guard !appState.isLocked,
+              let profile = activeProfile,
+              AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        if request.vaultID != nil {
+            flashcardStudyRequest = request
+            return
+        }
+        if let activeVault = notesBrowserStore.activeVault {
+            flashcardStudyRequest = MacFlashcardStudyRequest(
+                vaultID: activeVault.vaultID,
+                vaultName: activeVault.name,
+                hostID: activeVault.hostID,
+                focusPath: request.focusPath ?? notesBrowserStore.activeDocument?.path
+            )
+            return
+        }
+        if let firstDue = appState.attentionInboxStore.dueReviews.first {
+            flashcardStudyRequest = MacNotesPolicy.flashcardRequest(from: firstDue)
+            return
+        }
+        if let fallback = resolveDefaultNotesVault(for: profile) {
+            flashcardStudyRequest = MacFlashcardStudyRequest(
+                vaultID: fallback.vaultID,
+                vaultName: fallback.name,
+                hostID: fallback.hostID,
+                focusPath: request.focusPath
+            )
+            return
+        }
+        flashcardStudyRequest = request
+    }
+
+    private func presentOfflineReader() {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        appState.offlineNotesStore.refresh(for: activeProfile)
+        showOfflineReader = true
+    }
+
+    private func presentImportTriage(_ request: MacImportTriageRequest) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsImportTriagePresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        importTriageRequest = request
+    }
+
+    private func presentDocWorkspaces(_ request: MacDocWorkspaceOpenRequest?) {
+        guard !appState.isLocked,
+              activeProfile != nil,
+              AppLockPolicy.allowsDocWorkspacesPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        let hostID = request?.hostID ?? (isShowingNativeFastPath
+            ? nativeHomeStore.selectedHostID
+            : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID)
+        if fastPathRouter.isFastPathEnabled, let wsID = request?.workspaceID {
+            fastPathRouter.selectNativeTarget(.docWorkspace(
+                workspaceID: wsID,
+                hostID: hostID,
+                name: request?.workspaceName ?? wsID
+            ))
+            syncFastPathBridgeAndTitle()
+        } else {
+            docWorkspacesSheetRequest = MacDocWorkspaceOpenRequest(
+                workspaceID: request?.workspaceID,
+                workspaceName: request?.workspaceName,
+                hostID: hostID
+            )
+        }
+    }
+
     private func handlePendingShellPresentation(_ presentation: MacPendingShellPresentation) {
         guard !appState.isLocked else { return }
         switch presentation {
@@ -3227,6 +3626,14 @@ public struct MacShellWindowView: View {
             presentOpsConsole(MacOpsConsoleRequest(tab: request.tab, hostID: effectiveHost))
         case .notes(let request):
             presentNotes(request)
+        case .flashcardStudy(let request):
+            presentFlashcardStudy(request)
+        case .offlineReader:
+            presentOfflineReader()
+        case .importTriage(let request):
+            presentImportTriage(request)
+        case .docWorkspaces(let request):
+            presentDocWorkspaces(request)
         }
     }
 
@@ -3381,6 +3788,10 @@ public struct MacShellWindowView: View {
         ciLogViewerRequest = nil
         opsConsoleRequest = nil
         notesBrowserSheetRequest = nil
+        flashcardStudyRequest = nil
+        showOfflineReader = false
+        importTriageRequest = nil
+        docWorkspacesSheetRequest = nil
         inspectedMissionCardURL = nil
         routeHandoffItem = nil
     }

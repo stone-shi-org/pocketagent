@@ -83,6 +83,8 @@ extension Notification.Name {
     static let pocketAgentMacOpenOpsConsoleActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openOpsConsole")
     static let pocketAgentMacOpenNotesActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openNotes")
     static let pocketAgentMacQuickCaptureCommitted = Notification.Name("com.shifamily.pocketagent.macos.quickCaptureCommitted")
+    static let pocketAgentMacOfflineNotesResync = Notification.Name("com.shifamily.pocketagent.macos.offlineNotesResync")
+    static let pocketAgentMacOpenImportTriageActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openImportTriage")
 }
 
 /// Profile/vault-scoped notification payload posted when Quick Capture delivers a note
@@ -106,6 +108,10 @@ enum MacPendingShellPresentation: Equatable, Sendable {
     case ciLogViewer(CiLogViewerRequest)
     case opsConsole(MacOpsConsoleRequest)
     case notes(MacNotesOpenRequest)
+    case flashcardStudy(MacFlashcardStudyRequest)
+    case offlineReader
+    case importTriage(MacImportTriageRequest)
+    case docWorkspaces(MacDocWorkspaceOpenRequest?)
 }
 
 /// Profile-scoped attention-inbox mutation event so Server A's window never
@@ -186,9 +192,13 @@ public final class MacAppState: ObservableObject {
     public let queueStore: OfflineCaptureQueueStore
     public let hintsStore: SharedCaptureHintsStore
     public let voiceMemoStagingStore: VoiceMemoStagingStore
-    /// Read-fallback integration with `OfflineNotesCache` (strictly OFF by default until
-    /// M2B's opt-in toggle enables it; M2A never enables caching, PA-422).
+    /// Opt-in per-server Offline Notes LRU cache (strictly OFF by default, `0600`/`0700`
+    /// POSIX permissions + `isExcludedFromBackup = true`, PA-423).
     public let offlineNotesCache: OfflineNotesCache
+    /// Opt-in Knowledge Studio mastery sync queue paired with `offlineNotesCache` (PA-423).
+    public let offlineStudySyncQueue: OfflineStudySyncQueue
+    /// Coordinator exposing published offline cache notes/stats, toggle, sync & wipes (PA-423).
+    public let offlineNotesStore: MacOfflineNotesStore
     public let keychain: SharedSessionKeychain
     public let cookieProvider: MacSessionCookieProvider
     public let attentionInboxStore: AttentionInboxStore
@@ -302,7 +312,16 @@ public final class MacAppState: ObservableObject {
         self.queueStore = OfflineCaptureQueueStore(paths: resolvedContainer.paths)
         self.hintsStore = SharedCaptureHintsStore(paths: resolvedContainer.paths)
         self.voiceMemoStagingStore = VoiceMemoStagingStore(paths: resolvedContainer.paths)
-        self.offlineNotesCache = OfflineNotesCache()
+        let notesCache = OfflineNotesCache()
+        let studyQueue = OfflineStudySyncQueue()
+        let macOfflineStore = MacOfflineNotesStore(
+            cache: notesCache,
+            studyQueue: studyQueue,
+            cookieProvider: provider
+        )
+        self.offlineNotesCache = notesCache
+        self.offlineStudySyncQueue = studyQueue
+        self.offlineNotesStore = macOfflineStore
         self.keychain = localKeychain
         self.cookieProvider = provider
         self.attentionInboxStore = inboxStore
@@ -338,6 +357,7 @@ public final class MacAppState: ObservableObject {
 
         cacheManager.configureSharedCache()
         refreshCaptureCounts()
+        macOfflineStore.handleLockStateChanged(lockManager.isLocked, activeProfile: self.serverStore.activeProfile)
 
         // Mirror sub-store changes so menu-bar, menu commands, and settings views stay live.
         serverStore.objectWillChange
@@ -353,6 +373,9 @@ public final class MacAppState: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
         fastPathRouter.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        macOfflineStore.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
@@ -424,6 +447,23 @@ public final class MacAppState: ObservableObject {
         terminalPreferencesStore.saveOptionAsMeta(enabled)
     }
 
+    /// Toggles the opt-in "Cache Recent Notes Offline" preference (default OFF, PA-423).
+    /// Disabling immediately wipes all cached notes and queued mastery updates from disk.
+    public func setOfflineNotesEnabled(_ enabled: Bool) {
+        guard !isLocked else { return }
+        offlineNotesStore.setEnabled(
+            enabled,
+            activeProfile: serverStore.activeProfile,
+            isLocked: isLocked
+        )
+    }
+
+    /// Receives a validated `syncOfflineNote` bridge message from `WKWebView` (strictly
+    /// ignored when opt-in cache is OFF, locked, or logged out).
+    public func receiveOfflineNote(_ request: OfflineNoteSyncRequest, for profile: ServerProfile?) {
+        offlineNotesStore.receiveOfflineNote(request, for: profile, isLocked: isLocked)
+    }
+
     private func handleLockStateChanged(_ locked: Bool) {
         if locked {
             refreshGeneration &+= 1
@@ -438,6 +478,7 @@ public final class MacAppState: ObservableObject {
             attentionInboxStore.clearAll()
             commandPaletteState.clearAll()
             _ = commandPaletteState.setLocked(true)
+            offlineNotesStore.handleLockStateChanged(true, activeProfile: serverStore.activeProfile)
             diagnosticsHealthTracker.clearAll()
             hubHosts = []
             summarySnapshot = WidgetSummaryMapper.locked()
@@ -449,6 +490,7 @@ public final class MacAppState: ObservableObject {
             fastPathRouter.setLocked(false)
             attentionInboxStore.setLocked(false)
             let needsResync = commandPaletteState.setLocked(false)
+            offlineNotesStore.handleLockStateChanged(false, activeProfile: serverStore.activeProfile)
             keepAwakeManager.setLocked(false)
             if needsResync {
                 NotificationCenter.default.post(name: .pocketAgentMacCommandPaletteResync, object: nil)
@@ -555,6 +597,7 @@ public final class MacAppState: ObservableObject {
             }
             hubHosts = fetchedHosts
             await flushOfflineCaptures(for: profile)
+            await offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: isLocked)
         } else if outcome.snapshot.reachability == .unauthenticated {
             if isAuthenticated {
                 isAuthenticated = false
@@ -683,6 +726,7 @@ public final class MacAppState: ObservableObject {
             }
             let expectedProfileID = profile.id
             commandPaletteState.handleLogin(serverID: profile.id.uuidString)
+            offlineNotesStore.handleLogin(for: profile)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.syncSessionCookie(for: profile)
@@ -694,6 +738,7 @@ public final class MacAppState: ObservableObject {
                 self.lastAuthenticatedProfileID = expectedProfileID
                 self.authLoginSequence &+= 1
                 await self.refreshCaptureHints(for: profile)
+                await self.offlineNotesStore.flushStudySyncQueue(for: profile, isLocked: self.isLocked)
                 await self.refreshAll()
             }
         } else {
@@ -708,7 +753,7 @@ public final class MacAppState: ObservableObject {
             diagnosticsHealthTracker.remove(for: profile.id)
             attentionInboxStore.setAuthenticated(false)
             commandPaletteState.handleLogout(serverID: profile.id.uuidString)
-            offlineNotesCache.wipeServer(serverID: profile.id.uuidString)
+            offlineNotesStore.handleLogout(for: profile)
             hubHosts = []
             summarySnapshot = isLocked
                 ? WidgetSummaryMapper.locked()
@@ -734,6 +779,7 @@ public final class MacAppState: ObservableObject {
             hubHosts = []
             summarySnapshot = nil
         }
+        offlineNotesStore.refresh(for: serverStore.activeProfile)
         refreshCaptureCounts()
         Task { @MainActor [weak self] in
             await self?.refreshAll()
@@ -798,7 +844,7 @@ public final class MacAppState: ObservableObject {
             }
             if plan.clearReadOnlyCaches {
                 hintsStore.remove(forProfileID: id)
-                offlineNotesCache.wipeServer(serverID: id.uuidString)
+                offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
                 commandPaletteState.handleServerSwitched(fromServerID: id.uuidString)
                 attentionInboxStore.handleServerSwitched()
                 diagnosticsHealthTracker.remove(for: id)
@@ -852,7 +898,7 @@ public final class MacAppState: ObservableObject {
             reason: detachReason
         )
         hintsStore.remove(forProfileID: id)
-        offlineNotesCache.wipeServer(serverID: id.uuidString)
+        offlineNotesStore.handleServerDeleted(profile)
         diagnosticsHealthTracker.remove(for: id)
         commandPaletteState.handleServerDeleted(serverID: id.uuidString)
         attentionInboxStore.handleServerDeleted()
@@ -868,6 +914,7 @@ public final class MacAppState: ObservableObject {
             hubHosts = []
             summarySnapshot = nil
         }
+        offlineNotesStore.refresh(for: serverStore.activeProfile)
         refreshCaptureCounts()
         Task { @MainActor [weak self] in
             await self?.webCacheManager.evictCache(forOrigin: oldOrigin, remainingProfiles: remaining)
@@ -926,6 +973,16 @@ public final class MacAppState: ObservableObject {
             route: "#/",
             builtInAction: .switchServer
         ))
+        if offlineNotesStore.isEnabled {
+            candidates.append(CommandPaletteItem(
+                id: CommandPaletteBuiltInAction.openOfflineReader.itemID,
+                kind: .action,
+                title: CommandPaletteBuiltInAction.openOfflineReader.title,
+                subtitle: CommandPaletteBuiltInAction.openOfflineReader.subtitle,
+                route: "#/",
+                builtInAction: .openOfflineReader
+            ))
+        }
 
         // Saved servers
         for profile in serverStore.profiles {
@@ -1327,6 +1384,30 @@ public final class MacAppState: ObservableObject {
         guard !isLocked,
               AppLockPolicy.allowsNativeNotesPresentation(isLocked: isLocked) else { return }
         presentInMainShellWindow(.notes(request))
+    }
+
+    public func openFlashcardStudyInWindow(_ request: MacFlashcardStudyRequest = MacFlashcardStudyRequest()) {
+        guard !isLocked,
+              AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.flashcardStudy(request))
+    }
+
+    public func openOfflineReaderInWindow() {
+        guard !isLocked,
+              AppLockPolicy.allowsNativeNotesPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.offlineReader)
+    }
+
+    public func openImportTriageInWindow(_ request: MacImportTriageRequest) {
+        guard !isLocked,
+              AppLockPolicy.allowsImportTriagePresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.importTriage(request))
+    }
+
+    public func openDocWorkspacesInWindow(_ request: MacDocWorkspaceOpenRequest? = nil) {
+        guard !isLocked,
+              AppLockPolicy.allowsDocWorkspacesPresentation(isLocked: isLocked) else { return }
+        presentInMainShellWindow(.docWorkspaces(request))
     }
 
     private func presentInMainShellWindow(_ presentation: MacPendingShellPresentation) {

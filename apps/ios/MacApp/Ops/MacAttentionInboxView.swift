@@ -31,6 +31,8 @@ public struct MacAttentionInboxView: View {
     public let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     public let onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)?
     public let onOpenOpsConsole: ((MacOpsConsoleTab, String?) -> Void)?
+    public let onStartFlashcardStudy: ((MacFlashcardStudyRequest) -> Void)?
+    public let onOpenImportTriage: ((MacImportTriageRequest) -> Void)?
     public let onInboxWebEvent: (AttentionInboxWebEventPayload) -> Void
     public let onDismiss: () -> Void
 
@@ -48,6 +50,8 @@ public struct MacAttentionInboxView: View {
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onOpenCiLogViewer: ((CiLogViewerRequest) -> Void)? = nil,
         onOpenOpsConsole: ((MacOpsConsoleTab, String?) -> Void)? = nil,
+        onStartFlashcardStudy: ((MacFlashcardStudyRequest) -> Void)? = nil,
+        onOpenImportTriage: ((MacImportTriageRequest) -> Void)? = nil,
         onInboxWebEvent: @escaping (AttentionInboxWebEventPayload) -> Void = { _ in },
         onDismiss: @escaping () -> Void
     ) {
@@ -60,6 +64,8 @@ public struct MacAttentionInboxView: View {
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenCiLogViewer = onOpenCiLogViewer
         self.onOpenOpsConsole = onOpenOpsConsole
+        self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onOpenImportTriage = onOpenImportTriage
         self.onInboxWebEvent = onInboxWebEvent
         self.onDismiss = onDismiss
     }
@@ -718,65 +724,116 @@ public struct MacAttentionInboxView: View {
     private var dueReviewsSection: some View {
         Section {
             ForEach(inboxStore.dueReviews) { review in
-                Button {
-                    guard !appState.isLocked else { return }
-                    onOpenRoute(review.route)
-                    onDismiss()
-                } label: {
-                    HStack(spacing: 10) {
-                        Text("L\(review.mastery)")
-                            .font(.caption2.monospaced().weight(.bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
-                            .foregroundStyle(Color.accentColor)
+                HStack(spacing: 10) {
+                    Text("L\(review.mastery)")
+                        .font(.caption2.monospaced().weight(.bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 5))
+                        .foregroundStyle(Color.accentColor)
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(review.title)
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                            HStack(spacing: 5) {
-                                Text(review.trackTitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                Text("·")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text(review.vaultName)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                Text("·")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text(review.overdueDays > 0 ? "\(review.overdueDays)d overdue" : "Due today")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(review.overdueDays > 0 ? Color.orange : Color.accentColor)
-                            }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(review.title)
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        HStack(spacing: 5) {
+                            Text(review.trackTitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Text("·")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(review.vaultName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Text("·")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(review.overdueDays > 0 ? "\(review.overdueDays)d overdue" : "Due today")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(review.overdueDays > 0 ? Color.orange : Color.accentColor)
                         }
+                    }
 
-                        Spacer()
+                    Spacer()
 
+                    if let onStartFlashcardStudy {
+                        Button {
+                            guard !appState.isLocked,
+                                  AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appState.isLocked) else { return }
+                            onStartFlashcardStudy(MacNotesPolicy.flashcardRequest(from: review))
+                        } label: {
+                            Label("Study", systemImage: "rectangle.stack.fill")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(appState.isLocked)
+                        .accessibilityIdentifier("macInbox.reviewStudy.\(review.path)")
+                    }
+
+                    if let onOpenImportTriage {
+                        Button {
+                            guard !appState.isLocked,
+                                  AppLockPolicy.allowsImportTriagePresentation(isLocked: appState.isLocked) else { return }
+                            onOpenImportTriage(MacImportTriageRequest(
+                                vaultID: review.vaultID,
+                                vaultName: review.vaultName,
+                                hostID: review.hostID
+                            ))
+                        } label: {
+                            Image(systemName: "tray.and.arrow.down")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isLocked)
+                        .help("Open Knowledge Studio Import Triage for \(review.vaultName)")
+                    }
+
+                    Button {
+                        guard !appState.isLocked else { return }
+                        onOpenRoute(review.route)
+                        onDismiss()
+                    } label: {
                         Image(systemName: "arrow.up.right.square")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isLocked)
+                    .help("Open lesson note")
                 }
-                .buttonStyle(.plain)
-                .disabled(appState.isLocked)
+                .padding(.vertical, 2)
                 .accessibilityIdentifier("macInbox.reviewRow.\(review.path)")
             }
         } header: {
-            sectionHeader(
-                title: "Knowledge Studio Due Reviews",
-                systemImage: "book.pages.fill",
-                count: inboxStore.dueReviews.count,
-                tint: .accentColor
-            )
+            HStack {
+                sectionHeader(
+                    title: "Knowledge Studio Due Reviews",
+                    systemImage: "book.pages.fill",
+                    count: inboxStore.dueReviews.count,
+                    tint: .accentColor
+                )
+                Spacer()
+                if let onStartFlashcardStudy, let first = inboxStore.dueReviews.first {
+                    Button {
+                        guard !appState.isLocked,
+                              AppLockPolicy.allowsFlashcardStudyPresentation(isLocked: appState.isLocked) else { return }
+                        onStartFlashcardStudy(MacNotesPolicy.flashcardRequest(from: first))
+                    } label: {
+                        Label("Study Deck", systemImage: "rectangle.stack.fill")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(appState.isLocked)
+                    .accessibilityIdentifier("macInbox.studyAllDueButton")
+                }
+            }
         }
         .accessibilityIdentifier("macInbox.reviewsSection")
     }

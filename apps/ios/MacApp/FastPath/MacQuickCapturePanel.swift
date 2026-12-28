@@ -1315,7 +1315,7 @@ private struct MacCommandPaletteView: View {
             case .openApprovals:
                 appState.openRouteInWindow(item.route, preferNewWindow: openInNewWindow)
             case .openOfflineReader:
-                appState.openMainWindow()
+                appState.openOfflineReaderInWindow()
             }
             return
         }

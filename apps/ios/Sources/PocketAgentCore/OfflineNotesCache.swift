@@ -199,6 +199,24 @@ public enum OfflineNoteRequestValidator {
         return trimmed
     }
 
+    /// Validates and returns a clean optimistic-concurrency note version (`baseVersion`),
+    /// returning `nil` when missing, empty, too short/long, or containing disallowed characters.
+    public static func sanitizeVersion(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= OfflineNotesLimits.minVersionLength,
+              trimmed.count <= OfflineNotesLimits.maxVersionLength,
+              trimmed.unicodeScalars.allSatisfy({
+                  ($0 >= "A" && $0 <= "Z")
+                      || ($0 >= "a" && $0 <= "z")
+                      || ($0 >= "0" && $0 <= "9")
+                      || $0 == "_" || $0 == "-"
+              }) else {
+            return nil
+        }
+        return trimmed
+    }
+
     public static func decode(from rawDict: [String: Any]) throws -> OfflineNoteSyncRequest {
         for key in rawDict.keys.sorted() where !allowedTopLevelKeys.contains(key) {
             throw BridgeMessageError.disallowedField(key)
@@ -1622,6 +1640,39 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         }
     }
 
+    /// Removes all non-detached queued updates (including parked `.conflict` items)
+    /// belonging to `(serverId, hostId, vaultId, path)`. Returns the number removed.
+    /// Writes nothing to disk when no matching entry exists or the queue file is absent.
+    @discardableResult
+    public func removeForNote(
+        serverId: String,
+        hostId: String?,
+        vaultId: String,
+        path: String
+    ) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard fileManager.fileExists(atPath: queueFileURL.path) else {
+            return 0
+        }
+        let cleanPath = OfflineNoteRequestValidator.normalizeMarkdownPath(path)
+            ?? path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedServerID = serverId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let targetKey = "\(normalizedServerID)|\(hostId ?? "")|\(vaultId)|\(cleanPath)"
+        var envelope = loadEnvelopeLocked()
+        let before = envelope.items.count
+        envelope.items.removeAll { !$0.isDetachedFromServer && $0.noteKey == targetKey }
+        let removed = before - envelope.items.count
+        if removed > 0 {
+            if envelope.items.isEmpty {
+                try? fileManager.removeItem(at: queueFileURL)
+            } else {
+                try? saveEnvelopeLocked(envelope)
+            }
+        }
+        return removed
+    }
+
     /// Detaches unsent study updates bound to `serverID` when the server's origin changes
     /// or the server is deleted. Preserves unsent user study progress (never silently deleting
     /// it) while guaranteeing detached updates can never flush to a different origin.
@@ -1893,11 +1944,12 @@ public final class OfflineStudySyncQueue: @unchecked Sendable {
         inFlightServerIDs.remove(serverID)
     }
 
-    private func pendingCount(forServerID serverID: String) -> Int {
+    public func pendingCount(forServerID serverID: String) -> Int {
         lock.lock()
         defer { lock.unlock() }
+        let key = serverID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return loadEnvelopeLocked().items.filter {
-            $0.serverId == serverID
+            $0.serverId == key
                 && !$0.isDetachedFromServer
                 && ($0.status == .pending || $0.status == .failedRetryable)
         }.count

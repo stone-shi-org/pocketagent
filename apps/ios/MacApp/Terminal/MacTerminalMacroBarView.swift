@@ -155,15 +155,16 @@ public struct MacTerminalMacroBarView: View {
     }
 
     private func quickKeyPill(_ title: String, help: String, action: @escaping () -> Void) -> some View {
-        Button {
+        let pillFont: Font = .system(size: compact ? 10.5 : 11.0, weight: .semibold, design: .monospaced)
+        return Button {
             guard AppLockPolicy.allowsNativeTerminalInput(isLocked: isLocked) else { return }
             action()
         } label: {
             Text(title)
-                .font(.system(size: compact ? 10.5 : 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(Color.white.opacity(isDisabled ? 0.38 : 0.92))
                 .padding(.horizontal, compact ? 6.5 : 8)
                 .padding(.vertical, compact ? 3.5 : 4.5)
+                .font(pillFont)
+                .foregroundStyle(Color.white.opacity(isDisabled ? 0.38 : 0.92))
                 .background(Color.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
