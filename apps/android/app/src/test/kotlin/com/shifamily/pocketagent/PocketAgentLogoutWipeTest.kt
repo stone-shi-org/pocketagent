@@ -17,6 +17,32 @@ import com.shifamily.pocketagent.core.MissionControlSnapshot
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeCiLogStore
+import com.shifamily.pocketagent.core.NativeDeviceApprovalService
+import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
+import com.shifamily.pocketagent.core.NativeFleetAdminService
+import com.shifamily.pocketagent.core.NativeFleetAdminStore
+import com.shifamily.pocketagent.core.DeviceAuthPendingRequestDto
+import com.shifamily.pocketagent.core.DeviceApprovalConfirmationToken
+import com.shifamily.pocketagent.core.DeviceAuthApproveResponseDto
+import com.shifamily.pocketagent.core.DeviceAuthDenyResponseDto
+import com.shifamily.pocketagent.core.AuthSessionSummaryDto
+import com.shifamily.pocketagent.core.RevokeAuthSessionResponseDto
+import com.shifamily.pocketagent.core.FleetAdminHostSummary
+import com.shifamily.pocketagent.core.FleetDrainStateDto
+import com.shifamily.pocketagent.core.FleetHostCompatibility
+import com.shifamily.pocketagent.core.FleetHostRestartPhase
+import com.shifamily.pocketagent.core.FleetHostVersionStatus
+import com.shifamily.pocketagent.core.FleetRestartAcceptedDto
+import com.shifamily.pocketagent.core.FleetRestartConfirmationToken
+import com.shifamily.pocketagent.core.FleetVersionDrift
+import com.shifamily.pocketagent.core.FleetVersionDriftState
+import com.shifamily.pocketagent.core.HealthPayload
+import com.shifamily.pocketagent.core.ProtocolRange
+import com.shifamily.pocketagent.core.AgentCliStatusItem
+import com.shifamily.pocketagent.core.InstallableAgentCliId
+import com.shifamily.pocketagent.core.AgentInstallAction
+import com.shifamily.pocketagent.core.AgentInstallProgressEvent
+import com.shifamily.pocketagent.core.ProvidersAndMcpHealthSnapshot
 import com.shifamily.pocketagent.core.NativeCodingSessionLaunchDraft
 import com.shifamily.pocketagent.core.NativeFileBrowserClient
 import com.shifamily.pocketagent.core.NativeFileBrowserStore
@@ -296,6 +322,64 @@ class PocketAgentLogoutWipeTest {
         assertTrue(usageStore.currentState.hasLoadedOnce)
 
         val opsService = NativeOpsClient(transport = noopHttp, cookieHeaderProvider = noCookies)
+        val deviceApprovalStore = NativeDeviceApprovalStore(
+            service = object : NativeDeviceApprovalService {
+                override suspend fun lookupDevice(profile: ServerProfile, userCode: String) =
+                    DeviceAuthPendingRequestDto("ABCD-2345", "iPad", "10.0.0.2", 1000L, 9000L)
+                override suspend fun approveDevice(profile: ServerProfile, confirmation: DeviceApprovalConfirmationToken) =
+                    DeviceAuthApproveResponseDto(true, null, "10.0.0.2", 1000L, 9000L)
+                override suspend fun denyDevice(profile: ServerProfile, confirmation: DeviceApprovalConfirmationToken) =
+                    DeviceAuthDenyResponseDto(true)
+                override suspend fun fetchActiveSessions(profile: ServerProfile) =
+                    listOf(AuthSessionSummaryDto("s1", "abcd1234", "iPad", 1000L, 2000L, 9000L, true))
+                override suspend fun revokeSession(profile: ServerProfile, sessionPublicId: String) =
+                    RevokeAuthSessionResponseDto(true, false)
+            },
+            initialLocked = false,
+        )
+        deviceApprovalStore.lookup(profile, "ABCD-2345")
+        deviceApprovalStore.loadActiveSessions(profile)
+        assertNotNull(deviceApprovalStore.currentState.pendingRequest)
+        assertEquals(1, deviceApprovalStore.currentState.activeSessions.size)
+
+        val fleetAdminStore = NativeFleetAdminStore(
+            service = object : NativeFleetAdminService {
+                override suspend fun fetchFleetHosts(profile: ServerProfile) = listOf(
+                    FleetAdminHostSummary(
+                        id = "h1", hubHostId = null, label = "Test", baseUrl = profile.urlString,
+                        online = true, version = "1.0.0", protocolRange = ProtocolRange(21, 21),
+                        compatibility = FleetHostCompatibility(true, null, 21, ProtocolRange(21, 21)),
+                        drift = FleetVersionDrift(FleetVersionDriftState.CURRENT, "1.0.0", "1.0.0"),
+                        versionStatus = FleetHostVersionStatus.OK,
+                    ),
+                )
+                override suspend fun fetchDrainState(profile: ServerProfile, hostId: String?) = FleetDrainStateDto(true)
+                override suspend fun probeHealth(profile: ServerProfile, hostId: String?) =
+                    HealthPayload("ok", "1.0.0", ProtocolRange(21, 21), 10.0)
+                override suspend fun restartHost(profile: ServerProfile, confirmation: FleetRestartConfirmationToken) =
+                    FleetRestartAcceptedDto(true, false, emptyList(), 75)
+                override suspend fun fetchAgentCliStatuses(profile: ServerProfile, hostId: String?) =
+                    listOf(AgentCliStatusItem(InstallableAgentCliId.CLAUDE, "Claude", "official-script", ""))
+                override suspend fun refreshAgentClis(profile: ServerProfile, hostId: String?) = emptyList<AgentCliStatusItem>()
+                override suspend fun installOrUpdateAgentCli(
+                    profile: ServerProfile,
+                    hostId: String?,
+                    cliId: InstallableAgentCliId,
+                    action: AgentInstallAction,
+                    onEvent: (AgentInstallProgressEvent) -> Unit,
+                ) = Unit
+                override suspend fun fetchProvidersAndMcpHealth(profile: ServerProfile, hostId: String?) =
+                    ProvidersAndMcpHealthSnapshot(partialWarnings = listOf("warn"))
+            },
+            initialLocked = false,
+        )
+        fleetAdminStore.refreshHosts(profile)
+        fleetAdminStore.refreshAgentClis(profile, null)
+        fleetAdminStore.refreshProvidersAndMcp(profile, null)
+        assertFalse(fleetAdminStore.currentState.hosts.isEmpty())
+        assertFalse(fleetAdminStore.currentState.cliStatuses.isEmpty())
+        assertNotNull(fleetAdminStore.currentState.providersHealth)
+
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -337,6 +421,8 @@ class PocketAgentLogoutWipeTest {
             ),
             nativeCiLogStore = NativeCiLogStore(service = opsService, initialLocked = false),
             nativeOpsConsoleStore = NativeOpsConsoleStore(service = opsService, initialLocked = false),
+            nativeDeviceApprovalStore = deviceApprovalStore,
+            nativeFleetAdminStore = fleetAdminStore,
             nativeSessionLauncherStore = launcherStore,
             nativeMissionControlStore = missionControlStore,
             nativeUsageStore = usageStore,
@@ -373,5 +459,16 @@ class PocketAgentLogoutWipeTest {
         assertTrue(usageStore.currentState.partialWarnings.isEmpty())
         assertFalse(usageStore.currentState.hasLoadedOnce)
         assertNull(usageStore.currentState.lastRefreshedAtMs)
+
+        assertEquals("", deviceApprovalStore.currentState.codeInput)
+        assertNull(deviceApprovalStore.currentState.pendingRequest)
+        assertTrue(deviceApprovalStore.currentState.activeSessions.isEmpty())
+
+        assertTrue(fleetAdminStore.currentState.hosts.isEmpty())
+        assertNull(fleetAdminStore.currentState.selectedHostId)
+        assertTrue(fleetAdminStore.currentState.cliStatuses.isEmpty())
+        assertTrue(fleetAdminStore.currentState.installJobsByHostKey.isEmpty())
+        assertNull(fleetAdminStore.currentState.providersHealth)
+        assertEquals(FleetHostRestartPhase.Idle, fleetAdminStore.currentState.restartPhase)
     }
 }

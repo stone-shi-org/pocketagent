@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
@@ -146,6 +147,7 @@ fun AttentionInboxScreen(
     onOpenDiff: ((DiffViewerOpenRequest) -> Unit)? = null,
     onOpenCiLogViewer: ((CiLogViewerRequest) -> Unit)? = null,
     onOpenOpsConsole: ((NativeOpsConsoleTab, String?) -> Unit)? = null,
+    onOpenDeviceApproval: (() -> Unit)? = null,
     onStartFlashcardStudy: ((vaultId: String, vaultName: String, hostId: String?, focusPath: String?) -> Unit)? = null,
     onInboxWebEvent: (AttentionInboxWebEventPayload) -> Unit = {},
     onHaptic: (NativeHapticStyle) -> Unit = {},
@@ -437,6 +439,27 @@ fun AttentionInboxScreen(
                             color = PocketColors.TextDim,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                if (onOpenDeviceApproval != null) {
+                    IconButton(
+                        onClick = {
+                            if (com.shifamily.pocketagent.core.AppLockPolicy.allowsDeviceApprovalPresentation(isLocked = isLocked) && profile != null) {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                onOpenDeviceApproval()
+                            }
+                        },
+                        enabled = com.shifamily.pocketagent.core.AppLockPolicy.allowsDeviceApprovalPresentation(isLocked = isLocked) && profile != null,
+                        modifier = Modifier
+                            .testTag("inbox.approveDeviceButton")
+                            .semantics { contentDescription = "Approve Device (PA-224)" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.VpnKey,
+                            contentDescription = "Approve Device",
+                            tint = PocketColors.Text,
                         )
                     }
                 }

@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.shifamily.pocketagent.actions.OkHttpHeadlessTransport
 import com.shifamily.pocketagent.ai.OnDeviceSummaryManager
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.audio.SpokenCueService
@@ -24,8 +25,12 @@ import com.shifamily.pocketagent.core.NativeApprovalAgentKind
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeCiLogStore
+import com.shifamily.pocketagent.core.NativeDeviceApprovalClient
+import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
 import com.shifamily.pocketagent.core.NativeFileBrowserClient
 import com.shifamily.pocketagent.core.NativeFileBrowserStore
+import com.shifamily.pocketagent.core.NativeFleetAdminClient
+import com.shifamily.pocketagent.core.NativeFleetAdminStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeMissionControlClient
@@ -84,7 +89,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import okhttp3.CookieJar
+import okhttp3.OkHttpClient
 import java.io.File
+import java.util.concurrent.TimeUnit
 
 /**
  * Application container owning the encrypted [ServerStore], process-scoped [AppLockManager],
@@ -206,6 +214,12 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var nativeOpsConsoleStore: NativeOpsConsoleStore
+        private set
+
+    lateinit var nativeDeviceApprovalStore: NativeDeviceApprovalStore
+        private set
+
+    lateinit var nativeFleetAdminStore: NativeFleetAdminStore
         private set
 
     lateinit var nativeSessionLauncherStore: NativeSessionLauncherStore
@@ -529,6 +543,35 @@ class PocketAgentApplication : Application() {
             service = opsService,
             initialLocked = appLockManager.isLocked,
         )
+        nativeDeviceApprovalStore = NativeDeviceApprovalStore(
+            service = NativeDeviceApprovalClient(
+                transport = fastPathTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+        val fleetAdminSseTransport = OkHttpHeadlessTransport(
+            client = MTLSClientRegistry.applyMtls(
+                OkHttpClient.Builder()
+                    .cookieJar(CookieJar.NO_COOKIES)
+                    .followRedirects(false)
+                    .followSslRedirects(false)
+                    .connectTimeout(15, TimeUnit.SECONDS)
+                    .readTimeout(0, TimeUnit.MILLISECONDS)
+                    .writeTimeout(60, TimeUnit.SECONDS)
+                    .callTimeout(10, TimeUnit.MINUTES),
+            ).build(),
+            maxResponseBytes = NativeFleetAdminClient.MAX_INSTALL_SSE_BYTES,
+        )
+        nativeFleetAdminStore = NativeFleetAdminStore(
+            service = NativeFleetAdminClient(
+                transport = fastPathTransport,
+                sseTransport = fleetAdminSseTransport,
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            initialLocked = appLockManager.isLocked,
+            scope = appScope,
+        )
         nativeSessionLauncherStore = NativeSessionLauncherStore(
             service = NativeSessionLauncherClient(
                 transport = fastPathTransport,
@@ -617,6 +660,8 @@ class PocketAgentApplication : Application() {
                     nativeFileBrowserStore.setLocked(state.isLocked)
                     nativeCiLogStore.setLocked(state.isLocked)
                     nativeOpsConsoleStore.setLocked(state.isLocked)
+                    nativeDeviceApprovalStore.setLocked(state.isLocked)
+                    nativeFleetAdminStore.setLocked(state.isLocked)
                     nativeSessionLauncherStore.setLocked(state.isLocked)
                     nativeMissionControlStore.setLocked(state.isLocked)
                     nativeUsageStore.setLocked(state.isLocked)
@@ -655,6 +700,8 @@ class PocketAgentApplication : Application() {
             nativeFileBrowserStore = nativeFileBrowserStore,
             nativeCiLogStore = nativeCiLogStore,
             nativeOpsConsoleStore = nativeOpsConsoleStore,
+            nativeDeviceApprovalStore = nativeDeviceApprovalStore,
+            nativeFleetAdminStore = nativeFleetAdminStore,
             nativeSessionLauncherStore = nativeSessionLauncherStore,
             nativeMissionControlStore = nativeMissionControlStore,
             nativeUsageStore = nativeUsageStore,
@@ -701,6 +748,8 @@ class PocketAgentApplication : Application() {
                         nativeFileBrowserStore.handleServerSwitched()
                         nativeCiLogStore.handleServerSwitched()
                         nativeOpsConsoleStore.handleServerSwitched()
+                        nativeDeviceApprovalStore.handleServerSwitched()
+                        nativeFleetAdminStore.handleServerSwitched()
                         nativeSessionLauncherStore.handleServerSwitched()
                         nativeMissionControlStore.handleServerSwitched()
                         nativeUsageStore.handleServerSwitched()
@@ -717,6 +766,8 @@ class PocketAgentApplication : Application() {
                         nativeFileBrowserStore.handleServerDeleted()
                         nativeCiLogStore.handleServerDeleted()
                         nativeOpsConsoleStore.handleServerDeleted()
+                        nativeDeviceApprovalStore.handleServerDeleted()
+                        nativeFleetAdminStore.handleServerDeleted()
                         nativeSessionLauncherStore.handleServerDeleted()
                         nativeMissionControlStore.handleServerDeleted()
                         nativeUsageStore.handleServerDeleted()
@@ -771,6 +822,8 @@ class PocketAgentApplication : Application() {
             nativeFileBrowserStore = nativeFileBrowserStore,
             nativeCiLogStore = nativeCiLogStore,
             nativeOpsConsoleStore = nativeOpsConsoleStore,
+            nativeDeviceApprovalStore = nativeDeviceApprovalStore,
+            nativeFleetAdminStore = nativeFleetAdminStore,
             nativeSessionLauncherStore = nativeSessionLauncherStore,
             nativeMissionControlStore = nativeMissionControlStore,
             nativeUsageStore = nativeUsageStore,
@@ -798,6 +851,8 @@ class PocketAgentApplication : Application() {
             nativeFileBrowserStore: NativeFileBrowserStore,
             nativeCiLogStore: NativeCiLogStore,
             nativeOpsConsoleStore: NativeOpsConsoleStore,
+            nativeDeviceApprovalStore: NativeDeviceApprovalStore,
+            nativeFleetAdminStore: NativeFleetAdminStore,
             nativeSessionLauncherStore: NativeSessionLauncherStore,
             nativeMissionControlStore: NativeMissionControlStore,
             nativeUsageStore: NativeUsageStore,
@@ -814,6 +869,8 @@ class PocketAgentApplication : Application() {
             nativeFileBrowserStore.setAuthenticated(false)
             nativeCiLogStore.setAuthenticated(false)
             nativeOpsConsoleStore.setAuthenticated(false)
+            nativeDeviceApprovalStore.setAuthenticated(false)
+            nativeFleetAdminStore.setAuthenticated(false)
             nativeSessionLauncherStore.setAuthenticated(false)
             nativeMissionControlStore.setAuthenticated(false)
             nativeUsageStore.setAuthenticated(false)
@@ -847,6 +904,8 @@ class PocketAgentApplication : Application() {
             nativeFileBrowserStore: NativeFileBrowserStore? = null,
             nativeCiLogStore: NativeCiLogStore? = null,
             nativeOpsConsoleStore: NativeOpsConsoleStore? = null,
+            nativeDeviceApprovalStore: NativeDeviceApprovalStore? = null,
+            nativeFleetAdminStore: NativeFleetAdminStore? = null,
             nativeSessionLauncherStore: NativeSessionLauncherStore? = null,
             nativeMissionControlStore: NativeMissionControlStore? = null,
             nativeUsageStore: NativeUsageStore? = null,
@@ -865,6 +924,8 @@ class PocketAgentApplication : Application() {
                     nativeFileBrowserStore?.setLocked(true)
                     nativeCiLogStore?.setLocked(true)
                     nativeOpsConsoleStore?.setLocked(true)
+                    nativeDeviceApprovalStore?.setLocked(true)
+                    nativeFleetAdminStore?.setLocked(true)
                     nativeSessionLauncherStore?.setLocked(true)
                     nativeMissionControlStore?.setLocked(true)
                     nativeUsageStore?.setLocked(true)
@@ -880,6 +941,8 @@ class PocketAgentApplication : Application() {
                     nativeFileBrowserStore?.setLocked(false)
                     nativeCiLogStore?.setLocked(false)
                     nativeOpsConsoleStore?.setLocked(false)
+                    nativeDeviceApprovalStore?.setLocked(false)
+                    nativeFleetAdminStore?.setLocked(false)
                     nativeSessionLauncherStore?.setLocked(false)
                     nativeMissionControlStore?.setLocked(false)
                     nativeUsageStore?.setLocked(false)

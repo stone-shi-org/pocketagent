@@ -1343,6 +1343,8 @@ private fun BreakoutShellScreen(
             app.nativeFileBrowserStore.setLocked(true)
             app.nativeCiLogStore.setLocked(true)
             app.nativeOpsConsoleStore.setLocked(true)
+            app.nativeDeviceApprovalStore.setLocked(true)
+            app.nativeFleetAdminStore.setLocked(true)
             app.nativeTerminalStore.setLocked(true)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.LOCKED)

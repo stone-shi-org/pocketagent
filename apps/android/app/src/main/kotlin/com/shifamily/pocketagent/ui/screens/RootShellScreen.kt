@@ -123,10 +123,16 @@ import com.shifamily.pocketagent.core.FastPathRouter
 import com.shifamily.pocketagent.core.FastPathSurface
 import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.FlashcardStudyRequest
+import com.shifamily.pocketagent.core.FleetAdminOpenRequest
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
+import com.shifamily.pocketagent.core.NativeDeviceApprovalClient
+import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
+import com.shifamily.pocketagent.core.NativeFleetAdminClient
+import com.shifamily.pocketagent.core.NativeFleetAdminStore
+import com.shifamily.pocketagent.core.NativeFleetAdminTab
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeMissionControlClient
@@ -473,6 +479,28 @@ fun RootShellScreen(
         NativeOpsConsoleStore(
             service = NativeOpsClient(
                 transport = OkHttpSameOriginTransport(maxResponseBytes = 2 * 1024 * 1024),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeDeviceApprovalStore: NativeDeviceApprovalStore = remember(sessionCookieMirror) {
+        NativeDeviceApprovalStore(
+            service = NativeDeviceApprovalClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeFleetAdminStore: NativeFleetAdminStore = remember(sessionCookieMirror) {
+        NativeFleetAdminStore(
+            service = NativeFleetAdminClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
                 cookieHeaderProvider = { origin ->
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                 },
@@ -1038,6 +1066,33 @@ fun RootShellScreen(
             initialTab = initialTab,
             initialHostId = resolvedHost,
         )
+    }
+
+    fun openFleetAdminIfUnlocked(
+        initialTab: NativeFleetAdminTab = NativeFleetAdminTab.HOSTS,
+        initialHostId: String? = null,
+    ) {
+        if (!AppLockPolicy.allowsFleetAdminPresentation(isLocked = appLockManager.isLocked)) return
+        val prof = store.activeProfile ?: latestActiveProfile ?: return
+        val resolvedHost = initialHostId?.trim()?.ifEmpty { null }
+            ?: nativeHomeStore.currentState.selectedHostId
+            ?: lastRouteStore.snapshot(prof.id).lastHostId
+        showingSwitcher = false
+        showingAttentionInbox = false
+        attentionInboxSection = null
+        codeOpsState.activeFleetAdminRequest = FleetAdminOpenRequest(
+            initialTab = initialTab,
+            initialHostId = resolvedHost,
+        )
+    }
+
+    fun openDeviceApprovalIfUnlocked() {
+        if (!AppLockPolicy.allowsDeviceApprovalPresentation(isLocked = appLockManager.isLocked)) return
+        if ((store.activeProfile ?: latestActiveProfile) == null) return
+        showingSwitcher = false
+        showingAttentionInbox = false
+        attentionInboxSection = null
+        codeOpsState.showingDeviceApproval = true
     }
 
     fun openFlashcardStudyIfUnlocked(
@@ -1654,6 +1709,8 @@ fun RootShellScreen(
                                 nativeFileBrowserStore = nativeFileBrowserStore,
                                 nativeCiLogStore = nativeCiLogStore,
                                 nativeOpsConsoleStore = nativeOpsConsoleStore,
+                                nativeDeviceApprovalStore = nativeDeviceApprovalStore,
+                                nativeFleetAdminStore = nativeFleetAdminStore,
                                 nativeSessionLauncherStore = nativeSessionLauncherStore,
                                 nativeMissionControlStore = nativeMissionControlStore,
                                 nativeUsageStore = nativeUsageStore,
@@ -1688,6 +1745,7 @@ fun RootShellScreen(
                             nativeCiLogStore.setAuthenticated(true)
                             nativeOpsConsoleStore.setAuthenticated(true)
                             syncMissionControlStoresAuth(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore, true)
+                            syncFleetAdminStoresAuth(nativeDeviceApprovalStore, nativeFleetAdminStore, true)
                             fastPathRouter.handleAuthenticatedChanged(true)
                         }
                     }
@@ -2339,6 +2397,7 @@ fun RootShellScreen(
             nativeCiLogStore.handleServerSwitched()
             nativeOpsConsoleStore.handleServerSwitched()
             syncMissionControlStoresSwitched(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore)
+            syncFleetAdminStoresSwitched(nativeDeviceApprovalStore, nativeFleetAdminStore)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -2475,6 +2534,7 @@ fun RootShellScreen(
             nativeCiLogStore.setLocked(true)
             nativeOpsConsoleStore.setLocked(true)
             syncMissionControlStoresLocked(nativeSessionLauncherStore, nativeMissionControlStore, nativeUsageStore, true)
+            syncFleetAdminStoresLocked(nativeDeviceApprovalStore, nativeFleetAdminStore, true)
             showingSwitcher = false
             showingDiagnostics = false
             showingShortcutHud = false
@@ -2664,6 +2724,9 @@ fun RootShellScreen(
         nativeFileBrowserStore,
         nativeCiLogStore,
         nativeOpsConsoleStore,
+        nativeDeviceApprovalStore,
+        nativeFleetAdminStore,
+        appLockManager,
         nativeSessionLauncherStore,
         nativeMissionControlStore,
         nativeUsageStore,
@@ -2704,6 +2767,9 @@ fun RootShellScreen(
             nativeFileBrowserStore = nativeFileBrowserStore,
             nativeCiLogStore = nativeCiLogStore,
             nativeOpsConsoleStore = nativeOpsConsoleStore,
+            nativeDeviceApprovalStore = nativeDeviceApprovalStore,
+            nativeFleetAdminStore = nativeFleetAdminStore,
+            appLockManager = appLockManager,
             nativeSessionLauncherStore = nativeSessionLauncherStore,
             nativeMissionControlStore = nativeMissionControlStore,
             nativeUsageStore = nativeUsageStore,
@@ -4114,6 +4180,16 @@ fun RootShellScreen(
                 meetingRecorderPendingCount = meetingRecorderState.pendingUploadCountFor(activeProfile?.id),
                 onOpenOpsConsole = if (activeProfile != null) {
                     { openOpsConsoleIfUnlocked(NativeOpsConsoleTab.CRON, null) }
+                } else {
+                    null
+                },
+                onOpenFleetAdmin = if (activeProfile != null) {
+                    { openFleetAdminIfUnlocked(NativeFleetAdminTab.HOSTS, null) }
+                } else {
+                    null
+                },
+                onOpenDeviceApproval = if (activeProfile != null) {
+                    { openDeviceApprovalIfUnlocked() }
                 } else {
                     null
                 },

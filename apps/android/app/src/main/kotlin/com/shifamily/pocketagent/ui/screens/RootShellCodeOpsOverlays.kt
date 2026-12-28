@@ -44,6 +44,7 @@ import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.FileBrowserOpenRequest
 import com.shifamily.pocketagent.core.FileBrowserRouteParser
 import com.shifamily.pocketagent.core.FlashcardStudyRequest
+import com.shifamily.pocketagent.core.FleetAdminOpenRequest
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTag
@@ -55,7 +56,9 @@ import com.shifamily.pocketagent.core.NativeChromeActionKind
 import com.shifamily.pocketagent.core.NativeChromeActionPayload
 import com.shifamily.pocketagent.core.NativeChromeActionSource
 import com.shifamily.pocketagent.core.NativeCiLogStore
+import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
 import com.shifamily.pocketagent.core.NativeFileBrowserStore
+import com.shifamily.pocketagent.core.NativeFleetAdminStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeMissionControlStore
@@ -101,8 +104,11 @@ import com.shifamily.pocketagent.offline.OfflineReaderScreen
 import com.shifamily.pocketagent.palette.CommandPaletteDialog
 import com.shifamily.pocketagent.palette.CommandPaletteStore
 import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
+import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.search.AppSearchIndexManager
+import com.shifamily.pocketagent.ui.admin.NativeDeviceApprovalScreen
+import com.shifamily.pocketagent.ui.admin.NativeFleetAdminScreen
 import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.code.NativeCodeReaderScreen
@@ -145,13 +151,17 @@ internal class RootShellCodeOpsState {
     var activeOpsConsoleRequest by mutableStateOf<OpsConsoleOpenRequest?>(null)
     var activeNewSessionRequest by mutableStateOf<NewSessionSheetRequest?>(null)
     var showingUsageDetail by mutableStateOf(false)
+    var activeFleetAdminRequest by mutableStateOf<FleetAdminOpenRequest?>(null)
+    var showingDeviceApproval by mutableStateOf(false)
 
     val hasAny: Boolean
         get() = activeFileBrowserRequest != null ||
             activeCiLogRequest != null ||
             activeOpsConsoleRequest != null ||
             activeNewSessionRequest != null ||
-            showingUsageDetail
+            showingUsageDetail ||
+            activeFleetAdminRequest != null ||
+            showingDeviceApproval
 
     fun clearAll() {
         activeFileBrowserRequest = null
@@ -159,6 +169,8 @@ internal class RootShellCodeOpsState {
         activeOpsConsoleRequest = null
         activeNewSessionRequest = null
         showingUsageDetail = false
+        activeFleetAdminRequest = null
+        showingDeviceApproval = false
     }
 }
 
@@ -184,6 +196,9 @@ internal class RootShellOverlayServices(
     val nativeFileBrowserStore: NativeFileBrowserStore,
     val nativeCiLogStore: NativeCiLogStore,
     val nativeOpsConsoleStore: NativeOpsConsoleStore,
+    val nativeDeviceApprovalStore: NativeDeviceApprovalStore,
+    val nativeFleetAdminStore: NativeFleetAdminStore,
+    val appLockManager: AppLockManager,
     val nativeSessionLauncherStore: NativeSessionLauncherStore,
     val nativeMissionControlStore: NativeMissionControlStore,
     val nativeUsageStore: NativeUsageStore,
@@ -358,6 +373,8 @@ internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServic
     services.nativeFileBrowserStore.handleServerDeleted()
     services.nativeCiLogStore.handleServerDeleted()
     services.nativeOpsConsoleStore.handleServerDeleted()
+    services.nativeDeviceApprovalStore.handleServerDeleted()
+    services.nativeFleetAdminStore.handleServerDeleted()
     services.nativeSessionLauncherStore.handleServerDeleted()
     services.nativeMissionControlStore.handleServerDeleted()
     services.nativeUsageStore.handleServerDeleted()
@@ -393,6 +410,32 @@ internal fun syncMissionControlStoresLocked(
     launcher.setLocked(locked)
     mission.setLocked(locked)
     usage.setLocked(locked)
+}
+
+internal fun syncFleetAdminStoresAuth(
+    deviceApproval: NativeDeviceApprovalStore,
+    fleetAdmin: NativeFleetAdminStore,
+    authenticated: Boolean,
+) {
+    deviceApproval.setAuthenticated(authenticated)
+    fleetAdmin.setAuthenticated(authenticated)
+}
+
+internal fun syncFleetAdminStoresSwitched(
+    deviceApproval: NativeDeviceApprovalStore,
+    fleetAdmin: NativeFleetAdminStore,
+) {
+    deviceApproval.handleServerSwitched()
+    fleetAdmin.handleServerSwitched()
+}
+
+internal fun syncFleetAdminStoresLocked(
+    deviceApproval: NativeDeviceApprovalStore,
+    fleetAdmin: NativeFleetAdminStore,
+    locked: Boolean,
+) {
+    deviceApproval.setLocked(locked)
+    fleetAdmin.setLocked(locked)
 }
 
 @Composable
@@ -777,6 +820,12 @@ internal fun RootShellSecondaryOverlays(
             onOpenOpsConsole = { tab, hostId ->
                 onOpenOpsConsole(tab, hostId)
             },
+            onOpenDeviceApproval = {
+                if (AppLockPolicy.allowsDeviceApprovalPresentation(isLocked = isLockedLiveProvider())) {
+                    onDismissAttentionInbox()
+                    services.codeOpsState.showingDeviceApproval = true
+                }
+            },
             onStartFlashcardStudy = { vId, vName, hId, fPath ->
                 onStartFlashcardStudy(vId, vName, hId, fPath)
             },
@@ -914,6 +963,14 @@ internal fun RootShellSecondaryOverlays(
                 onDispatchResolvedRoute(hashRoute, null, false, prof)
             },
             coroutineScope = coroutineScope,
+            onHaptic = onHaptic,
+        )
+
+        RootShellFleetAdminOverlays(
+            services = services,
+            activeProfile = activeProfile,
+            isLocked = isLocked,
+            isLockedLiveProvider = isLockedLiveProvider,
             onHaptic = onHaptic,
         )
     }
@@ -1332,6 +1389,62 @@ internal fun RootShellCodeOpsOverlays(
             onHaptic = onHaptic,
             onDismiss = {
                 codeOpsState.activeCiLogRequest = null
+            },
+        )
+    }
+}
+
+@Composable
+internal fun RootShellFleetAdminOverlays(
+    services: RootShellOverlayServices,
+    activeProfile: ServerProfile,
+    isLocked: Boolean,
+    isLockedLiveProvider: () -> Boolean,
+    onHaptic: (NativeHapticStyle) -> Unit,
+) {
+    val fleetReq = services.codeOpsState.activeFleetAdminRequest
+    if (fleetReq != null && AppLockPolicy.allowsFleetAdminPresentation(isLocked = isLocked)) {
+        NativeFleetAdminScreen(
+            adminStore = services.nativeFleetAdminStore,
+            profile = activeProfile,
+            initialHostId = fleetReq.initialHostId,
+            initialTab = fleetReq.initialTab,
+            isLocked = isLocked,
+            onOpenDeviceApproval = {
+                if (AppLockPolicy.allowsDeviceApprovalPresentation(isLocked = isLockedLiveProvider())) {
+                    services.codeOpsState.showingDeviceApproval = true
+                }
+            },
+            onRequestSignIn = {
+                services.codeOpsState.activeFleetAdminRequest = null
+                services.codeOpsState.showingDeviceApproval = false
+                services.fastPathRouter.handleUnauthorizedHandoff()
+            },
+            onHaptic = onHaptic,
+            onDismiss = {
+                services.codeOpsState.activeFleetAdminRequest = null
+            },
+        )
+    }
+
+    if (services.codeOpsState.showingDeviceApproval &&
+        AppLockPolicy.allowsDeviceApprovalPresentation(isLocked = isLocked)
+    ) {
+        val appLockUiState by services.appLockManager.uiState.collectAsState()
+        NativeDeviceApprovalScreen(
+            approvalStore = services.nativeDeviceApprovalStore,
+            profile = activeProfile,
+            isLocked = isLocked,
+            authDisplayName = appLockUiState.authDisplayName,
+            onRefreshAuthAvailability = { services.appLockManager.refreshAvailability() },
+            onRequestSignIn = {
+                services.codeOpsState.showingDeviceApproval = false
+                services.codeOpsState.activeFleetAdminRequest = null
+                services.fastPathRouter.handleUnauthorizedHandoff()
+            },
+            onHaptic = onHaptic,
+            onDismiss = {
+                services.codeOpsState.showingDeviceApproval = false
             },
         )
     }

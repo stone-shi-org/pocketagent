@@ -994,4 +994,43 @@ object AppLockPolicy {
      * Native Usage & Quota API fetches are strictly refused while App Lock is active (`PA-406`).
      */
     fun allowsUsageNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native PA-224 Pending Device Approval screen (`PA-415`, mirroring iOS PA-403) must stay
+     * hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsDeviceApprovalPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * PA-224 device lookup, approval, denial, and session revocation are strictly refused
+     * while App Lock is active (`PA-415`).
+     */
+    fun allowsDeviceApprovalAction(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Fleet Admin Console (`PA-415`, mirroring iOS PA-403) must stay hidden and
+     * strictly wiped from memory while App Lock is active.
+     */
+    fun allowsFleetAdminPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Native Fleet Admin host health, drain state, CLI catalog, and provider/MCP fetches are
+     * strictly refused while App Lock is active (`PA-415`).
+     */
+    fun allowsFleetAdminNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native Fleet Admin destructive/state-changing actions (drain/restart, CLI install/update)
+     * are strictly refused while App Lock is active (`PA-415`).
+     */
+    fun allowsFleetAdminMutation(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Zero-Secret Providers, Models & MCP Health Inspector (`PA-415`, mirroring iOS PA-403)
+     * must stay hidden and strictly wiped from memory while App Lock is active.
+     */
+    fun allowsProvidersHealthPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
 }

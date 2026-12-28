@@ -161,6 +161,8 @@ class MainActivity : AppCompatActivity() {
                     nativeFileBrowserStore = app.nativeFileBrowserStore,
                     nativeCiLogStore = app.nativeCiLogStore,
                     nativeOpsConsoleStore = app.nativeOpsConsoleStore,
+                    nativeDeviceApprovalStore = app.nativeDeviceApprovalStore,
+                    nativeFleetAdminStore = app.nativeFleetAdminStore,
                     nativeSessionLauncherStore = app.nativeSessionLauncherStore,
                     nativeMissionControlStore = app.nativeMissionControlStore,
                     nativeUsageStore = app.nativeUsageStore,
