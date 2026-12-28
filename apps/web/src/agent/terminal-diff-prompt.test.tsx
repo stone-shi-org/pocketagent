@@ -33,6 +33,7 @@ function makeFullCapabilities(overrides: Partial<NativeCapabilities> = {}): Nati
     multiWindow: false,
     audioSession: false,
     pencilKit: false,
+    pdfInk: false,
     liveActivities: false,
     documentScanner: false,
     spotlight: false,

@@ -51,7 +51,7 @@ import { copyText } from '../agent/clipboard.js';
 import { type NoteRenderContext } from '../agent/markdown.js';
 import { ApiError } from '../api/client.js';
 import { useIsDesktop } from '../hooks/useMediaQuery.js';
-import { useHostApi } from '../hosts/HostContext.js';
+import { useHostApi, useHubHostId } from '../hosts/HostContext.js';
 import { nativeBridge, type NativeInkDoneResult } from '../native-bridge.js';
 import {
   MAX_PNG_RANGE_EXPORT_PAGES,
@@ -112,6 +112,14 @@ import {
   nativeInkPngDataUrl,
   nativeInkResultToPngFile,
 } from '../notes/native-ink.js';
+import {
+  buildNativePdfAskAiPrompt,
+  describeNativePdfInkCancelReason,
+  inkNotebookPageToNativePdfSeed,
+  nativePdfCropToPngFile,
+  reconcileNativePdfPageToNotebookStrokes,
+  saveNativePdfResultToAnnotations,
+} from '../notes/native-pdf-ink.js';
 import { createPdfLinkResolutionCache, type PdfLinkResolutionCache } from '../notes/pdf-links.js';
 import {
   PdfCanvasLruCache,
@@ -187,6 +195,7 @@ export default function InkNotebookView({
   onNavigateNote,
   onNotebookPageContextChange,
   onAskAiWithImage,
+  onTranslateText,
   onShowSource,
   statusBarLeftSlot,
   pagesPanelOpen: controlledPagesPanelOpen,
@@ -194,6 +203,7 @@ export default function InkNotebookView({
   hideToolbarPagesToggle = false,
 }: NoteViewComponentProps): JSX.Element {
   const api = useHostApi();
+  const hubHostId = useHubHostId();
   const isDesktop = useIsDesktop();
 
   const parsedManifest = useMemo(
@@ -316,6 +326,7 @@ export default function InkNotebookView({
   const defaultWidthPt = background?.defaultSize[0] ?? 612;
   const defaultHeightPt = background?.defaultSize[1] ?? 792;
   const nativeInkAvailable = nativeBridge.capabilities.pencilKit;
+  const nativePdfInkAvailable = isPdf && Boolean(backgroundPath) && nativeBridge.capabilities.pdfInk;
   const isAndroidNativeHost =
     nativeBridge.platform === 'android' || nativeBridge.platform === 'android-tablet';
   const nativeInkEngineLabel = isAndroidNativeHost ? 'Jetpack Ink' : 'PencilKit';
@@ -2307,19 +2318,153 @@ export default function InkNotebookView({
     ],
   );
 
+  const handleOpenNativePdfInk = useCallback(() => {
+    if (!nativePdfInkAvailable || nativeInkBusy || !background || !backgroundPath) return;
+    setFabOpen(false);
+    setActiveSlotPopover(null);
+    setStickerTrayOpen(false);
+    setCalendarOpen(false);
+    setSearchOpen(false);
+    setNativeInkBusy(true);
+
+    void (async () => {
+      try {
+        if (writtenPages.has(currentPage) && !pagesStateRef.current.get(String(currentPage))?.loaded) {
+          await loadPageFromServer(currentPage, true);
+        }
+        const seeds = [];
+        for (const [key, entry] of pagesStateRef.current.entries()) {
+          const pNum = Number(key);
+          if (!Number.isInteger(pNum) || pNum < 1 || entry.strokes.length === 0) continue;
+          const [wPt, hPt] = pageSizeForNotebookPage(background, pNum);
+          seeds.push(inkNotebookPageToNativePdfSeed(pNum, wPt, hPt, entry.strokes));
+        }
+        seeds.sort((a, b) => a.page - b.page);
+
+        const pdfUrl = api.docWorkspaceFileDownloadUrl(vaultId, backgroundPath, true);
+        const result = await nativeBridge.openNativePdfInk({
+          pdfUrl,
+          title: notebookTitle,
+          initialPage: currentPage,
+          drawingPolicy: touchDraw ? 'anyInput' : 'pencilOnly',
+          allowAnnotations: true,
+          vaultId,
+          ...(hubHostId ? { hostId: hubHostId } : {}),
+          notebookPath: path,
+          notePath: path,
+          pages: seeds,
+        });
+
+        if (result.status !== 'done') {
+          const msg = describeNativePdfInkCancelReason(result.reason);
+          if (msg) setSaveError(msg);
+          return;
+        }
+
+        for (const pageResult of result.pages) {
+          const pNum = pageResult.page;
+          const storageKey = String(pNum);
+          if (writtenPages.has(pNum) && !pagesStateRef.current.get(storageKey)?.loaded) {
+            await loadPageFromServer(pNum, true);
+          }
+          const curEntry = pagesStateRef.current.get(storageKey);
+          const [wPt, hPt] = pageSizeForNotebookPage(background, pNum);
+          const reconciled = reconcileNativePdfPageToNotebookStrokes(
+            pageResult,
+            curEntry?.strokes ?? [],
+            curEntry?.tombstones ?? [],
+            wPt,
+            hPt,
+            { idFactory: generateUlid },
+          );
+          handleCommitPageMutation(pNum, reconciled.strokes, reconciled.tombstones, storageKey);
+        }
+
+        if (result.currentPage >= 1 && result.currentPage !== currentPage) {
+          scrollToPage(result.currentPage, { recordHistory: false });
+        }
+
+        if (result.action) {
+          const act = result.action;
+          if (act.kind === 'highlight-annotate') {
+            await saveNativePdfResultToAnnotations(api, {
+              vaultId,
+              notePath: path,
+              highlightAction: act,
+            });
+            nativeBridge.showToast({
+              kind: 'success',
+              message: `Saved annotation on page ${act.page}`,
+            });
+          } else if (act.kind === 'ask-ai-region' && onAskAiWithImage) {
+            const cropFile = nativePdfCropToPngFile(act, notebookTitle);
+            if (cropFile) {
+              onAskAiWithImage(cropFile, buildNativePdfAskAiPrompt(act, notebookTitle));
+            }
+          } else if (act.kind === 'fast-translate' && act.selectedText?.trim()) {
+            onTranslateText?.(act.selectedText.trim(), {
+              title: notebookTitle,
+              heading: `Page ${act.page}`,
+            });
+          }
+        }
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : 'Failed to save native PDF annotations.');
+      } finally {
+        setNativeInkBusy(false);
+      }
+    })();
+  }, [
+    api,
+    background,
+    backgroundPath,
+    currentPage,
+    handleCommitPageMutation,
+    hubHostId,
+    loadPageFromServer,
+    nativeInkBusy,
+    nativePdfInkAvailable,
+    notebookTitle,
+    onAskAiWithImage,
+    onTranslateText,
+    path,
+    scrollToPage,
+    touchDraw,
+    vaultId,
+    writtenPages,
+  ]);
+
   const nativeInkExtraActions = useMemo<readonly InkFloatingExtraAction[] | undefined>(() => {
-    if (!nativeInkAvailable) return undefined;
-    return [
-      {
+    const actions: InkFloatingExtraAction[] = [];
+    if (nativePdfInkAvailable) {
+      actions.push({
+        id: 'pdf-ink',
+        label: 'PDF Pencil',
+        title: 'Annotate PDF natively at 120 Hz with Apple PencilKit & Pencil Pro gestures',
+        icon: 'pen-tool',
+        disabled: nativeInkBusy,
+        onClick: handleOpenNativePdfInk,
+      });
+    }
+    if (nativeInkAvailable) {
+      actions.push({
         id: 'pencilkit',
         label: 'Native Ink',
         title: `Experimental: open native ${isAndroidNativeHost ? 'Jetpack Ink' : 'Apple PencilKit'} sheet (compare latency & export PNG/strokes)`,
         icon: 'pen-tool',
         disabled: nativeInkBusy,
         onClick: handleOpenNativeInk,
-      },
-    ];
-  }, [handleOpenNativeInk, isAndroidNativeHost, nativeInkAvailable, nativeInkBusy]);
+      });
+    }
+    return actions.length > 0 ? actions : undefined;
+  }, [
+    handleOpenNativeInk,
+    handleOpenNativePdfInk,
+    isAndroidNativeHost,
+    nativeInkAvailable,
+    nativeInkBusy,
+    nativePdfInkAvailable,
+  ]);
 
   // -------------------------------------------------------------------------
   // Export (Flattened PDF & PNG)

@@ -247,6 +247,8 @@ public final class PocketWebViewController: UIViewController {
     private var liveTextAuthorizationTask: Task<Void, Never>?
     private var activeQuickLookRequestID: String?
     private var activeQuickLookHandle: QuickLookPresentationHandle?
+    private var activePdfInkRequestID: String?
+    private var activePdfInkHandle: NativePdfInkPresentationHandle?
     private var isTerminalFocused = false
     private var terminalPinchQuantizer = TerminalPinchQuantizer()
     private var terminalPinchGestureRecognizer: UIPinchGestureRecognizer?
@@ -424,6 +426,7 @@ public final class PocketWebViewController: UIViewController {
         dismissActiveDocumentScanner(notifyWeb: true)
         dismissActiveLiveTextScanner(notifyReason: .locked)
         dismissActiveQuickLook(notifyReason: .locked)
+        dismissActivePdfInk(notifyReason: .locked)
         uiDelegateProxy?.cancelPendingJSDialog()
         if let presented = presentedViewController {
             if let modal = presented as? LockDismissibleModal {
@@ -534,6 +537,7 @@ public final class PocketWebViewController: UIViewController {
         dismissActiveDocumentScanner(notifyWeb: false)
         dismissActiveLiveTextScanner(notifyReason: nil)
         dismissActiveQuickLook(notifyReason: nil)
+        dismissActivePdfInk(notifyReason: nil)
         uiDelegateProxy?.cancelPendingJSDialog()
         AudioSessionManager.shared.unregisterRemoteCommandHandler(for: audioSessionInstanceID)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
@@ -617,6 +621,7 @@ public final class PocketWebViewController: UIViewController {
         dismissActiveDocumentScanner(notifyWeb: false)
         dismissActiveLiveTextScanner(notifyReason: nil)
         dismissActiveQuickLook(notifyReason: nil)
+        dismissActivePdfInk(notifyReason: nil)
         AudioSessionManager.shared.setActive(false, for: audioSessionInstanceID)
         KeepAwakeManager.shared.releaseWebOwner(audioSessionInstanceID)
         chromeStore?.applyAudioLease(false)
@@ -1051,6 +1056,7 @@ public final class PocketWebViewController: UIViewController {
                 PiPStatusMonitor.shared.setAuthenticated(authenticated)
             }
             if !authenticated {
+                dismissActivePdfInk(notifyReason: .dismissed)
                 toastPresenter?.dismiss()
                 pendingNetworkChange = nil
                 pendingDiffAskAgent = nil
@@ -1101,6 +1107,9 @@ public final class PocketWebViewController: UIViewController {
 
         case .openNativeInkSheet(let request):
             presentNativeInkSheet(request)
+
+        case .openNativePdfInk(let request):
+            presentNativePdfInk(request)
 
         case .syncLiveActivity(let request):
             LiveActivityManager.shared.sync(request, profile: activeProfile)
@@ -1728,6 +1737,7 @@ public final class PocketWebViewController: UIViewController {
               activeLiveTextRequestID == nil,
               activeInkRequestID == nil,
               activeQuickLookRequestID == nil,
+              activePdfInkRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
             NativeBridgeHandler.dispatchNativeScanResult(
@@ -1802,6 +1812,7 @@ public final class PocketWebViewController: UIViewController {
               activeScanRequestID == nil,
               activeInkRequestID == nil,
               activeQuickLookRequestID == nil,
+              activePdfInkRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
             NativeBridgeHandler.dispatchNativeLiveTextResult(
@@ -1845,6 +1856,7 @@ public final class PocketWebViewController: UIViewController {
             isBusyWithOtherModal: activeScanRequestID != nil
                 || activeInkRequestID != nil
                 || activeQuickLookRequestID != nil
+                || activePdfInkRequestID != nil
                 || presentedViewController != nil,
             cameraAccessGranted: cameraAccessGranted,
             isScannerAvailable: LiveTextScannerPresenter.isAvailableNow
@@ -1920,6 +1932,7 @@ public final class PocketWebViewController: UIViewController {
               activeScanRequestID == nil,
               activeLiveTextRequestID == nil,
               activeQuickLookRequestID == nil,
+              activePdfInkRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
             NativeBridgeHandler.dispatchNativeInkResult(
@@ -1993,6 +2006,7 @@ public final class PocketWebViewController: UIViewController {
               activeScanRequestID == nil,
               activeLiveTextRequestID == nil,
               activeInkRequestID == nil,
+              activePdfInkRequestID == nil,
               presentedViewController == nil,
               !isTornDown else {
             NativeBridgeHandler.dispatchNativeQuickLookResult(
@@ -2033,6 +2047,83 @@ public final class PocketWebViewController: UIViewController {
         }
         if let notifyReason, let requestID {
             NativeBridgeHandler.dispatchNativeQuickLookResult(
+                .cancelled(requestId: requestID, reason: notifyReason),
+                to: webView,
+                originGuard: originGuard
+            )
+        }
+    }
+
+    private func presentNativePdfInk(_ request: NativePdfInkRequest) {
+        guard AppLockPolicy.allowsNativePdfInkPresentation(isLocked: isCurrentlyLocked) else {
+            NativeBridgeHandler.dispatchNativePdfInkResult(
+                .cancelled(requestId: request.requestId, reason: .locked),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard NativePdfInkPresenter.isSupportedOnCurrentDevice else {
+            NativeBridgeHandler.dispatchNativePdfInkResult(
+                .cancelled(requestId: request.requestId, reason: .unavailable),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+        guard let originGuard else {
+            NativeBridgeHandler.dispatchNativePdfInkResult(
+                .cancelled(requestId: request.requestId, reason: .unauthorizedOrigin),
+                to: webView,
+                originGuard: nil
+            )
+            return
+        }
+        guard activePdfInkRequestID == nil,
+              activeQuickLookRequestID == nil,
+              activeScanRequestID == nil,
+              activeLiveTextRequestID == nil,
+              activeInkRequestID == nil,
+              presentedViewController == nil,
+              !isTornDown else {
+            NativeBridgeHandler.dispatchNativePdfInkResult(
+                .cancelled(requestId: request.requestId, reason: .busy),
+                to: webView,
+                originGuard: originGuard
+            )
+            return
+        }
+
+        let requestID = request.requestId
+        activePdfInkRequestID = requestID
+        activePdfInkHandle = NativePdfInkPresenter.present(
+            request: request,
+            originGuard: originGuard,
+            isLockedProvider: { [weak self] in self?.isCurrentlyLocked ?? true },
+            from: self
+        ) { [weak self] result in
+            guard let self else { return }
+            guard self.activePdfInkRequestID == requestID, !self.isTornDown else { return }
+            self.activePdfInkRequestID = nil
+            self.activePdfInkHandle = nil
+            NativeBridgeHandler.dispatchNativePdfInkResult(
+                result,
+                to: self.webView,
+                originGuard: self.originGuard
+            )
+        }
+    }
+
+    private func dismissActivePdfInk(notifyReason: NativePdfInkCancelReason?) {
+        let requestID = activePdfInkRequestID
+        let handle = activePdfInkHandle
+        activePdfInkRequestID = nil
+        activePdfInkHandle = nil
+        if let handle {
+            handle.cancelAndDismiss(notifyReason: nil)
+        }
+        if let notifyReason, let requestID {
+            NativeBridgeHandler.dispatchNativePdfInkResult(
                 .cancelled(requestId: requestID, reason: notifyReason),
                 to: webView,
                 originGuard: originGuard

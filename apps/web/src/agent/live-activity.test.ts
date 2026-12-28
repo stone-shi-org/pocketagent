@@ -20,6 +20,7 @@ function installMockBridge(liveActivities: boolean) {
       multiWindow: false,
       audioSession: true,
       pencilKit: false,
+      pdfInk: false,
       liveActivities,
       documentScanner: false,
       spotlight: false,

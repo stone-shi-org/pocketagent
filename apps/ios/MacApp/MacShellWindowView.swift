@@ -983,6 +983,11 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                         name: "pocketagent:native-quicklook-result",
                         payload: QuickLookResultPayload.cancelled(requestId: req.requestId, reason: .locked)
                     )
+                } else if case .openNativePdfInk(let req) = message {
+                    dispatchEvent(
+                        name: "pocketagent:native-pdf-ink-result",
+                        payload: NativePdfInkResultPayload.cancelled(requestId: req.requestId, reason: .locked)
+                    )
                 }
                 return
             }
@@ -1125,6 +1130,12 @@ struct MacWebViewRepresentable: NSViewRepresentable {
 
             case .syncPiPStatus(let payload):
                 appState.floatingMonitor.applyStatus(payload)
+
+            case .openNativePdfInk(let req):
+                dispatchEvent(
+                    name: "pocketagent:native-pdf-ink-result",
+                    payload: NativePdfInkResultPayload.cancelled(requestId: req.requestId, reason: .unavailable)
+                )
 
             case .setTerminalFocused,
                  .openNativeInkSheet,

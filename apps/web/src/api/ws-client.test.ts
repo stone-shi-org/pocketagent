@@ -892,6 +892,7 @@ function installNativeEventWindow(): {
         multiWindow: false,
         audioSession: true,
         pencilKit: false,
+        pdfInk: false,
         liveActivities: false,
         documentScanner: false,
         spotlight: false,

@@ -16,6 +16,7 @@ import {
   NATIVE_DIFF_ASK_AGENT_EVENT,
   NATIVE_DROP_EVENT,
   NATIVE_INK_RESULT_EVENT,
+  NATIVE_PDF_INK_RESULT_EVENT,
   NATIVE_KEY_EVENT,
   NATIVE_LIVE_TEXT_RESULT_EVENT,
   NATIVE_NAVIGATE_EVENT,
@@ -117,6 +118,7 @@ function makeMockBridge(caps: Partial<NativeCapabilities> = {}): {
       multiWindow: true,
       audioSession: true,
       pencilKit: false,
+      pdfInk: false,
       liveActivities: false,
       documentScanner: false,
       spotlight: false,
@@ -175,6 +177,7 @@ describe('native-bridge (PA-335)', () => {
       multiWindow: false,
       audioSession: false,
       pencilKit: false,
+      pdfInk: false,
       liveActivities: false,
       documentScanner: false,
       spotlight: false,
@@ -2598,6 +2601,7 @@ describe('native-bridge (PA-335)', () => {
         multiWindow: false,
         audioSession: true,
         pencilKit: false,
+        pdfInk: false,
         liveActivities: false,
         documentScanner: true,
         spotlight: true,
@@ -4041,5 +4045,216 @@ describe('native-bridge (PA-335)', () => {
 
     expect(networkEvents).toEqual([{ online: true, interfaceType: 'wifi', generation: 2 }]);
     expect(zoomEvents).toEqual([{ delta: 1 }, { delta: -1 }]);
+  });
+
+  it('keeps openNativePdfInk a strict no-op without __pocketAgentNative or pdfInk capability and sanitizes options when enabled (PA-355)', async () => {
+    delete (globalThis as unknown as { window?: unknown }).window;
+    await expect(
+      nativeBridge.openNativePdfInk({ pdfUrl: '/api/doc-workspaces/v1/files/download?path=paper.pdf' }),
+    ).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+      pages: [],
+    });
+
+    const withoutCap = makeMockBridge({ pdfInk: false, pencilKit: true });
+    const spy = vi.fn();
+    withoutCap.bridge.openNativePdfInk = spy;
+    const { win: winOff } = createFakeWindow(withoutCap.bridge);
+    (globalThis as unknown as { window: unknown }).window = winOff;
+    await expect(
+      nativeBridge.openNativePdfInk({ pdfUrl: '/api/doc-workspaces/v1/files/download?path=paper.pdf' }),
+    ).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unavailable',
+      pages: [],
+    });
+    expect(spy).not.toHaveBeenCalled();
+
+    const withCap = makeMockBridge({ pdfInk: true, pencilKit: true });
+    const doneResult = {
+      requestId: 'pdfink_1',
+      status: 'done' as const,
+      currentPage: 2,
+      pageCount: 10,
+      pages: [],
+    };
+    withCap.bridge.openNativePdfInk = vi.fn().mockResolvedValue(doneResult);
+    const { win: winOn } = createFakeWindow(withCap.bridge);
+    (globalThis as unknown as { window: unknown }).window = winOn;
+
+    await expect(
+      nativeBridge.openNativePdfInk({
+        requestId: 'pdfink_1',
+        pdfUrl: '  /api/doc-workspaces/v1/files/download?path=raw/paper.pdf&inline=1  ',
+        title: '  Attention\nPaper  ',
+        initialPage: 2,
+        drawingPolicy: 'pencilOnly',
+        vaultId: 'v1',
+        notebookPath: 'Papers/Attention.ink.md',
+      }),
+    ).resolves.toEqual(doneResult);
+    expect(withCap.bridge.openNativePdfInk).toHaveBeenCalledWith({
+      requestId: 'pdfink_1',
+      pdfUrl: '/api/doc-workspaces/v1/files/download?path=raw/paper.pdf&inline=1',
+      title: 'Attention Paper',
+      initialPage: 2,
+      drawingPolicy: 'pencilOnly',
+      allowAnnotations: true,
+      vaultId: 'v1',
+      notebookPath: 'Papers/Attention.ink.md',
+    });
+
+    // Rejects empty URL without calling native bridge.
+    (withCap.bridge.openNativePdfInk as ReturnType<typeof vi.fn>).mockClear();
+    await expect(nativeBridge.openNativePdfInk({ pdfUrl: '   ' })).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'failed',
+      pages: [],
+    });
+    expect(withCap.bridge.openNativePdfInk).not.toHaveBeenCalled();
+
+    // Rejections resolve cleanly as failed.
+    withCap.bridge.openNativePdfInk = vi.fn().mockRejectedValue(new Error('bridge error'));
+    await expect(
+      nativeBridge.openNativePdfInk({ requestId: 'pdfink_err', pdfUrl: '/paper.pdf' }),
+    ).resolves.toEqual({
+      requestId: 'pdfink_err',
+      status: 'cancelled',
+      reason: 'failed',
+      pages: [],
+    });
+  });
+
+  it('installs BridgeScript.js openNativePdfInk with lazy listener cleanup, origin check, and 64KB seed budget (PA-355)', async () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptSource = readFileSync(
+      resolve(here, '../../ios/Sources/PocketAgentUI/Resources/BridgeScript.js'),
+      'utf8',
+    );
+    const posted: Array<Record<string, unknown>> = [];
+    const { win, addSpy, removeSpy } = createFakeWindow(undefined);
+    const sandboxWin = Object.assign(win, {
+      top: win,
+      location: { origin: 'https://hub.example.com', hash: '' },
+      webkit: {
+        messageHandlers: {
+          pocketAgentNative: {
+            postMessage: (raw: string) => posted.push(JSON.parse(raw) as Record<string, unknown>),
+          },
+        },
+      },
+    });
+    const config = {
+      platform: 'ipados',
+      appVersion: '0.1.0',
+      allowedOrigin: 'https://hub.example.com',
+      serverId: 'srv-ipad-1',
+      capabilities: {
+        localNotify: true,
+        apns: false,
+        multiWindow: true,
+        audioSession: true,
+        pencilKit: true,
+        pdfInk: true,
+      },
+    };
+    const runner = new Function('window', '__PA_BRIDGE_CONFIG__', scriptSource);
+    runner(sandboxWin, config);
+
+    expect(addSpy).not.toHaveBeenCalled();
+    const installed = sandboxWin.__pocketAgentNative!;
+    expect(installed.capabilities.pdfInk).toBe(true);
+
+    const pending = installed.openNativePdfInk!({
+      requestId: 'pdfink_req_1',
+      pdfUrl: '/api/doc-workspaces/v1/files/download?path=raw%2Fpaper.pdf&inline=1',
+      title: 'arXiv\tPaper\n2026',
+      initialPage: 3,
+      drawingPolicy: 'pencilOnly',
+      vaultId: 'v1',
+      notebookPath: 'Papers/arXiv.ink.md',
+    });
+
+    expect(addSpy.mock.calls.filter((c) => c[0] === NATIVE_PDF_INK_RESULT_EVENT)).toHaveLength(1);
+    expect(posted).toEqual([
+      {
+        type: 'openNativePdfInk',
+        requestId: 'pdfink_req_1',
+        pdfUrl: '/api/doc-workspaces/v1/files/download?path=raw%2Fpaper.pdf&inline=1',
+        allowAnnotations: true,
+        title: 'arXiv Paper 2026',
+        initialPage: 3,
+        drawingPolicy: 'pencilOnly',
+        vaultId: 'v1',
+        notebookPath: 'Papers/arXiv.ink.md',
+      },
+    ]);
+
+    const doneDetail = {
+      requestId: 'pdfink_req_1',
+      status: 'done',
+      currentPage: 3,
+      pageCount: 12,
+      pages: [],
+    };
+    sandboxWin.dispatchEvent(new CustomEvent(NATIVE_PDF_INK_RESULT_EVENT, { detail: doneDetail }));
+    await expect(pending).resolves.toEqual(doneDetail);
+    expect(removeSpy.mock.calls.filter((c) => c[0] === NATIVE_PDF_INK_RESULT_EVENT)).toHaveLength(1);
+
+    // Oversized inline page seeds are capped cleanly under 64 KB without dropping the request.
+    posted.length = 0;
+    const hugeSeedStroke = {
+      id: 's1',
+      inkType: 'pen',
+      mappedTool: 'pen',
+      color: '#000000',
+      opacity: 1,
+      widthPt: 2,
+      createdAt: '2026-12-28T10:00:00.000Z',
+      updatedAt: '2026-12-28T10:00:00.000Z',
+      points: Array.from({ length: 500 }, (_, i) => ({
+        x: i / 500,
+        y: 0.5,
+        xPt: i,
+        yPt: 300,
+        pressure: 0.5,
+        tiltX: 0,
+        tiltY: 0,
+        tOffsetMs: i,
+      })),
+    };
+    const pendingBig = installed.openNativePdfInk!({
+      requestId: 'pdfink_req_big',
+      pdfUrl: '/paper.pdf',
+      pages: [
+        { page: 1, widthPt: 612, heightPt: 792, strokes: [hugeSeedStroke] },
+        { page: 2, widthPt: 612, heightPt: 792, strokes: [hugeSeedStroke] },
+      ],
+    });
+    expect(posted).toHaveLength(1);
+    expect(new TextEncoder().encode(JSON.stringify(posted[0])).byteLength).toBeLessThanOrEqual(64 * 1024);
+    sandboxWin.dispatchEvent(
+      new CustomEvent(NATIVE_PDF_INK_RESULT_EVENT, {
+        detail: { requestId: 'pdfink_req_big', status: 'cancelled', reason: 'user', pages: [] },
+      }),
+    );
+    await expect(pendingBig).resolves.toMatchObject({ requestId: 'pdfink_req_big', status: 'cancelled' });
+
+    // Cross-origin location is refused immediately without posting to native.
+    posted.length = 0;
+    sandboxWin.location.origin = 'https://evil.example.net';
+    await expect(
+      installed.openNativePdfInk!({ requestId: 'pdfink_xorigin', pdfUrl: '/paper.pdf' }),
+    ).resolves.toEqual({
+      requestId: '',
+      status: 'cancelled',
+      reason: 'unauthorized_origin',
+      pages: [],
+    });
+    expect(posted).toHaveLength(0);
   });
 });

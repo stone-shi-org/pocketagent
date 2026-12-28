@@ -14,6 +14,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
     public let multiWindow: Bool
     public let audioSession: Bool
     public let pencilKit: Bool
+    public let pdfInk: Bool
     public let liveActivities: Bool
     public let documentScanner: Bool
     public let spotlight: Bool
@@ -37,6 +38,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         multiWindow: Bool = false,
         audioSession: Bool = true,
         pencilKit: Bool = false,
+        pdfInk: Bool = false,
         liveActivities: Bool = false,
         documentScanner: Bool = false,
         spotlight: Bool = false,
@@ -59,6 +61,7 @@ public struct BridgeCapabilities: Codable, Equatable, Hashable, Sendable {
         self.multiWindow = multiWindow
         self.audioSession = audioSession
         self.pencilKit = pencilKit
+        self.pdfInk = pdfInk
         self.liveActivities = liveActivities
         self.documentScanner = documentScanner
         self.spotlight = spotlight
@@ -164,6 +167,7 @@ public enum BridgeMessageKind: String, Codable, Equatable, Hashable, Sendable, C
     case openServerSwitcher
     case setAuthenticated
     case openNativeInkSheet
+    case openNativePdfInk
     case syncLiveActivity
     case endLiveActivity
     case openDocumentScanner
@@ -200,6 +204,7 @@ public enum BridgeMessage: Equatable, Sendable {
     case openServerSwitcher
     case setAuthenticated(Bool)
     case openNativeInkSheet(NativeInkRequest)
+    case openNativePdfInk(NativePdfInkRequest)
     case syncLiveActivity(LiveActivitySyncRequest)
     case endLiveActivity(LiveActivityEndRequest)
     case openDocumentScanner(DocumentScanRequest)
@@ -235,8 +240,18 @@ public enum BridgeMessage: Equatable, Sendable {
         case .openServerSwitcher: return .openServerSwitcher
         case .setAuthenticated: return .setAuthenticated
         case .openNativeInkSheet: return .openNativeInkSheet
+        case .openNativePdfInk: return .openNativePdfInk
         case .syncLiveActivity: return .syncLiveActivity
         case .endLiveActivity: return .endLiveActivity
+        case .openNativePdfInk:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .openNativePdfInk(
+                try NativePdfInkRequestValidator.decode(from: rawDict, originGuard: originGuard)
+            )
+
         case .openDocumentScanner: return .openDocumentScanner
         case .syncSpotlightItems: return .syncSpotlightItems
         case .haptic: return .haptic
@@ -698,6 +713,15 @@ public enum BridgeMessageDecoder {
                 canvasHeightPt: canvasHeightPt,
                 drawingPolicy: drawingPolicy
             ))
+
+        case .openNativePdfInk:
+            guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),
+                  let rawDict = rawObj as? [String: Any] else {
+                throw BridgeMessageError.invalidJSON
+            }
+            return .openNativePdfInk(
+                try NativePdfInkRequestValidator.decode(from: rawDict, originGuard: originGuard)
+            )
 
         case .openDocumentScanner:
             guard let rawObj = try? JSONSerialization.jsonObject(with: data, options: []),

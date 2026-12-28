@@ -2,6 +2,7 @@ import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, use
 import { lazyWithRetry } from '../lazy-with-retry.js';
 import {
   CALENDAR_VIRTUAL_PATH,
+  INK_PAGE_SCHEMA_VERSION,
   KNOWLEDGE_HUB_VIRTUAL_PATH,
   chatDotState,
   createNewCanvasContent,
@@ -9,6 +10,7 @@ import {
   createNewExcalidrawContent,
   createNewKanbanBoardMarkdown,
   formatLocalIsoDate,
+  generateUlid,
   isInkNotebookPageJsonPath,
   isInkNotebookPath,
   normalizeVaultDashboardsConfig,
@@ -21,6 +23,7 @@ import {
   type DocFilePreviewResponse,
   type DocTrashEntry,
   type DocWorkspaceTruncationReason,
+  type InkNotebookPageData,
   type LearningNoteContext,
   type NotebookDailyCrossLinksResponse,
   type NotebookPagePromptContext,
@@ -323,6 +326,13 @@ import { ProseInkOverlay } from '../components/annotations/ProseInkOverlay.js';
 import { SketchCalloutCard } from '../components/annotations/SketchCalloutCard.js';
 import { usePencilHighlight } from '../components/annotations/usePencilHighlight.js';
 import { toNoteSelectionAnchor, type NoteSelectionAnchor } from '../components/annotations/helpers.js';
+import {
+  buildNativePdfAskAiPrompt,
+  describeNativePdfInkCancelReason,
+  nativePdfCropToPngFile,
+  reconcileNativePdfPageToNotebookStrokes,
+  saveNativePdfResultToAnnotations,
+} from '../notes/native-pdf-ink.js';
 import {
   collectArticleBlockElements,
   computeElementBlockFingerprint,
@@ -5836,6 +5846,150 @@ export function NotesVaultPage({
     setChatPanelOpen(true);
   }, []);
 
+  const handleOpenPdfNativeInk = useCallback(
+    (relPath: string) => {
+      if (!nativeBridge.capabilities.pdfInk) return;
+      const cleanPath = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+      const lastSlash = cleanPath.lastIndexOf('/');
+      const dir = lastSlash >= 0 ? cleanPath.slice(0, lastSlash) : '';
+      const baseName = lastSlash >= 0 ? cleanPath.slice(lastSlash + 1) : cleanPath;
+      const stem = baseName.replace(/\.pdf$/i, '') || 'PDF';
+      const companionNotebookPath = dir ? `${dir}/${stem}.ink.md` : `${stem}.ink.md`;
+      const existingCompanion = entries.some(
+        (e) => !e.isDir && e.path.toLowerCase() === companionNotebookPath.toLowerCase(),
+      );
+      const pdfUrl = api.docWorkspaceFileDownloadUrl(vaultId, cleanPath, true);
+
+      void nativeBridge
+        .openNativePdfInk({
+          pdfUrl,
+          title: stem,
+          initialPage: 1,
+          drawingPolicy: 'pencilOnly',
+          allowAnnotations: true,
+          vaultId,
+          ...(hubHostId ? { hostId: hubHostId } : {}),
+          ...(existingCompanion
+            ? { notebookPath: companionNotebookPath, notePath: companionNotebookPath }
+            : {}),
+        })
+        .then(async (result) => {
+          if (result.status !== 'done') {
+            const msg = describeNativePdfInkCancelReason(result.reason);
+            if (msg) setNoteError(msg);
+            return;
+          }
+          const needsSidecar =
+            result.pages.length > 0 || result.action?.kind === 'highlight-annotate';
+          let notebookPath = existingCompanion ? companionNotebookPath : null;
+          if (needsSidecar && !notebookPath) {
+            try {
+              const created = await api.createInkNotebookFromPdf(vaultId, {
+                kind: 'pdf',
+                name: stem,
+                ...(dir ? { dir } : {}),
+                existingPdfPath: cleanPath,
+              });
+              notebookPath = created.notebook.path;
+              scheduleTreeRefresh();
+            } catch (err) {
+              onApiError(err);
+              setNoteError(
+                err instanceof Error
+                  ? err.message
+                  : 'Could not create non-destructive ink sidecar for PDF.',
+              );
+              return;
+            }
+          }
+
+          if (notebookPath && result.pages.length > 0) {
+            for (const pageResult of result.pages) {
+              const existingPage = await api.readInkNotebookPage(
+                vaultId,
+                notebookPath,
+                pageResult.page,
+              );
+              if (existingPage.state === 'invalid') {
+                setNoteError(existingPage.error || `Page ${pageResult.page} ink file is invalid.`);
+                continue;
+              }
+              const targetW = existingPage.data?.widthPt ?? pageResult.widthPt;
+              const targetH = existingPage.data?.heightPt ?? pageResult.heightPt;
+              const reconciled = reconcileNativePdfPageToNotebookStrokes(
+                pageResult,
+                existingPage.data?.strokes ?? [],
+                existingPage.data?.tombstones ?? [],
+                targetW,
+                targetH,
+                { idFactory: generateUlid },
+              );
+              const nextData: InkNotebookPageData = {
+                version: INK_PAGE_SCHEMA_VERSION,
+                page: pageResult.page,
+                widthPt: targetW,
+                heightPt: targetH,
+                strokes: reconciled.strokes,
+                ...(reconciled.tombstones.length > 0 ? { tombstones: reconciled.tombstones } : {}),
+                ...(existingPage.data?.stickers?.length ? { stickers: existingPage.data.stickers } : {}),
+                ...(existingPage.data?.textBoxes?.length ? { textBoxes: existingPage.data.textBoxes } : {}),
+                updatedAt: new Date().toISOString(),
+              };
+              await api.saveInkNotebookPage(vaultId, {
+                path: notebookPath,
+                page: pageResult.page,
+                baseVersion: existingPage.version,
+                data: nextData,
+              });
+            }
+          }
+
+          if (notebookPath && result.action?.kind === 'highlight-annotate') {
+            await saveNativePdfResultToAnnotations(api, {
+              vaultId,
+              notePath: notebookPath,
+              highlightAction: result.action,
+            });
+          }
+
+          if (result.pages.length > 0 || result.action?.kind === 'highlight-annotate') {
+            nativeBridge.showToast({
+              kind: 'success',
+              message: `Saved PDF annotations (${result.pages.length} ${result.pages.length === 1 ? 'page' : 'pages'})`,
+            });
+          }
+
+          if (result.action?.kind === 'ask-ai-region') {
+            const cropFile = nativePdfCropToPngFile(result.action, stem);
+            if (cropFile) {
+              handleAskAiWithImage(cropFile, buildNativePdfAskAiPrompt(result.action, stem));
+            }
+          } else if (result.action?.kind === 'fast-translate' && result.action.selectedText?.trim()) {
+            setTranslateRequest({
+              text: result.action.selectedText.trim(),
+              context: {
+                articleTitle: stem,
+                sectionHeading: `Page ${result.action.page}`,
+              },
+            });
+          }
+        })
+        .catch((err) => {
+          onApiError(err);
+          setNoteError(err instanceof Error ? err.message : 'Failed to save PDF annotations.');
+        });
+    },
+    [
+      api,
+      entries,
+      handleAskAiWithImage,
+      hubHostId,
+      onApiError,
+      scheduleTreeRefresh,
+      vaultId,
+    ],
+  );
+
   const handleConsumePendingInkImage = useCallback((seq: number) => {
     setPendingInkImage((prev) => (prev && prev.seq === seq ? null : prev));
   }, []);
@@ -8825,6 +8979,15 @@ export function NotesVaultPage({
                             : undefined,
                         onNotebookPageContextChange: setNotebookPageContext,
                         onAskAiWithImage: handleAskAiWithImage,
+                        onTranslateText: (text, opts) => {
+                          setTranslateRequest({
+                            text,
+                            context: {
+                              articleTitle: opts?.title ?? doc.path,
+                              sectionHeading: opts?.heading ?? null,
+                            },
+                          });
+                        },
                         statusBarLeftSlot:
                           customStatusBarLeftActive && showStatusBar ? statusBarLeftSlot : null,
                         ...(inkBreakout
@@ -9451,17 +9614,6 @@ export function NotesVaultPage({
                   onCancel={noteAnnotations.cancelComposer}
                 />
               )}
-              {doc && translateRequest && (
-                <TranslatePopover
-                  vaultId={vaultId}
-                  request={translateRequest}
-                  readOnly={noteAnnotations.sidecarState === 'invalid'}
-                  onSaveAnnotation={(kind, anchor, body, anchorRect) => {
-                    noteAnnotations.startCompose(kind, anchor, anchorRect ?? undefined, body);
-                  }}
-                  onClose={() => setTranslateRequest(null)}
-                />
-              )}
             </>
           ) : isImagePath(notePath) ? (
               <div className="notes-attachment-view">
@@ -9505,6 +9657,17 @@ export function NotesVaultPage({
                   <p className="project-empty">Preview not available for this file type.</p>
                 )}
                 <div className="notes-attachment-actions">
+                  {attachmentPreview.previewKind === 'pdf' && nativeBridge.capabilities.pdfInk && (
+                    <button
+                      type="button"
+                      className="notes-btn small primary"
+                      data-testid="notes-pdf-native-ink-btn"
+                      onClick={() => handleOpenPdfNativeInk(notePath)}
+                    >
+                      <Icon name="pen-tool" size={14} />
+                      <span>Annotate PDF (Apple Pencil)</span>
+                    </button>
+                  )}
                   {nativeBridge.capabilities.quickLook &&
                     inferQuickLookMimeType(
                       attachmentPreview.name || notePath,
@@ -9535,6 +9698,22 @@ export function NotesVaultPage({
                 </div>
               </div>
             ) : null}
+
+            {translateRequest && (
+              <TranslatePopover
+                vaultId={vaultId}
+                request={translateRequest}
+                readOnly={!doc || noteAnnotations.sidecarState === 'invalid'}
+                onSaveAnnotation={
+                  doc
+                    ? (kind, anchor, body, anchorRect) => {
+                        noteAnnotations.startCompose(kind, anchor, anchorRect ?? undefined, body);
+                      }
+                    : undefined
+                }
+                onClose={() => setTranslateRequest(null)}
+              />
+            )}
 
             {!isDesktop && notePath && !loadingNote && (
               <VaultBacklinksPanel

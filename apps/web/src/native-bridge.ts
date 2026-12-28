@@ -130,6 +130,7 @@ export interface NativeCapabilities {
   readonly multiWindow: boolean;
   readonly audioSession: boolean;
   readonly pencilKit: boolean;
+  readonly pdfInk: boolean;
   readonly liveActivities: boolean;
   readonly documentScanner: boolean;
   readonly spotlight: boolean;
@@ -720,6 +721,113 @@ export interface NativePiPStatusSyncPayload {
   readonly ciPhase?: NativePiPStatusCiPhase;
   readonly startedAtEpochSec?: number;
 }
+
+export type NativePdfInkCancelReason =
+  | 'user'
+  | 'locked'
+  | 'unavailable'
+  | 'busy'
+  | 'dismissed'
+  | 'too_large'
+  | 'fetch_failed'
+  | 'invalid_pdf'
+  | 'unauthorized_origin'
+  | 'failed';
+
+export type NativePdfInkSqueezeActionKind =
+  | 'highlight-annotate'
+  | 'ask-ai-region'
+  | 'fast-translate'
+  | 'tool-picker';
+
+export interface NativePdfInkPoint {
+  readonly x: number;
+  readonly y: number;
+  readonly xPt: number;
+  readonly yPt: number;
+  readonly pressure: number;
+  readonly tiltX: number;
+  readonly tiltY: number;
+  readonly tOffsetMs: number;
+}
+
+export interface NativePdfInkStroke {
+  readonly id: string;
+  readonly inkType: string;
+  readonly mappedTool: 'pen' | 'highlighter' | string;
+  readonly color: string;
+  readonly opacity: number;
+  readonly widthPt: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly points: readonly NativePdfInkPoint[];
+}
+
+export interface NativePdfInkPageSeed {
+  readonly page: number;
+  readonly widthPt: number;
+  readonly heightPt: number;
+  readonly strokes: readonly NativePdfInkStroke[];
+}
+
+export interface NativePdfInkOptions {
+  requestId?: string;
+  pdfUrl: string;
+  title?: string;
+  initialPage?: number;
+  drawingPolicy?: NativeInkDrawingPolicy;
+  allowAnnotations?: boolean;
+  vaultId?: string;
+  hostId?: string;
+  notebookPath?: string;
+  notePath?: string;
+  pages?: readonly NativePdfInkPageSeed[];
+}
+
+export interface NativePdfInkPageResult {
+  readonly page: number;
+  readonly widthPt: number;
+  readonly heightPt: number;
+  readonly rotationDegrees: number;
+  readonly truncated: boolean;
+  readonly strokes: readonly NativePdfInkStroke[];
+  readonly deletedStrokeIds: readonly string[];
+}
+
+export interface NativePdfInkActionPayload {
+  readonly kind: NativePdfInkSqueezeActionKind;
+  readonly page: number;
+  readonly regionNorm?: NativeInkBoundsPt | null;
+  readonly selectedText?: string | null;
+  readonly remark?: string | null;
+  readonly color?: string | null;
+  readonly cropPngBase64?: string | null;
+  readonly cropWidthPx?: number | null;
+  readonly cropHeightPx?: number | null;
+  readonly createdAt: string;
+}
+
+export interface NativePdfInkDoneResult {
+  readonly requestId: string;
+  readonly status: 'done';
+  readonly currentPage: number;
+  readonly pageCount: number;
+  readonly pages: readonly NativePdfInkPageResult[];
+  readonly action?: NativePdfInkActionPayload | null;
+  readonly exportDurationMs?: number;
+  readonly createdAt?: string;
+}
+
+export interface NativePdfInkCancelledResult {
+  readonly requestId: string;
+  readonly status: 'cancelled';
+  readonly reason: NativePdfInkCancelReason;
+  readonly pages?: readonly NativePdfInkPageResult[];
+}
+
+export type NativePdfInkResult =
+  | NativePdfInkDoneResult
+  | NativePdfInkCancelledResult;
 
 export type NativeQuickLookCancelReason =
   | 'user'
@@ -1398,6 +1506,8 @@ export interface PocketAgentNativeBridge {
   setAuthenticated?(authenticated: boolean): void;
   /** PA-336: Opt-in native PencilKit ink latency benchmark sheet (iPad only). */
   openNativeInkSheet?(options?: NativeInkSheetOptions): Promise<NativeInkSheetResult>;
+  /** PA-355: Native iPad PDFView + per-page PencilKit 120 Hz annotator & Apple Pencil Pro gestures. */
+  openNativePdfInk?(options: NativePdfInkOptions): Promise<NativePdfInkResult>;
   /** PA-338: Start or update an on-device Live Activity (PaidRelease only). */
   syncLiveActivity?(payload: NativeLiveActivitySyncPayload): void;
   /** PA-338: End an active on-device Live Activity (PaidRelease only). */
@@ -1460,6 +1570,7 @@ declare global {
 export const NATIVE_KEY_EVENT = 'pocketagent:native-key';
 export const NATIVE_NAVIGATE_EVENT = 'pocketagent:navigate';
 export const NATIVE_INK_RESULT_EVENT = 'pocketagent:native-ink-result';
+export const NATIVE_PDF_INK_RESULT_EVENT = 'pocketagent:native-pdf-ink-result';
 export const NATIVE_SCAN_RESULT_EVENT = 'pocketagent:native-scan-result';
 export const NATIVE_LIVE_TEXT_RESULT_EVENT = 'pocketagent:native-live-text-result';
 export const NATIVE_SPOTLIGHT_RESYNC_EVENT = 'pocketagent:native-spotlight-resync';
@@ -1483,6 +1594,7 @@ const EMPTY_CAPABILITIES: NativeCapabilities = Object.freeze({
   multiWindow: false,
   audioSession: false,
   pencilKit: false,
+  pdfInk: false,
   liveActivities: false,
   documentScanner: false,
   spotlight: false,
@@ -1599,6 +1711,103 @@ export const nativeBridge = {
       }));
     } catch {
       return Promise.resolve({ requestId: '', status: 'cancelled', reason: 'unavailable' });
+    }
+  },
+
+  openNativePdfInk(options: NativePdfInkOptions): Promise<NativePdfInkResult> {
+    const bridge = getNativeBridge();
+    if (
+      !bridge ||
+      !bridge.capabilities?.pdfInk ||
+      typeof bridge.openNativePdfInk !== 'function'
+    ) {
+      return Promise.resolve({
+        requestId: '',
+        status: 'cancelled',
+        reason: 'unavailable',
+        pages: [],
+      });
+    }
+    if (!options || typeof options !== 'object') {
+      return Promise.resolve({
+        requestId: '',
+        status: 'cancelled',
+        reason: 'failed',
+        pages: [],
+      });
+    }
+    const pdfUrl = typeof options.pdfUrl === 'string' ? options.pdfUrl.trim() : '';
+    if (!pdfUrl || pdfUrl.length > MAX_QUICKLOOK_URL_LENGTH) {
+      return Promise.resolve({
+        requestId: typeof options.requestId === 'string' ? options.requestId : '',
+        status: 'cancelled',
+        reason: 'failed',
+        pages: [],
+      });
+    }
+    const sanitizedOptions: NativePdfInkOptions = {
+      ...(typeof options.requestId === 'string' && OPAQUE_ID_RE.test(options.requestId)
+        ? { requestId: options.requestId }
+        : {}),
+      pdfUrl,
+      ...(typeof options.title === 'string' && options.title.trim().length > 0
+        ? {
+            title: truncateSafeUnicode(
+              options.title.replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').trim(),
+              160,
+            ).trim(),
+          }
+        : {}),
+      ...(typeof options.initialPage === 'number' &&
+      Number.isInteger(options.initialPage) &&
+      options.initialPage >= 1 &&
+      options.initialPage <= 2000
+        ? { initialPage: options.initialPage }
+        : {}),
+      ...(options.drawingPolicy === 'anyInput' || options.drawingPolicy === 'pencilOnly'
+        ? { drawingPolicy: options.drawingPolicy }
+        : {}),
+      allowAnnotations: options.allowAnnotations !== false,
+      ...(typeof options.vaultId === 'string' &&
+      OPAQUE_ID_RE.test(options.vaultId.trim()) &&
+      !options.vaultId.includes('..')
+        ? { vaultId: options.vaultId.trim() }
+        : {}),
+      ...(typeof options.hostId === 'string' &&
+      OPAQUE_ID_RE.test(options.hostId.trim()) &&
+      !options.hostId.includes('..')
+        ? { hostId: options.hostId.trim() }
+        : {}),
+      ...(typeof options.notebookPath === 'string' &&
+      options.notebookPath.trim().length > 0 &&
+      !options.notebookPath.trim().startsWith('/') &&
+      !options.notebookPath.includes('..')
+        ? { notebookPath: options.notebookPath.trim().replace(/\\/g, '/') }
+        : {}),
+      ...(typeof options.notePath === 'string' &&
+      options.notePath.trim().length > 0 &&
+      !options.notePath.trim().startsWith('/') &&
+      !options.notePath.includes('..')
+        ? { notePath: options.notePath.trim().replace(/\\/g, '/') }
+        : {}),
+      ...(Array.isArray(options.pages) && options.pages.length > 0
+        ? { pages: options.pages }
+        : {}),
+    };
+    try {
+      return Promise.resolve(bridge.openNativePdfInk(sanitizedOptions)).catch(() => ({
+        requestId: sanitizedOptions.requestId ?? '',
+        status: 'cancelled' as const,
+        reason: 'failed' as const,
+        pages: [],
+      }));
+    } catch {
+      return Promise.resolve({
+        requestId: sanitizedOptions.requestId ?? '',
+        status: 'cancelled',
+        reason: 'unavailable',
+        pages: [],
+      });
     }
   },
 

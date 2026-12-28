@@ -201,6 +201,7 @@ function installNativeBridge(
       multiWindow: false,
       audioSession: true,
       pencilKit: false,
+      pdfInk: false,
       liveActivities: false,
       documentScanner,
       spotlight: false,

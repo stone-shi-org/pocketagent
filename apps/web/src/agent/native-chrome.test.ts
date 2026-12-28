@@ -26,6 +26,7 @@ function installMockNativeWindow(syncVoiceState = vi.fn()): {
       multiWindow: true,
       audioSession: true,
       pencilKit: false,
+      pdfInk: false,
       liveActivities: false,
       documentScanner: false,
       spotlight: false,
