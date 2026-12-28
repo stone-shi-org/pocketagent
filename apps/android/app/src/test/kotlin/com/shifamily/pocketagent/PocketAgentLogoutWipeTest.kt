@@ -23,6 +23,11 @@ import com.shifamily.pocketagent.core.NativeChatClient
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeCiLogStore
 import com.shifamily.pocketagent.core.NativeDeviceApprovalService
+import com.shifamily.pocketagent.core.NativeGlobalSearchAgentFilter
+import com.shifamily.pocketagent.core.NativeGlobalSearchClient
+import com.shifamily.pocketagent.core.NativeGlobalSearchDateWindow
+import com.shifamily.pocketagent.core.NativeGlobalSearchScope
+import com.shifamily.pocketagent.core.NativeGlobalSearchStore
 import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
 import com.shifamily.pocketagent.core.NativeDocWorkspacesClient
 import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
@@ -485,6 +490,19 @@ class PocketAgentLogoutWipeTest {
             viewportSize = com.shifamily.pocketagent.core.NativeBrowserSize(400.0, 800.0),
         )
 
+        val globalSearchStore = NativeGlobalSearchStore(
+            service = NativeGlobalSearchClient(
+                transport = noopHeadless,
+                cookieHeaderProvider = noCookies,
+            ),
+            initialLocked = false,
+        )
+        globalSearchStore.seedKnownVaultNames(listOf("Private Vault"))
+        globalSearchStore.setQuery("secret deployment token")
+        globalSearchStore.setScope(NativeGlobalSearchScope.CHATS)
+        globalSearchStore.setAgentFilter(NativeGlobalSearchAgentFilter.CLAUDE)
+        globalSearchStore.setDateWindow(NativeGlobalSearchDateWindow.DAYS_7)
+
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -519,6 +537,7 @@ class PocketAgentLogoutWipeTest {
                 initialLocked = false,
             ),
             nativeBrowserStore = browserStore,
+            nativeGlobalSearchStore = globalSearchStore,
             nativeNotesStore = notesStore,
             nativeStudyDeckStore = studyStore,
             nativeNoteEditorStore = noteEditorStore,
@@ -606,5 +625,14 @@ class PocketAgentLogoutWipeTest {
         assertFalse(browserStore.currentState.hasFrame)
         assertFalse(browserStore.hasActiveFrameBuffer)
         assertEquals(1.0, browserStore.currentState.zoomScale, 0.0001)
+
+        assertTrue(globalSearchStore.currentState.requiresWebLogin)
+        assertEquals("", globalSearchStore.currentState.query)
+        assertEquals(NativeGlobalSearchScope.ALL, globalSearchStore.currentState.scope)
+        assertEquals(NativeGlobalSearchAgentFilter.ALL, globalSearchStore.currentState.agentFilter)
+        assertEquals(NativeGlobalSearchDateWindow.ANY, globalSearchStore.currentState.dateWindow)
+        assertTrue(globalSearchStore.currentState.discoveredVaultNames.isEmpty())
+        assertTrue(globalSearchStore.currentState.transcriptHits.isEmpty())
+        assertTrue(globalSearchStore.currentState.noteHits.isEmpty())
     }
 }

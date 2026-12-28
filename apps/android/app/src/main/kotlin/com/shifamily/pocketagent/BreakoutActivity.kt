@@ -641,6 +641,8 @@ private fun BreakoutShellScreen(
                 true
             }
 
+            HardwareKeyAction.OpenGlobalSearch -> false
+
             HardwareKeyAction.Reload -> {
                 reloadToken += 1
                 true
@@ -721,6 +723,7 @@ private fun BreakoutShellScreen(
                 return
             }
 
+            CommandPaletteBuiltInAction.GLOBAL_SEARCH,
             CommandPaletteBuiltInAction.QUICK_CAPTURE,
             CommandPaletteBuiltInAction.SWITCH_SERVER,
             -> return
@@ -1353,6 +1356,7 @@ private fun BreakoutShellScreen(
             app.nativeDocWorkspacesStore.setLocked(true)
             app.nativeTerminalStore.setLocked(true)
             app.nativeBrowserStore.setLocked(true)
+            app.nativeGlobalSearchStore.setLocked(true)
             app.workspaceInspectorRegistry.setLocked(true)
             app.nativeWorktreeManagerStore.setLocked(true)
             dropOverlayState.clear()

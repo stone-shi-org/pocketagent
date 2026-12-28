@@ -139,6 +139,8 @@ import com.shifamily.pocketagent.core.NativeFleetAdminStore
 import com.shifamily.pocketagent.core.NativeFleetAdminTab
 import com.shifamily.pocketagent.core.NativeBrowserClient
 import com.shifamily.pocketagent.core.NativeBrowserStore
+import com.shifamily.pocketagent.core.NativeGlobalSearchClient
+import com.shifamily.pocketagent.core.NativeGlobalSearchStore
 import com.shifamily.pocketagent.core.NativeFleetClient
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeImportTriageClient
@@ -447,6 +449,17 @@ fun RootShellScreen(
             service = NativeBrowserClient(
                 transport = FastPathNetworkFactory.createStreamingHttpTransport(),
                 webSocketFactory = FastPathNetworkFactory.createBrowserWebSocketFactory(),
+                cookieHeaderProvider = { origin ->
+                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+            ),
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeGlobalSearchStore: NativeGlobalSearchStore = remember(sessionCookieMirror) {
+        NativeGlobalSearchStore(
+            service = NativeGlobalSearchClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
                 cookieHeaderProvider = { origin ->
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                 },
@@ -1208,6 +1221,20 @@ fun RootShellScreen(
         codeOpsState.showingDeviceApproval = true
     }
 
+    fun openGlobalSearchIfUnlocked(initialQuery: String? = null): Boolean {
+        if (!AppLockPolicy.allowsGlobalSearchPresentation(isLocked = appLockManager.isLocked)) return false
+        if ((store.activeProfile ?: latestActiveProfile) == null) return false
+        showingCommandPalette = false
+        showingSwitcher = false
+        showingShortcutHud = false
+        val trimmed = initialQuery?.trim().orEmpty()
+        if (trimmed.isNotEmpty()) {
+            nativeGlobalSearchStore.setQuery(trimmed)
+        }
+        codeOpsState.showingGlobalSearch = true
+        return true
+    }
+
     fun openFlashcardStudyIfUnlocked(
         vaultId: String?,
         vaultName: String,
@@ -1552,6 +1579,16 @@ fun RootShellScreen(
                 }
             }
 
+            HardwareKeyAction.OpenGlobalSearch -> {
+                if (codeOpsState.showingGlobalSearch) {
+                    codeOpsState.showingGlobalSearch = false
+                    nativeGlobalSearchStore.clearAll()
+                    true
+                } else {
+                    openGlobalSearchIfUnlocked()
+                }
+            }
+
             HardwareKeyAction.Reload -> {
                 reloadToken += 1
                 true
@@ -1640,6 +1677,11 @@ fun RootShellScreen(
         val profile = latestActiveProfile ?: return
 
         when (item.builtInAction) {
+            CommandPaletteBuiltInAction.GLOBAL_SEARCH -> {
+                openGlobalSearchIfUnlocked()
+                return
+            }
+
             CommandPaletteBuiltInAction.QUICK_CAPTURE -> {
                 quickCaptureInitialHostId = null
                 showingQuickCapture = true
@@ -1833,6 +1875,7 @@ fun RootShellScreen(
                                 nativeChatStore = nativeChatStore,
                                 nativeTerminalStore = nativeTerminalStore,
                                 nativeBrowserStore = nativeBrowserStore,
+                                nativeGlobalSearchStore = nativeGlobalSearchStore,
                                 nativeNotesStore = nativeNotesStore,
                                 nativeStudyDeckStore = nativeStudyDeckStore,
                                 nativeNoteEditorStore = nativeNoteEditorStore,
@@ -1875,6 +1918,7 @@ fun RootShellScreen(
                             nativeChatStore.setAuthenticated(true)
                             nativeTerminalStore.setAuthenticated(true)
                             nativeBrowserStore.setAuthenticated(true)
+                            nativeGlobalSearchStore.setAuthenticated(true)
                             nativeNotesStore.setAuthenticated(true)
                             nativeStudyDeckStore.setAuthenticated(true)
                             nativeFileBrowserStore.setAuthenticated(true)
@@ -2539,6 +2583,7 @@ fun RootShellScreen(
             nativeChatStore.handleServerSwitched()
             nativeTerminalStore.handleServerSwitched()
             nativeBrowserStore.handleServerSwitched()
+            nativeGlobalSearchStore.handleServerSwitched()
             nativeNotesStore.handleServerSwitched()
             nativeStudyDeckStore.handleServerSwitched()
             nativeFileBrowserStore.handleServerSwitched()
@@ -2684,6 +2729,7 @@ fun RootShellScreen(
             nativeChatStore.setLocked(true)
             nativeTerminalStore.setLocked(true)
             nativeBrowserStore.setLocked(true)
+            nativeGlobalSearchStore.setLocked(true)
             nativeNotesStore.setLocked(true)
             nativeStudyDeckStore.setLocked(true)
             nativeFileBrowserStore.setLocked(true)
@@ -2884,6 +2930,7 @@ fun RootShellScreen(
         nativeChatStore,
         nativeTerminalStore,
         nativeBrowserStore,
+        nativeGlobalSearchStore,
         nativeNotesStore,
         nativeStudyDeckStore,
         nativeNoteEditorStore,
@@ -2935,6 +2982,7 @@ fun RootShellScreen(
             nativeChatStore = nativeChatStore,
             nativeTerminalStore = nativeTerminalStore,
             nativeBrowserStore = nativeBrowserStore,
+            nativeGlobalSearchStore = nativeGlobalSearchStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,

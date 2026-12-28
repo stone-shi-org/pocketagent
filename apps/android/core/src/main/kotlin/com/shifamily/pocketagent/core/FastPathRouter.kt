@@ -303,6 +303,28 @@ object FastPathRouteBuilder {
         return "#/h/${encodeSegment(safeHost)}/$leaf"
     }
 
+    /**
+     * Appends `?turn=<n>&event=<id>` jump parameters to a chat/session hash route
+     * matching `apps/web/src/components/TranscriptSearch.tsx` (`PA-411`).
+     */
+    fun withJumpParams(
+        baseHash: String,
+        turnIndex: Int?,
+        eventId: String?,
+    ): String {
+        val params = ArrayList<String>(2)
+        if (turnIndex != null && turnIndex >= 0) {
+            params.add("turn=$turnIndex")
+        }
+        val trimmedEvent = eventId?.trim()
+        if (!trimmedEvent.isNullOrEmpty() && trimmedEvent.none { Character.isISOControl(it) }) {
+            params.add("event=${AttentionInboxRequestBuilder.encodeQueryValue(trimmedEvent)}")
+        }
+        if (params.isEmpty()) return baseHash
+        val separator = if ('?' in baseHash) '&' else '?'
+        return "$baseHash$separator${params.joinToString("&")}"
+    }
+
     fun classifyWebHandoffReason(hashRoute: String): WebViewHandoffReason {
         val normalized = DeepLinkRouter.normalizeHashRoute(hashRoute) ?: hashRoute
         val withoutHost = if (normalized.startsWith("#/h/")) {

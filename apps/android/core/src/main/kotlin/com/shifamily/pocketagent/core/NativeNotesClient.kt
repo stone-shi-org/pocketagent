@@ -2370,6 +2370,12 @@ data class NativeNotesUiState(
     val errorMessage: String? = null,
     val isLocked: Boolean = false,
     val isAuthenticated: Boolean = true,
+    /**
+     * Monotonic counter incremented when an external launcher (e.g. Global Search, `PA-411`)
+     * requests opening a note so repeated taps on the exact same `initialNotePath` cleanly
+     * reopen the note in `NativeNotesBrowserScreen`. Reset to `0` on lock/logout/clear.
+     */
+    val openNoteRequestNonce: Long = 0L,
 ) {
     /** Instant local filtering over vault tree entries + aliases (zero network wait). */
     val localFilteredResults: List<NativeNoteSearchResult>
@@ -2506,6 +2512,13 @@ class NativeNotesBrowserStore(
 
     fun handleServerSwitched() = clearAll()
     fun handleServerDeleted() = clearAll()
+
+    /** Signals `NativeNotesBrowserScreen` to re-run `openVault` / `openNote` even for the same path. */
+    fun bumpOpenNoteRequestNonce() = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        _state.value = cur.copy(openNoteRequestNonce = cur.openNoteRequestNonce + 1L)
+    }
 
     fun dismissBanners() = synchronized(lock) {
         _state.value = _state.value.copy(

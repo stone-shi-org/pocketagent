@@ -157,6 +157,7 @@ class MainActivity : AppCompatActivity() {
                     nativeChatStore = app.nativeChatStore,
                     nativeTerminalStore = app.nativeTerminalStore,
                     nativeBrowserStore = app.nativeBrowserStore,
+                    nativeGlobalSearchStore = app.nativeGlobalSearchStore,
                     nativeNotesStore = app.nativeNotesStore,
                     nativeStudyDeckStore = app.nativeStudyDeckStore,
                     nativeNoteEditorStore = app.nativeNoteEditorStore,

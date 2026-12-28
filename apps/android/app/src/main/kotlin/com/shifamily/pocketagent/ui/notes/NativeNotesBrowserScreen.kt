@@ -148,7 +148,7 @@ fun NativeNotesBrowserScreen(
     var expandedDirs by remember(vaultId, hostId) { mutableStateOf<Set<String>>(emptySet()) }
     var pendingDiscardAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
-    LaunchedEffect(profile.id, vaultId, hostId, initialNotePath, isLocked) {
+    LaunchedEffect(profile.id, vaultId, hostId, initialNotePath, isLocked, uiState.openNoteRequestNonce) {
         if (!isLocked) {
             editorStore?.handleVaultScopeChanged(vaultId = vaultId, hostId = hostId)
             notesStore.openVault(

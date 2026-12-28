@@ -38,6 +38,8 @@ import com.shifamily.pocketagent.core.NativeFileBrowserStore
 import com.shifamily.pocketagent.core.NativeFleetAdminClient
 import com.shifamily.pocketagent.core.NativeFleetAdminStore
 import com.shifamily.pocketagent.core.NativeFleetClient
+import com.shifamily.pocketagent.core.NativeGlobalSearchClient
+import com.shifamily.pocketagent.core.NativeGlobalSearchStore
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeImportTriageClient
 import com.shifamily.pocketagent.core.NativeImportTriageStore
@@ -217,6 +219,9 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var nativeBrowserStore: NativeBrowserStore
+        private set
+
+    lateinit var nativeGlobalSearchStore: NativeGlobalSearchStore
         private set
 
     lateinit var nativeNotesStore: NativeNotesBrowserStore
@@ -552,6 +557,16 @@ class PocketAgentApplication : Application() {
         ).also { store ->
             store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
         }
+        nativeGlobalSearchStore = NativeGlobalSearchStore(
+            service = NativeGlobalSearchClient(
+                transport = OkHttpHeadlessTransport(maxResponseBytes = 2 * 1024 * 1024),
+                cookieHeaderProvider = fastPathCookieProvider,
+            ),
+            scope = appScope,
+            initialLocked = appLockManager.isLocked,
+        ).also { store ->
+            store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+        }
         val notesHttpTransport = OkHttpSameOriginTransport()
         nativeNotesStore = NativeNotesBrowserStore(
             service = NativeNotesClient(
@@ -793,6 +808,7 @@ class PocketAgentApplication : Application() {
                     nativeChatStore.setLocked(state.isLocked)
                     nativeTerminalStore.setLocked(state.isLocked)
                     nativeBrowserStore.setLocked(state.isLocked)
+                    nativeGlobalSearchStore.setLocked(state.isLocked)
                     nativeNotesStore.setLocked(state.isLocked)
                     nativeStudyDeckStore.setLocked(state.isLocked)
                     nativeFileBrowserStore.setLocked(state.isLocked)
@@ -836,6 +852,7 @@ class PocketAgentApplication : Application() {
             nativeChatStore = nativeChatStore,
             nativeTerminalStore = nativeTerminalStore,
             nativeBrowserStore = nativeBrowserStore,
+            nativeGlobalSearchStore = nativeGlobalSearchStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
@@ -891,6 +908,7 @@ class PocketAgentApplication : Application() {
                         nativeChatStore.handleServerSwitched()
                         nativeTerminalStore.handleServerSwitched()
                         nativeBrowserStore.handleServerSwitched()
+                        nativeGlobalSearchStore.handleServerSwitched()
                         nativeNotesStore.handleServerSwitched()
                         nativeStudyDeckStore.handleServerSwitched()
                         nativeNoteEditorStore.handleServerSwitched()
@@ -917,6 +935,7 @@ class PocketAgentApplication : Application() {
                         nativeChatStore.handleServerDeleted()
                         nativeTerminalStore.handleServerDeleted()
                         nativeBrowserStore.handleServerDeleted()
+                        nativeGlobalSearchStore.handleServerDeleted()
                         nativeNotesStore.handleServerDeleted()
                         nativeStudyDeckStore.handleServerDeleted()
                         nativeNoteEditorStore.handleServerDeleted()
@@ -981,6 +1000,7 @@ class PocketAgentApplication : Application() {
             nativeChatStore = nativeChatStore,
             nativeTerminalStore = nativeTerminalStore,
             nativeBrowserStore = nativeBrowserStore,
+            nativeGlobalSearchStore = nativeGlobalSearchStore,
             nativeNotesStore = nativeNotesStore,
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
@@ -1018,6 +1038,7 @@ class PocketAgentApplication : Application() {
             nativeChatStore: NativeChatStore,
             nativeTerminalStore: NativeTerminalStore,
             nativeBrowserStore: NativeBrowserStore,
+            nativeGlobalSearchStore: NativeGlobalSearchStore,
             nativeNotesStore: NativeNotesBrowserStore,
             nativeStudyDeckStore: NativeStudyDeckStore,
             nativeNoteEditorStore: NativeNoteEditorStore,
@@ -1043,6 +1064,7 @@ class PocketAgentApplication : Application() {
             nativeChatStore.setAuthenticated(false)
             nativeTerminalStore.setAuthenticated(false)
             nativeBrowserStore.setAuthenticated(false)
+            nativeGlobalSearchStore.setAuthenticated(false)
             nativeNotesStore.setAuthenticated(false)
             nativeStudyDeckStore.setAuthenticated(false)
             nativeNoteEditorStore.setAuthenticated(false)
@@ -1085,6 +1107,7 @@ class PocketAgentApplication : Application() {
             nativeChatStore: NativeChatStore? = null,
             nativeTerminalStore: NativeTerminalStore? = null,
             nativeBrowserStore: NativeBrowserStore? = null,
+            nativeGlobalSearchStore: NativeGlobalSearchStore? = null,
             nativeNotesStore: NativeNotesBrowserStore? = null,
             nativeStudyDeckStore: NativeStudyDeckStore? = null,
             nativeNoteEditorStore: NativeNoteEditorStore? = null,
@@ -1112,6 +1135,7 @@ class PocketAgentApplication : Application() {
                     nativeChatStore?.setLocked(true)
                     nativeTerminalStore?.setLocked(true)
                     nativeBrowserStore?.setLocked(true)
+                    nativeGlobalSearchStore?.setLocked(true)
                     nativeNotesStore?.setLocked(true)
                     nativeStudyDeckStore?.setLocked(true)
                     nativeNoteEditorStore?.setLocked(true)
@@ -1136,6 +1160,7 @@ class PocketAgentApplication : Application() {
                     nativeChatStore?.setLocked(false)
                     nativeTerminalStore?.setLocked(false)
                     nativeBrowserStore?.setLocked(false)
+                    nativeGlobalSearchStore?.setLocked(false)
                     nativeNotesStore?.setLocked(false)
                     nativeStudyDeckStore?.setLocked(false)
                     nativeNoteEditorStore?.setLocked(false)

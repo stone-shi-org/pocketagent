@@ -1,6 +1,10 @@
 package com.shifamily.pocketagent.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -11,6 +15,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.ai.OnDeviceSummaryManager
 import com.shifamily.pocketagent.ai.OnDeviceSummarySheet
@@ -64,6 +71,7 @@ import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
 import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeFileBrowserStore
 import com.shifamily.pocketagent.core.NativeFleetAdminStore
+import com.shifamily.pocketagent.core.NativeGlobalSearchStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeImportTriageStore
@@ -126,6 +134,7 @@ import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.code.NativeCodeReaderScreen
 import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
+import com.shifamily.pocketagent.ui.fastpath.NativeChatScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeNewSessionSheet
 import com.shifamily.pocketagent.ui.fastpath.NativeUsageDetailSheet
@@ -133,11 +142,14 @@ import com.shifamily.pocketagent.ui.handoff.RouteHandoffQRDialog
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
 import com.shifamily.pocketagent.ui.notes.NativeFlashcardStudyScreen
 import com.shifamily.pocketagent.ui.notes.NativeImportTriageScreen
+import com.shifamily.pocketagent.ui.notes.NativeNotesBrowserScreen
 import com.shifamily.pocketagent.ui.ops.NativeCiLogScreen
 import com.shifamily.pocketagent.ui.ops.NativeCronWebhooksScreen
+import com.shifamily.pocketagent.ui.search.NativeGlobalSearchScreen
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalTabletopNav
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroBar
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroEditorSheet
+import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.voice.VoiceModeScreen
 import com.shifamily.pocketagent.ui.workspace.NativeWorktreeManagerScreen
 import com.shifamily.pocketagent.webview.PocketWebViewController
@@ -171,6 +183,8 @@ internal class RootShellCodeOpsState {
     var activeImportTriageRequest by mutableStateOf<ImportTriageOpenRequest?>(null)
     var activeWorktreeManagerRequest by mutableStateOf<WorktreeManagerOpenRequest?>(null)
     var activeBrowserRequest by mutableStateOf<NativeBrowserOpenRequest?>(null)
+    var showingGlobalSearch by mutableStateOf(false)
+    var activeGlobalSearchTarget by mutableStateOf<FastPathTargetSelection?>(null)
 
     val hasAny: Boolean
         get() = activeFileBrowserRequest != null ||
@@ -182,7 +196,9 @@ internal class RootShellCodeOpsState {
             showingDeviceApproval ||
             activeImportTriageRequest != null ||
             activeWorktreeManagerRequest != null ||
-            activeBrowserRequest != null
+            activeBrowserRequest != null ||
+            showingGlobalSearch ||
+            activeGlobalSearchTarget != null
 
     fun clearAll() {
         activeFileBrowserRequest = null
@@ -195,6 +211,8 @@ internal class RootShellCodeOpsState {
         activeImportTriageRequest = null
         activeWorktreeManagerRequest = null
         activeBrowserRequest = null
+        showingGlobalSearch = false
+        activeGlobalSearchTarget = null
     }
 }
 
@@ -216,6 +234,7 @@ internal class RootShellOverlayServices(
     val nativeChatStore: NativeChatStore,
     val nativeTerminalStore: NativeTerminalStore,
     val nativeBrowserStore: NativeBrowserStore,
+    val nativeGlobalSearchStore: NativeGlobalSearchStore,
     val nativeNotesStore: NativeNotesBrowserStore,
     val nativeStudyDeckStore: NativeStudyDeckStore,
     val nativeNoteEditorStore: NativeNoteEditorStore,
@@ -401,6 +420,7 @@ internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServic
     services.diffViewerStoreRegistry.handleServerDeleted()
     services.nativeTerminalStore.handleServerDeleted()
     services.nativeBrowserStore.handleServerDeleted()
+    services.nativeGlobalSearchStore.handleServerDeleted()
     services.nativeNotesStore.handleServerDeleted()
     services.nativeStudyDeckStore.handleServerDeleted()
     services.nativeNoteEditorStore.handleServerDeleted()
@@ -903,6 +923,17 @@ internal fun RootShellNativeHomeSlot(
                 services.codeOpsState.activeBrowserRequest = req
             }
         },
+        onOpenGlobalSearch = { initialQuery ->
+            if (!isLockedLiveProvider() &&
+                AppLockPolicy.allowsGlobalSearchPresentation(isLocked = false)
+            ) {
+                val trimmed = initialQuery?.trim().orEmpty()
+                if (trimmed.isNotEmpty()) {
+                    services.nativeGlobalSearchStore.setQuery(trimmed)
+                }
+                services.codeOpsState.showingGlobalSearch = true
+            }
+        },
         onHaptic = onHaptic,
         modifier = Modifier.fillMaxSize(),
     )
@@ -1356,6 +1387,254 @@ internal fun RootShellSecondaryOverlays(
                 services.codeOpsState.activeBrowserRequest = null
                 services.nativeBrowserStore.disconnectAndWipe()
             },
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+
+    if (activeProfile != null &&
+        AppLockPolicy.allowsGlobalSearchPresentation(isLocked = isLocked)
+    ) {
+        RootShellGlobalSearchOverlays(
+            services = services,
+            activeProfile = activeProfile,
+            fastPathState = fastPathState,
+            isOnline = isOnline,
+            isLocked = isLocked,
+            isLockedLiveProvider = isLockedLiveProvider,
+            onSetDiffViewerRequest = onSetDiffViewerRequest,
+            onOpenFileBrowser = onOpenFileBrowser,
+            onStartFlashcardStudy = onStartFlashcardStudy,
+            onDispatchResolvedRoute = onDispatchResolvedRoute,
+            onHaptic = onHaptic,
+        )
+    }
+}
+
+@Composable
+private fun RootShellGlobalSearchOverlays(
+    services: RootShellOverlayServices,
+    activeProfile: ServerProfile,
+    fastPathState: FastPathRouterState,
+    isOnline: Boolean,
+    isLocked: Boolean,
+    isLockedLiveProvider: () -> Boolean,
+    onSetDiffViewerRequest: (DiffViewerOpenRequest?) -> Unit,
+    onOpenFileBrowser: (FileBrowserOpenRequest) -> Unit,
+    onStartFlashcardStudy: (String?, String, String?, String?) -> Unit,
+    onDispatchResolvedRoute: (String, DeepLinkAction?, Boolean, ServerProfile?) -> Unit,
+    onHaptic: (NativeHapticStyle) -> Unit,
+) {
+    val hostActivity = LocalContext.current as? FragmentActivity
+    val homeSnapshot by services.nativeHomeStore.state.collectAsState()
+    val knownVaultNames = remember(homeSnapshot.vaults) {
+        homeSnapshot.vaults.map { it.name }
+    }
+
+    val searchTarget = services.codeOpsState.activeGlobalSearchTarget
+    if (searchTarget != null && !isLocked) {
+        Surface(
+            color = PocketColors.Background,
+            tonalElevation = 0.dp,
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .testTag("globalSearch.targetOverlay"),
+        ) {
+            if (searchTarget is FastPathTargetSelection.NotesVault) {
+                BackHandler(enabled = !services.codeOpsState.showingGlobalSearch) {
+                    services.codeOpsState.activeGlobalSearchTarget = null
+                    services.nativeNotesStore.closeActiveDocument()
+                }
+                NativeNotesBrowserScreen(
+                    notesStore = services.nativeNotesStore,
+                    captureQueueCoordinator = services.captureQueueCoordinator,
+                    profile = activeProfile,
+                    vaultId = searchTarget.vaultId,
+                    vaultName = searchTarget.name,
+                    hostId = searchTarget.hostId,
+                    initialNotePath = searchTarget.initialNotePath,
+                    isOnline = isOnline,
+                    isLocked = isLocked,
+                    showBackButton = true,
+                    audioFocusManager = services.audioFocusManager,
+                    onBack = {
+                        services.codeOpsState.activeGlobalSearchTarget = null
+                        services.nativeNotesStore.closeActiveDocument()
+                    },
+                    onOpenFullWebView = { hash ->
+                        services.codeOpsState.activeGlobalSearchTarget = null
+                        services.nativeNotesStore.closeActiveDocument()
+                        services.fastPathRouter.handoffToWebView(WebViewHandoffReason.NOTES)
+                        onDispatchResolvedRoute(hash, null, false, activeProfile)
+                    },
+                    onStartFlashcardStudy = { vId, vName, hId, fPath ->
+                        onStartFlashcardStudy(vId, vName, hId, fPath)
+                    },
+                    editorStore = services.nativeNoteEditorStore,
+                    annotationsStore = services.nativeAnnotationsStore,
+                    onOpenImportTriage = { vId, vName, hId ->
+                        if (AppLockPolicy.allowsImportTriagePresentation(isLocked = isLockedLiveProvider())) {
+                            services.codeOpsState.activeImportTriageRequest = ImportTriageOpenRequest(
+                                vaultId = vId,
+                                vaultName = vName,
+                                hostId = hId,
+                            )
+                        }
+                    },
+                    onResumeDraftTarget = { vId, vName, hId, nPath ->
+                        services.nativeNotesStore.bumpOpenNoteRequestNonce()
+                        services.codeOpsState.activeGlobalSearchTarget = FastPathTargetSelection.NotesVault(
+                            vaultId = vId,
+                            hostId = hId,
+                            name = vName,
+                            initialNotePath = nPath,
+                        )
+                    },
+                    onHaptic = onHaptic,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else if (hostActivity != null) {
+                BackHandler(enabled = !services.codeOpsState.showingGlobalSearch) {
+                    services.codeOpsState.activeGlobalSearchTarget = null
+                    services.nativeChatStore.closeActiveTarget()
+                }
+                NativeChatScreen(
+                    activity = hostActivity,
+                    chatStore = services.nativeChatStore,
+                    target = searchTarget,
+                    profile = activeProfile,
+                    isLocked = isLocked,
+                    showBackButton = true,
+                    audioFocusManager = services.audioFocusManager,
+                    onBack = {
+                        services.codeOpsState.activeGlobalSearchTarget = null
+                        services.nativeChatStore.closeActiveTarget()
+                    },
+                    onOpenFullWebView = { hash ->
+                        services.codeOpsState.activeGlobalSearchTarget = null
+                        services.nativeChatStore.closeActiveTarget()
+                        services.fastPathRouter.handoffToWebView(WebViewHandoffReason.FULL_WEB_VIEW)
+                        onDispatchResolvedRoute(hash, null, false, activeProfile)
+                    },
+                    onOpenDiffViewer = { req ->
+                        if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = isLockedLiveProvider())) {
+                            onSetDiffViewerRequest(req)
+                        }
+                    },
+                    onOpenFileBrowser = onOpenFileBrowser,
+                    onOpenBrowser = { req ->
+                        if (AppLockPolicy.allowsNativeBrowserPresentation(isLocked = isLockedLiveProvider())) {
+                            services.codeOpsState.activeBrowserRequest = req
+                        }
+                    },
+                    onOpenVoiceMode = {
+                        onDispatchResolvedRoute(
+                            searchTarget.fullWebHashRoute,
+                            DeepLinkAction.VOICE_MODE,
+                            false,
+                            activeProfile,
+                        )
+                    },
+                    onRequestLiveTextOcr = {
+                        services.toastPresenter.show(
+                            NativeToastPayload(
+                                kind = NativeToastKind.INFO,
+                                message = "Enable Native Fast-Path or open Full Web View for Live Text OCR.",
+                            ),
+                            isLocked = isLockedLiveProvider(),
+                        )
+                    },
+                    onHaptic = onHaptic,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+    }
+
+    if (services.codeOpsState.showingGlobalSearch && !isLocked) {
+        NativeGlobalSearchScreen(
+            searchStore = services.nativeGlobalSearchStore,
+            profile = activeProfile,
+            isLocked = isLocked,
+            knownHosts = homeSnapshot.hosts,
+            knownVaultNames = knownVaultNames,
+            onSelectTranscriptHit = { hit ->
+                if (isLockedLiveProvider() ||
+                    !AppLockPolicy.allowsGlobalSearchPresentation(isLocked = false)
+                ) {
+                    services.codeOpsState.showingGlobalSearch = false
+                    services.nativeGlobalSearchStore.clearAll()
+                    return@NativeGlobalSearchScreen
+                }
+                val target = hit.resolveNativeTarget()
+                if (target == null) {
+                    services.codeOpsState.showingGlobalSearch = false
+                    services.nativeGlobalSearchStore.clearAll()
+                    services.fastPathRouter.handoffToWebView(WebViewHandoffReason.FULL_WEB_VIEW)
+                    onDispatchResolvedRoute(hit.fullWebHashRoute(), null, false, activeProfile)
+                    return@NativeGlobalSearchScreen
+                }
+                services.nativeChatStore.requestJumpToTurn(
+                    profileId = activeProfile.id,
+                    targetId = target.id,
+                    turnIndex = hit.turnIndex,
+                    eventId = hit.eventId,
+                )
+                services.codeOpsState.showingGlobalSearch = false
+                services.nativeGlobalSearchStore.clearAll()
+                if (fastPathState.isFastPathEnabled) {
+                    services.codeOpsState.activeGlobalSearchTarget = null
+                    services.nativeTerminalStore.disconnectAndWipe()
+                    services.fastPathRouter.returnToNativeHome()
+                    services.fastPathRouter.selectNativeTarget(target)
+                } else if (hostActivity != null) {
+                    services.codeOpsState.activeGlobalSearchTarget = target
+                } else {
+                    onDispatchResolvedRoute(hit.fullWebHashRoute(), null, false, activeProfile)
+                }
+            },
+            onSelectNoteHit = { hit ->
+                if (isLockedLiveProvider() ||
+                    !AppLockPolicy.allowsGlobalSearchPresentation(isLocked = false)
+                ) {
+                    services.codeOpsState.showingGlobalSearch = false
+                    services.nativeGlobalSearchStore.clearAll()
+                    return@NativeGlobalSearchScreen
+                }
+                val target = hit.resolveNativeTarget()
+                if (target == null) {
+                    services.codeOpsState.showingGlobalSearch = false
+                    services.nativeGlobalSearchStore.clearAll()
+                    services.fastPathRouter.handoffToWebView(WebViewHandoffReason.NOTES)
+                    onDispatchResolvedRoute(hit.fullWebHashRoute(), null, false, activeProfile)
+                    return@NativeGlobalSearchScreen
+                }
+                services.nativeNotesStore.bumpOpenNoteRequestNonce()
+                services.codeOpsState.showingGlobalSearch = false
+                services.nativeGlobalSearchStore.clearAll()
+                if (fastPathState.isFastPathEnabled) {
+                    services.codeOpsState.activeGlobalSearchTarget = null
+                    services.nativeChatStore.closeActiveTarget()
+                    services.nativeTerminalStore.disconnectAndWipe()
+                    services.fastPathRouter.returnToNativeHome()
+                    services.fastPathRouter.selectNativeTarget(target)
+                } else {
+                    services.codeOpsState.activeGlobalSearchTarget = target
+                }
+            },
+            onOpenFullWebView = { hashRoute, reason ->
+                services.codeOpsState.showingGlobalSearch = false
+                services.codeOpsState.activeGlobalSearchTarget = null
+                services.nativeGlobalSearchStore.clearAll()
+                services.fastPathRouter.handoffToWebView(reason)
+                onDispatchResolvedRoute(hashRoute, null, false, activeProfile)
+            },
+            onDismiss = {
+                services.codeOpsState.showingGlobalSearch = false
+                services.nativeGlobalSearchStore.clearAll()
+            },
+            onHaptic = onHaptic,
             modifier = Modifier.fillMaxSize(),
         )
     }

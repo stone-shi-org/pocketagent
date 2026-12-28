@@ -77,6 +77,14 @@ enum class CommandPaletteBuiltInAction(
     val subtitle: String,
     val supportsOpenInNewWindow: Boolean,
 ) {
+    @SerialName("global-search")
+    GLOBAL_SEARCH(
+        wireValue = "global-search",
+        title = "Search all transcripts & notes…",
+        subtitle = "Full-text search Fleet chat transcripts & Notes vaults (Ctrl+Shift+F)",
+        supportsOpenInNewWindow = false,
+    ),
+
     @SerialName("quick-capture")
     QUICK_CAPTURE(
         wireValue = "quick-capture",

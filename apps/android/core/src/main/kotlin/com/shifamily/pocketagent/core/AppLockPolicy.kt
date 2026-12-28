@@ -1139,4 +1139,17 @@ object AppLockPolicy {
      */
     fun allowsNativeBrowserHelpResolution(isLocked: Boolean): Boolean =
         allows(AppLockGatedEvent.BRIDGE_ACTION, isLocked = isLocked)
+
+    /**
+     * Unified 120 Hz Native Global Search (`PA-411`, mirroring iOS `PA-399`) must stay hidden and
+     * immediately wipe all queries and result snippets from memory while App Lock is active.
+     */
+    fun allowsGlobalSearchPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
+     * Global Search network requests (`/api/transcripts/search*`, `/api/notes/search`,
+     * `/api/hub/{transcripts,notes}/search`) are strictly refused while App Lock is active (`PA-411`).
+     */
+    fun allowsGlobalSearchNetworkActivity(isLocked: Boolean): Boolean = !isLocked
 }

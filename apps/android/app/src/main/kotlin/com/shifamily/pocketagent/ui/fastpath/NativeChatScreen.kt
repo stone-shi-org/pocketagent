@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -413,8 +414,9 @@ fun NativeChatScreen(
         }
     }
 
-    // Auto-scroll smoothly to latest streaming message when near bottom.
-    LaunchedEffect(uiState.streamTick, uiState.timeline.size) {
+    // Auto-scroll smoothly to latest streaming message when near bottom (unless a search jump is active).
+    LaunchedEffect(uiState.streamTick, uiState.timeline.size, uiState.highlightedTimelineItemId) {
+        if (uiState.highlightedTimelineItemId != null) return@LaunchedEffect
         val total = uiState.timeline.size
         if (total > 0) {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -422,6 +424,15 @@ fun NativeChatScreen(
             if (nearBottom) {
                 listState.scrollToItem(total - 1)
             }
+        }
+    }
+
+    // Scroll straight to a matched turn jumped to from Global Search (PA-411).
+    LaunchedEffect(uiState.jumpScrollTick, uiState.highlightedTimelineItemId, uiState.timeline.size) {
+        val jumpId = uiState.highlightedTimelineItemId ?: return@LaunchedEffect
+        val idx = uiState.timeline.indexOfFirst { it.stableId == jumpId }
+        if (idx >= 0) {
+            listState.animateScrollToItem(idx)
         }
     }
 
@@ -738,6 +749,23 @@ fun NativeChatScreen(
                         items = uiState.timeline,
                         key = { it.stableId },
                     ) { item ->
+                        val isJumpHighlighted = uiState.highlightedTimelineItemId == item.stableId
+                        val rowModifier = if (isJumpHighlighted) {
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(PocketColors.Accent.copy(alpha = 0.11f))
+                                .border(
+                                    width = 1.5.dp,
+                                    color = PocketColors.Accent.copy(alpha = 0.65f),
+                                    shape = RoundedCornerShape(12.dp),
+                                )
+                                .padding(6.dp)
+                                .testTag("fastpath.chat.highlightedItem")
+                        } else {
+                            Modifier.fillMaxWidth()
+                        }
+                        Box(modifier = rowModifier) {
                         when (item) {
                             is NativeChatTimelineItem.Message -> ChatMessageRow(
                                 item = item,
@@ -786,6 +814,7 @@ fun NativeChatScreen(
                             is NativeChatTimelineItem.Notice -> NoticePillRow(item = item)
 
                             is NativeChatTimelineItem.TurnFooter -> TurnFooterRow(item = item)
+                        }
                         }
                     }
                 }

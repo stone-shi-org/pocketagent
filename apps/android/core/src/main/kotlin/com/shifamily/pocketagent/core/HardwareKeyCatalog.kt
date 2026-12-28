@@ -46,6 +46,7 @@ sealed class HardwareKeyAction {
     data class ForwardToWeb(val payload: NativeKeyEventPayload) : HardwareKeyAction()
     data class SelectTab(val tab: NativeDockTab) : HardwareKeyAction()
     data object OpenCommandPalette : HardwareKeyAction()
+    data object OpenGlobalSearch : HardwareKeyAction()
     data object Reload : HardwareKeyAction()
     data object NavigateBack : HardwareKeyAction()
     data object NewWindow : HardwareKeyAction()
@@ -173,6 +174,15 @@ object HardwareKeyCatalog {
             discoverabilityTitle = "Quick Search / Command",
             menuGroup = HardwareKeyMenuGroup.NAVIGATION,
             action = HardwareKeyAction.OpenCommandPalette,
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-f",
+            input = HardwareKeyInput.Character("f"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Global Search",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.OpenGlobalSearch,
+            contextNote = "Also Meta+Shift+F",
         ),
         HardwareKeyCommandSpec(
             id = "ctrl-r-reload",
@@ -502,6 +512,7 @@ object HardwareKeyCatalog {
                 }
 
                 "k" -> if (primaryOnly) specsById["ctrl-k"] else null
+                "f" -> if (primaryShift) specsById["ctrl-shift-f"] else null
                 "s" -> if (primaryShift) specsById["ctrl-shift-s"] else null
                 "[" -> if (primaryOnly) specsById["ctrl-left-bracket"] else null
                 "1" -> if (primaryOnly) specsById["ctrl-1"] else null

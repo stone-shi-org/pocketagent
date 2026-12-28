@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ManageSearch
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
@@ -236,6 +237,7 @@ fun NativeHomeScreen(
     onAskAgent: ((DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome)? = null,
     onOpenWorktreeManager: ((hostId: String?, focusedCwd: String?) -> Unit)? = null,
     onOpenBrowser: ((NativeBrowserOpenRequest) -> Unit)? = null,
+    onOpenGlobalSearch: ((initialQuery: String?) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -805,45 +807,140 @@ fun NativeHomeScreen(
                 }
             }
 
-            // Instant search bar
-            OutlinedTextField(
-                value = homeState.searchQuery,
-                onValueChange = { homeStore.updateSearchQuery(it) },
-                placeholder = { Text("Search sessions, chats, vaults, projects…", maxLines = 1) },
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = null,
-                        tint = PocketColors.TextDim,
-                        modifier = Modifier.size(18.dp),
-                    )
-                },
-                trailingIcon = {
-                    if (homeState.searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { homeStore.updateSearchQuery("") }) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Clear search",
-                                tint = PocketColors.TextDim,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = PocketColors.Accent,
-                    unfocusedBorderColor = PocketColors.Border,
-                    focusedContainerColor = PocketColors.Elevated.copy(alpha = 0.55f),
-                    unfocusedContainerColor = PocketColors.Elevated.copy(alpha = 0.55f),
-                ),
+            // Instant search bar + Global Search launcher (PA-411)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp)
-                    .padding(bottom = 8.dp)
-                    .testTag("fastpath.home.searchField"),
-            )
+                    .padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                OutlinedTextField(
+                    value = homeState.searchQuery,
+                    onValueChange = { homeStore.updateSearchQuery(it) },
+                    placeholder = { Text("Search sessions, chats, vaults, projects…", maxLines = 1) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = PocketColors.TextDim,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (homeState.searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { homeStore.updateSearchQuery("") }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Clear search",
+                                    tint = PocketColors.TextDim,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = PocketColors.Accent,
+                        unfocusedBorderColor = PocketColors.Border,
+                        focusedContainerColor = PocketColors.Elevated.copy(alpha = 0.55f),
+                        unfocusedContainerColor = PocketColors.Elevated.copy(alpha = 0.55f),
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("fastpath.home.searchField"),
+                )
+
+                if (onOpenGlobalSearch != null &&
+                    AppLockPolicy.allowsGlobalSearchPresentation(isLocked = isLocked)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = PocketColors.Accent.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.35f)),
+                        onClick = {
+                            if (!isLocked) {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                val trimmed = homeState.searchQuery.trim()
+                                onOpenGlobalSearch(trimmed.ifEmpty { null })
+                            }
+                        },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("fastpath.home.globalSearchButton")
+                            .semantics { contentDescription = "Global Search Transcripts and Notes" },
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ManageSearch,
+                                contentDescription = null,
+                                tint = PocketColors.Accent,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            val trimmedHomeQuery = homeState.searchQuery.trim()
+            if (!isLocked &&
+                onOpenGlobalSearch != null &&
+                trimmedHomeQuery.isNotEmpty() &&
+                AppLockPolicy.allowsGlobalSearchPresentation(isLocked = isLocked)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = PocketColors.Accent.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.30f)),
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onOpenGlobalSearch(trimmedHomeQuery)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 8.dp)
+                        .testTag("fastpath.home.searchAllBannerButton"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ManageSearch,
+                            contentDescription = null,
+                            tint = PocketColors.Accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Search all transcripts & notes",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = PocketColors.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "Full-text search for \"$trimmedHomeQuery\"",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PocketColors.TextDim,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = PocketColors.TextDim,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
 
             HorizontalDivider(color = PocketColors.Border)
 
