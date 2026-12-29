@@ -682,7 +682,10 @@ final class NativeTerminalTests: XCTestCase {
             reconnectBaseDelaySeconds: 0.05
         )
         store.attach(profile: sampleProfile, sessionID: "term-net", hostID: "h1", title: "Shell")
-        try await Task.sleep(nanoseconds: 30_000_000)
+        for _ in 0..<80 {
+            if service.allConnectCalls().count >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         service.emitFrame(.attached(
             session: NativeTerminalSessionInfo(id: "term-net", title: "zsh", cols: 80, rows: 24, epoch: "ep-A"),
@@ -691,15 +694,22 @@ final class NativeTerminalTests: XCTestCase {
             toSeq: 25,
             truncated: false
         ))
-        try await Task.sleep(nanoseconds: 30_000_000)
+        for _ in 0..<80 {
+            if store.connectionState == .connected { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         // Network switches Wi-Fi -> cellular: store sends `ping` probe; if server stays silent,
         // it tears down the stale socket and reconnects immediately with `afterSeq: 25, epoch: "ep-A"`.
         store.handleNetworkPathChanged(isOnline: true, profile: sampleProfile)
-        try await Task.sleep(nanoseconds: 160_000_000)
+        for _ in 0..<100 {
+            if service.allConnectCalls().count >= 2 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
 
         let calls = service.allConnectCalls()
         XCTAssertEqual(calls.count, 2)
+        guard calls.count == 2 else { return }
         XCTAssertEqual(calls[1].afterSeq, 25)
         XCTAssertEqual(calls[1].epoch, "ep-A")
         XCTAssertEqual(calls[1].hostID, "h1")
