@@ -189,7 +189,7 @@ public struct MacNativeHomeView: View {
             } else {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     sidebarColumn
-                        .navigationSplitViewColumnWidth(min: 256, ideal: 298, max: 396)
+                        .navigationSplitViewColumnWidth(min: 260, ideal: 308, max: 420)
                 } detail: {
                     detailColumn
                 }
@@ -328,7 +328,7 @@ public struct MacNativeHomeView: View {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(.orange)
                                 Text(error)
-                                    .font(.caption)
+                                    .font(.system(size: 12))
                             }
                             HStack(spacing: 8) {
                                 Button("Retry") {
@@ -355,7 +355,7 @@ public struct MacNativeHomeView: View {
                     Section {
                         ForEach(homeStore.partialWarnings, id: \.self) { warning in
                             Label(warning, systemImage: "info.circle")
-                                .font(.caption2)
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -400,7 +400,7 @@ public struct MacNativeHomeView: View {
                                 .font(.title2)
                                 .foregroundStyle(.secondary)
                             Text(homeStore.searchQuery.isEmpty ? "Nothing active yet" : "No matching items")
-                                .font(.subheadline.weight(.semibold))
+                                .font(.system(size: 13, weight: .semibold))
                             if !homeStore.searchQuery.isEmpty {
                                 Button("Search All Transcripts & Notes…") {
                                     onOpenGlobalSearch()
@@ -417,7 +417,7 @@ public struct MacNativeHomeView: View {
                             ProgressView()
                                 .controlSize(.small)
                             Text("Loading fleet & sessions…")
-                                .font(.caption)
+                                .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
@@ -450,7 +450,7 @@ public struct MacNativeHomeView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(profile.name)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .lineLimit(1)
                         if let badge = HostColorTagResolver.resolveBadge(
                             for: profile,
@@ -461,7 +461,7 @@ public struct MacNativeHomeView: View {
                         }
                     }
                     Text(profile.origin?.host ?? profile.urlString)
-                        .font(.caption2.monospaced())
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -479,7 +479,7 @@ public struct MacNativeHomeView: View {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: "arrow.clockwise")
-                            .font(.caption)
+                            .font(.system(size: 12))
                     }
                 }
                 .buttonStyle(.borderless)
@@ -492,7 +492,7 @@ public struct MacNativeHomeView: View {
                     onOpenServerSwitcher()
                 } label: {
                     Image(systemName: "server.rack")
-                        .font(.caption)
+                        .font(.system(size: 12))
                 }
                 .buttonStyle(.borderless)
                 .disabled(appState.isLocked)
@@ -506,7 +506,7 @@ public struct MacNativeHomeView: View {
                     onOpenNewSession(.codingSession, homeStore.selectedHostID, nil)
                 } label: {
                     Label("New Session", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -519,7 +519,7 @@ public struct MacNativeHomeView: View {
                     onOpenNewSession(.pocketAgent, homeStore.selectedHostID, nil)
                 } label: {
                     Label("New Chat", systemImage: "sparkles")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
@@ -554,15 +554,15 @@ public struct MacNativeHomeView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: inboxCount > 0 ? "tray.full.fill" : "tray.full")
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(appState.attentionInboxStore.approvals.isEmpty ? Color.accentColor : Color.red)
                         .frame(width: 14)
                     Text("Attention Inbox")
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                     Spacer(minLength: 4)
                     if inboxCount > 0 {
                         Text("\(inboxCount)")
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.system(size: 10.5, weight: .bold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
@@ -572,7 +572,7 @@ public struct MacNativeHomeView: View {
                             )
                     } else {
                         Text("⌘⇧I")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -587,29 +587,29 @@ public struct MacNativeHomeView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "rectangle.split.3x1")
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(needsYouCount > 0 ? Color.orange : Color.accentColor)
                         .frame(width: 14)
                     Text("Mission Control")
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                     Spacer(minLength: 4)
                     if needsYouCount > 0 {
                         Text("\(needsYouCount) waiting")
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.system(size: 10.5, weight: .bold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.orange, in: Capsule())
                     } else if runningCount > 0 {
                         Text("\(runningCount) running")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(Color.accentColor)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
                     } else {
                         Text("⌘⇧M")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -626,22 +626,22 @@ public struct MacNativeHomeView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "clock.badge.checkmark")
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(failedCICount > 0 ? Color.red : Color.accentColor)
                         .frame(width: 14)
                     Text("Ops Console")
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                     Spacer(minLength: 4)
                     if failedCICount > 0 {
                         Text("\(failedCICount) CI failed")
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.system(size: 10.5, weight: .bold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.red, in: Capsule())
                     } else {
                         Text("⌘⌥O")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -662,29 +662,29 @@ public struct MacNativeHomeView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "globe")
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(browserHelpCount > 0 ? Color.orange : Color.accentColor)
                         .frame(width: 14)
                     Text("Shared Browsers")
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                     Spacer(minLength: 4)
                     if browserHelpCount > 0 {
                         Text("\(browserHelpCount) help")
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.system(size: 10.5, weight: .bold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.orange, in: Capsule())
                     } else if activeBrowserCount > 0 {
                         Text("\(activeBrowserCount) live")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.green)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.green.opacity(0.14), in: Capsule())
                     } else {
                         Text("⌘⌥B")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -700,22 +700,22 @@ public struct MacNativeHomeView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "waveform.circle")
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(appState.audioCoordinator.hasActiveWebVoiceLease ? Color.green : Color.accentColor)
                         .frame(width: 14)
                     Text("Voice Mode")
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                     Spacer(minLength: 4)
                     if appState.audioCoordinator.hasActiveWebVoiceLease {
                         Text("Live")
-                            .font(.caption2.weight(.bold))
+                            .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.green, in: Capsule())
                     } else {
                         Text("⌘⇧V")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -732,7 +732,7 @@ public struct MacNativeHomeView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform.badge.mic")
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(
                             appState.meetingRecorder.isRecording
                                 ? Color.red
@@ -740,32 +740,32 @@ public struct MacNativeHomeView: View {
                         )
                         .frame(width: 14)
                     Text("Meeting Recorder")
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                     Spacer(minLength: 4)
                     if appState.meetingRecorder.isRecording {
                         Text(appState.meetingRecorder.formattedElapsedTotal)
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.system(size: 10.5, weight: .bold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.red, in: Capsule())
                     } else if appState.meetingRecorder.isPaused {
                         Text("Paused")
-                            .font(.caption2.weight(.bold))
+                            .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.orange, in: Capsule())
                     } else if pendingMeetingsCount > 0 {
                         Text("\(pendingMeetingsCount) pending")
-                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(Color.accentColor)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.accentColor.opacity(0.14), in: Capsule())
                     } else {
                         Text("⌘⌥R")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -791,22 +791,22 @@ public struct MacNativeHomeView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "rectangle.stack.fill")
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(Color.accentColor)
                             .frame(width: 14)
                         Text("Flashcard Study")
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 13, weight: .medium))
                         Spacer(minLength: 4)
                         if dueCount > 0 {
                             Text("\(dueCount) due")
-                                .font(.caption2.weight(.bold).monospacedDigit())
+                                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1)
                                 .background(Color.accentColor, in: Capsule())
                         } else {
                             Text("⌘⇧L")
-                                .font(.caption2)
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(.tertiary)
                         }
                     }
@@ -824,15 +824,15 @@ public struct MacNativeHomeView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "book.pages")
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(Color.accentColor)
                             .frame(width: 14)
                         Text("Offline Reader")
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 13, weight: .medium))
                         Spacer(minLength: 4)
                         if appState.offlineNotesStore.stats.noteCount > 0 {
                             Text("\(appState.offlineNotesStore.stats.noteCount)")
-                                .font(.caption2.monospacedDigit())
+                                .font(.system(size: 11.5).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
@@ -852,7 +852,7 @@ public struct MacNativeHomeView: View {
                     .fill(warmupDotColor)
                     .frame(width: 6, height: 6)
                 Text(warmupStatusLabel)
-                    .font(.caption2)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -861,7 +861,7 @@ public struct MacNativeHomeView: View {
                 onOpenGlobalSearch()
             } label: {
                 Image(systemName: "doc.text.magnifyingglass")
-                    .font(.caption)
+                    .font(.system(size: 12))
             }
             .buttonStyle(.borderless)
             .disabled(appState.isLocked)
@@ -874,7 +874,7 @@ public struct MacNativeHomeView: View {
                 onOpenWebRoute(route, .fullWebView)
             } label: {
                 Label("Full Web", systemImage: "safari")
-                    .font(.caption.weight(.semibold))
+                    .font(.system(size: 12, weight: .semibold))
             }
             .controlSize(.small)
             .disabled(appState.isLocked)
@@ -934,11 +934,11 @@ public struct MacNativeHomeView: View {
                         .frame(width: 8, height: 8)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 13, weight: .semibold))
                             .lineLimit(1)
                         HStack(spacing: 5) {
                             Text(item.subtitle)
-                                .font(.caption2)
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                             if let badge = HostColorTagResolver.resolveBadge(
                                 for: profile,
@@ -948,12 +948,12 @@ public struct MacNativeHomeView: View {
                                 MacHostColorBadgePill(badge: badge, compact: true)
                             } else if let host = item.hostLabel {
                                 Text("· \(host)")
-                                    .font(.caption2)
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                             }
                             if let toolName = item.toolName, !toolName.isEmpty {
                                 Text(toolName)
-                                    .font(.caption2.monospaced())
+                                    .font(.system(size: 11, design: .monospaced))
                                     .padding(.horizontal, 4)
                                     .padding(.vertical, 1)
                                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 3))
@@ -972,7 +972,7 @@ public struct MacNativeHomeView: View {
                     if isExpanded || !needsToggle {
                         ScrollView(.vertical) {
                             Text(preview)
-                                .font(.caption2.monospaced())
+                                .font(.system(size: 11, design: .monospaced))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                         }
@@ -981,7 +981,7 @@ public struct MacNativeHomeView: View {
                         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
                     } else {
                         Text(preview)
-                            .font(.caption2.monospaced())
+                            .font(.system(size: 11, design: .monospaced))
                             .lineLimit(2)
                             .padding(5)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -996,23 +996,23 @@ public struct MacNativeHomeView: View {
                             }
                         }
                         .buttonStyle(.plain)
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
                     }
                 }
             } else if item.isPreviewLoaded {
                 Text("No tool arguments")
-                    .font(.caption2.monospaced())
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
 
             if item.isInputTruncated {
                 Text("Command truncated (>16 KB) — inspect in Full Web before allowing.")
-                    .font(.caption2)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.orange)
             } else if !item.isPreviewLoaded && item.canDecideDirectly && !item.hasQuestions {
                 Text("Open chat or Full Web to inspect command before allowing.")
-                    .font(.caption2)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
 
@@ -1020,7 +1020,7 @@ public struct MacNativeHomeView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     if let reason = item.browserHelpReason, !reason.isEmpty {
                         Text(reason)
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
                     HStack(spacing: 6) {
@@ -1029,7 +1029,7 @@ public struct MacNativeHomeView: View {
                             onOpenBrowser(browserReq)
                         } label: {
                             Label("Take Over Browser", systemImage: "cursorarrow.click.2")
-                                .font(.caption2.weight(.semibold))
+                                .font(.system(size: 10.5, weight: .semibold))
                         }
                         .controlSize(.mini)
                         .buttonStyle(.borderedProminent)
@@ -1041,7 +1041,7 @@ public struct MacNativeHomeView: View {
                             onOpenWebRoute(browserReq.fullWebHashRoute, .fullWebView)
                         } label: {
                             Label("Full Web", systemImage: "safari")
-                                .font(.caption2.weight(.medium))
+                                .font(.system(size: 10.5, weight: .medium))
                         }
                         .controlSize(.mini)
                         .buttonStyle(.bordered)
@@ -1199,7 +1199,7 @@ public struct MacNativeHomeView: View {
                         .fill((activeHost?.online ?? false) ? Color.green : Color.secondary.opacity(0.45))
                         .frame(width: 8, height: 8)
                     Text(activeHost?.label ?? "Select Host")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     if let activeHost, let hostTag = profile.hostColorTags[activeHost.id] {
@@ -1207,26 +1207,26 @@ public struct MacNativeHomeView: View {
                     }
                     if let activeHost, activeHost.runningCount > 0 {
                         Text("· \(activeHost.runningCount) running")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else if let activeHost, !activeHost.online {
                         Text("· Offline")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                     if otherApprovals > 0 {
                         Text("\(otherApprovals)")
-                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .font(.system(size: 10.5, weight: .bold).monospacedDigit())
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(Color.orange, in: Capsule())
                     }
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.horizontal, 10)
@@ -1256,9 +1256,9 @@ public struct MacNativeHomeView: View {
     private var autoApproveHeaderBadge: some View {
         HStack(spacing: 3) {
             Image(systemName: "bolt.shield.fill")
-                .font(.system(size: 9))
+                .font(.system(size: 10))
             Text("Auto-approve")
-                .font(.caption2.weight(.semibold))
+                .font(.system(size: 10.5, weight: .semibold))
         }
         .foregroundStyle(.orange)
         .padding(.horizontal, 6)
@@ -1328,17 +1328,17 @@ public struct MacNativeHomeView: View {
                 HStack(spacing: 4) {
                     if session.pinned {
                         Image(systemName: "pin.fill")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(Color.accentColor)
                     }
                     Text(session.displayTitle)
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
                         .layoutPriority(1)
                     Spacer(minLength: 4)
                     if !relativeTime.isEmpty {
                         Text(relativeTime)
-                            .font(.caption2.monospacedDigit())
+                            .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .fixedSize()
@@ -1346,13 +1346,13 @@ public struct MacNativeHomeView: View {
                 }
                 HStack(spacing: 4) {
                     Text(subtitle)
-                        .font(.caption2)
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if showAutoApproveShield {
                         Spacer(minLength: 2)
                         Image(systemName: "bolt.shield.fill")
-                            .font(.system(size: 10))
+                            .font(.system(size: 11))
                             .foregroundStyle(.orange)
                             .accessibilityLabel("Auto-approve enabled")
                     }
@@ -1455,24 +1455,24 @@ public struct MacNativeHomeView: View {
         let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: shell.updatedAtMs, nowMs: nowMs)
         let rowContent = HStack(spacing: 8) {
             Image(systemName: "terminal.fill")
-                .font(.caption)
+                .font(.system(size: 12))
                 .foregroundStyle(shell.isLive ? .green : .secondary)
                 .frame(width: 14)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     if shell.pinned {
                         Image(systemName: "pin.fill")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(Color.accentColor)
                     }
                     Text(shell.displayTitle)
-                        .font(.subheadline.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                         .lineLimit(1)
                         .layoutPriority(1)
                     Spacer(minLength: 4)
                     if !relativeTime.isEmpty {
                         Text(relativeTime)
-                            .font(.caption2.monospacedDigit())
+                            .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .fixedSize()
@@ -1484,13 +1484,13 @@ public struct MacNativeHomeView: View {
                             ? (useNative ? "Native Terminal" : "Terminal (Web)")
                             : "\(shortWorkspace) · \(useNative ? "Native PTY" : "Terminal")"
                     )
-                    .font(.caption2)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     if !useNative {
                         Spacer(minLength: 2)
                         Image(systemName: "arrow.up.right.square")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -1622,12 +1622,12 @@ public struct MacNativeHomeView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "clock.arrow.circlepath")
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                         Text("Scheduled")
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 13, weight: .medium))
                         Text("\(partition.scheduled.count)")
-                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
@@ -1675,17 +1675,17 @@ public struct MacNativeHomeView: View {
                             HStack(spacing: 4) {
                                 if chat.pinned {
                                     Image(systemName: "pin.fill")
-                                        .font(.caption2)
+                                        .font(.system(size: 11.5))
                                         .foregroundStyle(Color.accentColor)
                                 }
                                 Text(chat.displayTitle)
-                                    .font(.subheadline.weight(.medium))
+                                    .font(.system(size: 13, weight: .medium))
                                     .lineLimit(1)
                                     .layoutPriority(1)
                                 Spacer(minLength: 4)
                                 if !relativeTime.isEmpty {
                                     Text(relativeTime)
-                                        .font(.caption2.monospacedDigit())
+                                        .font(.system(size: 11.5).monospacedDigit())
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .fixedSize()
@@ -1693,13 +1693,13 @@ public struct MacNativeHomeView: View {
                             }
                             HStack(spacing: 4) {
                                 Text(chat.workspaceName)
-                                    .font(.caption2)
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                 if showAutoApproveShield {
                                     Spacer(minLength: 2)
                                     Image(systemName: "bolt.shield.fill")
-                                        .font(.system(size: 10))
+                                        .font(.system(size: 11))
                                         .foregroundStyle(.orange)
                                         .accessibilityLabel("Auto-approve enabled")
                                 }
@@ -1790,9 +1790,9 @@ public struct MacNativeHomeView: View {
                         .foregroundStyle(.orange)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(hasConflict ? "Unsaved Note Conflict" : "Unsaved Note Draft")
-                            .font(.caption.weight(.semibold))
+                            .font(.system(size: 12, weight: .semibold))
                         Text(draftSummary)
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1860,15 +1860,15 @@ public struct MacNativeHomeView: View {
                 NavigationLink(value: target) {
                     HStack(spacing: 8) {
                         Image(systemName: "book.closed.fill")
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(Color.accentColor)
                             .frame(width: 14)
                         Text(vault.name)
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 13, weight: .medium))
                             .lineLimit(1)
                         Spacer(minLength: 4)
                         Text("Reader")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 2)
@@ -1938,16 +1938,16 @@ public struct MacNativeHomeView: View {
                 NavigationLink(value: target) {
                     HStack(spacing: 8) {
                         Image(systemName: "doc.on.doc.fill")
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(Color.accentColor)
                             .frame(width: 14)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(ws.name)
-                                .font(.subheadline.weight(.medium))
+                                .font(.system(size: 13, weight: .medium))
                                 .lineLimit(1)
                             if !ws.path.isEmpty {
                                 Text(ws.path)
-                                    .font(.caption2.monospaced())
+                                    .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
@@ -1983,17 +1983,17 @@ public struct MacNativeHomeView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "globe")
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(browser.pendingHelp > 0 ? Color.orange : (browser.state.isActive ? Color.green : Color.secondary))
                             .frame(width: 14)
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 5) {
                                 Text(browser.label)
-                                    .font(.subheadline.weight(.medium))
+                                    .font(.system(size: 13, weight: .medium))
                                     .lineLimit(1)
                                 if browser.pendingHelp > 0 {
                                     Text("Needs Help")
-                                        .font(.caption2.weight(.bold))
+                                        .font(.system(size: 10.5, weight: .bold))
                                         .foregroundStyle(.white)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
@@ -2001,7 +2001,7 @@ public struct MacNativeHomeView: View {
                                 }
                             }
                             Text("\(browser.state.displayLabel) · Shared Chromium")
-                                .font(.caption2)
+                                .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
@@ -2059,28 +2059,28 @@ public struct MacNativeHomeView: View {
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: project.isGitRepo ? "folder.badge.gearshape" : "folder.fill")
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(Color.accentColor)
                         .frame(width: 14)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(project.name)
-                            .font(.subheadline.weight(.medium))
+                            .font(.system(size: 13, weight: .medium))
                             .lineLimit(1)
                         HStack(spacing: 5) {
                             if let branch = project.gitBranch, !branch.isEmpty {
                                 Label(branch, systemImage: "arrow.triangle.branch")
-                                    .font(.caption2.monospaced())
+                                    .font(.system(size: 11, design: .monospaced))
                                     .foregroundStyle(gitStatusColor(project.gitStatus))
                                     .lineLimit(1)
                             } else {
                                 Text(project.workspaceLabel)
-                                    .font(.caption2)
+                                    .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
                             if project.liveChatCount > 0 {
                                 Text("· \(project.liveChatCount) live")
-                                    .font(.caption2.weight(.semibold))
+                                    .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundStyle(.green)
                             }
                         }
@@ -2088,10 +2088,10 @@ public struct MacNativeHomeView: View {
                     Spacer(minLength: 4)
                     if !project.chats.isEmpty {
                         Text("\(project.chats.count)")
-                            .font(.caption2.monospacedDigit())
+                            .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -2163,10 +2163,10 @@ public struct MacNativeHomeView: View {
             )
             VStack(alignment: .leading, spacing: 1) {
                 Text(ref.title)
-                    .font(.caption.weight(.medium))
+                    .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
                 Text(ref.agentDisplayName)
-                    .font(.caption2)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
@@ -2412,12 +2412,12 @@ public struct MacNativeHomeView: View {
                         ? "\(approvalCount) pending approval\(approvalCount == 1 ? "" : "s") · \(runningCount) running"
                         : "\(homeStore.sessions.count) session\(homeStore.sessions.count == 1 ? "" : "s") · \(homeStore.plannerChats.count) Pocket Agent chat\(homeStore.plannerChats.count == 1 ? "" : "s")"
                 )
-                .font(.subheadline)
+                .font(.system(size: 13))
                 .foregroundStyle(approvalCount > 0 ? .orange : .secondary)
             }
 
             Text("Select a Pocket Agent chat, coding session, PTY terminal, or Notes vault from the sidebar, or switch to Full Web anytime.")
-                .font(.caption)
+                .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 380)

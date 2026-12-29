@@ -212,9 +212,9 @@ public struct MacNativeChatView: View {
             if showsSkipPermissionsBanner {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
+                        .font(.system(size: 12))
                     Text("Approvals are bypassed for this session.")
-                        .font(.caption.weight(.semibold))
+                        .font(.system(size: 12, weight: .semibold))
                     Spacer()
                 }
                 .foregroundStyle(.orange)
@@ -229,7 +229,7 @@ public struct MacNativeChatView: View {
                     Image(systemName: "exclamationmark.circle.fill")
                         .foregroundStyle(.red)
                     Text(err)
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .lineLimit(3)
                     Spacer()
                     if dictation.errorMessage != nil && chatStore.errorMessage == nil {
@@ -279,7 +279,7 @@ public struct MacNativeChatView: View {
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
                     Text(target.displayTitle)
-                        .font(.headline)
+                        .font(.system(size: 14.5, weight: .semibold))
                         .lineLimit(1)
                     if let badge = resolvedColorBadge {
                         MacHostColorBadgePill(badge: badge, compact: true)
@@ -287,12 +287,12 @@ public struct MacNativeChatView: View {
                 }
                 HStack(spacing: 6) {
                     Text(chatStore.isReconnecting ? "Reconnecting…" : target.subtitle)
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(chatStore.isReconnecting ? .orange : .secondary)
                         .lineLimit(1)
                     if let spendLabel = observedSpendLabel {
                         Text("· \(spendLabel)")
-                            .font(.caption2.monospacedDigit())
+                            .font(.system(size: 11.5).monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -589,8 +589,8 @@ public struct MacNativeChatView: View {
             VStack(alignment: .trailing, spacing: 6) {
                 if !text.isEmpty {
                     Text(text)
-                        .font(.system(size: 13.5))
-                        .lineSpacing(3)
+                        .font(.system(size: 14.5))
+                        .lineSpacing(4)
                         .foregroundStyle(.white)
                         .lineLimit(lineLimit)
                         .truncationMode(.tail)
@@ -631,7 +631,7 @@ public struct MacNativeChatView: View {
             parseFrontmatter: false,
             parseObsidianInline: false
         ).blocks
-        let baseSize: CGFloat = isInterim ? 12.5 : 13.5
+        let baseSize: CGFloat = isInterim ? 13.5 : 14.5
         let baseColor: Color = isInterim ? .secondary : .primary
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
@@ -698,7 +698,7 @@ public struct MacNativeChatView: View {
     ) -> some View {
         switch block {
         case .heading(let level, let headingText, _):
-            let size: CGFloat = level == 1 ? 18 : (level == 2 ? 16 : (level == 3 ? 14.5 : 13.5))
+            let size: CGFloat = level == 1 ? 20 : (level == 2 ? 17.5 : (level == 3 ? 15.5 : 14.5))
             styledInlineMarkdown(headingText, fontSize: size, weight: level <= 2 ? .bold : .semibold, color: .primary)
                 .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -707,7 +707,7 @@ public struct MacNativeChatView: View {
 
         case .paragraph(let segments):
             styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: baseColor)
-                .lineSpacing(3.5)
+                .lineSpacing(4.5)
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -719,7 +719,7 @@ public struct MacNativeChatView: View {
                     .foregroundStyle(.secondary)
                     .frame(width: 10, alignment: .center)
                 styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: baseColor)
-                    .lineSpacing(3.5)
+                    .lineSpacing(4.5)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -733,7 +733,7 @@ public struct MacNativeChatView: View {
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 18, alignment: .trailing)
                 styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: baseColor)
-                    .lineSpacing(3.5)
+                    .lineSpacing(4.5)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -743,11 +743,11 @@ public struct MacNativeChatView: View {
         case .checklistItem(_, _, let checked, let segments, let indentLevel):
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: checked ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 13.5))
+                    .font(.system(size: 14.5))
                     .foregroundStyle(checked ? Color.green : .secondary)
                     .padding(.top, 2)
                 styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: checked ? .secondary : baseColor, strikethrough: checked)
-                    .lineSpacing(3.5)
+                    .lineSpacing(4.5)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -760,7 +760,7 @@ public struct MacNativeChatView: View {
                     .fill(Color.secondary.opacity(0.45))
                     .frame(width: 3)
                 styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: .secondary, italic: true)
-                    .lineSpacing(3.5)
+                    .lineSpacing(4.5)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -772,11 +772,11 @@ public struct MacNativeChatView: View {
             let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             VStack(alignment: .leading, spacing: 4) {
                 Text(label)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
                 if !body.isEmpty {
-                    styledInlineMarkdown(body, fontSize: 13, weight: .regular, color: baseColor)
-                        .lineSpacing(3)
+                    styledInlineMarkdown(body, fontSize: 14, weight: .regular, color: baseColor)
+                        .lineSpacing(3.5)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
                 }
@@ -823,7 +823,7 @@ public struct MacNativeChatView: View {
             for row in rows where col < row.count {
                 maxLen = max(maxLen, plainMarkdownText(from: row[col]).count)
             }
-            return min(260, max(92, CGFloat(maxLen) * 7.2 + 24))
+            return min(300, max(100, CGFloat(maxLen) * 7.8 + 24))
         }
         let totalWidth = widths.reduce(0, +)
         func align(_ col: Int) -> Alignment {
@@ -839,7 +839,7 @@ public struct MacNativeChatView: View {
                 HStack(alignment: .top, spacing: 0) {
                     ForEach(0..<colCount, id: \.self) { col in
                         let cell = col < headers.count ? plainMarkdownText(from: headers[col]) : ""
-                        styledInlineMarkdown(cell, fontSize: 12.5, weight: .semibold, color: .primary)
+                        styledInlineMarkdown(cell, fontSize: 13.5, weight: .semibold, color: .primary)
                             .frame(width: max(40, widths[col] - 18), alignment: align(col))
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 9)
@@ -853,7 +853,7 @@ public struct MacNativeChatView: View {
                     HStack(alignment: .top, spacing: 0) {
                         ForEach(0..<colCount, id: \.self) { col in
                             let cell = col < row.count ? plainMarkdownText(from: row[col]) : ""
-                            styledInlineMarkdown(cell, fontSize: 12.5, weight: .regular, color: .primary)
+                            styledInlineMarkdown(cell, fontSize: 13.5, weight: .regular, color: .primary)
                                 .frame(width: max(40, widths[col] - 18), alignment: align(col))
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 9)
@@ -885,7 +885,7 @@ public struct MacNativeChatView: View {
         strikethrough: Bool = false
     ) -> Text {
         let baseFont: Font = .system(size: fontSize, weight: weight)
-        let codeFont: Font = .system(size: max(11, fontSize - 1.5), weight: .regular, design: .monospaced)
+        let codeFont: Font = .system(size: max(12, fontSize - 1.5), weight: .regular, design: .monospaced)
         if var attributed = try? AttributedString(
             markdown: raw,
             options: AttributedString.MarkdownParsingOptions(
@@ -923,7 +923,7 @@ public struct MacNativeChatView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text((language?.isEmpty == false) ? language! : "code")
-                    .font(.caption2.monospaced().weight(.semibold))
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.76))
                 Spacer()
                 Button {
@@ -939,7 +939,7 @@ public struct MacNativeChatView: View {
                     }
                 } label: {
                     Label(isCopied ? "Copied" : "Copy", systemImage: isCopied ? "checkmark" : "doc.on.doc")
-                        .font(.caption2.weight(.semibold))
+                        .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(isCopied ? Color.green : Color.white.opacity(0.9))
                 }
                 .buttonStyle(.plain)
@@ -953,7 +953,7 @@ public struct MacNativeChatView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                         syntaxTintedLine(line)
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(.system(size: 13, design: .monospaced))
                             .fixedSize(horizontal: true, vertical: false)
                     }
                 }
@@ -1004,7 +1004,7 @@ public struct MacNativeChatView: View {
                             .font(.caption2)
                     }
                     Text(isStreaming ? "Thinking…" : "Thought process")
-                        .font(.caption.weight(.medium))
+                        .font(.system(size: 12, weight: .medium))
                     Spacer(minLength: 4)
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                         .font(.caption2)
@@ -1020,7 +1020,8 @@ public struct MacNativeChatView: View {
             if isExpanded {
                 ScrollView(.vertical) {
                     Text(text)
-                        .font(.caption)
+                        .font(.system(size: 13))
+                        .lineSpacing(3)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1041,9 +1042,9 @@ public struct MacNativeChatView: View {
                 HStack(spacing: 7) {
                     toolStatusIcon(tool.status)
                     Text(tool.name)
-                        .font(.caption.monospaced().weight(.semibold))
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     Text(tool.summary)
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
@@ -1063,13 +1064,13 @@ public struct MacNativeChatView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     if let filePath = tool.filePath, !filePath.isEmpty {
                         Text(filePath)
-                            .font(.caption2.monospaced())
+                            .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(Color.accentColor)
                             .textSelection(.enabled)
                     }
                     if let input = tool.inputPreview, !input.isEmpty {
                         Text("Input: \(input)")
-                            .font(.caption2.monospaced())
+                            .font(.system(size: 12, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
                     }
@@ -1077,7 +1078,7 @@ public struct MacNativeChatView: View {
                         Divider()
                         ScrollView(.vertical) {
                             Text(output)
-                                .font(.caption2.monospaced())
+                                .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(tool.status == .error ? .red : .primary)
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1159,7 +1160,7 @@ public struct MacNativeChatView: View {
                         ? "Browser handoff completed — handed back to agent."
                         : "Browser handoff cancelled."
                 )
-                .font(.caption)
+                .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 Spacer()
             }
@@ -1189,13 +1190,13 @@ public struct MacNativeChatView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text("Browser help needed")
-                                .font(.subheadline.weight(.semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
                             if let badge = resolvedColorBadge {
                                 MacHostColorBadgePill(badge: badge, compact: true)
                             }
                         }
                         Text(help.reason)
-                            .font(.caption)
+                            .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -1269,13 +1270,13 @@ public struct MacNativeChatView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(approval.title)
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: 13.5, weight: .semibold))
                         if let badge = resolvedColorBadge {
                             MacHostColorBadgePill(badge: badge, compact: true)
                         }
                     }
                     Text(approval.displayName ?? approval.toolName)
-                        .font(.caption.monospaced())
+                        .font(.system(size: 12.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -1283,7 +1284,7 @@ public struct MacNativeChatView: View {
 
             if let path = approval.filePath, !path.isEmpty {
                 Text(path)
-                    .font(.caption2.monospaced())
+                    .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(Color.accentColor)
                     .lineLimit(2)
                     .textSelection(.enabled)
@@ -1291,7 +1292,7 @@ public struct MacNativeChatView: View {
 
             if let reason = approval.reason, !reason.isEmpty {
                 Text(reason)
-                    .font(.caption)
+                    .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
 
@@ -1303,7 +1304,7 @@ public struct MacNativeChatView: View {
                     if isExpanded || !needsToggle {
                         ScrollView(.vertical) {
                             Text(summary)
-                                .font(.caption2.monospaced())
+                                .font(.system(size: 12, design: .monospaced))
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
                         }
@@ -1312,7 +1313,7 @@ public struct MacNativeChatView: View {
                         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     } else {
                         Text(summary)
-                            .font(.caption2.monospaced())
+                            .font(.system(size: 12, design: .monospaced))
                             .lineLimit(3)
                             .padding(7)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1524,7 +1525,7 @@ public struct MacNativeChatView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.text.isEmpty ? "(Queued prompt)" : item.text)
-                        .font(.caption)
+                        .font(.system(size: 12.5))
                         .lineLimit(2)
 
                     if case .sessionServer(let treeRoot, let waitingForResume, let failedReason) = item.origin {
@@ -1746,10 +1747,10 @@ public struct MacNativeChatView: View {
                 )
                 .textFieldStyle(.plain)
                 .lineLimit(1...6)
-                .font(.body)
+                .font(.system(size: 14.5))
                 .disabled(!canAcceptComposerMedia)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
+                .padding(.vertical, 8)
                 .background(
                     Color(nsColor: .textBackgroundColor),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
