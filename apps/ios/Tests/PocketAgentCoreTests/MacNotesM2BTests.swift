@@ -681,15 +681,27 @@ final class MacNotesM2BTests: XCTestCase {
         let dirPosix = (dirAttrs[.posixPermissions] as? NSNumber)?.uint16Value
         XCTAssertEqual(dirPosix.map { $0 & 0o777 }, 0o700)
 
-        let files = try FileManager.default.contentsOfDirectory(at: serverDir, includingPropertiesForKeys: [.isExcludedFromBackupKey])
-        XCTAssertFalse(files.isEmpty)
-        for fileURL in files {
-            let fileResources = try fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
-            XCTAssertEqual(fileResources.isExcludedFromBackup, true)
-            let fileAttrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
-            let filePosix = (fileAttrs[.posixPermissions] as? NSNumber)?.uint16Value
-            XCTAssertEqual(filePosix.map { $0 & 0o777 }, 0o600)
+        let enumerator = FileManager.default.enumerator(
+            at: serverDir,
+            includingPropertiesForKeys: [.isExcludedFromBackupKey, .isDirectoryKey]
+        )
+        var inspectedFiles = 0
+        var inspectedDirs = 0
+        while let entryURL = enumerator?.nextObject() as? URL {
+            let entryResources = try entryURL.resourceValues(forKeys: [.isExcludedFromBackupKey, .isDirectoryKey])
+            XCTAssertEqual(entryResources.isExcludedFromBackup, true)
+            let entryAttrs = try FileManager.default.attributesOfItem(atPath: entryURL.path)
+            let entryPosix = (entryAttrs[.posixPermissions] as? NSNumber)?.uint16Value
+            if entryResources.isDirectory == true {
+                inspectedDirs += 1
+                XCTAssertEqual(entryPosix.map { $0 & 0o777 }, 0o700)
+            } else {
+                inspectedFiles += 1
+                XCTAssertEqual(entryPosix.map { $0 & 0o777 }, 0o600)
+            }
         }
+        XCTAssertGreaterThan(inspectedFiles, 0)
+        XCTAssertGreaterThan(inspectedDirs, 0)
         #endif
 
         // Toggle OFF MUST wipe the entire cache directory immediately.

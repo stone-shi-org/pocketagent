@@ -2244,7 +2244,9 @@ private struct NativePdfInkCanvasView: UIViewRepresentable {
         // MARK: PDFPageOverlayViewProvider
 
         nonisolated func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
-            MainActor.assumeIsolated {
+            // PDFKit invokes PDFPageOverlayViewProvider callbacks synchronously on the main thread.
+            nonisolated(unsafe) let page = page
+            return MainActor.assumeIsolated {
                 let canvas = controller.overlayCanvas(for: page)
                 canvas.delegate = self
                 return canvas
@@ -2252,6 +2254,7 @@ private struct NativePdfInkCanvasView: UIViewRepresentable {
         }
 
         nonisolated func pdfView(_ pdfView: PDFView, willDisplayOverlayView overlayView: UIView, for page: PDFPage) {
+            nonisolated(unsafe) let page = page
             MainActor.assumeIsolated {
                 if let canvas = overlayView as? PKCanvasView {
                     canvas.delegate = self
@@ -2261,6 +2264,7 @@ private struct NativePdfInkCanvasView: UIViewRepresentable {
         }
 
         nonisolated func pdfView(_ pdfView: PDFView, willEndDisplayingOverlayView overlayView: UIView, for page: PDFPage) {
+            nonisolated(unsafe) let page = page
             MainActor.assumeIsolated {
                 if let canvas = overlayView as? PKCanvasView {
                     controller.willEndDisplayingOverlay(canvas, for: page)
