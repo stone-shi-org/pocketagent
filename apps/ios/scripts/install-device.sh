@@ -306,22 +306,20 @@ esac
 echo "==> Generating PocketAgent.xcodeproj via XcodeGen"
 "${SCRIPT_DIR}/generate.sh"
 
-# Prefer the first connected device's UDID as xcodebuild destination when available
-# so an offline device doesn't block automatic provisioning; otherwise fall back to
-# the first resolved device's UDID or generic/platform=iOS.
-FIRST_UDID=""
+# Use an actively connected device's UDID as xcodebuild destination when available;
+# otherwise fall back to generic/platform=iOS so an offline paired device (e.g. a
+# phone away from home during --all) never aborts xcodebuild before devicectl can
+# install onto other reachable devices.
+CONNECTED_UDID=""
 for entry in "${RESOLVED_DEVICES[@]}"; do
   IFS=$'\t' read -r _ID _UDID _NAME _TRANSPORT _TUNNEL <<< "$entry"
-  if [[ -z "$FIRST_UDID" && -n "$_UDID" ]]; then
-    FIRST_UDID="$_UDID"
-  fi
   if [[ "$_TUNNEL" == "connected" && -n "$_UDID" ]]; then
-    FIRST_UDID="$_UDID"
+    CONNECTED_UDID="$_UDID"
     break
   fi
 done
-if [[ -n "$FIRST_UDID" ]]; then
-  DESTINATION="id=${FIRST_UDID}"
+if [[ -n "$CONNECTED_UDID" ]]; then
+  DESTINATION="id=${CONNECTED_UDID}"
 else
   DESTINATION="generic/platform=iOS"
 fi
@@ -342,7 +340,7 @@ if [[ -n "$BUNDLE_ID_OVERRIDE" ]]; then
   BUILD_ARGS+=("PRODUCT_BUNDLE_IDENTIFIER=${BUNDLE_ID}")
 fi
 
-echo "==> Building ${SCHEME} (${CONFIG}, team=${TEAM_ID}, bundle=${BUNDLE_ID})"
+echo "==> Building ${SCHEME} (${CONFIG}, team=${TEAM_ID}, bundle=${BUNDLE_ID}, dest=${DESTINATION})"
 xcodebuild "${BUILD_ARGS[@]}" build
 
 APP_PATH="${DERIVED_DIR}/Build/Products/${CONFIG}-iphoneos/PocketAgent.app"
