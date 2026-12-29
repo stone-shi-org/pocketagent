@@ -236,6 +236,8 @@ public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
     public let model: String?
     public let adopted: Bool
     public let updatedAtMs: Int64
+    public let adoptTargetID: String?
+    public let isResuming: Bool
 
     public init(
         sessionID: String,
@@ -259,7 +261,9 @@ public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
         skipPermissionsEnabled: Bool = false,
         model: String? = nil,
         adopted: Bool = false,
-        updatedAtMs: Int64 = 0
+        updatedAtMs: Int64 = 0,
+        adoptTargetID: String? = nil,
+        isResuming: Bool = false
     ) {
         self.id = "\(hostID ?? "local"):session:\(sessionID)"
         self.sessionID = sessionID
@@ -284,6 +288,8 @@ public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
         self.model = model
         self.adopted = adopted
         self.updatedAtMs = updatedAtMs
+        self.adoptTargetID = adoptTargetID
+        self.isResuming = isResuming
     }
 
     public var isTerminal: Bool {
@@ -957,6 +963,8 @@ private struct FleetProjectsResponseDTO: Decodable {
         let cwd: String?
         let cwdLabel: String?
         let adopted: Bool?
+        let adoptTargetId: String?
+        let resuming: Bool?
     }
 
     struct ProjectDTO: Decodable {
@@ -1071,6 +1079,8 @@ private struct FleetSessionsResponseDTO: Decodable {
         let skipPermissionsEnabled: Bool?
         let model: String?
         let adopted: Bool?
+        let adoptTargetId: String?
+        let resuming: Bool?
     }
     let sessions: [SessionDTO]
 }
@@ -1319,26 +1329,14 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                     skipPermissionsEnabled: row.skipPermissionsEnabled ?? false,
                     model: row.model,
                     adopted: row.adopted ?? false,
-                    updatedAtMs: updatedAt
+                    updatedAtMs: updatedAt,
+                    adoptTargetID: row.adoptTargetId,
+                    isResuming: row.resuming ?? false
                 )
                 if item.isTerminal {
                     shellSessions.append(item)
                 } else {
                     codingSessions.append(item)
-                }
-
-                if pendingCount > 0 {
-                    pendingApprovals.append(FleetPendingApprovalItem(
-                        approvalID: row.pendingApprovalId,
-                        sessionID: row.id,
-                        hostID: resolvedHostID,
-                        hostLabel: resolvedHostLabel,
-                        agentKind: .coding,
-                        title: item.displayTitle,
-                        subtitle: item.agentDisplayName,
-                        route: item.hashRoute,
-                        pendingCount: pendingCount
-                    ))
                 }
             }
         }
@@ -1368,9 +1366,30 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                     unread: row.unread ?? false,
                     pinned: row.pinned ?? false,
                     adopted: row.adopted ?? false,
-                    updatedAtMs: row.updatedAt ?? 0
+                    updatedAtMs: row.updatedAt ?? 0,
+                    adoptTargetID: row.adoptTargetId,
+                    isResuming: row.resuming ?? false
                 ))
             }
+        }
+
+        // Collapse resumed/restarted rows sharing `agentSessionId` (or re-attached adopted
+        // tmux panes sharing `adoptTargetId`), matching server `representativeSessions`.
+        codingSessions = Self.deduplicateSessions(codingSessions)
+        shellSessions = Self.deduplicateSessions(shellSessions)
+
+        for item in codingSessions + shellSessions where item.pendingApprovalsCount > 0 {
+            pendingApprovals.append(FleetPendingApprovalItem(
+                approvalID: item.pendingApprovalID,
+                sessionID: item.sessionID,
+                hostID: resolvedHostID,
+                hostLabel: resolvedHostLabel,
+                agentKind: .coding,
+                title: item.displayTitle,
+                subtitle: item.agentDisplayName,
+                route: item.hashRoute,
+                pendingCount: item.pendingApprovalsCount
+            ))
         }
 
         var plannerChats: [FleetPlannerChatItem] = []
@@ -1759,7 +1778,25 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
         ),
            let (data, _) = try? await perform(sessReq, originGuard: originGuard),
            let dto = try? JSONDecoder().decode(FleetSessionsResponseDTO.self, from: data) {
-            for row in dto.sessions where (row.pendingApprovalsCount ?? 0) > 0 {
+            let representatives = Self.deduplicateByRepresentative(
+                dto.sessions,
+                groupKey: { row in
+                    Self.sessionGroupKey(
+                        hostID: hostID,
+                        conversationID: row.agentSessionId,
+                        adopted: row.adopted ?? false,
+                        adoptTargetID: row.adoptTargetId
+                    )
+                },
+                isActive: { row in
+                    Self.isActiveSessionStatus(row.status ?? "running", isResuming: row.resuming ?? false)
+                },
+                updatedAtMs: { row in
+                    row.lastActivityAt ?? row.startedAt ?? row.createdAt ?? 0
+                },
+                tieBreakerID: { $0.id }
+            )
+            for row in representatives where (row.pendingApprovalsCount ?? 0) > 0 {
                 found.append(FleetPendingApprovalItem(
                     approvalID: row.pendingApprovalId,
                     sessionID: row.id,
@@ -1999,6 +2036,134 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
             browserID: dto.browserId.flatMap { NativeBrowserIDValidator.isValid($0) ? $0 : nil },
             chats: chats,
             worktrees: worktrees
+        )
+    }
+
+    /// Terminal session statuses matching `apps/server/src/projects/index.ts`.
+    public static let terminalSessionStatuses: Set<String> = [
+        "exited",
+        "killed",
+        "error",
+        "interrupted",
+    ]
+
+    public static func isActiveSessionStatus(_ status: String, isResuming: Bool) -> Bool {
+        !terminalSessionStatuses.contains(status.lowercased()) || isResuming
+    }
+
+    /// Namespaced grouping key tying resumed/restarted rows back to the same underlying
+    /// conversation (`agentSessionId`) or adopted tmux pane (`adoptTargetId`), scoped by
+    /// `hostID` so distinct Hub hosts never collide.
+    public static func sessionGroupKey(
+        hostID: String?,
+        conversationID: String?,
+        adopted: Bool,
+        adoptTargetID: String?
+    ) -> String? {
+        let scope = hostID ?? "local"
+        if let conv = conversationID?.trimmingCharacters(in: .whitespacesAndNewlines), !conv.isEmpty {
+            return "\(scope):agent:\(conv)"
+        }
+        if adopted,
+           let adopt = adoptTargetID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !adopt.isEmpty {
+            return "\(scope):adopt:\(adopt)"
+        }
+        return nil
+    }
+
+    /// Collapses rows sharing a non-nil group key into a single representative (mirroring
+    /// `apps/server/src/projects/index.ts`'s `representativeSessions`), preferring active
+    /// or resuming rows over terminal rows, then the newest `updatedAtMs`, then a
+    /// deterministic `tieBreakerID`. Ungrouped items pass through unchanged.
+    public static func deduplicateByRepresentative<T>(
+        _ items: [T],
+        groupKey: (T) -> String?,
+        isActive: (T) -> Bool,
+        updatedAtMs: (T) -> Int64,
+        tieBreakerID: (T) -> String,
+        merge: (T, [T]) -> T = { winner, _ in winner }
+    ) -> [T] {
+        var singles: [T] = []
+        var groups: [[T]] = []
+        var groupIndexByKey: [String: Int] = [:]
+        var slots: [(isGroup: Bool, index: Int)] = []
+        slots.reserveCapacity(items.count)
+
+        for item in items {
+            guard let key = groupKey(item) else {
+                slots.append((false, singles.count))
+                singles.append(item)
+                continue
+            }
+            if let existingIdx = groupIndexByKey[key] {
+                groups[existingIdx].append(item)
+            } else {
+                let newIdx = groups.count
+                groupIndexByKey[key] = newIdx
+                groups.append([item])
+                slots.append((true, newIdx))
+            }
+        }
+
+        var result: [T] = []
+        result.reserveCapacity(slots.count)
+        for slot in slots {
+            if !slot.isGroup {
+                result.append(singles[slot.index])
+                continue
+            }
+            let group = groups[slot.index]
+            guard var best = group.first else { continue }
+            var bestActive = isActive(best)
+            var bestUpdated = updatedAtMs(best)
+            var bestID = tieBreakerID(best)
+            for candidate in group.dropFirst() {
+                let candActive = isActive(candidate)
+                let candUpdated = updatedAtMs(candidate)
+                let candID = tieBreakerID(candidate)
+                let isBetter: Bool
+                if candActive != bestActive {
+                    isBetter = candActive
+                } else if candUpdated != bestUpdated {
+                    isBetter = candUpdated > bestUpdated
+                } else {
+                    isBetter = candID > bestID
+                }
+                if isBetter {
+                    best = candidate
+                    bestActive = candActive
+                    bestUpdated = candUpdated
+                    bestID = candID
+                }
+            }
+            result.append(merge(best, group))
+        }
+        return result
+    }
+
+    public static func deduplicateSessions(_ items: [FleetSessionItem]) -> [FleetSessionItem] {
+        deduplicateByRepresentative(
+            items,
+            groupKey: { item in
+                sessionGroupKey(
+                    hostID: item.hostID,
+                    conversationID: item.conversationID,
+                    adopted: item.adopted,
+                    adoptTargetID: item.adoptTargetID
+                )
+            },
+            isActive: { item in
+                isActiveSessionStatus(item.status, isResuming: item.isResuming)
+            },
+            updatedAtMs: { $0.updatedAtMs },
+            tieBreakerID: { $0.sessionID },
+            merge: { winner, group in
+                guard !winner.pinned, group.contains(where: { $0.pinned }) else { return winner }
+                var merged = winner
+                merged.pinned = true
+                return merged
+            }
         )
     }
 

@@ -207,6 +207,8 @@ data class FleetSessionItem(
     val model: String? = null,
     val adopted: Boolean = false,
     val updatedAtMs: Long = 0L,
+    val adoptTargetId: String? = null,
+    val isResuming: Boolean = false,
 ) {
     val id: String = "${hostId ?: "local"}:session:$sessionId"
     val effectiveAwaitingApproval: Boolean = awaitingApproval || pendingApprovalsCount > 0
@@ -741,6 +743,8 @@ private data class FleetProjectsResponseDto(
         val cwd: String? = null,
         val cwdLabel: String? = null,
         val adopted: Boolean? = null,
+        val adoptTargetId: String? = null,
+        val resuming: Boolean? = null,
     )
 
     @Serializable
@@ -785,6 +789,8 @@ private data class FleetSessionsResponseDto(
         val skipPermissionsEnabled: Boolean? = null,
         val model: String? = null,
         val adopted: Boolean? = null,
+        val adoptTargetId: String? = null,
+        val resuming: Boolean? = null,
     )
 }
 
@@ -1002,8 +1008,8 @@ class NativeFleetClient(
             }
         }
 
-        val codingSessions = mutableListOf<FleetSessionItem>()
-        val shellSessions = mutableListOf<FleetSessionItem>()
+        val rawCodingSessions = mutableListOf<FleetSessionItem>()
+        val rawShellSessions = mutableListOf<FleetSessionItem>()
         val pendingApprovals = mutableListOf<FleetPendingApprovalItem>()
 
         sessionsOutcome.first?.sessions?.forEach { row ->
@@ -1037,35 +1043,22 @@ class NativeFleetClient(
                 model = row.model,
                 adopted = row.adopted ?: false,
                 updatedAtMs = updatedAt,
+                adoptTargetId = row.adoptTargetId,
+                isResuming = row.resuming ?: false,
             )
             if (item.isTerminal) {
-                shellSessions.add(item)
+                rawShellSessions.add(item)
             } else {
-                codingSessions.add(item)
-            }
-            if (pendingCount > 0) {
-                pendingApprovals.add(
-                    FleetPendingApprovalItem(
-                        approvalId = row.pendingApprovalId,
-                        sessionId = row.id,
-                        hostId = resolvedHostId,
-                        hostLabel = resolvedHostLabel,
-                        agentKind = NativeApprovalAgentKind.CODING,
-                        title = item.displayTitle,
-                        subtitle = item.agentDisplayName,
-                        route = item.hashRoute,
-                        pendingCount = pendingCount,
-                    ),
-                )
+                rawCodingSessions.add(item)
             }
         }
 
-        val knownShellIds = shellSessions.map { it.sessionId }.toSet()
+        val knownShellIds = rawShellSessions.map { it.sessionId }.toSet()
         projectsOutcome.first?.shells.orEmpty().forEach { row ->
             val sid = row.sessionId ?: row.id
             if (sid in knownShellIds) return@forEach
             val status = row.status ?: if (row.live == true) "running" else "exited"
-            shellSessions.add(
+            rawShellSessions.add(
                 FleetSessionItem(
                     sessionId = sid,
                     conversationId = row.conversationId,
@@ -1085,8 +1078,33 @@ class NativeFleetClient(
                     pinned = row.pinned ?: false,
                     adopted = row.adopted ?: false,
                     updatedAtMs = row.updatedAt ?: 0L,
+                    adoptTargetId = row.adoptTargetId,
+                    isResuming = row.resuming ?: false,
                 ),
             )
+        }
+
+        // Collapse resumed/restarted rows sharing `agentSessionId` (or re-attached adopted
+        // tmux panes sharing `adoptTargetId`), matching server `representativeSessions`.
+        val codingSessions = deduplicateSessions(rawCodingSessions)
+        val shellSessions = deduplicateSessions(rawShellSessions)
+
+        for (item in codingSessions + shellSessions) {
+            if (item.pendingApprovalsCount > 0) {
+                pendingApprovals.add(
+                    FleetPendingApprovalItem(
+                        approvalId = item.pendingApprovalId,
+                        sessionId = item.sessionId,
+                        hostId = resolvedHostId,
+                        hostLabel = resolvedHostLabel,
+                        agentKind = NativeApprovalAgentKind.CODING,
+                        title = item.displayTitle,
+                        subtitle = item.agentDisplayName,
+                        route = item.hashRoute,
+                        pendingCount = item.pendingApprovalsCount,
+                    ),
+                )
+            }
         }
 
         val plannerChats = mutableListOf<FleetPlannerChatItem>()
@@ -1448,7 +1466,25 @@ class NativeFleetClient(
             try {
                 val resp = perform(req, originGuard)
                 val dto = json.decodeFromString<FleetSessionsResponseDto>(resp.body.toString(Charsets.UTF_8))
-                for (row in dto.sessions) {
+                val representatives = deduplicateByRepresentative(
+                    items = dto.sessions,
+                    groupKey = { row ->
+                        sessionGroupKey(
+                            hostId = hostId,
+                            conversationId = row.agentSessionId,
+                            adopted = row.adopted ?: false,
+                            adoptTargetId = row.adoptTargetId,
+                        )
+                    },
+                    isActive = { row ->
+                        isActiveSessionStatus(row.status ?: "running", isResuming = row.resuming ?: false)
+                    },
+                    updatedAtMs = { row ->
+                        row.lastActivityAt ?: row.startedAt ?: row.createdAt ?: 0L
+                    },
+                    tieBreakerId = { it.id },
+                )
+                for (row in representatives) {
                     val count = row.pendingApprovalsCount ?: 0
                     if (count > 0) {
                         found.add(
@@ -1677,6 +1713,133 @@ class NativeFleetClient(
 
     companion object {
         const val MAX_INLINE_APPROVAL_ENRICHMENTS: Int = 5
+
+        /** Terminal session statuses matching `apps/server/src/projects/index.ts`. */
+        val TERMINAL_SESSION_STATUSES: Set<String> = setOf(
+            "exited",
+            "killed",
+            "error",
+            "interrupted",
+        )
+
+        fun isActiveSessionStatus(status: String, isResuming: Boolean): Boolean =
+            status.lowercase() !in TERMINAL_SESSION_STATUSES || isResuming
+
+        /**
+         * Namespaced grouping key tying resumed/restarted rows back to the same underlying
+         * conversation (`agentSessionId`) or adopted tmux pane (`adoptTargetId`), scoped by
+         * [hostId] so distinct Hub hosts never collide.
+         */
+        fun sessionGroupKey(
+            hostId: String?,
+            conversationId: String?,
+            adopted: Boolean,
+            adoptTargetId: String?,
+        ): String? {
+            val scope = hostId ?: "local"
+            val conv = conversationId?.trim().orEmpty()
+            if (conv.isNotEmpty()) return "$scope:agent:$conv"
+            if (adopted) {
+                val adopt = adoptTargetId?.trim().orEmpty()
+                if (adopt.isNotEmpty()) return "$scope:adopt:$adopt"
+            }
+            return null
+        }
+
+        /**
+         * Collapses rows sharing a non-null group key into a single representative (mirroring
+         * `apps/server/src/projects/index.ts`'s `representativeSessions`), preferring active
+         * or resuming rows over terminal rows, then the newest [updatedAtMs], then a
+         * deterministic [tieBreakerId]. Ungrouped items pass through unchanged.
+         */
+        fun <T> deduplicateByRepresentative(
+            items: List<T>,
+            groupKey: (T) -> String?,
+            isActive: (T) -> Boolean,
+            updatedAtMs: (T) -> Long,
+            tieBreakerId: (T) -> String,
+            merge: (T, List<T>) -> T = { winner, _ -> winner },
+        ): List<T> {
+            val singles = mutableListOf<T>()
+            val groups = mutableListOf<MutableList<T>>()
+            val groupIndexByKey = HashMap<String, Int>()
+            val slots = ArrayList<Pair<Boolean, Int>>(items.size)
+
+            for (item in items) {
+                val key = groupKey(item)
+                if (key == null) {
+                    slots.add(false to singles.size)
+                    singles.add(item)
+                    continue
+                }
+                val existingIdx = groupIndexByKey[key]
+                if (existingIdx != null) {
+                    groups[existingIdx].add(item)
+                } else {
+                    val newIdx = groups.size
+                    groupIndexByKey[key] = newIdx
+                    groups.add(mutableListOf(item))
+                    slots.add(true to newIdx)
+                }
+            }
+
+            val result = ArrayList<T>(slots.size)
+            for ((isGroup, index) in slots) {
+                if (!isGroup) {
+                    result.add(singles[index])
+                    continue
+                }
+                val group = groups[index]
+                var best = group[0]
+                var bestActive = isActive(best)
+                var bestUpdated = updatedAtMs(best)
+                var bestId = tieBreakerId(best)
+                for (i in 1 until group.size) {
+                    val candidate = group[i]
+                    val candActive = isActive(candidate)
+                    val candUpdated = updatedAtMs(candidate)
+                    val candId = tieBreakerId(candidate)
+                    val isBetter = when {
+                        candActive != bestActive -> candActive
+                        candUpdated != bestUpdated -> candUpdated > bestUpdated
+                        else -> candId > bestId
+                    }
+                    if (isBetter) {
+                        best = candidate
+                        bestActive = candActive
+                        bestUpdated = candUpdated
+                        bestId = candId
+                    }
+                }
+                result.add(merge(best, group))
+            }
+            return result
+        }
+
+        fun deduplicateSessions(items: List<FleetSessionItem>): List<FleetSessionItem> =
+            deduplicateByRepresentative(
+                items = items,
+                groupKey = { item ->
+                    sessionGroupKey(
+                        hostId = item.hostId,
+                        conversationId = item.conversationId,
+                        adopted = item.adopted,
+                        adoptTargetId = item.adoptTargetId,
+                    )
+                },
+                isActive = { item ->
+                    isActiveSessionStatus(item.status, isResuming = item.isResuming)
+                },
+                updatedAtMs = { it.updatedAtMs },
+                tieBreakerId = { it.sessionId },
+                merge = { winner, group ->
+                    if (!winner.pinned && group.any { it.pinned }) {
+                        winner.copy(pinned = true)
+                    } else {
+                        winner
+                    }
+                },
+            )
 
         fun sortSessions(items: List<FleetSessionItem>): List<FleetSessionItem> =
             items.sortedWith(

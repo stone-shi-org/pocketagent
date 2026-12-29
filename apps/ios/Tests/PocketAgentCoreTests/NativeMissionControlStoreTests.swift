@@ -699,4 +699,78 @@ final class NativeMissionControlStoreTests: XCTestCase {
         XCTAssertEqual(runCard.hostID, "h2")
         XCTAssertEqual(runCard.model, "GPT-5")
     }
+
+    func testFleetAndMissionControlDeduplicateSessionsAndSupersededApprovals() async throws {
+        let profile = try Self.makeProfile(kind: .standalone)
+        let transport = MockMissionHTTPTransport()
+        transport.handler = { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let json: String
+            switch url.path {
+            case "/api/sessions":
+                json = """
+                {
+                  "sessions": [
+                    {"id":"s-old-killed","title":"Dup Chat","agent":"agy","status":"killed","transport":"structured","agentSessionId":"conv-1","lastActivityAt":2000,"pendingApprovalsCount":1,"pendingApprovalId":"stale-ap"},
+                    {"id":"s-live","title":"Dup Chat","agent":"agy","status":"running","transport":"structured","agentSessionId":"conv-1","lastActivityAt":1500},
+                    {"id":"s-dead-1","title":"Old Chat","agent":"agy","status":"killed","transport":"structured","agentSessionId":"conv-2","lastActivityAt":1000},
+                    {"id":"s-dead-2","title":"Old Chat","agent":"agy","status":"exited","transport":"structured","agentSessionId":"conv-2","lastActivityAt":3000},
+                    {"id":"s-resuming","title":"Boot Chat","agent":"claude","status":"killed","resuming":true,"transport":"structured","agentSessionId":"conv-3","lastActivityAt":1000},
+                    {"id":"s-resuming-old","title":"Boot Chat","agent":"claude","status":"killed","resuming":false,"transport":"structured","agentSessionId":"conv-3","lastActivityAt":4000},
+                    {"id":"sh-old","title":"tmux","agent":"shell","status":"exited","transport":"terminal","adopted":true,"adoptTargetId":"pane-7","lastActivityAt":1000},
+                    {"id":"sh-live","title":"tmux","agent":"shell","status":"running","transport":"terminal","adopted":true,"adoptTargetId":"pane-7","lastActivityAt":2000}
+                  ]
+                }
+                """
+            case "/api/projects":
+                json = """
+                {
+                  "projects": [
+                    {
+                      "cwd": "/repo",
+                      "name": "Repo",
+                      "chats": [
+                        {"id":"c1","sessionId":"s-old-killed","conversationId":"conv-1","pinned":true},
+                        {"id":"c2","sessionId":"s-dead-1","pinned":true}
+                      ]
+                    }
+                  ],
+                  "shells": [
+                    {"id":"sh-proj","sessionId":"sh-proj","title":"tmux","agent":"shell","transport":"terminal","adopted":true,"adoptTargetId":"pane-7","live":false,"status":"exited","pinned":true,"updatedAt":500}
+                  ]
+                }
+                """
+            case "/api/planner/chats":
+                json = #"{"chats":[]}"#
+            case "/api/notes/vaults":
+                json = #"{"vaults":[]}"#
+            default:
+                return (Data("{}".utf8), Self.makeHTTP(url: url, status: 404))
+            }
+            return (Data(json.utf8), Self.makeHTTP(url: url, status: 200))
+        }
+
+        let fleetClient = NativeFleetClient(
+            transport: transport,
+            cookieProvider: MockMissionCookieProvider(header: "pocketagent_sid=ok")
+        )
+        let fleet = try await fleetClient.fetchHomeSnapshot(profile: profile, selectedHostID: nil)
+        XCTAssertEqual(fleet.sessions.map(\.sessionID), ["s-live", "s-dead-2", "s-resuming"])
+        XCTAssertEqual(fleet.sessions.map(\.pinned), [true, true, false])
+        XCTAssertEqual(fleet.shells.map(\.sessionID), ["sh-live"])
+        XCTAssertEqual(fleet.shells.first?.pinned, true)
+        XCTAssertTrue(fleet.pendingApprovals.isEmpty)
+
+        let missionClient = NativeMissionControlClient(
+            transport: transport,
+            cookieProvider: MockMissionCookieProvider(header: "pocketagent_sid=ok")
+        )
+        let board = try await missionClient.fetchBoardSnapshot(profile: profile)
+        let cardsByID = Dictionary(uniqueKeysWithValues: board.cards.map { ($0.itemID, $0) })
+        XCTAssertEqual(Set(cardsByID.keys), Set(["s-live", "s-dead-2", "s-resuming", "sh-live"]))
+        XCTAssertEqual(cardsByID["s-live"]?.pinned, true)
+        XCTAssertEqual(cardsByID["s-dead-2"]?.pinned, true)
+        XCTAssertEqual(cardsByID["s-resuming"]?.pinned, false)
+        XCTAssertTrue(board.cards.allSatisfy { !$0.awaitingApproval })
+    }
 }

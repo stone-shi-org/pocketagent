@@ -100,4 +100,91 @@ final class NativeChatPolishTests: XCTestCase {
         XCTAssertEqual(groups[2].bodyItems.map(\.id), [a2.id])
         XCTAssertEqual(NativeChatTurnGrouper.group([]), [])
     }
+
+    func testDeduplicateSessionsCollapsesAndPreservesPins() {
+        func make(
+            id: String,
+            conv: String? = nil,
+            host: String? = "h1",
+            status: String = "killed",
+            isLive: Bool = false,
+            pinned: Bool = false,
+            adopted: Bool = false,
+            updatedAt: Int64 = 100,
+            adoptTarget: String? = nil,
+            resuming: Bool = false
+        ) -> FleetSessionItem {
+            FleetSessionItem(
+                sessionID: id,
+                conversationID: conv,
+                hostID: host,
+                title: id,
+                agent: adopted ? "shell" : "agy",
+                agentDisplayName: adopted ? "Shell" : "Antigravity CLI",
+                cwd: "/repo",
+                workspaceLabel: "repo",
+                transport: adopted ? .terminal : .structured,
+                status: status,
+                isLive: isLive,
+                isBusy: false,
+                pinned: pinned,
+                adopted: adopted,
+                updatedAtMs: updatedAt,
+                adoptTargetID: adoptTarget,
+                isResuming: resuming
+            )
+        }
+
+        // 1. Live row beats newer killed row; pin from superseded row carries over.
+        let c1Old = make(id: "s1", conv: "conv-1", status: "killed", pinned: true, updatedAt: 500)
+        let c1Live = make(id: "s2", conv: "conv-1", status: "running", isLive: true, pinned: false, updatedAt: 200)
+        let c1Older = make(id: "s0", conv: "conv-1", status: "exited", pinned: false, updatedAt: 100)
+
+        // 2. Multiple terminal rows pick newest updatedAtMs; exact tie picks higher sessionID deterministically.
+        let c2A = make(id: "a", conv: "conv-2", status: "killed", updatedAt: 300)
+        let c2B = make(id: "b", conv: "conv-2", status: "error", updatedAt: 300)
+        let c2Old = make(id: "z", conv: "conv-2", status: "killed", updatedAt: 100)
+
+        // 3. Resuming terminal row beats newer non-resuming terminal row.
+        let c3Resuming = make(id: "r1", conv: "conv-3", status: "killed", updatedAt: 100, resuming: true)
+        let c3Dead = make(id: "r2", conv: "conv-3", status: "interrupted", updatedAt: 900, resuming: false)
+
+        // 4. Adopted tmux panes collapse by adoptTargetID; non-adopted rows with same target do not.
+        let adOld = make(id: "sh1", status: "exited", pinned: true, adopted: true, updatedAt: 100, adoptTarget: "pane-9")
+        let adLive = make(id: "sh2", status: "running", isLive: true, adopted: true, updatedAt: 50, adoptTarget: "pane-9")
+        let nonAd1 = make(id: "na1", status: "exited", adopted: false, updatedAt: 100, adoptTarget: "pane-9")
+        let nonAd2 = make(id: "na2", status: "exited", adopted: false, updatedAt: 200, adoptTarget: "pane-9")
+
+        // 5. Ungrouped rows (nil or whitespace-only conversationID) pass through unchanged.
+        let ug1 = make(id: "u1", conv: nil)
+        let ug2 = make(id: "u2", conv: "   ")
+
+        // 6. Same conversationID on distinct hosts (and local nil) never collide.
+        let otherHost = make(id: "oh", conv: "conv-1", host: "h2", status: "killed", updatedAt: 999)
+        let localHost = make(id: "lh", conv: "conv-1", host: nil, status: "killed", updatedAt: 999)
+
+        let input = [
+            c1Old, c1Live, c1Older,
+            c2A, c2B, c2Old,
+            c3Resuming, c3Dead,
+            adOld, adLive, nonAd1, nonAd2,
+            ug1, ug2,
+            otherHost, localHost,
+        ]
+        let deduped = NativeFleetClient.deduplicateSessions(input)
+        let byID = Dictionary(uniqueKeysWithValues: deduped.map { ($0.sessionID, $0) })
+
+        XCTAssertEqual(
+            Set(deduped.map(\.sessionID)),
+            Set(["s2", "b", "r1", "sh2", "na1", "na2", "u1", "u2", "oh", "lh"])
+        )
+        XCTAssertTrue(byID["s2"]?.pinned == true)
+        XCTAssertTrue(byID["sh2"]?.pinned == true)
+        XCTAssertFalse(byID["oh"]?.pinned == true)
+        XCTAssertFalse(byID["lh"]?.pinned == true)
+
+        // Exact tie stays deterministic regardless of input ordering.
+        let reversedTie = NativeFleetClient.deduplicateSessions([c2B, c2A])
+        XCTAssertEqual(reversedTie.map(\.sessionID), ["b"])
+    }
 }

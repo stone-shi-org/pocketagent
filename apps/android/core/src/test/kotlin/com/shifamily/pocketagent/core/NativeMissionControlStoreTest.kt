@@ -491,4 +491,72 @@ class NativeMissionControlStoreTest {
         assertTrue(ok is AttentionApprovalActionOutcome.Resolved)
         assertNull(store.currentState.errorMessage)
     }
+
+    @Test
+    fun fleetAndMissionControlDeduplicateSessionsAndSupersededApprovals() = runTest {
+        val sessionsJson = """
+            {
+              "sessions": [
+                {"id":"s-old-killed","title":"Dup Chat","agent":"agy","status":"killed","transport":"structured","agentSessionId":"conv-1","lastActivityAt":2000,"pendingApprovalsCount":1,"pendingApprovalId":"stale-ap"},
+                {"id":"s-live","title":"Dup Chat","agent":"agy","status":"running","transport":"structured","agentSessionId":"conv-1","lastActivityAt":1500},
+                {"id":"s-dead-1","title":"Old Chat","agent":"agy","status":"killed","transport":"structured","agentSessionId":"conv-2","lastActivityAt":1000},
+                {"id":"s-dead-2","title":"Old Chat","agent":"agy","status":"exited","transport":"structured","agentSessionId":"conv-2","lastActivityAt":3000},
+                {"id":"s-resuming","title":"Boot Chat","agent":"claude","status":"killed","resuming":true,"transport":"structured","agentSessionId":"conv-3","lastActivityAt":1000},
+                {"id":"s-resuming-old","title":"Boot Chat","agent":"claude","status":"killed","resuming":false,"transport":"structured","agentSessionId":"conv-3","lastActivityAt":4000},
+                {"id":"sh-old","title":"tmux","agent":"shell","status":"exited","transport":"terminal","adopted":true,"adoptTargetId":"pane-7","lastActivityAt":1000},
+                {"id":"sh-live","title":"tmux","agent":"shell","status":"running","transport":"terminal","adopted":true,"adoptTargetId":"pane-7","lastActivityAt":2000}
+              ]
+            }
+        """.trimIndent()
+        val projectsJson = """
+            {
+              "projects": [
+                {
+                  "cwd": "/repo",
+                  "name": "Repo",
+                  "chats": [
+                    {"id":"c1","sessionId":"s-old-killed","conversationId":"conv-1","pinned":true},
+                    {"id":"c2","sessionId":"s-dead-1","pinned":true}
+                  ]
+                }
+              ],
+              "shells": [
+                {"id":"sh-proj","sessionId":"sh-proj","title":"tmux","agent":"shell","transport":"terminal","adopted":true,"adoptTargetId":"pane-7","live":false,"status":"exited","pinned":true,"updatedAt":500}
+              ]
+            }
+        """.trimIndent()
+        val transport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse = when {
+                request.url.endsWith("/api/sessions") -> HttpResponse(200, sessionsJson.toByteArray())
+                request.url.endsWith("/api/projects") -> HttpResponse(200, projectsJson.toByteArray())
+                request.url.endsWith("/api/planner/chats") -> HttpResponse(200, """{"chats":[]}""".toByteArray())
+                request.url.endsWith("/api/notes/vaults") -> HttpResponse(200, """{"vaults":[]}""".toByteArray())
+                else -> HttpResponse(404, ByteArray(0))
+            }
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int = 200
+        }
+
+        val fleetClient = NativeFleetClient(transport = transport, cookieHeaderProvider = { "pocketagent_sid=ok" })
+        val fleet = fleetClient.fetchHomeSnapshot(profile)
+        assertEquals(listOf("s-live", "s-dead-2", "s-resuming"), fleet.sessions.map { it.sessionId })
+        assertEquals(listOf(true, true, false), fleet.sessions.map { it.pinned })
+        assertEquals(listOf("sh-live"), fleet.shells.map { it.sessionId })
+        assertEquals(true, fleet.shells.firstOrNull()?.pinned)
+        assertTrue(fleet.pendingApprovals.isEmpty())
+
+        val missionClient = NativeMissionControlClient(transport = transport, cookieHeaderProvider = { "pocketagent_sid=ok" })
+        val board = missionClient.fetchBoardSnapshot(profile)
+        val cardsById = board.cards.associateBy { it.itemId }
+        assertEquals(setOf("s-live", "s-dead-2", "s-resuming", "sh-live"), cardsById.keys)
+        assertEquals(true, cardsById["s-live"]?.pinned)
+        assertEquals(true, cardsById["s-dead-2"]?.pinned)
+        assertEquals(false, cardsById["s-resuming"]?.pinned)
+        assertTrue(board.cards.none { it.awaitingApproval })
+    }
 }

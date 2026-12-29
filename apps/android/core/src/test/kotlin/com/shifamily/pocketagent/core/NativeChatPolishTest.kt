@@ -1,6 +1,7 @@
 package com.shifamily.pocketagent.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -86,5 +87,84 @@ class NativeChatPolishTest {
         assertEquals(u2.stableId, groups[2].promptItem?.stableId)
         assertEquals(listOf(a2.stableId), groups[2].bodyItems.map { it.stableId })
         assertTrue(NativeChatTurnGrouper.group(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun deduplicateSessionsCollapsesAndPreservesPins() {
+        fun make(
+            id: String,
+            conv: String? = null,
+            host: String? = "h1",
+            status: String = "killed",
+            isLive: Boolean = false,
+            pinned: Boolean = false,
+            adopted: Boolean = false,
+            updatedAt: Long = 100L,
+            adoptTarget: String? = null,
+            resuming: Boolean = false,
+        ) = FleetSessionItem(
+            sessionId = id,
+            conversationId = conv,
+            hostId = host,
+            title = id,
+            agent = if (adopted) "shell" else "agy",
+            agentDisplayName = if (adopted) "Shell" else "Antigravity CLI",
+            cwd = "/repo",
+            workspaceLabel = "repo",
+            transport = if (adopted) FleetSessionTransport.TERMINAL else FleetSessionTransport.STRUCTURED,
+            status = status,
+            isLive = isLive,
+            isBusy = false,
+            pinned = pinned,
+            adopted = adopted,
+            updatedAtMs = updatedAt,
+            adoptTargetId = adoptTarget,
+            isResuming = resuming,
+        )
+
+        val c1Old = make(id = "s1", conv = "conv-1", status = "killed", pinned = true, updatedAt = 500L)
+        val c1Live = make(id = "s2", conv = "conv-1", status = "running", isLive = true, updatedAt = 200L)
+        val c1Older = make(id = "s0", conv = "conv-1", status = "exited", updatedAt = 100L)
+
+        val c2A = make(id = "a", conv = "conv-2", status = "killed", updatedAt = 300L)
+        val c2B = make(id = "b", conv = "conv-2", status = "error", updatedAt = 300L)
+        val c2Old = make(id = "z", conv = "conv-2", status = "killed", updatedAt = 100L)
+
+        val c3Resuming = make(id = "r1", conv = "conv-3", status = "killed", updatedAt = 100L, resuming = true)
+        val c3Dead = make(id = "r2", conv = "conv-3", status = "interrupted", updatedAt = 900L, resuming = false)
+
+        val adOld = make(id = "sh1", status = "exited", pinned = true, adopted = true, updatedAt = 100L, adoptTarget = "pane-9")
+        val adLive = make(id = "sh2", status = "running", isLive = true, adopted = true, updatedAt = 50L, adoptTarget = "pane-9")
+        val nonAd1 = make(id = "na1", status = "exited", adopted = false, updatedAt = 100L, adoptTarget = "pane-9")
+        val nonAd2 = make(id = "na2", status = "exited", adopted = false, updatedAt = 200L, adoptTarget = "pane-9")
+
+        val ug1 = make(id = "u1", conv = null)
+        val ug2 = make(id = "u2", conv = "   ")
+
+        val otherHost = make(id = "oh", conv = "conv-1", host = "h2", status = "killed", updatedAt = 999L)
+        val localHost = make(id = "lh", conv = "conv-1", host = null, status = "killed", updatedAt = 999L)
+
+        val deduped = NativeFleetClient.deduplicateSessions(
+            listOf(
+                c1Old, c1Live, c1Older,
+                c2A, c2B, c2Old,
+                c3Resuming, c3Dead,
+                adOld, adLive, nonAd1, nonAd2,
+                ug1, ug2,
+                otherHost, localHost,
+            ),
+        )
+        val byId = deduped.associateBy { it.sessionId }
+
+        assertEquals(
+            setOf("s2", "b", "r1", "sh2", "na1", "na2", "u1", "u2", "oh", "lh"),
+            byId.keys,
+        )
+        assertTrue(byId["s2"]?.pinned == true)
+        assertTrue(byId["sh2"]?.pinned == true)
+        assertFalse(byId["oh"]?.pinned == true)
+        assertFalse(byId["lh"]?.pinned == true)
+
+        assertEquals(listOf("b"), NativeFleetClient.deduplicateSessions(listOf(c2B, c2A)).map { it.sessionId })
     }
 }

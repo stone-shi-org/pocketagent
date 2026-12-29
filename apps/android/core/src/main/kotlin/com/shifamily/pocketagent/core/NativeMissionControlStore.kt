@@ -490,6 +490,7 @@ private data class MissionSessionsDto(val sessions: List<SessionDto> = emptyList
         val workspaceLabel: String? = null,
         val status: String? = null,
         val transport: String? = null,
+        val agentSessionId: String? = null,
         val busy: Boolean? = null,
         val busySince: Long? = null,
         val resuming: Boolean? = null,
@@ -503,6 +504,7 @@ private data class MissionSessionsDto(val sessions: List<SessionDto> = emptyList
         val skipPermissionsEnabled: Boolean? = null,
         val model: String? = null,
         val adopted: Boolean? = null,
+        val adoptTargetId: String? = null,
         val gitBranch: String? = null,
     )
 }
@@ -530,7 +532,11 @@ private data class MissionPlannerChatsDto(val chats: List<ChatDto> = emptyList()
 @Serializable
 private data class MissionProjectsDto(val projects: List<ProjectDto> = emptyList()) {
     @Serializable
-    data class ChatDto(val sessionId: String? = null, val pinned: Boolean? = null)
+    data class ChatDto(
+        val sessionId: String? = null,
+        val conversationId: String? = null,
+        val pinned: Boolean? = null,
+    )
 
     @Serializable
     data class ProjectDto(
@@ -826,11 +832,39 @@ class NativeMissionControlClient(
 
         val projectContextByCwd = mutableMapOf<String, Pair<String, String?>>()
         val pinnedSessionIds = mutableSetOf<String>()
-        projects?.projects?.let { indexProjects(it, projectContextByCwd, pinnedSessionIds) }
+        val pinnedConversationIds = mutableSetOf<String>()
+        projects?.projects?.let { indexProjects(it, projectContextByCwd, pinnedSessionIds, pinnedConversationIds) }
+
+        val annotatedSessions = sessions?.sessions.orEmpty().map { row ->
+            val isPinned = row.id in pinnedSessionIds ||
+                (row.agentSessionId != null && row.agentSessionId in pinnedConversationIds)
+            row to isPinned
+        }
+        val representativeSessions = NativeFleetClient.deduplicateByRepresentative(
+            items = annotatedSessions,
+            groupKey = { (row, _) ->
+                NativeFleetClient.sessionGroupKey(
+                    hostId = hostId,
+                    conversationId = row.agentSessionId,
+                    adopted = row.adopted ?: false,
+                    adoptTargetId = row.adoptTargetId,
+                )
+            },
+            isActive = { (row, _) ->
+                NativeFleetClient.isActiveSessionStatus(row.status ?: "running", isResuming = row.resuming ?: false)
+            },
+            updatedAtMs = { (row, _) ->
+                row.lastActivityAt ?: row.startedAt ?: row.createdAt ?: 0L
+            },
+            tieBreakerId = { (row, _) -> row.id },
+            merge = { winner, group ->
+                winner.first to (winner.second || group.any { it.second })
+            },
+        )
 
         val cards = mutableListOf<MissionControlCard>()
 
-        sessions?.sessions.orEmpty().forEach { row ->
+        representativeSessions.forEach { (row, isPinned) ->
             val status = row.status ?: "running"
             val isLive = status == "running" || status == "starting"
             val isResuming = row.resuming ?: false
@@ -869,7 +903,7 @@ class NativeMissionControlClient(
                     pendingApprovalsCount = pendingCount,
                     pendingApprovalId = row.pendingApprovalId,
                     unread = row.unread ?: false,
-                    pinned = row.id in pinnedSessionIds,
+                    pinned = isPinned,
                     adopted = row.adopted ?: false,
                     skipPermissionsEnabled = row.skipPermissionsEnabled ?: false,
                 ),
@@ -1038,13 +1072,15 @@ class NativeMissionControlClient(
         projects: List<MissionProjectsDto.ProjectDto>,
         contextByCwd: MutableMap<String, Pair<String, String?>>,
         pinnedSessionIds: MutableSet<String>,
+        pinnedConversationIds: MutableSet<String>,
     ) {
         for (proj in projects) {
             contextByCwd[proj.cwd] = proj.name to proj.gitBranch
             proj.chats.orEmpty().filter { it.pinned == true }.forEach { chat ->
                 chat.sessionId?.let { pinnedSessionIds.add(it) }
+                chat.conversationId?.let { pinnedConversationIds.add(it) }
             }
-            proj.worktrees?.let { indexProjects(it, contextByCwd, pinnedSessionIds) }
+            proj.worktrees?.let { indexProjects(it, contextByCwd, pinnedSessionIds, pinnedConversationIds) }
         }
     }
 

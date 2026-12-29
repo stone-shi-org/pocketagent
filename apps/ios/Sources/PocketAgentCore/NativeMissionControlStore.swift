@@ -632,6 +632,7 @@ private struct MissionSessionsDTO: Decodable {
         let workspaceLabel: String?
         let status: String?
         let transport: String?
+        let agentSessionId: String?
         let busy: Bool?
         let busySince: Int64?
         let resuming: Bool?
@@ -645,6 +646,7 @@ private struct MissionSessionsDTO: Decodable {
         let skipPermissionsEnabled: Bool?
         let model: String?
         let adopted: Bool?
+        let adoptTargetId: String?
         let gitBranch: String?
     }
     let sessions: [SessionDTO]
@@ -672,6 +674,7 @@ private struct MissionPlannerChatsDTO: Decodable {
 private struct MissionProjectsDTO: Decodable {
     struct ChatDTO: Decodable {
         let sessionId: String?
+        let conversationId: String?
         let pinned: Bool?
     }
     struct ProjectDTO: Decodable {
@@ -971,17 +974,50 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
 
         var projectContextByCwd: [String: (name: String, branch: String?)] = [:]
         var pinnedSessionIDs: Set<String> = []
+        var pinnedConversationIDs: Set<String> = []
         if let projectList = projects?.projects {
             Self.indexProjects(
                 projectList,
                 contextByCwd: &projectContextByCwd,
-                pinnedSessionIDs: &pinnedSessionIDs
+                pinnedSessionIDs: &pinnedSessionIDs,
+                pinnedConversationIDs: &pinnedConversationIDs
             )
         }
 
+        let annotatedSessions: [(row: MissionSessionsDTO.SessionDTO, pinned: Bool)] =
+            (sessions?.sessions ?? []).map { row in
+                let isPinned = pinnedSessionIDs.contains(row.id)
+                    || (row.agentSessionId.map { pinnedConversationIDs.contains($0) } ?? false)
+                return (row: row, pinned: isPinned)
+            }
+        let representativeSessions = NativeFleetClient.deduplicateByRepresentative(
+            annotatedSessions,
+            groupKey: { entry in
+                NativeFleetClient.sessionGroupKey(
+                    hostID: hostID,
+                    conversationID: entry.row.agentSessionId,
+                    adopted: entry.row.adopted ?? false,
+                    adoptTargetID: entry.row.adoptTargetId
+                )
+            },
+            isActive: { entry in
+                NativeFleetClient.isActiveSessionStatus(
+                    entry.row.status ?? "running",
+                    isResuming: entry.row.resuming ?? false
+                )
+            },
+            updatedAtMs: { entry in
+                entry.row.lastActivityAt ?? entry.row.startedAt ?? entry.row.createdAt ?? 0
+            },
+            tieBreakerID: { $0.row.id },
+            merge: { winner, group in
+                (row: winner.row, pinned: winner.pinned || group.contains(where: { $0.pinned }))
+            }
+        )
+
         var cards: [MissionControlCard] = []
 
-        for row in sessions?.sessions ?? [] {
+        for (row, isPinned) in representativeSessions {
             let status = row.status ?? "running"
             let isLive = status == "running" || status == "starting"
             let isResuming = row.resuming ?? false
@@ -1022,7 +1058,7 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
                 pendingApprovalsCount: pendingCount,
                 pendingApprovalID: row.pendingApprovalId,
                 unread: row.unread ?? false,
-                pinned: pinnedSessionIDs.contains(row.id),
+                pinned: isPinned,
                 adopted: row.adopted ?? false,
                 skipPermissionsEnabled: row.skipPermissionsEnabled ?? false
             ))
@@ -1247,7 +1283,8 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
     private static func indexProjects(
         _ projects: [MissionProjectsDTO.ProjectDTO],
         contextByCwd: inout [String: (name: String, branch: String?)],
-        pinnedSessionIDs: inout Set<String>
+        pinnedSessionIDs: inout Set<String>,
+        pinnedConversationIDs: inout Set<String>
     ) {
         for proj in projects {
             contextByCwd[proj.cwd] = (proj.name, proj.gitBranch)
@@ -1255,9 +1292,17 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
                 if let sid = chat.sessionId {
                     pinnedSessionIDs.insert(sid)
                 }
+                if let cid = chat.conversationId {
+                    pinnedConversationIDs.insert(cid)
+                }
             }
             if let worktrees = proj.worktrees {
-                indexProjects(worktrees, contextByCwd: &contextByCwd, pinnedSessionIDs: &pinnedSessionIDs)
+                indexProjects(
+                    worktrees,
+                    contextByCwd: &contextByCwd,
+                    pinnedSessionIDs: &pinnedSessionIDs,
+                    pinnedConversationIDs: &pinnedConversationIDs
+                )
             }
         }
     }
