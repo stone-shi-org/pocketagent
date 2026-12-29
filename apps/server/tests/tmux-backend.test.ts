@@ -272,7 +272,7 @@ describeTmux('TmuxBackend', () => {
   it('does not leak the PocketAgent namespace into the pane', async () => {
     const { handle, output } = await startShell('env');
     await sleep(600);
-    handle.write('echo LEAKS=$(env | grep -c POCKETAGENT)\n');
+    handle.write("echo LEAKS=$(env | grep -c '^POCKETAGENT_' || true)\n");
     await waitFor(() => /LEAKS=\d+/.test(output()), { timeout: 10_000 });
     expect(output()).toContain('LEAKS=0');
   });

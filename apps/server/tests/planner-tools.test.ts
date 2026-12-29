@@ -975,14 +975,24 @@ describe('exec_command', () => {
   });
 
   it('strips POCKETAGENT_ environment variables from the child', async () => {
-    t = await createTestApp();
-    const tool = findPlannerTool('exec_command')!;
-    const result = await runText(tool, depsFor(t), {
-      cwd: t.projectDir,
-      command: 'env | grep -c POCKETAGENT_ || true',
-    });
-    expect(result).toContain('exit code 0');
-    expect(result).toMatch(/(^|\n)0\n/);
+    const prevCanary = process.env.POCKETAGENT_TEST_CANARY_SECRET;
+    process.env.POCKETAGENT_TEST_CANARY_SECRET = 'must-never-leak-exec';
+    try {
+      t = await createTestApp();
+      const tool = findPlannerTool('exec_command')!;
+      const result = await runText(tool, depsFor(t), {
+        cwd: t.projectDir,
+        // Anchor to variable names so unrelated host/CI variables (e.g.
+        // Bamboo's `bamboo_POCKETAGENT_*` plan vars) never false-positive.
+        command: "env | grep -c '^POCKETAGENT_' || true",
+      });
+      expect(result).toContain('exit code 0');
+      expect(result).toMatch(/(^|\n)0\n/);
+      expect(result).not.toContain('must-never-leak-exec');
+    } finally {
+      if (prevCanary === undefined) delete process.env.POCKETAGENT_TEST_CANARY_SECRET;
+      else process.env.POCKETAGENT_TEST_CANARY_SECRET = prevCanary;
+    }
   });
 
   it('reports empty command without running anything', async () => {

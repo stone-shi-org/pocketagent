@@ -1031,12 +1031,21 @@ describe.skipIf(process.platform === 'win32')('PTY lifecycle (POSIX bash PTY)', 
   });
 
   it('does not leak the master token into the child environment', async () => {
-    const id = await createShellSession(t);
-    const session = t.context.sessions.getOrThrow(id);
-    await sleep(300);
-    session.write('echo "TOKENCOUNT=$(env | grep -c POCKETAGENT || true)"\n');
-    const output = await waitForOutput(t, id, 'TOKENCOUNT=0');
-    expect(output).toContain('TOKENCOUNT=0');
+    const prevToken = process.env.POCKETAGENT_AUTH_TOKEN;
+    process.env.POCKETAGENT_AUTH_TOKEN = 'must-never-leak-pty';
+    try {
+      const id = await createShellSession(t);
+      const session = t.context.sessions.getOrThrow(id);
+      await sleep(300);
+      // Anchor to variable names so unrelated host/CI variables (e.g.
+      // Bamboo's `bamboo_POCKETAGENT_*` plan vars) never false-positive.
+      session.write('echo "TOKENCOUNT=$(env | grep -c \'^POCKETAGENT_\' || true)"\n');
+      const output = await waitForOutput(t, id, 'TOKENCOUNT=0');
+      expect(output).toContain('TOKENCOUNT=0');
+    } finally {
+      if (prevToken === undefined) delete process.env.POCKETAGENT_AUTH_TOKEN;
+      else process.env.POCKETAGENT_AUTH_TOKEN = prevToken;
+    }
   });
 
   it('propagates a resize to the child process', async () => {
