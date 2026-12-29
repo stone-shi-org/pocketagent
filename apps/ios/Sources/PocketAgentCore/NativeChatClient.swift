@@ -153,7 +153,7 @@ public enum NativeChatApprovalChoice: String, Equatable, Hashable, Sendable {
 /// Normalized PocketAgent `AgentEvent` (`packages/protocol/src/agent-events.ts`).
 /// Unknown future event kinds decode cleanly as `.unknown` rather than throwing.
 public enum NativeChatEvent: Equatable, Sendable {
-    case userPrompt(id: String, text: String, attachmentNames: [String])
+    case userPrompt(id: String, text: String, attachmentNames: [String], hasImage: Bool = false)
     case text(id: String, text: String, interim: Bool)
     case textDelta(id: String, text: String)
     case thinking(id: String, text: String)
@@ -182,7 +182,7 @@ public enum NativeChatEvent: Equatable, Sendable {
     /// active turn stream (mirrors `eventKey()` in `PlannerChatPane.tsx`).
     public var deduplicationKey: String? {
         switch self {
-        case .userPrompt(let id, _, _): return "user_prompt:\(id)"
+        case .userPrompt(let id, _, _, _): return "user_prompt:\(id)"
         case .text(let id, _, _): return "text:\(id)"
         case .thinking(let id, _): return "thinking:\(id)"
         case .toolUse(let id, _, _, _, _): return "tool_use:\(id)"
@@ -249,7 +249,9 @@ public enum NativeChatEventParser {
             let text = (raw["text"] as? String) ?? ""
             let attachmentDicts = raw["attachments"] as? [[String: Any]] ?? []
             let names = attachmentDicts.compactMap { $0["name"] as? String }
-            return .userPrompt(id: id, text: text, attachmentNames: names)
+            let imageDict = raw["image"] as? [String: Any]
+            let hasImage = (imageDict?["data"] as? String).map { !$0.isEmpty } ?? false
+            return .userPrompt(id: id, text: text, attachmentNames: names, hasImage: hasImage)
 
         case "text":
             let id = (raw["id"] as? String) ?? UUID().uuidString

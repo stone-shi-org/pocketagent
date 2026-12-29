@@ -514,11 +514,13 @@ final class MacFastPathTests: XCTestCase {
         func seed() async throws {
             await homeStore.refresh(for: profile)
             await chatStore.open(target: target, profile: profile)
+            chatStore.applyEvent(.userPrompt(id: "u-img", text: "", attachmentNames: [], hasImage: true), source: .history)
             chatStore.draftText = "unsent secret draft"
             if let key = chatStore.activeSessionKey {
                 _ = try queueStore.enqueueSessionLocalFollowUp("queued secret", for: key)
             }
             XCTAssertFalse(homeStore.sessions.isEmpty)
+            XCTAssertTrue(chatStore.promptHasImageIDs.contains("msg:u-img"))
             XCTAssertEqual(queueStore.draftCount, 1)
             if let key = chatStore.activeSessionKey {
                 XCTAssertEqual(queueStore.queuedCount(for: key), 1)
@@ -530,6 +532,7 @@ final class MacFastPathTests: XCTestCase {
             XCTAssertTrue(homeStore.sessions.isEmpty)
             XCTAssertTrue(homeStore.hosts.isEmpty)
             XCTAssertTrue(chatStore.timeline.isEmpty)
+            XCTAssertTrue(chatStore.promptHasImageIDs.isEmpty)
             XCTAssertTrue(chatStore.draftText.isEmpty)
             XCTAssertEqual(queueStore.draftCount, 0)
             XCTAssertEqual(queueStore.queuedCount(for: key), 0)

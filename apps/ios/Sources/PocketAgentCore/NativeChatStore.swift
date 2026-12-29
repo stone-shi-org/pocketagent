@@ -555,6 +555,8 @@ public final class NativeChatStore: ObservableObject {
     @Published public private(set) var streamTick: UInt64 = 0
     /// Currently highlighted timeline item ID when jumping from Global Search (`PA-399`).
     /// Strictly memory-only; cleared on dismiss, App Lock, logout, server switch, or deletion.
+    /// Timeline item IDs (`"msg:<id>"`) whose `user_prompt` event carried an inline image payload (memory-only).
+    public private(set) var promptHasImageIDs: Set<String> = []
     @Published public private(set) var highlightedTimelineItemID: String?
     /// Monotonic tick bumped whenever `highlightedTimelineItemID` should scroll into view.
     @Published public private(set) var jumpScrollTick: UInt64 = 0
@@ -893,6 +895,7 @@ public final class NativeChatStore: ObservableObject {
         activeProfile = nil
         target = nil
         timeline = []
+        promptHasImageIDs.removeAll()
         pendingApprovals = []
         pendingBrowserHelps = []
         seenEventKeys = []
@@ -1120,6 +1123,7 @@ public final class NativeChatStore: ObservableObject {
         stagedAttachments = []
         lastSubmittedCodingPromptText = nil
         timeline = []
+        promptHasImageIDs.removeAll()
         pendingApprovals = []
         pendingBrowserHelps = []
         seenEventKeys = []
@@ -2161,8 +2165,11 @@ public final class NativeChatStore: ObservableObject {
         let isReplayOrHistory = (source == .history || source == .structuredReplay)
 
         switch event {
-        case .userPrompt(let id, let text, let attachmentNames):
+        case .userPrompt(let id, let text, let attachmentNames, let hasImage):
             finishAnyOpenStreamingMessage()
+            if hasImage {
+                promptHasImageIDs.insert("msg:\(id)")
+            }
             timeline.append(.message(
                 id: id,
                 role: .user,
@@ -2425,6 +2432,7 @@ public final class NativeChatStore: ObservableObject {
             if needsReset {
                 lastStructuredSeq = 0
                 timeline = []
+                promptHasImageIDs.removeAll()
                 pendingApprovals = []
                 seenEventKeys = []
             }
@@ -2691,6 +2699,7 @@ public final class NativeChatStore: ObservableObject {
     private func applyRefetchedPlannerHistory(_ history: [NativeChatEvent]) {
         if activePlannerPostStreams == 0 {
             timeline = []
+            promptHasImageIDs.removeAll()
             pendingApprovals = []
             seenEventKeys = []
             isStreaming = false

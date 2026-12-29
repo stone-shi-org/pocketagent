@@ -40,11 +40,28 @@ public struct MacNativeChatView: View {
     public let onApprovalResolved: ((String) -> Void)?
     public let onTurnCompleted: (() -> Void)?
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static let transcriptCoordSpace = "macNativeChat.transcript"
+    private static let transcriptHorizontalInset: CGFloat = 12
+    private static let turnBodyLeadingInset: CGFloat = 20
+    private static let turnBodyTrailingInset: CGFloat = 12
+
     @State private var expandedToolIDs: Set<String> = []
     @State private var expandedThinkingIDs: Set<String> = []
     @State private var expandedApprovalIDs: Set<String> = []
     @State private var expandedPromptIDs: Set<String> = []
-    @State private var copiedCodeBlockID: String?
+    @State private var windowHeight: Double = 0
+    @State private var transcriptViewportHeight: Double = 0
+    @State private var measuredContentWidth: CGFloat = 0
+    @State private var headerHeights: [String: Double] = [:]
+    @State private var stickyOverlay: NativeChatStickyOverlayState = .empty
+    @State private var lastScrollGeometry: TranscriptScrollGeometry = .empty
+    @State private var jumpHighlightedTurnID: String?
+    @State private var jumpHighlightIntensity: Double = 0
+    @State private var jumpHighlightTask: Task<Void, Never>?
     @State private var dictationBaseText: String = ""
     @State private var editingQueuedItem: NativeQueuedPromptItem?
     @State private var editingQueuedDraftText: String = ""
@@ -194,10 +211,17 @@ public struct MacNativeChatView: View {
     private func resetTransientUIState() {
         attachmentLoadTask?.cancel()
         attachmentLoadTask = nil
+        jumpHighlightTask?.cancel()
+        jumpHighlightTask = nil
+        jumpHighlightedTurnID = nil
+        jumpHighlightIntensity = 0
         expandedToolIDs.removeAll()
         expandedThinkingIDs.removeAll()
         expandedApprovalIDs.removeAll()
-        copiedCodeBlockID = nil
+        expandedPromptIDs.removeAll()
+        headerHeights.removeAll()
+        stickyOverlay = .empty
+        lastScrollGeometry = .empty
         editingQueuedItem = nil
         editingQueuedDraftText = ""
         dictationBaseText = ""
@@ -371,82 +395,588 @@ public struct MacNativeChatView: View {
 
     private var transcriptScrollView: some View {
         let turnGroups = NativeChatTurnGrouper.group(chatStore.timeline)
-        return ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12, pinnedViews: [.sectionHeaders]) {
-                    if chatStore.isLoadingHistory && chatStore.timeline.isEmpty {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Loading conversation…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+        let promptTurnIDs = turnGroups.compactMap { $0.promptItem != nil ? $0.id : nil }
+        let promptIndexByID = Dictionary(
+            uniqueKeysWithValues: promptTurnIDs.enumerated().map { ($0.element, $0.offset) }
+        )
+        let groupsByID = Dictionary(uniqueKeysWithValues: turnGroups.map { ($0.id, $0) })
+        let dockedGroups = stickyOverlay.dockedTurnIDs.compactMap { groupsByID[$0] }
+        let dockedIDSet = Set(stickyOverlay.dockedTurnIDs)
+
+        return GeometryReader { viewportGeo in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if chatStore.isLoadingHistory && chatStore.timeline.isEmpty {
+                            HStack(spacing: 10) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Loading conversation…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 48)
+                        } else if chatStore.timeline.isEmpty && !chatStore.isStreaming {
+                            emptyChatPlaceholder
+                        } else {
+                            ForEach(turnGroups) { group in
+                                turnGroupContent(
+                                    group: group,
+                                    promptIndex: promptIndexByID[group.id],
+                                    isDocked: dockedIDSet.contains(group.id)
+                                )
+                            }
                         }
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 48)
-                    } else if chatStore.timeline.isEmpty && !chatStore.isStreaming {
-                        emptyChatPlaceholder
+
+                        if chatStore.isStreaming && !hasTrailingStreamingBubble {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Streaming response…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.leading, Self.turnBodyLeadingInset)
+                            .padding(.trailing, Self.turnBodyTrailingInset)
+                            .padding(.top, 8)
+                        }
+
+                        Color.clear
+                            .frame(height: 16)
+                            .id("macNativeChat.bottomAnchor")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background {
+                        GeometryReader { contentGeo in
+                            let frame = contentGeo.frame(in: .named(Self.transcriptCoordSpace))
+                            Color.clear.preference(
+                                key: TranscriptScrollGeometryKey.self,
+                                value: TranscriptScrollGeometry(
+                                    contentMinY: Double(frame.minY),
+                                    contentWidth: Double(frame.width)
+                                )
+                            )
+                        }
+                    }
+                }
+                .coordinateSpace(name: Self.transcriptCoordSpace)
+                .overlay(alignment: .topLeading) {
+                    if stickyOverlay.isVisible && !dockedGroups.isEmpty {
+                        dockedPromptOverlay(
+                            dockedGroups: dockedGroups,
+                            onJumpToReply: { groupID in
+                                jumpToTurnReply(
+                                    groupID: groupID,
+                                    promptTurnIDs: promptTurnIDs,
+                                    proxy: proxy
+                                )
+                            }
+                        )
+                    }
+                }
+                .onPreferenceChange(TranscriptScrollGeometryKey.self) { geometry in
+                    lastScrollGeometry = geometry
+                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: geometry)
+                }
+                .onPreferenceChange(DockedHeaderHeightsKey.self) { dockedHeights in
+                    var changed = false
+                    for (id, height) in dockedHeights where height.isFinite && height > 1 {
+                        if let existing = headerHeights[id] {
+                            if abs(existing - height) > 0.5 {
+                                headerHeights[id] = height
+                                changed = true
+                            }
+                        } else {
+                            headerHeights[id] = height
+                            changed = true
+                        }
+                    }
+                    if changed {
+                        recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: lastScrollGeometry)
+                    }
+                }
+                .onChange(of: Double(viewportGeo.size.height), initial: true) { _, newHeight in
+                    guard abs(newHeight - transcriptViewportHeight) > 0.5 else { return }
+                    transcriptViewportHeight = newHeight
+                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: lastScrollGeometry)
+                }
+                .onChange(of: windowHeight) { _, _ in
+                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: lastScrollGeometry)
+                }
+                .onChange(of: promptTurnIDs) { _, updatedIDs in
+                    let liveSet = Set(updatedIDs)
+                    headerHeights = headerHeights.filter { liveSet.contains($0.key) }
+                    recomputeStickyOverlay(promptTurnIDs: updatedIDs, geometry: lastScrollGeometry)
+                }
+                .onChange(of: chatStore.streamTick) { _, _ in
+                    guard chatStore.highlightedTimelineItemID == nil,
+                          jumpHighlightedTurnID == nil else { return }
+                    if reduceMotion {
+                        proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
                     } else {
-                        ForEach(turnGroups) { group in
-                            if let prompt = group.promptItem {
-                                Section {
-                                    ForEach(group.bodyItems) { item in
-                                        highlightedTimelineRow(item)
-                                    }
-                                } header: {
-                                    pinnedPromptHeader(prompt)
-                                        .id(prompt.id)
-                                }
-                            } else {
-                                ForEach(group.bodyItems) { item in
-                                    highlightedTimelineRow(item)
-                                }
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
+                        }
+                    }
+                }
+                .onAppear {
+                    if let jumpID = chatStore.highlightedTimelineItemID {
+                        proxy.scrollTo(jumpID, anchor: .center)
+                    }
+                }
+                .onChange(of: chatStore.jumpScrollTick) { _, _ in
+                    guard let jumpID = chatStore.highlightedTimelineItemID else { return }
+                    if reduceMotion {
+                        proxy.scrollTo(jumpID, anchor: .center)
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.25)) {
+                            proxy.scrollTo(jumpID, anchor: .center)
+                        }
+                    }
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 3_500_000_000)
+                        guard !Task.isCancelled else { return }
+                        if chatStore.highlightedTimelineItemID == jumpID {
+                            chatStore.clearJumpHighlight()
+                        }
+                    }
+                }
+            }
+        }
+        .background {
+            MacWindowHeightReader { newHeight in
+                if abs(newHeight - windowHeight) > 0.5 {
+                    windowHeight = newHeight
+                }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func recomputeStickyOverlay(
+        promptTurnIDs: [String],
+        geometry: TranscriptScrollGeometry
+    ) {
+        for (id, frame) in geometry.headerFrames where frame.height.isFinite && frame.height > 1 {
+            if let existing = headerHeights[id] {
+                if abs(existing - frame.height) > 0.5 {
+                    headerHeights[id] = frame.height
+                }
+            } else {
+                headerHeights[id] = frame.height
+            }
+        }
+
+        if geometry.contentWidth > 1,
+           abs(CGFloat(geometry.contentWidth) - measuredContentWidth) > 0.5 {
+            measuredContentWidth = CGFloat(geometry.contentWidth)
+        }
+
+        let effectiveWindow = NativeChatStickyPromptLayout.effectiveStickyWindow(
+            viewportHeight: windowHeight > 0 ? windowHeight : nil,
+            viewportWidth: nil,
+            containerHeight: transcriptViewportHeight > 0 ? transcriptViewportHeight : nil,
+            isPhone: false
+        )
+        let scrollTop = max(0, -(geometry.contentMinY ?? 0))
+        let headerRelTops = geometry.headerFrames.mapValues(\.minY)
+        let firstMountedTurnID: String?
+        if let minIdx = geometry.minMountedPromptIndex,
+           minIdx >= 0,
+           minIdx < promptTurnIDs.count {
+            firstMountedTurnID = promptTurnIDs[minIdx]
+        } else {
+            firstMountedTurnID = nil
+        }
+
+        let next = NativeChatStickyPromptLayout.computeOverlay(
+            promptTurnIDs: promptTurnIDs,
+            headerRelTops: headerRelTops,
+            firstMountedTurnID: firstMountedTurnID,
+            headerHeights: headerHeights,
+            scrollTop: scrollTop,
+            effectiveWindow: effectiveWindow
+        )
+        if next != stickyOverlay {
+            stickyOverlay = next
+        }
+    }
+
+    private func jumpToTurnReply(
+        groupID: String,
+        promptTurnIDs: [String],
+        proxy: ScrollViewProxy
+    ) {
+        let effectiveWindow = NativeChatStickyPromptLayout.effectiveStickyWindow(
+            viewportHeight: windowHeight > 0 ? windowHeight : nil,
+            viewportWidth: nil,
+            containerHeight: transcriptViewportHeight > 0 ? transcriptViewportHeight : nil,
+            isPhone: false
+        )
+        let dockHeight = NativeChatStickyPromptLayout.expectedDockHeight(
+            for: groupID,
+            promptTurnIDs: promptTurnIDs,
+            headerHeights: headerHeights,
+            effectiveWindow: effectiveWindow
+        )
+        let unitY = NativeChatStickyPromptLayout.jumpToReplyUnitY(
+            dockHeight: dockHeight,
+            viewportHeight: transcriptViewportHeight
+        )
+        triggerTurnJumpHighlight(groupID: groupID)
+        let targetAnchorID = "replyTop:\(groupID)"
+        if reduceMotion {
+            proxy.scrollTo(targetAnchorID, anchor: UnitPoint(x: 0.5, y: unitY))
+        } else {
+            withAnimation(.easeInOut(duration: 0.25)) {
+                proxy.scrollTo(targetAnchorID, anchor: UnitPoint(x: 0.5, y: unitY))
+            }
+        }
+    }
+
+    private func triggerTurnJumpHighlight(groupID: String) {
+        jumpHighlightTask?.cancel()
+        jumpHighlightedTurnID = groupID
+        if reduceMotion {
+            jumpHighlightIntensity = 0.85
+            jumpHighlightTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled else { return }
+                if jumpHighlightedTurnID == groupID {
+                    jumpHighlightedTurnID = nil
+                    jumpHighlightIntensity = 0
+                }
+            }
+            return
+        }
+
+        jumpHighlightIntensity = 1.0
+        jumpHighlightTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled, jumpHighlightedTurnID == groupID else { return }
+            withAnimation(.easeOut(duration: 1.25)) {
+                jumpHighlightIntensity = 0.45
+            }
+            try? await Task.sleep(nanoseconds: 1_250_000_000)
+            guard !Task.isCancelled, jumpHighlightedTurnID == groupID else { return }
+            withAnimation(.easeOut(duration: 1.5)) {
+                jumpHighlightIntensity = 0
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, jumpHighlightedTurnID == groupID else { return }
+            jumpHighlightedTurnID = nil
+        }
+    }
+
+    private func togglePromptExpanded(_ promptID: String) {
+        let update = {
+            if expandedPromptIDs.contains(promptID) {
+                expandedPromptIDs.remove(promptID)
+            } else {
+                expandedPromptIDs.insert(promptID)
+            }
+        }
+        if reduceMotion {
+            update()
+        } else {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                update()
+            }
+        }
+    }
+
+    private func dockedPromptOverlay(
+        dockedGroups: [NativeChatTurnGroup],
+        onJumpToReply: @escaping (String) -> Void
+    ) -> some View {
+        ZStack(alignment: .topLeading) {
+            dockedGlassBackPanel
+                .frame(maxWidth: .infinity)
+                .frame(height: stickyOverlay.panelHeight)
+                .allowsHitTesting(false)
+
+            VStack(alignment: .leading, spacing: NativeChatStickyPromptLayout.stickyGap) {
+                ForEach(dockedGroups) { group in
+                    if let prompt = group.promptItem {
+                        promptHeaderView(
+                            groupID: group.id,
+                            prompt: prompt,
+                            isDocked: true,
+                            onJumpToReply: { onJumpToReply(group.id) }
+                        )
+                        .background {
+                            GeometryReader { pillGeo in
+                                Color.clear.preference(
+                                    key: DockedHeaderHeightsKey.self,
+                                    value: [group.id: Double(pillGeo.size.height)]
+                                )
                             }
                         }
                     }
+                }
+            }
+            .padding(.top, NativeChatStickyPromptLayout.topInset)
+            .padding(.horizontal, Self.transcriptHorizontalInset)
+            .frame(
+                width: measuredContentWidth > 0 ? measuredContentWidth : nil,
+                alignment: .leading
+            )
+            .offset(y: -stickyOverlay.pushOffset)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(height: stickyOverlay.panelHeight, alignment: .top)
+        .clipped()
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("macNativeChat.dockedPromptPanel")
+    }
 
-                    if chatStore.isStreaming && !hasTrailingStreamingBubble {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text("Streaming response…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 4)
+    /// Single unified edge-to-edge glass back panel behind only the currently
+    /// docked prompt pills. Docked pills themselves never apply their own blur,
+    /// preserving the single-panel non-nested blur invariant.
+    @ViewBuilder
+    private var dockedGlassBackPanel: some View {
+        if reduceTransparency {
+            Color(nsColor: .windowBackgroundColor)
+                .opacity(0.98)
+                .overlay(alignment: .bottom) {
+                    Divider()
+                }
+        } else {
+            #if compiler(>=6.2) && os(macOS)
+            if #available(macOS 26, *) {
+                Color.clear
+                    .glassEffect(.regular, in: Rectangle())
+                    .overlay(
+                        Color(nsColor: .textBackgroundColor)
+                            .opacity(colorScheme == .dark ? 0.14 : 0.20)
+                    )
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(Color(nsColor: .separatorColor).opacity(0.55))
+                            .frame(height: 0.75)
                     }
+                    .shadow(
+                        color: .black.opacity(colorScheme == .dark ? 0.24 : 0.06),
+                        radius: 10,
+                        x: 0,
+                        y: 3
+                    )
+            } else {
+                materialGlassBackPanel
+            }
+            #else
+            materialGlassBackPanel
+            #endif
+        }
+    }
 
-                    Color.clear
-                        .frame(height: 8)
-                        .id("macNativeChat.bottomAnchor")
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
+    private var materialGlassBackPanel: some View {
+        Rectangle()
+            .fill(.ultraThinMaterial)
+            .overlay(
+                Color(nsColor: .textBackgroundColor)
+                    .opacity(colorScheme == .dark ? 0.22 : 0.34)
+            )
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor).opacity(0.6))
+                    .frame(height: 0.75)
             }
-            .onChange(of: chatStore.streamTick) { _, _ in
-                guard chatStore.highlightedTimelineItemID == nil else { return }
-                withAnimation(.easeOut(duration: 0.12)) {
-                    proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
+            .shadow(
+                color: .black.opacity(colorScheme == .dark ? 0.26 : 0.07),
+                radius: 10,
+                x: 0,
+                y: 3
+            )
+    }
+
+    @ViewBuilder
+    private func turnGroupContent(
+        group: NativeChatTurnGroup,
+        promptIndex: Int?,
+        isDocked: Bool
+    ) -> some View {
+        let isTurnJumped = jumpHighlightedTurnID == group.id && jumpHighlightIntensity > 0.01
+        let turnIntensity = isTurnJumped ? jumpHighlightIntensity : 0
+
+        if let prompt = group.promptItem, let promptIndex {
+            let display = promptDisplay(for: prompt)
+            promptHeaderView(
+                groupID: group.id,
+                prompt: prompt,
+                isDocked: false,
+                onJumpToReply: nil
+            )
+            .background {
+                GeometryReader { headerGeo in
+                    let frame = headerGeo.frame(in: .named(Self.transcriptCoordSpace))
+                    Color.clear.preference(
+                        key: TranscriptScrollGeometryKey.self,
+                        value: TranscriptScrollGeometry(
+                            headerFrames: [
+                                group.id: TranscriptHeaderFrame(
+                                    minY: Double(frame.minY),
+                                    height: Double(frame.height)
+                                ),
+                            ],
+                            minMountedPromptIndex: promptIndex
+                        )
+                    )
                 }
             }
-            .onAppear {
-                if let jumpID = chatStore.highlightedTimelineItemID {
-                    proxy.scrollTo(jumpID, anchor: .center)
+            // Preserve exact layout height when docked so scrolling causes zero layout shift.
+            .opacity(isDocked ? 0 : 1)
+            .allowsHitTesting(!isDocked)
+            .accessibilityHidden(isDocked)
+            .padding(.horizontal, Self.transcriptHorizontalInset)
+            .padding(.top, NativeChatStickyPromptLayout.topInset)
+            .padding(.bottom, display.hasSiblingChips ? 6 : 8)
+            .id(prompt.id)
+
+            if display.hasSiblingChips {
+                promptAttachmentChipsRow(display: display)
+                    .padding(.horizontal, Self.transcriptHorizontalInset)
+                    .padding(.bottom, 8)
+                    .background(mountedTurnIndexTracker(promptIndex))
+            }
+
+            Color.clear
+                .frame(height: 1)
+                .id("replyTop:\(group.id)")
+                .background(mountedTurnIndexTracker(promptIndex))
+        }
+
+        ForEach(Array(group.bodyItems.enumerated()), id: \.element.id) { idx, item in
+            let isFirst = idx == 0
+            let isLast = idx == group.bodyItems.count - 1
+            highlightedTimelineRow(
+                item,
+                turnHighlightIntensity: turnIntensity,
+                isFirstInTurnBody: isFirst,
+                isLastInTurnBody: isLast
+            )
+            .padding(.leading, Self.turnBodyLeadingInset)
+            .padding(.trailing, Self.turnBodyTrailingInset)
+            .padding(.top, (group.promptItem == nil && isFirst) ? NativeChatStickyPromptLayout.topInset : 0)
+            .padding(.bottom, isLast ? 4 : 0)
+            .background {
+                if let promptIndex {
+                    mountedTurnIndexTracker(promptIndex)
                 }
             }
-            .onChange(of: chatStore.jumpScrollTick) { _, _ in
-                guard let jumpID = chatStore.highlightedTimelineItemID else { return }
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    proxy.scrollTo(jumpID, anchor: .center)
-                }
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 3_500_000_000)
-                    guard !Task.isCancelled else { return }
-                    if chatStore.highlightedTimelineItemID == jumpID {
-                        chatStore.clearJumpHighlight()
-                    }
-                }
+        }
+    }
+
+    private func mountedTurnIndexTracker(_ promptIndex: Int) -> some View {
+        Color.clear.preference(
+            key: TranscriptScrollGeometryKey.self,
+            value: TranscriptScrollGeometry(minMountedPromptIndex: promptIndex)
+        )
+    }
+
+    private func promptDisplay(for item: NativeChatTimelineItem) -> NativeChatPromptDisplay {
+        if case .message(_, .user, let text, let attachmentNames, _, _) = item {
+            return NativeChatPromptFormatter.parsePromptDisplay(
+                text: text,
+                attachmentNames: attachmentNames,
+                hasImage: chatStore.promptHasImageIDs.contains(item.id)
+            )
+        }
+        return NativeChatPromptFormatter.parsePromptDisplay(text: "", attachmentNames: [], hasImage: false)
+    }
+
+    @ViewBuilder
+    private func promptHeaderView(
+        groupID: String,
+        prompt: NativeChatTimelineItem,
+        isDocked: Bool,
+        onJumpToReply: (() -> Void)?
+    ) -> some View {
+        if case .message(_, .user, _, _, _, _) = prompt {
+            let display = promptDisplay(for: prompt)
+            let isSearchHighlighted = chatStore.highlightedTimelineItemID == prompt.id
+            let turnIntensity = (jumpHighlightedTurnID == groupID) ? jumpHighlightIntensity : 0
+            let highlightIntensity = isSearchHighlighted ? max(0.85, turnIntensity) : turnIntensity
+            MacPromptHeaderRow(
+                promptID: prompt.id,
+                display: display,
+                isExpanded: expandedPromptIDs.contains(prompt.id),
+                isDocked: isDocked,
+                isLocked: appState.isLocked,
+                highlightIntensity: highlightIntensity,
+                onToggleExpand: { togglePromptExpanded(prompt.id) },
+                onJumpToReply: onJumpToReply,
+                onToast: onToast
+            )
+        }
+    }
+
+    private func promptAttachmentChipsRow(display: NativeChatPromptDisplay) -> some View {
+        MacFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+            if display.hasImage {
+                Label("Image", systemImage: "photo")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Color(nsColor: .controlBackgroundColor),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 0.75)
+                    )
             }
+            ForEach(Array(display.attachmentNames.enumerated()), id: \.offset) { _, name in
+                Label(name, systemImage: Self.attachmentSymbolName(for: name))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Color(nsColor: .controlBackgroundColor),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 0.75)
+                    )
+            }
+            if let notePath = display.notePath, !notePath.isEmpty {
+                Label("About \(notePath)", systemImage: "doc.text")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(Color.accentColor.opacity(0.28), lineWidth: 0.75)
+                    )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private static func attachmentSymbolName(for filename: String) -> String {
+        if NativeChatPromptFormatter.isImageFilename(filename) {
+            return "photo"
+        }
+        let ext = (filename as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf":
+            return "doc.richtext"
+        case "md", "markdown", "txt", "json", "yaml", "yml", "swift", "ts", "tsx", "js", "py", "rs", "go", "sh", "log", "csv":
+            return "doc.text"
+        default:
+            return "paperclip"
         }
     }
 
@@ -477,9 +1007,14 @@ public struct MacNativeChatView: View {
     @ViewBuilder
     private func timelineRow(_ item: NativeChatTimelineItem) -> some View {
         switch item {
-        case .message(let id, let role, let text, let attachmentNames, let isStreaming, let isInterim):
+        case .message(let id, let role, let text, _, let isStreaming, let isInterim):
             if role == .user {
-                userMessageBubble(text: text, attachmentNames: attachmentNames)
+                promptHeaderView(
+                    groupID: item.id,
+                    prompt: item,
+                    isDocked: false,
+                    onJumpToReply: nil
+                )
             } else {
                 assistantMessageBlock(
                     id: id,
@@ -520,103 +1055,58 @@ public struct MacNativeChatView: View {
     }
 
     @ViewBuilder
-    private func highlightedTimelineRow(_ item: NativeChatTimelineItem) -> some View {
-        let isHighlighted = chatStore.highlightedTimelineItemID == item.id
+    private func highlightedTimelineRow(
+        _ item: NativeChatTimelineItem,
+        turnHighlightIntensity: Double = 0,
+        isFirstInTurnBody: Bool = false,
+        isLastInTurnBody: Bool = false
+    ) -> some View {
+        let isItemHighlighted = chatStore.highlightedTimelineItemID == item.id
+        let topRadius: CGFloat = isFirstInTurnBody ? 10 : 0
+        let bottomRadius: CGFloat = isLastInTurnBody ? 10 : 0
+        let turnShape = UnevenRoundedRectangle(
+            topLeadingRadius: topRadius,
+            bottomLeadingRadius: bottomRadius,
+            bottomTrailingRadius: bottomRadius,
+            topTrailingRadius: topRadius,
+            style: .continuous
+        )
         timelineRow(item)
-            .padding(isHighlighted ? 6 : 0)
+            .padding(.vertical, 5)
+            .padding(.horizontal, isItemHighlighted ? 6 : (turnHighlightIntensity > 0.01 ? 6 : 0))
             .background {
-                if isHighlighted {
+                if isItemHighlighted {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(Color.accentColor.opacity(0.12))
+                } else if turnHighlightIntensity > 0.01 {
+                    turnShape
+                        .fill(Color.accentColor.opacity(0.14 * turnHighlightIntensity))
+                }
+            }
+            .overlay(alignment: .leading) {
+                if !isItemHighlighted && turnHighlightIntensity > 0.01 {
+                    Rectangle()
+                        .fill(Color.accentColor.opacity(0.55 * turnHighlightIntensity))
+                        .frame(width: 2.5)
+                        .clipShape(turnShape)
                 }
             }
             .overlay {
-                if isHighlighted {
+                if isItemHighlighted {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(Color.accentColor.opacity(0.6), lineWidth: 1.5)
                 }
             }
-            .animation(.easeInOut(duration: 0.2), value: isHighlighted)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isItemHighlighted)
             .id(item.id)
     }
 
-    @ViewBuilder
-    private func pinnedPromptHeader(_ item: NativeChatTimelineItem) -> some View {
-        if case .message(let id, .user, let text, let attachmentNames, _, _) = item {
-            let isExpandable = text.count > 220 || text.components(separatedBy: "\n").count > 3
-            let isExpanded = expandedPromptIDs.contains(id)
-            let isHighlighted = chatStore.highlightedTimelineItemID == item.id
-            VStack(spacing: 0) {
-                userMessageBubble(
-                    text: text,
-                    attachmentNames: attachmentNames,
-                    lineLimit: (isExpandable && !isExpanded) ? 3 : nil,
-                    toggleHint: isExpandable ? (isExpanded ? "Show less" : "Show more") : nil
-                )
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    guard isExpandable else { return }
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        if isExpanded {
-                            expandedPromptIDs.remove(id)
-                        } else {
-                            expandedPromptIDs.insert(id)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-                .padding(isHighlighted ? 4 : 0)
-                .overlay {
-                    if isHighlighted {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color.accentColor.opacity(0.6), lineWidth: 1.5)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .background(Color(nsColor: .windowBackgroundColor).opacity(0.96))
-        }
-    }
-
-    private func userMessageBubble(
-        text: String,
-        attachmentNames: [String],
-        lineLimit: Int? = nil,
-        toggleHint: String? = nil
-    ) -> some View {
-        HStack {
-            Spacer(minLength: 72)
-            VStack(alignment: .trailing, spacing: 6) {
-                if !text.isEmpty {
-                    Text(text)
-                        .font(.system(size: 14.5))
-                        .lineSpacing(4)
-                        .foregroundStyle(.white)
-                        .lineLimit(lineLimit)
-                        .truncationMode(.tail)
-                        .textSelection(.enabled)
-                }
-                if let toggleHint {
-                    Text(toggleHint)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white.opacity(0.84))
-                }
-                if !attachmentNames.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(attachmentNames, id: \.self) { name in
-                            Label(name, systemImage: "paperclip")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.white.opacity(0.92))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.white.opacity(0.2), in: Capsule())
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 9)
-            .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    private func copyToPasteboard(_ text: String, toastMessage: String) {
+        guard !appState.isLocked else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        if pb.setString(text, forType: .string) {
+            onToast(NativeToastPayload(kind: .clipboard, message: toastMessage))
         }
     }
 
@@ -656,6 +1146,30 @@ public struct MacNativeChatView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.top, 6)
+            } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(spacing: 4) {
+                    MacChatCopyButton(
+                        text: text,
+                        label: "Copy answer",
+                        toastMessage: "Copied answer",
+                        isDisabled: appState.isLocked,
+                        accessibilityID: "macNativeChat.copyAnswer.\(id)",
+                        onToast: onToast
+                    )
+                    .contextMenu {
+                        Button("Copy Markdown") {
+                            copyToPasteboard(text, toastMessage: "Copied answer")
+                        }
+                        Button("Copy Plain Text") {
+                            copyToPasteboard(
+                                NativeChatCopyFormatter.plainText(fromMarkdown: text),
+                                toastMessage: "Copied plain text"
+                            )
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -918,7 +1432,6 @@ public struct MacNativeChatView: View {
     }
 
     private func codeBlockCard(blockID: String, language: String?, code: String) -> some View {
-        let isCopied = copiedCodeBlockID == blockID
         let lines = code.components(separatedBy: "\n")
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -926,24 +1439,16 @@ public struct MacNativeChatView: View {
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color.white.opacity(0.76))
                 Spacer()
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    copiedCodeBlockID = blockID
-                    onToast(NativeToastPayload(kind: .clipboard, message: "Copied code block"))
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        if copiedCodeBlockID == blockID {
-                            copiedCodeBlockID = nil
-                        }
-                    }
-                } label: {
-                    Label(isCopied ? "Copied" : "Copy", systemImage: isCopied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(isCopied ? Color.green : Color.white.opacity(0.9))
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("macNativeChat.copyCode.\(blockID)")
+                MacChatCopyButton(
+                    text: code,
+                    label: "Copy code",
+                    toastMessage: "Copied code block",
+                    showsTitle: true,
+                    tone: .onDark,
+                    isDisabled: appState.isLocked,
+                    accessibilityID: "macNativeChat.copyCode.\(blockID)",
+                    onToast: onToast
+                )
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -992,30 +1497,52 @@ public struct MacNativeChatView: View {
 
     private func thinkingPill(id: String, text: String, isStreaming: Bool) -> some View {
         let isExpanded = expandedThinkingIDs.contains(id)
+        let toggle = {
+            if isExpanded { expandedThinkingIDs.remove(id) } else { expandedThinkingIDs.insert(id) }
+        }
         return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                if isExpanded { expandedThinkingIDs.remove(id) } else { expandedThinkingIDs.insert(id) }
-            } label: {
-                HStack(spacing: 6) {
-                    if isStreaming {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "brain")
-                            .font(.caption2)
+            HStack(spacing: 4) {
+                Button(action: toggle) {
+                    HStack(spacing: 6) {
+                        if isStreaming {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "brain")
+                                .font(.caption2)
+                        }
+                        Text(isStreaming ? "Thinking…" : "Thought process")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer(minLength: 4)
                     }
-                    Text(isStreaming ? "Thinking…" : "Thought process")
-                        .font(.system(size: 12, weight: .medium))
-                    Spacer(minLength: 4)
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2)
+                    .contentShape(Rectangle())
                 }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
-                .overlay(Capsule().stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
+                .buttonStyle(.plain)
+
+                if isExpanded && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    MacChatCopyButton(
+                        text: text,
+                        label: "Copy thought process",
+                        toastMessage: "Copied thought process",
+                        isDisabled: appState.isLocked,
+                        accessibilityID: "macNativeChat.copyThinking.\(id)",
+                        onToast: onToast
+                    )
+                }
+
+                Button(action: toggle) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "Collapse thought process" : "Expand thought process")
             }
-            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
 
             if isExpanded {
                 ScrollView(.vertical) {
@@ -1029,36 +1556,60 @@ public struct MacNativeChatView: View {
                 .frame(maxHeight: 220)
                 .padding(10)
                 .background(Color(nsColor: .controlBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color(nsColor: .separatorColor), lineWidth: 0.6)
+                )
             }
         }
     }
 
     private func toolCallPill(_ tool: NativeChatToolCallItem) -> some View {
         let isExpanded = expandedToolIDs.contains(tool.id)
+        let toggle = {
+            if isExpanded { expandedToolIDs.remove(tool.id) } else { expandedToolIDs.insert(tool.id) }
+        }
         return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                if isExpanded { expandedToolIDs.remove(tool.id) } else { expandedToolIDs.insert(tool.id) }
-            } label: {
-                HStack(spacing: 7) {
-                    toolStatusIcon(tool.status)
-                    Text(tool.name)
-                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    Text(tool.summary)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                Button(action: toggle) {
+                    HStack(spacing: 7) {
+                        toolStatusIcon(tool.status)
+                        Text(tool.name)
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        Text(tool.summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
-                .overlay(Capsule().stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("macNativeChat.toolPill.\(tool.id)")
+
+                MacChatCopyButton(
+                    textProvider: { NativeChatCopyFormatter.toolCallText(tool) },
+                    label: "Copy tool call",
+                    toastMessage: "Copied tool call",
+                    isDisabled: appState.isLocked,
+                    accessibilityID: "macNativeChat.copyTool.\(tool.id)",
+                    onToast: onToast
+                )
+
+                Button(action: toggle) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "Collapse tool call" : "Expand tool call")
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("macNativeChat.toolPill.\(tool.id)")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
 
             if isExpanded {
                 VStack(alignment: .leading, spacing: 6) {
@@ -1301,6 +1852,22 @@ public struct MacNativeChatView: View {
                 let needsToggle = summary.count > 160 || summary.contains("\n")
 
                 VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Text(approval.isInputTruncated ? "Command preview (truncated)" : "Command / input")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        MacChatCopyButton(
+                            text: summary,
+                            label: NativeChatCopyFormatter.approvalInputLabel(isTruncated: approval.isInputTruncated),
+                            toastMessage: NativeChatCopyFormatter.approvalInputToast(isTruncated: approval.isInputTruncated),
+                            showsTitle: true,
+                            isDisabled: appState.isLocked,
+                            accessibilityID: "macNativeChat.copyApproval.\(approval.id)",
+                            onToast: onToast
+                        )
+                    }
+
                     if isExpanded || !needsToggle {
                         ScrollView(.vertical) {
                             Text(summary)
@@ -2009,6 +2576,684 @@ public struct MacNativeChatView: View {
             data: data,
             systemImage: icon
         ))
+    }
+}
+
+// MARK: - Transcript Geometry Preference Keys (PA-430)
+
+private struct TranscriptHeaderFrame: Equatable, Sendable {
+    let minY: Double
+    let height: Double
+}
+
+private struct TranscriptScrollGeometry: Equatable, Sendable {
+    var contentMinY: Double?
+    var contentWidth: Double = 0
+    var headerFrames: [String: TranscriptHeaderFrame] = [:]
+    var minMountedPromptIndex: Int?
+
+    static let empty = TranscriptScrollGeometry()
+}
+
+private struct TranscriptScrollGeometryKey: PreferenceKey {
+    static let defaultValue = TranscriptScrollGeometry.empty
+
+    static func reduce(
+        value: inout TranscriptScrollGeometry,
+        nextValue: () -> TranscriptScrollGeometry
+    ) {
+        let next = nextValue()
+        if let minY = next.contentMinY {
+            value.contentMinY = minY
+        }
+        if next.contentWidth > 0 {
+            value.contentWidth = next.contentWidth
+        }
+        if !next.headerFrames.isEmpty {
+            value.headerFrames.merge(next.headerFrames) { _, newest in newest }
+        }
+        if let nextIdx = next.minMountedPromptIndex {
+            if let current = value.minMountedPromptIndex {
+                value.minMountedPromptIndex = min(current, nextIdx)
+            } else {
+                value.minMountedPromptIndex = nextIdx
+            }
+        }
+    }
+}
+
+private struct DockedHeaderHeightsKey: PreferenceKey {
+    static let defaultValue: [String: Double] = [:]
+
+    static func reduce(value: inout [String: Double], nextValue: () -> [String: Double]) {
+        value.merge(nextValue()) { _, newest in newest }
+    }
+}
+
+// MARK: - Reusable Copy Button (Matches CopyButton.tsx, PA-430)
+
+private struct MacChatCopyButton: View {
+    enum Tone {
+        case standard
+        case onDark
+    }
+
+    private enum CopyState {
+        case idle
+        case copied
+        case failed
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let textProvider: () -> String
+    let label: String
+    let toastMessage: String
+    let showsTitle: Bool
+    let tone: Tone
+    let isDisabled: Bool
+    let accessibilityID: String
+    let onToast: (NativeToastPayload) -> Void
+
+    @State private var copyState: CopyState = .idle
+    @State private var isHovered = false
+    @State private var resetTask: Task<Void, Never>?
+
+    init(
+        text: String,
+        label: String,
+        toastMessage: String,
+        showsTitle: Bool = false,
+        tone: Tone = .standard,
+        isDisabled: Bool = false,
+        accessibilityID: String,
+        onToast: @escaping (NativeToastPayload) -> Void
+    ) {
+        self.textProvider = { text }
+        self.label = label
+        self.toastMessage = toastMessage
+        self.showsTitle = showsTitle
+        self.tone = tone
+        self.isDisabled = isDisabled
+        self.accessibilityID = accessibilityID
+        self.onToast = onToast
+    }
+
+    init(
+        textProvider: @escaping () -> String,
+        label: String,
+        toastMessage: String,
+        showsTitle: Bool = false,
+        tone: Tone = .standard,
+        isDisabled: Bool = false,
+        accessibilityID: String,
+        onToast: @escaping (NativeToastPayload) -> Void
+    ) {
+        self.textProvider = textProvider
+        self.label = label
+        self.toastMessage = toastMessage
+        self.showsTitle = showsTitle
+        self.tone = tone
+        self.isDisabled = isDisabled
+        self.accessibilityID = accessibilityID
+        self.onToast = onToast
+    }
+
+    var body: some View {
+        Button {
+            performCopy()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: iconName)
+                    .font(.system(size: 11.5, weight: copyState == .copied ? .semibold : .medium))
+                if showsTitle || copyState == .failed {
+                    Text(titleText)
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+            .foregroundStyle(foregroundColor)
+            .padding(.horizontal, showsTitle || copyState == .failed ? 7 : 5)
+            .padding(.vertical, 3.5)
+            .background(
+                hoverFill,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(copyState == .failed ? "Could not copy — select the text instead" : label)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(accessibilityID)
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
+    }
+
+    private var iconName: String {
+        switch copyState {
+        case .idle: return "doc.on.doc"
+        case .copied: return "checkmark"
+        case .failed: return "exclamationmark.triangle"
+        }
+    }
+
+    private var titleText: String {
+        switch copyState {
+        case .idle: return "Copy"
+        case .copied: return "Copied"
+        case .failed: return "Couldn't copy"
+        }
+    }
+
+    private var foregroundColor: Color {
+        switch copyState {
+        case .copied:
+            return .green
+        case .failed:
+            return .red
+        case .idle:
+            switch tone {
+            case .standard:
+                return isHovered ? .primary : .secondary
+            case .onDark:
+                return isHovered ? .white : Color.white.opacity(0.78)
+            }
+        }
+    }
+
+    private var hoverFill: Color {
+        guard isHovered else { return .clear }
+        switch tone {
+        case .standard: return Color.primary.opacity(0.08)
+        case .onDark: return Color.white.opacity(0.12)
+        }
+    }
+
+    private func performCopy() {
+        guard !isDisabled else { return }
+        let value = textProvider()
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let ok = pb.setString(value, forType: .string)
+
+        resetTask?.cancel()
+        if reduceMotion {
+            copyState = ok ? .copied : .failed
+        } else {
+            withAnimation(.easeInOut(duration: 0.12)) {
+                copyState = ok ? .copied : .failed
+            }
+        }
+
+        if ok {
+            onToast(NativeToastPayload(kind: .clipboard, message: toastMessage))
+        }
+
+        let delayNs: UInt64 = ok ? 1_400_000_000 : 2_600_000_000
+        resetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
+            if reduceMotion {
+                copyState = .idle
+            } else {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    copyState = .idle
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Turn Prompt Header Row (In-Flow & Docked, PA-430)
+
+private struct MacPromptHeaderRow: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    let promptID: String
+    let display: NativeChatPromptDisplay
+    let isExpanded: Bool
+    let isDocked: Bool
+    let isLocked: Bool
+    let highlightIntensity: Double
+    let onToggleExpand: () -> Void
+    let onJumpToReply: (() -> Void)?
+    let onToast: (NativeToastPayload) -> Void
+
+    @State private var isHovered = false
+    @State private var isTruncated = false
+    @State private var availableTextWidth: CGFloat = 0
+    @State private var pushedPointingCursor = false
+
+    private var canExpand: Bool {
+        display.hasHiddenContent || isExpanded || isTruncated
+    }
+
+    private var canJumpToReply: Bool {
+        isDocked && onJumpToReply != nil
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        HStack(alignment: isExpanded ? .top : .center, spacing: 6) {
+            interactivePromptTextArea
+                .onHover { hovering in
+                    isHovered = hovering
+                    updateCursor(hovering: hovering, docked: canJumpToReply)
+                }
+                .help(canJumpToReply ? "Jump to top of reply" : "")
+                .accessibilityAddTraits(canJumpToReply ? .isButton : [])
+                .accessibilityLabel(promptAccessibilityLabel)
+
+            HStack(spacing: 2) {
+                if !display.copyText.isEmpty {
+                    MacChatCopyButton(
+                        text: display.copyText,
+                        label: "Copy prompt",
+                        toastMessage: "Copied prompt",
+                        isDisabled: isLocked,
+                        accessibilityID: "macNativeChat.copyPrompt.\(promptID)\(isDocked ? ".docked" : "")",
+                        onToast: onToast
+                    )
+                }
+                if canExpand {
+                    Button {
+                        onToggleExpand()
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(isExpanded ? "Collapse prompt" : "Expand prompt")
+                    .accessibilityLabel(isExpanded ? "Collapse prompt" : "Expand prompt")
+                    .accessibilityIdentifier("macNativeChat.expandPrompt.\(promptID)\(isDocked ? ".docked" : "")")
+                }
+            }
+            .fixedSize()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background {
+            pillBackground(shape: shape)
+        }
+        .overlay {
+            shape.stroke(borderColor, lineWidth: highlightIntensity > 0.01 ? 1.5 : 1)
+        }
+        .overlay(alignment: .top) {
+            if isDocked && !reduceTransparency {
+                shape
+                    .stroke(
+                        Color.white.opacity(colorScheme == .dark ? 0.14 : 0.65),
+                        lineWidth: 0.75
+                    )
+                    .mask(
+                        VStack(spacing: 0) {
+                            Rectangle().frame(height: 1.5)
+                            Spacer(minLength: 0)
+                        }
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: isHovered)
+        .onChange(of: canJumpToReply) { _, newValue in
+            updateCursor(hovering: isHovered, docked: newValue)
+        }
+        .onChange(of: display) { _, newDisplay in
+            recomputeTruncation(display: newDisplay, width: availableTextWidth)
+        }
+        .onDisappear {
+            updateCursor(hovering: false, docked: false)
+        }
+        .accessibilityIdentifier("macNativeChat.promptHeader.\(promptID)\(isDocked ? ".docked" : "")")
+    }
+
+    @ViewBuilder
+    private var interactivePromptTextArea: some View {
+        let base = promptTextContent
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        if canJumpToReply {
+            base.onTapGesture {
+                onJumpToReply?()
+            }
+        } else {
+            base
+        }
+    }
+
+    @ViewBuilder
+    private var promptTextContent: some View {
+        if isExpanded && !display.rawText.isEmpty {
+            let needsInnerScroll = isDocked && (
+                display.rawText.count > 400
+                    || display.rawText.filter { $0 == "\n" }.count > 8
+            )
+            if needsInnerScroll {
+                ScrollView(.vertical) {
+                    Text(display.rawText)
+                        .font(.system(size: 14))
+                        .lineSpacing(3.5)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 200)
+            } else {
+                expandedTextView
+            }
+        } else {
+            collapsedTextView
+                .background {
+                    GeometryReader { geo in
+                        Color.clear.onChange(of: geo.size.width, initial: true) { _, newWidth in
+                            if abs(newWidth - availableTextWidth) > 0.5 {
+                                availableTextWidth = newWidth
+                                recomputeTruncation(display: display, width: newWidth)
+                            }
+                        }
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder
+    private var expandedTextView: some View {
+        if isDocked {
+            Text(display.rawText)
+                .font(.system(size: 14))
+                .lineSpacing(3.5)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Text(display.rawText)
+                .font(.system(size: 14))
+                .lineSpacing(3.5)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private var collapsedTextView: some View {
+        if !display.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let headline = display.headline {
+            if let change = headline.change, !change.isEmpty {
+                // Lead gives way first on narrow windows so "— change" stays readable (PA-114).
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Text(headline.lead)
+                        .font(.system(size: 14))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(0)
+                    Text("\(NativeChatPromptFormatter.headlineSeparator)\(change)")
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                }
+                .foregroundStyle(.primary)
+            } else {
+                Text(headline.lead)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        } else {
+            Text(display.fallbackLabel)
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    /// Lightweight translucent tint when docked (NO nested blur — the unified
+    /// `dockedGlassBackPanel` owns the sole Liquid Glass / material blur layer).
+    @ViewBuilder
+    private func pillBackground(shape: RoundedRectangle) -> some View {
+        ZStack {
+            if isDocked {
+                if reduceTransparency {
+                    shape.fill(Color(nsColor: .controlBackgroundColor))
+                    shape.fill(Color.accentColor.opacity(isHovered ? 0.16 : 0.10))
+                } else if colorScheme == .dark {
+                    shape.fill(Color.white.opacity(isHovered ? 0.10 : 0.06))
+                    shape.fill(Color.accentColor.opacity(isHovered ? 0.24 : 0.16))
+                } else {
+                    shape.fill(Color.white.opacity(isHovered ? 0.50 : 0.38))
+                    shape.fill(Color.accentColor.opacity(isHovered ? 0.18 : 0.11))
+                }
+            } else {
+                shape.fill(Color(nsColor: .textBackgroundColor))
+                shape.fill(Color.accentColor.opacity(colorScheme == .dark ? 0.12 : 0.06))
+            }
+
+            if highlightIntensity > 0.01 {
+                shape.fill(Color.accentColor.opacity(0.18 * highlightIntensity))
+            }
+        }
+    }
+
+    private var borderColor: Color {
+        if highlightIntensity > 0.01 {
+            return Color.accentColor.opacity(max(0.45, highlightIntensity))
+        }
+        if isDocked {
+            if reduceTransparency {
+                return Color.accentColor.opacity(isHovered ? 0.55 : 0.38)
+            }
+            if colorScheme == .dark {
+                return Color.accentColor.opacity(isHovered ? 0.50 : 0.34)
+            }
+            return Color.accentColor.opacity(isHovered ? 0.42 : 0.26)
+        }
+        return Color.accentColor.opacity(colorScheme == .dark ? 0.32 : 0.25)
+    }
+
+    private var promptAccessibilityLabel: String {
+        let summary = display.singleLineSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if canJumpToReply {
+            return summary.isEmpty
+                ? "Jump to top of reply"
+                : "Jump to top of reply: \(String(summary.prefix(80)))"
+        }
+        return summary.isEmpty ? "User prompt" : summary
+    }
+
+    private func recomputeTruncation(display: NativeChatPromptDisplay, width: CGFloat) {
+        guard width > 1,
+              !display.hasHiddenContent,
+              !display.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let headline = display.headline else {
+            if isTruncated { isTruncated = false }
+            return
+        }
+        let regularAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 14, weight: .regular),
+        ]
+        var totalWidth = (headline.lead as NSString).size(withAttributes: regularAttrs).width
+        if let change = headline.change, !change.isEmpty {
+            let semiboldAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
+            ]
+            totalWidth += ("\(NativeChatPromptFormatter.headlineSeparator)\(change)" as NSString)
+                .size(withAttributes: semiboldAttrs).width
+        }
+        let next = totalWidth > width + 1
+        if next != isTruncated {
+            isTruncated = next
+        }
+    }
+
+    private func updateCursor(hovering: Bool, docked: Bool) {
+        let shouldPush = hovering && docked
+        if shouldPush && !pushedPointingCursor {
+            NSCursor.pointingHand.push()
+            pushedPointingCursor = true
+        } else if !shouldPush && pushedPointingCursor {
+            NSCursor.pop()
+            pushedPointingCursor = false
+        }
+    }
+}
+
+// MARK: - Wrapping Chip Layout & Window Height Observer (PA-430)
+
+private struct MacFlowLayout: Layout {
+    let horizontalSpacing: CGFloat
+    let verticalSpacing: CGFloat
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentY += rowHeight + verticalSpacing
+                currentX = 0
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, currentX + size.width)
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + horizontalSpacing
+        }
+        return CGSize(width: usedWidth, height: currentY + rowHeight)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentY += rowHeight + verticalSpacing
+                currentX = bounds.minX
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                proposal: ProposedViewSize(size)
+            )
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + horizontalSpacing
+        }
+    }
+}
+
+private struct MacWindowHeightReader: NSViewRepresentable {
+    let onHeightChange: (Double) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onHeightChange: onHeightChange)
+    }
+
+    func makeNSView(context: Context) -> ObserverView {
+        let view = ObserverView()
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: ObserverView, context: Context) {
+        context.coordinator.onHeightChange = onHeightChange
+        context.coordinator.attach(to: nsView.window)
+    }
+
+    static func dismantleNSView(_ nsView: ObserverView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var onHeightChange: (Double) -> Void
+        private weak var observedWindow: NSWindow?
+        private var lastReportedHeight: Double = 0
+
+        init(onHeightChange: @escaping (Double) -> Void) {
+            self.onHeightChange = onHeightChange
+        }
+
+        func attach(to window: NSWindow?) {
+            guard observedWindow !== window else {
+                reportIfNeeded()
+                return
+            }
+            detach()
+            guard let window else { return }
+            observedWindow = window
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(handleWindowResize(_:)),
+                name: NSWindow.didResizeNotification,
+                object: window
+            )
+            reportIfNeeded()
+        }
+
+        func detach() {
+            if let observedWindow {
+                NotificationCenter.default.removeObserver(
+                    self,
+                    name: NSWindow.didResizeNotification,
+                    object: observedWindow
+                )
+            }
+            observedWindow = nil
+        }
+
+        @objc private func handleWindowResize(_ notification: Notification) {
+            reportIfNeeded()
+        }
+
+        private func reportIfNeeded() {
+            guard let window = observedWindow else { return }
+            let rawHeight = window.contentLayoutRect.height > 0
+                ? window.contentLayoutRect.height
+                : window.frame.height
+            let height = Double(rawHeight)
+            guard height.isFinite, height > 0, abs(height - lastReportedHeight) > 0.5 else { return }
+            lastReportedHeight = height
+            Task { @MainActor [weak self] in
+                self?.onHeightChange(height)
+            }
+        }
+    }
+
+    final class ObserverView: NSView {
+        weak var coordinator: Coordinator?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            coordinator?.attach(to: window)
+        }
     }
 }
 #endif
