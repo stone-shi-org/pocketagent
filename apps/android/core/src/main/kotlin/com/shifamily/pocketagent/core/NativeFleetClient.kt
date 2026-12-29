@@ -842,6 +842,131 @@ fun partitionPlannerChats(
     return FleetPlannerChatPartition(regular = regular, scheduled = scheduled)
 }
 
+/**
+ * Smart sidebar disclosure mode for `skipPermissionsEnabled` / `skipToolApprovalsEnabled`.
+ * Avoids repeating "Auto-approve" on every row when global bypass is active while still
+ * surfacing per-row overrides on gated hosts (and keeping the open-chat banner unchanged).
+ */
+enum class FleetAutoApproveDisclosure {
+    NONE,
+    SECTION_HEADER,
+    PER_ROW,
+}
+
+/** Pure formatting helpers for Fast-Path home sidebar rows (mirrors Swift `FleetSessionRowFormatter`). */
+object FleetSessionRowFormatter {
+    private val shortMonths = arrayOf(
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    )
+
+    fun autoApproveDisclosure(flags: List<Boolean>): FleetAutoApproveDisclosure {
+        val enabledCount = flags.count { it }
+        return when {
+            enabledCount == 0 -> FleetAutoApproveDisclosure.NONE
+            enabledCount == flags.size -> FleetAutoApproveDisclosure.SECTION_HEADER
+            else -> FleetAutoApproveDisclosure.PER_ROW
+        }
+    }
+
+    private fun pathSegments(raw: String): List<String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return trimmed.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+    }
+
+    /**
+     * Maps each raw path in [rawPaths] to its last path segment (e.g. `agents-remote-control`),
+     * disambiguating collisions between *distinct* normalized paths with `parent/name`.
+     */
+    fun shortWorkspaceLabels(rawPaths: List<String>): Map<String, String> {
+        val canonicalByBase = HashMap<String, MutableSet<String>>()
+        val parsed = ArrayList<Triple<String, String, List<String>>>()
+        val seenRaw = HashSet<String>()
+        for (raw in rawPaths) {
+            if (!seenRaw.add(raw)) continue
+            val trimmed = raw.trim()
+            val segs = pathSegments(trimmed)
+            parsed.add(Triple(raw, trimmed, segs))
+            val base = segs.lastOrNull()
+            if (base != null) {
+                canonicalByBase.getOrPut(base) { HashSet() }.add(segs.joinToString("/"))
+            }
+        }
+        val result = HashMap<String, String>(parsed.size * 2)
+        for ((raw, trimmed, segs) in parsed) {
+            val base = segs.lastOrNull()
+            result[raw] = when {
+                base == null -> trimmed
+                segs.size >= 2 && (canonicalByBase[base]?.size ?: 0) > 1 -> "${segs[segs.size - 2]}/$base"
+                else -> base
+            }
+        }
+        return result
+    }
+
+    fun shortWorkspaceName(raw: String): String = shortWorkspaceLabels(listOf(raw))[raw].orEmpty()
+
+    fun shortAgentName(agent: String, displayName: String): String {
+        when (agent.trim().lowercase()) {
+            "agy" -> return "Antigravity"
+            "claude" -> return "Claude"
+            "codex" -> return "Codex"
+            "gemini" -> return "Gemini"
+            "opencode" -> return "OpenCode"
+            "shell" -> return "Shell"
+            "pi" -> return "Pi"
+            "copilot" -> return "Copilot"
+        }
+        val trimmed = displayName.trim()
+        if (trimmed.isEmpty()) return agent.trim()
+        for (suffix in listOf(" CLI", " Code")) {
+            if (trimmed.endsWith(suffix, ignoreCase = true)) {
+                val stripped = trimmed.dropLast(suffix.length).trim()
+                if (stripped.isNotEmpty()) return stripped
+            }
+        }
+        return trimmed
+    }
+
+    fun sessionSubtitle(shortWorkspace: String, agent: String, displayName: String): String {
+        val shortAgent = shortAgentName(agent = agent, displayName = displayName)
+        val ws = shortWorkspace.trim()
+        return when {
+            ws.isEmpty() -> shortAgent
+            shortAgent.isEmpty() -> ws
+            else -> "$ws · $shortAgent"
+        }
+    }
+
+    fun compactRelativeTime(
+        fromMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        timeZone: java.util.TimeZone = java.util.TimeZone.getDefault(),
+    ): String {
+        if (fromMs <= 0L) return ""
+        val deltaMs = nowMs - fromMs
+        if (deltaMs < 60_000L) return "now"
+        if (deltaMs < 3_600_000L) return "${deltaMs / 60_000L}m"
+        if (deltaMs < 86_400_000L) return "${deltaMs / 3_600_000L}h"
+        if (deltaMs < 7L * 86_400_000L) return "${deltaMs / 86_400_000L}d"
+
+        val cal = java.util.Calendar.getInstance(timeZone, java.util.Locale.US)
+        cal.timeInMillis = nowMs
+        val nowYear = cal.get(java.util.Calendar.YEAR)
+        cal.timeInMillis = fromMs
+        val year = cal.get(java.util.Calendar.YEAR)
+        val monthIdx = cal.get(java.util.Calendar.MONTH).coerceIn(0, 11)
+        val day = cal.get(java.util.Calendar.DAY_OF_MONTH)
+        val month = shortMonths[monthIdx]
+        return if (year == nowYear || deltaMs < 180L * 86_400_000L) {
+            "$month $day"
+        } else {
+            "$month $year"
+        }
+    }
+}
+
 @Serializable
 private data class FleetPlannerChatsResponseDto(
     val chats: List<ChatDto> = emptyList(),

@@ -1057,6 +1057,170 @@ public extension FleetPlannerChatItem {
     }
 }
 
+/// Smart sidebar disclosure mode for `skipPermissionsEnabled` / `skipToolApprovalsEnabled`.
+/// Avoids repeating "Auto-approve" on every row when global bypass is active while still
+/// surfacing per-row overrides on gated hosts (and keeping the open-chat banner unchanged).
+public enum FleetAutoApproveDisclosure: Equatable, Hashable, Sendable {
+    case none
+    case sectionHeader
+    case perRow
+}
+
+/// Pure formatting helpers shared by iOS, iPadOS, and macOS Fast-Path home sidebars.
+public enum FleetSessionRowFormatter {
+    private static let shortMonths = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+
+    public static func autoApproveDisclosure(flags: [Bool]) -> FleetAutoApproveDisclosure {
+        let enabledCount = flags.filter { $0 }.count
+        if enabledCount == 0 { return .none }
+        if enabledCount == flags.count { return .sectionHeader }
+        return .perRow
+    }
+
+    private static func pathSegments(_ raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
+        return normalized.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    }
+
+    /// Maps each raw path in `rawPaths` to its last path segment (e.g. `agents-remote-control`),
+    /// disambiguating collisions between *distinct* normalized paths with `parent/name`.
+    public static func shortWorkspaceLabels(for rawPaths: [String]) -> [String: String] {
+        var canonicalByBase: [String: Set<String>] = [:]
+        var parsed: [(raw: String, trimmed: String, segments: [String])] = []
+        var seenRaw: Set<String> = []
+        for raw in rawPaths where seenRaw.insert(raw).inserted {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let segs = pathSegments(trimmed)
+            parsed.append((raw: raw, trimmed: trimmed, segments: segs))
+            if let base = segs.last {
+                let canonical = segs.joined(separator: "/")
+                canonicalByBase[base, default: []].insert(canonical)
+            }
+        }
+        var result: [String: String] = [:]
+        result.reserveCapacity(parsed.count)
+        for entry in parsed {
+            guard let base = entry.segments.last else {
+                result[entry.raw] = entry.trimmed
+                continue
+            }
+            if entry.segments.count >= 2, (canonicalByBase[base]?.count ?? 0) > 1 {
+                result[entry.raw] = "\(entry.segments[entry.segments.count - 2])/\(base)"
+            } else {
+                result[entry.raw] = base
+            }
+        }
+        return result
+    }
+
+    public static func shortWorkspaceName(_ raw: String) -> String {
+        shortWorkspaceLabels(for: [raw])[raw] ?? ""
+    }
+
+    public static func shortAgentName(agent: String, displayName: String) -> String {
+        switch agent.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "agy": return "Antigravity"
+        case "claude": return "Claude"
+        case "codex": return "Codex"
+        case "gemini": return "Gemini"
+        case "opencode": return "OpenCode"
+        case "shell": return "Shell"
+        case "pi": return "Pi"
+        case "copilot": return "Copilot"
+        default: break
+        }
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return agent.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        for suffix in [" CLI", " Code"] {
+            if trimmed.lowercased().hasSuffix(suffix.lowercased()) {
+                let stripped = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stripped.isEmpty { return stripped }
+            }
+        }
+        return trimmed
+    }
+
+    public static func sessionSubtitle(shortWorkspace: String, agent: String, displayName: String) -> String {
+        let shortAgent = shortAgentName(agent: agent, displayName: displayName)
+        let ws = shortWorkspace.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ws.isEmpty { return shortAgent }
+        if shortAgent.isEmpty { return ws }
+        return "\(ws) · \(shortAgent)"
+    }
+
+    public static func compactRelativeTime(
+        fromMs: Int64,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        timeZone: TimeZone = .current
+    ) -> String {
+        guard fromMs > 0 else { return "" }
+        let deltaMs = nowMs - fromMs
+        if deltaMs < 60_000 { return "now" }
+        if deltaMs < 3_600_000 { return "\(deltaMs / 60_000)m" }
+        if deltaMs < 86_400_000 { return "\(deltaMs / 3_600_000)h" }
+        if deltaMs < 7 * 86_400_000 { return "\(deltaMs / 86_400_000)d" }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let date = Date(timeIntervalSince1970: TimeInterval(fromMs) / 1000.0)
+        let nowDate = Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000.0)
+        let comps = cal.dateComponents([.year, .month, .day], from: date)
+        let nowYear = cal.component(.year, from: nowDate)
+        let monthIdx = max(0, min(11, (comps.month ?? 1) - 1))
+        let month = shortMonths[monthIdx]
+        let day = comps.day ?? 1
+        let year = comps.year ?? nowYear
+        if year == nowYear || deltaMs < 180 * 86_400_000 {
+            return "\(month) \(day)"
+        }
+        return "\(month) \(year)"
+    }
+
+    public static func sessionTooltip(for session: FleetSessionItem) -> String {
+        var lines: [String] = [session.displayTitle]
+        let fullPath = session.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? session.workspaceLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            : session.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !fullPath.isEmpty {
+            lines.append(fullPath)
+        }
+        var details: [String] = []
+        let agentName = session.agentDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !agentName.isEmpty { details.append(agentName) }
+        if let model = session.model?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            details.append(model)
+        }
+        if session.skipPermissionsEnabled {
+            details.append("Auto-approve")
+        }
+        if !details.isEmpty {
+            lines.append(details.joined(separator: " · "))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    public static func hostMenuLabel(for host: FleetHostItem) -> String {
+        var parts: [String] = []
+        if host.isDefault { parts.append("Default") }
+        if !host.online {
+            parts.append("Offline")
+        } else if host.runningCount > 0 {
+            parts.append("\(host.runningCount) running")
+        }
+        if host.pendingApprovalsCount > 0 {
+            parts.append("\(host.pendingApprovalsCount) pending")
+        }
+        return parts.isEmpty ? host.label : "\(host.label) · \(parts.joined(separator: " · "))"
+    }
+}
+
 private struct FleetSessionsResponseDTO: Decodable {
     struct SessionDTO: Decodable {
         let id: String

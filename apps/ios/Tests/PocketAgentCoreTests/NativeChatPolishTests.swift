@@ -187,4 +187,104 @@ final class NativeChatPolishTests: XCTestCase {
         let reversedTie = NativeFleetClient.deduplicateSessions([c2B, c2A])
         XCTAssertEqual(reversedTie.map(\.sessionID), ["b"])
     }
+
+    func testSessionRowFormatterPathsAgentsTimeAndDisclosure() throws {
+        // Smart auto-approve disclosure
+        XCTAssertEqual(FleetSessionRowFormatter.autoApproveDisclosure(flags: []), .none)
+        XCTAssertEqual(FleetSessionRowFormatter.autoApproveDisclosure(flags: [false, false]), .none)
+        XCTAssertEqual(FleetSessionRowFormatter.autoApproveDisclosure(flags: [true, true]), .sectionHeader)
+        XCTAssertEqual(FleetSessionRowFormatter.autoApproveDisclosure(flags: [true, false]), .perRow)
+
+        // Basename + collision disambiguation (repeated same path does NOT disambiguate)
+        let labels = FleetSessionRowFormatter.shortWorkspaceLabels(for: [
+            "/data/homes/stoneshi/src/agents-remote-control",
+            "/data/homes/stoneshi/src/agents-remote-control/",
+            "/data/a/repo",
+            "/data/b/repo",
+            "C:\\work\\win-app\\",
+            "~",
+            "/",
+            "",
+        ])
+        XCTAssertEqual(labels["/data/homes/stoneshi/src/agents-remote-control"], "agents-remote-control")
+        XCTAssertEqual(labels["/data/homes/stoneshi/src/agents-remote-control/"], "agents-remote-control")
+        XCTAssertEqual(labels["/data/a/repo"], "a/repo")
+        XCTAssertEqual(labels["/data/b/repo"], "b/repo")
+        XCTAssertEqual(labels["C:\\work\\win-app\\"], "win-app")
+        XCTAssertEqual(labels["~"], "~")
+        XCTAssertEqual(labels["/"], "/")
+        XCTAssertEqual(labels[""], "")
+
+        // Short agent names
+        XCTAssertEqual(FleetSessionRowFormatter.shortAgentName(agent: "agy", displayName: "Antigravity CLI"), "Antigravity")
+        XCTAssertEqual(FleetSessionRowFormatter.shortAgentName(agent: "claude", displayName: "Claude Code"), "Claude")
+        XCTAssertEqual(FleetSessionRowFormatter.shortAgentName(agent: "custom", displayName: "Acme CLI"), "Acme")
+        XCTAssertEqual(
+            FleetSessionRowFormatter.sessionSubtitle(
+                shortWorkspace: "agents-remote-control",
+                agent: "agy",
+                displayName: "Antigravity CLI"
+            ),
+            "agents-remote-control · Antigravity"
+        )
+        XCTAssertEqual(
+            FleetSessionRowFormatter.sessionSubtitle(shortWorkspace: "", agent: "claude", displayName: "Claude Code"),
+            "Claude"
+        )
+
+        // Compact relative time (UTC: 2026-06-15T12:00:00Z = 1781524800000)
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let nowMs: Int64 = 1_781_524_800_000
+        XCTAssertEqual(FleetSessionRowFormatter.compactRelativeTime(fromMs: 0, nowMs: nowMs, timeZone: utc), "")
+        XCTAssertEqual(FleetSessionRowFormatter.compactRelativeTime(fromMs: nowMs - 10_000, nowMs: nowMs, timeZone: utc), "now")
+        XCTAssertEqual(FleetSessionRowFormatter.compactRelativeTime(fromMs: nowMs + 5_000, nowMs: nowMs, timeZone: utc), "now")
+        XCTAssertEqual(FleetSessionRowFormatter.compactRelativeTime(fromMs: nowMs - 5 * 60_000, nowMs: nowMs, timeZone: utc), "5m")
+        XCTAssertEqual(FleetSessionRowFormatter.compactRelativeTime(fromMs: nowMs - 3 * 3_600_000, nowMs: nowMs, timeZone: utc), "3h")
+        XCTAssertEqual(FleetSessionRowFormatter.compactRelativeTime(fromMs: 1_781_524_800_000 - 4 * 86_400_000, nowMs: nowMs, timeZone: utc), "4d")
+        XCTAssertEqual(FleetSessionRowFormatter.compactRelativeTime(fromMs: nowMs - 10 * 86_400_000, nowMs: nowMs, timeZone: utc), "Jun 5")
+        XCTAssertEqual(FleetSessionRowFormatter.compactRelativeTime(fromMs: nowMs - 400 * 86_400_000, nowMs: nowMs, timeZone: utc), "May 2025")
+
+        // Host menu label & tooltip
+        let host = FleetHostItem(
+            id: "h1",
+            label: "Agent 02",
+            baseUrl: "https://h1",
+            enabled: true,
+            isDefault: true,
+            online: true,
+            runningCount: 2,
+            pendingApprovalsCount: 1
+        )
+        XCTAssertEqual(FleetSessionRowFormatter.hostMenuLabel(for: host), "Agent 02 · Default · 2 running · 1 pending")
+        let offlineHost = FleetHostItem(
+            id: "h2",
+            label: "MBP",
+            baseUrl: "https://h2",
+            enabled: true,
+            isDefault: false,
+            online: false,
+            runningCount: 0,
+            pendingApprovalsCount: 0
+        )
+        XCTAssertEqual(FleetSessionRowFormatter.hostMenuLabel(for: offlineHost), "MBP · Offline")
+
+        let sess = FleetSessionItem(
+            sessionID: "s1",
+            title: "Build fix",
+            agent: "agy",
+            agentDisplayName: "Antigravity CLI",
+            cwd: "/data/homes/stoneshi/src/bamboo-notifier",
+            workspaceLabel: "/data/homes/stoneshi/src/bamboo-notifier",
+            transport: .structured,
+            status: "running",
+            isLive: true,
+            isBusy: false,
+            skipPermissionsEnabled: true,
+            model: "Gemini Neon Next"
+        )
+        XCTAssertEqual(
+            FleetSessionRowFormatter.sessionTooltip(for: sess),
+            "Build fix\n/data/homes/stoneshi/src/bamboo-notifier\nAntigravity CLI · Gemini Neon Next · Auto-approve"
+        )
+    }
 }

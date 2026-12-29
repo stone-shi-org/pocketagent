@@ -39,7 +39,6 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.AccountTree
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Code
-import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.Folder
@@ -54,8 +53,10 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.UnfoldMore
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -116,11 +117,13 @@ import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
 import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.FileBrowserOpenRequest
+import com.shifamily.pocketagent.core.FleetAutoApproveDisclosure
 import com.shifamily.pocketagent.core.FleetHostItem
 import com.shifamily.pocketagent.core.FleetPendingApprovalItem
 import com.shifamily.pocketagent.core.FleetPlannerChatItem
 import com.shifamily.pocketagent.core.FleetProjectItem
 import com.shifamily.pocketagent.core.FleetSessionItem
+import com.shifamily.pocketagent.core.FleetSessionRowFormatter
 import com.shifamily.pocketagent.core.FleetVaultItem
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTag
@@ -986,13 +989,25 @@ fun NativeHomeScreen(
                     .fillMaxWidth(),
             ) {
                 val approvals = homeState.filteredPendingApprovals
-                val hosts = homeState.filteredHosts
+                val allHosts = homeState.hosts
                 val sessions = homeState.filteredSessions
                 val shells = homeState.filteredShells
                 val plannerChats = homeState.filteredPlannerChats
                 val projects = homeState.filteredProjects
                 val browsers = homeState.filteredBrowsers
                 val docWorkspaces = docsState?.filteredWorkspaces(homeState.searchQuery).orEmpty()
+                val shortWorkspaceByRaw = remember(homeState.sessions, homeState.shells) {
+                    FleetSessionRowFormatter.shortWorkspaceLabels(
+                        (homeState.sessions + homeState.shells).map { it.cwd.ifBlank { it.workspaceLabel } },
+                    )
+                }
+                val sessionAutoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
+                    homeState.sessions.map { it.skipPermissionsEnabled },
+                )
+                val plannerAutoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
+                    homeState.plannerChats.map { it.skipToolApprovalsEnabled },
+                )
+                val nowMs = System.currentTimeMillis()
 
                 LazyColumn(
                     modifier = Modifier
@@ -1233,26 +1248,25 @@ fun NativeHomeScreen(
                         }
                     }
 
-                    // 2. Hosts (Hub deployments)
-                    if (hosts.isNotEmpty()) {
-                        item(key = "header.hosts") {
-                            HomeSectionHeader(title = "Hosts", count = hosts.size)
-                        }
-                        items(hosts, key = { "host:${it.id}" }) { host ->
-                            HomeHostRow(
-                                host = host,
-                                colorBadge = HostColorTagResolver.resolveBadge(
-                                    profile = profile,
-                                    hostId = host.id,
-                                    hostLabel = host.label,
-                                ),
-                                isSelected = host.id == homeState.selectedHostId,
-                                onSelect = {
-                                    scope.launch { homeStore.selectHost(host.id, profile) }
+                    // 2. Compact Host Switcher (Hub deployments with >1 host)
+                    if (allHosts.size > 1) {
+                        item(key = "home.hostSwitcher") {
+                            HomeHostSwitcherBar(
+                                profile = profile,
+                                hosts = allHosts,
+                                selectedHostId = homeState.selectedHostId,
+                                onSelect = { hostId ->
+                                    scope.launch { homeStore.selectHost(hostId, profile) }
                                     onHaptic(NativeHapticStyle.SELECTION)
                                 },
+                                onOpenFullWeb = { hostId ->
+                                    onOpenWebViewRoute(
+                                        FastPathRouteBuilder.homeHash(hostId = hostId),
+                                        WebViewHandoffReason.FULL_WEB_VIEW,
+                                    )
+                                },
                                 onEditColorTag = if (onSetHostColorTag != null) {
-                                    { editingHostColor = host }
+                                    { host -> editingHostColor = host }
                                 } else {
                                     null
                                 },
@@ -1263,15 +1277,28 @@ fun NativeHomeScreen(
                     // 3. Coding Agents / Sessions
                     if (sessions.isNotEmpty()) {
                         item(key = "header.sessions") {
-                            HomeSectionHeader(title = "Coding Agents", count = sessions.size)
+                            HomeSectionHeader(
+                                title = "Coding Agents",
+                                count = sessions.size,
+                                showAutoApproveBadge = sessionAutoApproveMode == FleetAutoApproveDisclosure.SECTION_HEADER,
+                            )
                         }
                         items(sessions, key = { "sess:${it.id}" }) { session ->
                             val sessionTargetId = session.nativeChatTarget?.id
                                 ?: if (canUseNativeTerminal) session.nativeTerminalTarget?.id else null
+                            val rawPath = session.cwd.ifBlank { session.workspaceLabel }
                             HomeSessionRow(
                                 session = session,
                                 isSelected = sessionTargetId != null && selectedTarget?.id == sessionTargetId,
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                                shortWorkspace = shortWorkspaceByRaw[rawPath]
+                                    ?: FleetSessionRowFormatter.shortWorkspaceName(rawPath),
+                                showAutoApproveShield = sessionAutoApproveMode == FleetAutoApproveDisclosure.PER_ROW &&
+                                    session.skipPermissionsEnabled,
+                                relativeTime = FleetSessionRowFormatter.compactRelativeTime(
+                                    fromMs = session.updatedAtMs,
+                                    nowMs = nowMs,
+                                ),
                                 onTap = {
                                     val nativeTarget = session.nativeChatTarget
                                         ?: if (canUseNativeTerminal) session.nativeTerminalTarget else null
@@ -1325,13 +1352,23 @@ fun NativeHomeScreen(
                         val plannerPartition = homeState.partitionedPlannerChats
                         val showScheduled = homeState.isSearching || scheduledChatsExpanded
                         item(key = "header.planner") {
-                            HomeSectionHeader(title = "Pocket Agents", count = plannerChats.size)
+                            HomeSectionHeader(
+                                title = "Pocket Agents",
+                                count = plannerChats.size,
+                                showAutoApproveBadge = plannerAutoApproveMode == FleetAutoApproveDisclosure.SECTION_HEADER,
+                            )
                         }
                         items(plannerPartition.regular, key = { "planner:${it.id}" }) { chat ->
                             HomePlannerChatRow(
                                 chat = chat,
                                 isSelected = selectedTarget?.id == chat.nativeChatTarget.id,
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                                showAutoApproveShield = plannerAutoApproveMode == FleetAutoApproveDisclosure.PER_ROW &&
+                                    chat.skipToolApprovalsEnabled,
+                                relativeTime = FleetSessionRowFormatter.compactRelativeTime(
+                                    fromMs = chat.lastActivityAtMs,
+                                    nowMs = nowMs,
+                                ),
                                 onTap = { onSelectTarget(chat.nativeChatTarget) },
                                 onTogglePin = {
                                     scope.launch { homeStore.togglePinPlannerChat(chat, profile) }
@@ -1408,6 +1445,12 @@ fun NativeHomeScreen(
                                             chat = chat,
                                             isSelected = selectedTarget?.id == chat.nativeChatTarget.id,
                                             supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                                            showAutoApproveShield = plannerAutoApproveMode == FleetAutoApproveDisclosure.PER_ROW &&
+                                                chat.skipToolApprovalsEnabled,
+                                            relativeTime = FleetSessionRowFormatter.compactRelativeTime(
+                                                fromMs = chat.lastActivityAtMs,
+                                                nowMs = nowMs,
+                                            ),
                                             onTap = { onSelectTarget(chat.nativeChatTarget) },
                                             onTogglePin = {
                                                 scope.launch { homeStore.togglePinPlannerChat(chat, profile) }
@@ -1432,10 +1475,17 @@ fun NativeHomeScreen(
                         }
                         items(shells, key = { "shell:${it.id}" }) { shell ->
                             val shellTarget = if (canUseNativeTerminal) shell.nativeTerminalTarget else null
+                            val rawPath = shell.cwd.ifBlank { shell.workspaceLabel }
                             HomeSessionRow(
                                 session = shell,
                                 isSelected = shellTarget != null && selectedTarget?.id == shellTarget.id,
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                                shortWorkspace = shortWorkspaceByRaw[rawPath]
+                                    ?: FleetSessionRowFormatter.shortWorkspaceName(rawPath),
+                                relativeTime = FleetSessionRowFormatter.compactRelativeTime(
+                                    fromMs = shell.updatedAtMs,
+                                    nowMs = nowMs,
+                                ),
                                 onTap = {
                                     if (shellTarget != null) {
                                         onSelectTarget(shellTarget)
@@ -2057,6 +2107,7 @@ private fun HomeSectionHeader(
     title: String,
     count: Int,
     accentColor: Color = PocketColors.TextDim,
+    showAutoApproveBadge: Boolean = false,
 ) {
     Row(
         modifier = Modifier
@@ -2071,11 +2122,39 @@ private fun HomeSectionHeader(
             fontWeight = FontWeight.SemiBold,
             color = accentColor,
         )
-        Text(
-            text = count.toString(),
-            style = MaterialTheme.typography.labelSmall,
-            color = accentColor,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (showAutoApproveBadge) {
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(PocketColors.Warn.copy(alpha = 0.12f))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Shield,
+                        contentDescription = null,
+                        tint = PocketColors.Warn,
+                        modifier = Modifier.size(10.dp),
+                    )
+                    Text(
+                        text = "Auto-approve",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = PocketColors.Warn,
+                    )
+                }
+            }
+            Text(
+                text = count.toString(),
+                style = MaterialTheme.typography.labelSmall,
+                color = accentColor,
+            )
+        }
     }
 }
 
@@ -2235,91 +2314,216 @@ private fun HomePendingApprovalRow(
 }
 
 @Composable
-private fun HomeHostRow(
-    host: FleetHostItem,
-    colorBadge: HostColorBadgeInfo? = null,
-    isSelected: Boolean,
-    onSelect: () -> Unit,
-    onEditColorTag: (() -> Unit)? = null,
+private fun HomeHostSwitcherBar(
+    profile: ServerProfile,
+    hosts: List<FleetHostItem>,
+    selectedHostId: String?,
+    onSelect: (String) -> Unit,
+    onOpenFullWeb: (String) -> Unit,
+    onEditColorTag: ((FleetHostItem) -> Unit)? = null,
 ) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = if (isSelected) PocketColors.Accent.copy(alpha = 0.08f) else PocketColors.Elevated,
-        border = BorderStroke(1.dp, if (isSelected) PocketColors.Accent else PocketColors.Border),
-        onClick = onSelect,
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("fastpath.home.host.${host.id}"),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+    val activeHost = hosts.firstOrNull { it.id == selectedHostId }
+        ?: hosts.firstOrNull { it.isDefault }
+        ?: hosts.firstOrNull()
+    val otherApprovals = hosts
+        .filter { it.id != activeHost?.id }
+        .sumOf { it.safePendingApprovalsCount }
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = PocketColors.Elevated,
+            border = BorderStroke(1.dp, PocketColors.Border),
+            onClick = { expanded = true },
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("fastpath.home.hostSwitcher"),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Computer,
-                contentDescription = null,
-                tint = if (host.online) PocketColors.Accent else PocketColors.TextDim,
-                modifier = Modifier.size(18.dp),
-            )
-            Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(
+                            if (activeHost?.online == true) PocketColors.Ok else PocketColors.TextDim,
+                            CircleShape,
+                        ),
+                )
                 Row(
+                    modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = host.label,
+                        text = activeHost?.label ?: "Select Host",
                         style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontWeight = FontWeight.SemiBold,
                         color = PocketColors.Text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (colorBadge != null) {
+                    val activeBadge = activeHost?.let {
+                        HostColorTagResolver.resolveBadge(
+                            profile = profile,
+                            hostId = it.id,
+                            hostLabel = it.label,
+                        )
+                    }
+                    if (activeBadge != null) {
                         HostColorBadgePill(
-                            badge = colorBadge,
+                            badge = activeBadge,
                             isDarkSurface = false,
                             compact = true,
                         )
                     }
+                    val statusHint = when {
+                        activeHost == null -> null
+                        activeHost.safeRunningCount > 0 -> "· ${activeHost.safeRunningCount} running"
+                        !activeHost.online -> "· Offline"
+                        else -> null
+                    }
+                    if (statusHint != null) {
+                        Text(
+                            text = statusHint,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.TextDim,
+                            maxLines = 1,
+                        )
+                    }
                 }
-                val sub = buildList {
-                    add(if (host.online) "Online" else "Offline")
-                    host.version?.let { add("v$it") }
-                    if (host.safeRunningCount > 0) add("${host.safeRunningCount} running")
-                    if (host.safePendingApprovalsCount > 0) add("${host.safePendingApprovalsCount} approvals")
-                }.joinToString(" · ")
-                Text(
-                    text = sub,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (onEditColorTag != null) {
-                IconButton(
-                    onClick = onEditColorTag,
-                    modifier = Modifier
-                        .size(30.dp)
-                        .testTag("fastpath.home.hostColor.${host.id}"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Palette,
-                        contentDescription = "Set safety color tag for ${host.label}",
-                        tint = PocketColors.TextDim,
-                        modifier = Modifier.size(16.dp),
-                    )
+                if (otherApprovals > 0) {
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(PocketColors.Warn)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = otherApprovals.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                    }
                 }
-            }
-            if (isSelected) {
                 Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = "Selected host",
-                    tint = PocketColors.Accent,
+                    imageVector = Icons.Rounded.UnfoldMore,
+                    contentDescription = "Switch host",
+                    tint = PocketColors.TextDim,
                     modifier = Modifier.size(18.dp),
                 )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.fillMaxWidth(0.92f),
+        ) {
+            hosts.forEach { host ->
+                val isSelected = host.id == activeHost?.id
+                val metaParts = buildList {
+                    if (host.isDefault) add("Default")
+                    if (!host.online) add("Offline")
+                    else if (host.safeRunningCount > 0) add("${host.safeRunningCount} running")
+                }.joinToString(" · ")
+                DropdownMenuItem(
+                    enabled = host.enabled,
+                    text = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(
+                                        if (host.online) PocketColors.Ok else PocketColors.TextDim,
+                                        CircleShape,
+                                    ),
+                            )
+                            Text(
+                                text = host.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (metaParts.isNotEmpty()) {
+                                Text(
+                                    text = metaParts,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PocketColors.TextDim,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    },
+                    leadingIcon = {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = "Selected host",
+                                tint = PocketColors.Accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        } else {
+                            Spacer(Modifier.size(16.dp))
+                        }
+                    },
+                    trailingIcon = if (host.safePendingApprovalsCount > 0) {
+                        {
+                            Box(
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(PocketColors.Warn)
+                                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                            ) {
+                                Text(
+                                    text = host.safePendingApprovalsCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(host.id)
+                    },
+                    modifier = Modifier.testTag("fastpath.home.host.${host.id}"),
+                )
+            }
+            if (activeHost != null) {
+                HorizontalDivider(color = PocketColors.Border)
+                DropdownMenuItem(
+                    text = { Text("Open ${activeHost.label} in Web") },
+                    leadingIcon = { Icon(Icons.Rounded.Language, contentDescription = null) },
+                    onClick = {
+                        expanded = false
+                        onOpenFullWeb(activeHost.id)
+                    },
+                )
+                if (onEditColorTag != null) {
+                    DropdownMenuItem(
+                        text = { Text("Safety Color Tag") },
+                        leadingIcon = { Icon(Icons.Rounded.Palette, contentDescription = null) },
+                        onClick = {
+                            expanded = false
+                            onEditColorTag(activeHost)
+                        },
+                        modifier = Modifier.testTag("fastpath.home.hostColor.${activeHost.id}"),
+                    )
+                }
             }
         }
     }
@@ -2331,6 +2535,11 @@ private fun HomeSessionRow(
     session: FleetSessionItem,
     isSelected: Boolean,
     supportsMultiWindow: Boolean,
+    shortWorkspace: String = FleetSessionRowFormatter.shortWorkspaceName(
+        session.cwd.ifBlank { session.workspaceLabel },
+    ),
+    showAutoApproveShield: Boolean = false,
+    relativeTime: String = "",
     onTap: () -> Unit,
     onTogglePin: () -> Unit,
     onRequestStop: () -> Unit,
@@ -2464,23 +2673,49 @@ private fun HomeSessionRow(
                             color = PocketColors.Text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
+                        if (relativeTime.isNotEmpty()) {
+                            Text(
+                                text = relativeTime,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.TextDim,
+                                maxLines = 1,
+                            )
+                        }
                     }
                     val meta = buildList {
-                        add(session.agentDisplayName)
-                        if (session.workspaceLabel.isNotBlank()) add(session.workspaceLabel)
-                        if (session.isBusy) add("Running")
-                        else if (session.effectiveAwaitingApproval) add("Approval needed")
-                        else if (session.isLive) add("Live")
-                        else add(session.status)
+                        if (shortWorkspace.isNotBlank()) add(shortWorkspace)
+                        add(
+                            FleetSessionRowFormatter.shortAgentName(
+                                agent = session.agent,
+                                displayName = session.agentDisplayName,
+                            ),
+                        )
+                        if (session.effectiveAwaitingApproval) add("Approval needed")
                     }.joinToString(" · ")
-                    Text(
-                        text = meta,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = meta,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.TextDim,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (showAutoApproveShield) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = "Auto-approve enabled",
+                                tint = PocketColors.Warn,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
                 }
                 Box {
                     IconButton(
@@ -2586,6 +2821,8 @@ private fun HomePlannerChatRow(
     chat: FleetPlannerChatItem,
     isSelected: Boolean,
     supportsMultiWindow: Boolean,
+    showAutoApproveShield: Boolean = false,
+    relativeTime: String = "",
     onTap: () -> Unit,
     onTogglePin: () -> Unit,
     onOpenFullWeb: () -> Unit,
@@ -2678,20 +2915,44 @@ private fun HomePlannerChatRow(
                             color = PocketColors.Text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
                         )
+                        if (relativeTime.isNotEmpty()) {
+                            Text(
+                                text = relativeTime,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.TextDim,
+                                maxLines = 1,
+                            )
+                        }
                     }
                     val sub = buildList {
                         add(chat.workspaceName)
                         if (chat.awaitingApproval) add("Approval needed")
                         else if (chat.isBusy) add("Thinking…")
                     }.joinToString(" · ")
-                    Text(
-                        text = sub,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = sub,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = PocketColors.TextDim,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (showAutoApproveShield) {
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = "Auto-approve enabled",
+                                tint = PocketColors.Warn,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+                    }
                 }
                 Box {
                     IconButton(

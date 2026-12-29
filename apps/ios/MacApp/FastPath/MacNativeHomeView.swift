@@ -365,7 +365,7 @@ public struct MacNativeHomeView: View {
                     pendingApprovalsSection
                 }
 
-                if profile.kind == .hub && !homeStore.filteredHosts.isEmpty {
+                if profile.kind == .hub && homeStore.hosts.count > 1 {
                     hostsSection
                 }
 
@@ -1132,120 +1132,191 @@ public struct MacNativeHomeView: View {
     }
 
     private var hostsSection: some View {
-        Section("Hosts") {
-            ForEach(homeStore.filteredHosts) { host in
-                let isSelected = host.id == homeStore.selectedHostID
-                Button {
-                    guard host.enabled else { return }
-                    Task { @MainActor in
-                        await homeStore.selectHost(host.id, profile: profile)
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(host.online ? Color.green : Color.secondary.opacity(0.45))
-                            .frame(width: 8, height: 8)
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 5) {
-                                Text(host.label)
-                                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                    .foregroundStyle(host.enabled ? .primary : .secondary)
-                                    .lineLimit(1)
-                                if let hostTag = profile.hostColorTags[host.id] {
-                                    MacHostColorBadgePill(tag: hostTag, label: hostTag.displayName, compact: true)
-                                }
-                                if host.isDefault {
-                                    Text("Default")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            HStack(spacing: 5) {
-                                Text(host.online ? "Online" : (host.error ?? "Offline"))
-                                    .font(.caption2)
-                                    .foregroundStyle(host.online ? .green : .secondary)
-                                if host.runningCount > 0 {
-                                    Text("· \(host.runningCount) running")
-                                        .font(.caption2)
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                        }
-                        Spacer(minLength: 4)
-                        if host.pendingApprovalsCount > 0 {
-                            Text("\(host.pendingApprovalsCount)")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1)
-                                .background(Color.orange, in: Capsule())
-                        }
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!host.enabled)
-                .contextMenu {
+        let allHosts = homeStore.hosts
+        let activeHost = allHosts.first(where: { $0.id == homeStore.selectedHostID })
+            ?? allHosts.first(where: \.isDefault)
+            ?? allHosts.first
+        let otherApprovals = allHosts
+            .filter { $0.id != activeHost?.id }
+            .reduce(0) { $0 + max(0, $1.pendingApprovalsCount) }
+
+        return Section {
+            Menu {
+                ForEach(allHosts) { host in
+                    let isSelected = host.id == activeHost?.id
                     Button {
-                        onOpenWebRoute(FastPathRouteBuilder.homeHash(hostID: host.id), .fullWebView)
+                        guard host.enabled else { return }
+                        Task { @MainActor in
+                            await homeStore.selectHost(host.id, profile: profile)
+                        }
                     } label: {
-                        Label("Open Full Web", systemImage: "safari")
+                        Label(
+                            FleetSessionRowFormatter.hostMenuLabel(for: host),
+                            systemImage: isSelected ? "checkmark" : (host.online ? "circle.fill" : "circle")
+                        )
+                    }
+                    .disabled(!host.enabled)
+                    .accessibilityIdentifier("macNativeHome.host.\(host.id)")
+                }
+                if let activeHost {
+                    Divider()
+                    Button {
+                        onOpenWebRoute(FastPathRouteBuilder.homeHash(hostID: activeHost.id), .fullWebView)
+                    } label: {
+                        Label("Open \(activeHost.label) in Web", systemImage: "safari")
                     }
                     Button {
-                        onOpenInNewWindow(FastPathRouteBuilder.homeHash(hostID: host.id))
+                        onOpenInNewWindow(FastPathRouteBuilder.homeHash(hostID: activeHost.id))
                     } label: {
                         Label("Open in New Window", systemImage: "rectangle.badge.plus")
                     }
-                    Divider()
-                    Menu("Safety Color Tag") {
+                    Menu {
                         Button {
-                            appState.serverStore.setHostColorTag(nil, forHostID: host.id, onServerID: profile.id)
+                            appState.serverStore.setHostColorTag(nil, forHostID: activeHost.id, onServerID: profile.id)
                         } label: {
-                            Label("None", systemImage: profile.hostColorTags[host.id] == nil ? "checkmark" : "nosign")
+                            Label(
+                                "None",
+                                systemImage: profile.hostColorTags[activeHost.id] == nil ? "checkmark" : "nosign"
+                            )
                         }
                         ForEach(HostColorTag.allCases) { tag in
                             Button {
-                                appState.serverStore.setHostColorTag(tag, forHostID: host.id, onServerID: profile.id)
+                                appState.serverStore.setHostColorTag(tag, forHostID: activeHost.id, onServerID: profile.id)
                             } label: {
                                 Label(
                                     tag.displayName,
-                                    systemImage: profile.hostColorTags[host.id] == tag ? "checkmark.circle.fill" : "circle.fill"
+                                    systemImage: profile.hostColorTags[activeHost.id] == tag ? "checkmark.circle.fill" : "circle.fill"
                                 )
                             }
                         }
+                    } label: {
+                        Label("Safety Color Tag", systemImage: "tag")
                     }
                 }
-                .accessibilityIdentifier("macNativeHome.host.\(host.id)")
+            } label: {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill((activeHost?.online ?? false) ? Color.green : Color.secondary.opacity(0.45))
+                        .frame(width: 8, height: 8)
+                    Text(activeHost?.label ?? "Select Host")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if let activeHost, let hostTag = profile.hostColorTags[activeHost.id] {
+                        MacHostColorBadgePill(tag: hostTag, label: hostTag.displayName, compact: true)
+                    }
+                    if let activeHost, activeHost.runningCount > 0 {
+                        Text("· \(activeHost.runningCount) running")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let activeHost, !activeHost.online {
+                        Text("· Offline")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if otherApprovals > 0 {
+                        Text("\(otherApprovals)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(Color.orange, in: Capsule())
+                    }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.88))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                )
+                .contentShape(Rectangle())
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 2, trailing: 8))
+            .help(
+                otherApprovals > 0
+                    ? "Switch Hub host (\(otherApprovals) pending approval(s) on other hosts)"
+                    : "Switch Hub host"
+            )
+            .accessibilityIdentifier("macNativeHome.hostSwitcher")
         }
     }
 
+    private var autoApproveHeaderBadge: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "bolt.shield.fill")
+                .font(.system(size: 9))
+            Text("Auto-approve")
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(.orange)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1.5)
+        .background(Color.orange.opacity(0.12), in: Capsule())
+        .textCase(nil)
+    }
+
     private var codingSessionsSection: some View {
-        Section {
+        let allRawPaths = (homeStore.sessions + homeStore.shells).map { $0.cwd.isEmpty ? $0.workspaceLabel : $0.cwd }
+        let shortPaths = FleetSessionRowFormatter.shortWorkspaceLabels(for: allRawPaths)
+        let autoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
+            flags: homeStore.sessions.map(\.skipPermissionsEnabled)
+        )
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        return Section {
             ForEach(homeStore.filteredSessions) { session in
-                codingSessionRow(session)
+                let rawPath = session.cwd.isEmpty ? session.workspaceLabel : session.cwd
+                codingSessionRow(
+                    session,
+                    shortWorkspace: shortPaths[rawPath] ?? FleetSessionRowFormatter.shortWorkspaceName(rawPath),
+                    showAutoApproveShield: autoApproveMode == .perRow && session.skipPermissionsEnabled,
+                    nowMs: nowMs
+                )
             }
             ForEach(homeStore.filteredShells) { shell in
-                terminalShellRow(shell)
+                let rawPath = shell.cwd.isEmpty ? shell.workspaceLabel : shell.cwd
+                terminalShellRow(
+                    shell,
+                    shortWorkspace: shortPaths[rawPath] ?? FleetSessionRowFormatter.shortWorkspaceName(rawPath),
+                    nowMs: nowMs
+                )
             }
         } header: {
-            HStack(spacing: 4) {
-                Text("Coding Agents & Sessions")
-                if let hostLabel = homeStore.selectedHostLabel, profile.kind == .hub {
-                    Text("· \(hostLabel)")
-                        .foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Text("Coding Agents")
+                Spacer(minLength: 4)
+                if autoApproveMode == .sectionHeader {
+                    autoApproveHeaderBadge
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func codingSessionRow(_ session: FleetSessionItem) -> some View {
+    private func codingSessionRow(
+        _ session: FleetSessionItem,
+        shortWorkspace: String,
+        showAutoApproveShield: Bool,
+        nowMs: Int64
+    ) -> some View {
+        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: session.updatedAtMs, nowMs: nowMs)
+        let subtitle = FleetSessionRowFormatter.sessionSubtitle(
+            shortWorkspace: shortWorkspace,
+            agent: session.agent,
+            displayName: session.agentDisplayName
+        )
         let rowBody = HStack(spacing: 8) {
             sessionStatusDot(
                 isLive: session.isLive,
@@ -1263,30 +1334,29 @@ public struct MacNativeHomeView: View {
                     Text(session.displayTitle)
                         .font(.subheadline.weight(.medium))
                         .lineLimit(1)
-                }
-                HStack(spacing: 5) {
-                    Text(session.agentDisplayName)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    if !session.workspaceLabel.isEmpty {
-                        Text("· \(session.workspaceLabel)")
-                            .font(.caption2)
+                        .layoutPriority(1)
+                    Spacer(minLength: 4)
+                    if !relativeTime.isEmpty {
+                        Text(relativeTime)
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
-                    }
-                    if session.skipPermissionsEnabled {
-                        Text("Auto-approve")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.orange)
+                            .fixedSize()
                     }
                 }
-            }
-            Spacer(minLength: 4)
-            if let model = session.model, !model.isEmpty {
-                Text(model)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if showAutoApproveShield {
+                        Spacer(minLength: 2)
+                        Image(systemName: "bolt.shield.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                            .accessibilityLabel("Auto-approve enabled")
+                    }
+                }
             }
         }
         .padding(.vertical, 2)
@@ -1367,16 +1437,22 @@ public struct MacNativeHomeView: View {
                     }
                 }
             }
+            .help(FleetSessionRowFormatter.sessionTooltip(for: session))
             .accessibilityIdentifier("macNativeHome.session.\(session.sessionID)")
         } else {
-            terminalShellRow(session)
+            terminalShellRow(session, shortWorkspace: shortWorkspace, nowMs: nowMs)
         }
     }
 
     @ViewBuilder
-    private func terminalShellRow(_ shell: FleetSessionItem) -> some View {
+    private func terminalShellRow(
+        _ shell: FleetSessionItem,
+        shortWorkspace: String,
+        nowMs: Int64
+    ) -> some View {
         let nativeTarget = shell.nativeTerminalTarget
         let useNative = router.shouldUseNativeTerminal && nativeTarget != nil
+        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: shell.updatedAtMs, nowMs: nowMs)
         let rowContent = HStack(spacing: 8) {
             Image(systemName: "terminal.fill")
                 .font(.caption)
@@ -1392,21 +1468,32 @@ public struct MacNativeHomeView: View {
                     Text(shell.displayTitle)
                         .font(.subheadline.weight(.medium))
                         .lineLimit(1)
+                        .layoutPriority(1)
+                    Spacer(minLength: 4)
+                    if !relativeTime.isEmpty {
+                        Text(relativeTime)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 }
-                Text(
-                    shell.workspaceLabel.isEmpty
-                        ? (useNative ? "Native Terminal" : "Terminal (Web)")
-                        : "\(shell.workspaceLabel) · \(useNative ? "Native PTY" : "Terminal")"
-                )
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            if !useNative {
-                Image(systemName: "arrow.up.right.square")
+                HStack(spacing: 4) {
+                    Text(
+                        shortWorkspace.isEmpty
+                            ? (useNative ? "Native Terminal" : "Terminal (Web)")
+                            : "\(shortWorkspace) · \(useNative ? "Native PTY" : "Terminal")"
+                    )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    if !useNative {
+                        Spacer(minLength: 2)
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
         }
         .padding(.vertical, 2)
@@ -1499,14 +1586,24 @@ public struct MacNativeHomeView: View {
                 }
             }
         }
+        .help(FleetSessionRowFormatter.sessionTooltip(for: shell))
         .accessibilityIdentifier("macNativeHome.terminal.\(shell.sessionID)")
     }
 
     private var pocketAgentsSection: some View {
         let partition = homeStore.partitionedPlannerChats
-        return Section("Pocket Agents") {
+        let autoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
+            flags: homeStore.plannerChats.map(\.skipToolApprovalsEnabled)
+        )
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        return Section {
             ForEach(partition.regular) { chat in
-                plannerChatRow(chat)
+                plannerChatRow(
+                    chat,
+                    showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                    nowMs: nowMs
+                )
             }
             if !partition.scheduled.isEmpty {
                 DisclosureGroup(
@@ -1516,7 +1613,11 @@ public struct MacNativeHomeView: View {
                     )
                 ) {
                     ForEach(partition.scheduled) { chat in
-                        plannerChatRow(chat)
+                        plannerChatRow(
+                            chat,
+                            showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                            nowMs: nowMs
+                        )
                     }
                 } label: {
                     HStack(spacing: 6) {
@@ -1545,12 +1646,25 @@ public struct MacNativeHomeView: View {
                 }
                 .accessibilityIdentifier("macNativeHome.planner.scheduledFolder")
             }
+        } header: {
+            HStack(spacing: 6) {
+                Text("Pocket Agents")
+                Spacer(minLength: 4)
+                if autoApproveMode == .sectionHeader {
+                    autoApproveHeaderBadge
+                }
+            }
         }
     }
 
     @ViewBuilder
-    private func plannerChatRow(_ chat: FleetPlannerChatItem) -> some View {
-                NavigationLink(value: chat.nativeChatTarget) {
+    private func plannerChatRow(
+        _ chat: FleetPlannerChatItem,
+        showAutoApproveShield: Bool,
+        nowMs: Int64
+    ) -> some View {
+        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: chat.lastActivityAtMs, nowMs: nowMs)
+        NavigationLink(value: chat.nativeChatTarget) {
                     HStack(spacing: 8) {
                         plannerStatusDot(
                             isBusy: chat.isBusy,
@@ -1567,20 +1681,30 @@ public struct MacNativeHomeView: View {
                                 Text(chat.displayTitle)
                                     .font(.subheadline.weight(.medium))
                                     .lineLimit(1)
+                                    .layoutPriority(1)
+                                Spacer(minLength: 4)
+                                if !relativeTime.isEmpty {
+                                    Text(relativeTime)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                }
                             }
-                            HStack(spacing: 5) {
+                            HStack(spacing: 4) {
                                 Text(chat.workspaceName)
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
-                                if chat.skipToolApprovalsEnabled {
-                                    Text("Auto-approve")
-                                        .font(.caption2.weight(.semibold))
+                                if showAutoApproveShield {
+                                    Spacer(minLength: 2)
+                                    Image(systemName: "bolt.shield.fill")
+                                        .font(.system(size: 10))
                                         .foregroundStyle(.orange)
+                                        .accessibilityLabel("Auto-approve enabled")
                                 }
                             }
                         }
-                        Spacer(minLength: 4)
                     }
                     .padding(.vertical, 2)
                 }

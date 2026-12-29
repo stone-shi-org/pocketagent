@@ -167,4 +167,53 @@ class NativeChatPolishTest {
 
         assertEquals(listOf("b"), NativeFleetClient.deduplicateSessions(listOf(c2B, c2A)).map { it.sessionId })
     }
+
+    @Test
+    fun sessionRowFormatterPathsAgentsTimeAndDisclosure() {
+        assertEquals(FleetAutoApproveDisclosure.NONE, FleetSessionRowFormatter.autoApproveDisclosure(emptyList()))
+        assertEquals(FleetAutoApproveDisclosure.NONE, FleetSessionRowFormatter.autoApproveDisclosure(listOf(false, false)))
+        assertEquals(FleetAutoApproveDisclosure.SECTION_HEADER, FleetSessionRowFormatter.autoApproveDisclosure(listOf(true, true)))
+        assertEquals(FleetAutoApproveDisclosure.PER_ROW, FleetSessionRowFormatter.autoApproveDisclosure(listOf(true, false)))
+
+        val labels = FleetSessionRowFormatter.shortWorkspaceLabels(
+            listOf(
+                "/data/homes/stoneshi/src/agents-remote-control",
+                "/data/homes/stoneshi/src/agents-remote-control/",
+                "/data/a/repo",
+                "/data/b/repo",
+                "C:\\work\\win-app\\",
+                "~",
+                "/",
+                "",
+            ),
+        )
+        assertEquals("agents-remote-control", labels["/data/homes/stoneshi/src/agents-remote-control"])
+        assertEquals("agents-remote-control", labels["/data/homes/stoneshi/src/agents-remote-control/"])
+        assertEquals("a/repo", labels["/data/a/repo"])
+        assertEquals("b/repo", labels["/data/b/repo"])
+        assertEquals("win-app", labels["C:\\work\\win-app\\"])
+        assertEquals("~", labels["~"])
+        assertEquals("/", labels["/"])
+        assertEquals("", labels[""])
+
+        assertEquals("Antigravity", FleetSessionRowFormatter.shortAgentName("agy", "Antigravity CLI"))
+        assertEquals("Claude", FleetSessionRowFormatter.shortAgentName("claude", "Claude Code"))
+        assertEquals("Acme", FleetSessionRowFormatter.shortAgentName("custom", "Acme CLI"))
+        assertEquals(
+            "agents-remote-control · Antigravity",
+            FleetSessionRowFormatter.sessionSubtitle("agents-remote-control", "agy", "Antigravity CLI"),
+        )
+        assertEquals("Claude", FleetSessionRowFormatter.sessionSubtitle("", "claude", "Claude Code"))
+
+        val utc = java.util.TimeZone.getTimeZone("UTC")
+        val nowMs = 1_781_524_800_000L // 2026-06-15T12:00:00Z
+        assertEquals("", FleetSessionRowFormatter.compactRelativeTime(0L, nowMs, utc))
+        assertEquals("now", FleetSessionRowFormatter.compactRelativeTime(nowMs - 10_000L, nowMs, utc))
+        assertEquals("now", FleetSessionRowFormatter.compactRelativeTime(nowMs + 5_000L, nowMs, utc))
+        assertEquals("5m", FleetSessionRowFormatter.compactRelativeTime(nowMs - 5 * 60_000L, nowMs, utc))
+        assertEquals("3h", FleetSessionRowFormatter.compactRelativeTime(nowMs - 3 * 3_600_000L, nowMs, utc))
+        assertEquals("4d", FleetSessionRowFormatter.compactRelativeTime(nowMs - 4 * 86_400_000L, nowMs, utc))
+        assertEquals("Jun 5", FleetSessionRowFormatter.compactRelativeTime(nowMs - 10 * 86_400_000L, nowMs, utc))
+        assertEquals("May 2025", FleetSessionRowFormatter.compactRelativeTime(nowMs - 400L * 86_400_000L, nowMs, utc))
+    }
 }

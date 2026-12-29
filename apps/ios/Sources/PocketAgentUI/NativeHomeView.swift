@@ -369,7 +369,7 @@ public struct NativeHomeView: View {
                 pendingApprovalsSection
             }
 
-            if profile.kind == .hub && !homeStore.filteredHosts.isEmpty {
+            if profile.kind == .hub && homeStore.hosts.count > 1 {
                 hostsSection
             }
 
@@ -970,93 +970,51 @@ public struct NativeHomeView: View {
     }
 
     private var hostsSection: some View {
-        Section {
-            ForEach(homeStore.filteredHosts) { host in
-                let isSelected = host.id == homeStore.selectedHostID
-                Button {
-                    guard host.enabled else { return }
-                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-                    Task {
-                        await homeStore.selectHost(host.id, profile: profile)
+        let allHosts = homeStore.hosts
+        let activeHost = allHosts.first(where: { $0.id == homeStore.selectedHostID })
+            ?? allHosts.first(where: \.isDefault)
+            ?? allHosts.first
+        let otherApprovals = allHosts
+            .filter { $0.id != activeHost?.id }
+            .reduce(0) { $0 + max(0, $1.pendingApprovalsCount) }
+
+        return Section {
+            Menu {
+                ForEach(allHosts) { host in
+                    let isSelected = host.id == activeHost?.id
+                    Button {
+                        guard host.enabled else { return }
+                        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                        Task {
+                            await homeStore.selectHost(host.id, profile: profile)
+                        }
+                    } label: {
+                        Label(
+                            FleetSessionRowFormatter.hostMenuLabel(for: host),
+                            systemImage: isSelected ? "checkmark" : (host.online ? "circle.fill" : "circle")
+                        )
                     }
-                } label: {
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(host.online ? PocketTheme.ok : PocketTheme.borderStrong)
-                            .frame(width: 9, height: 9)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(host.label)
-                                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                    .foregroundStyle(host.enabled ? PocketTheme.text : PocketTheme.textDim)
-                                if let hostTag = profile.hostColorTags[host.id] {
-                                    HostColorBadgePill(
-                                        tag: hostTag,
-                                        label: hostTag.displayName,
-                                        compact: true
-                                    )
-                                }
-                                if host.isDefault {
-                                    Text("Default")
-                                        .font(.caption2.weight(.semibold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 1)
-                                        .background(PocketTheme.elevated, in: Capsule())
-                                        .foregroundStyle(PocketTheme.textDim)
-                                }
-                            }
-                            HStack(spacing: 6) {
-                                Text(host.online ? "Online" : (host.error ?? "Offline"))
-                                    .font(.caption)
-                                    .foregroundStyle(host.online ? PocketTheme.ok : PocketTheme.textDim)
-                                if let ver = host.version {
-                                    Text("· v\(ver)")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(PocketTheme.textDim)
-                                }
-                                if host.runningCount > 0 {
-                                    Text("· \(host.runningCount) running")
-                                        .font(.caption2.weight(.medium))
-                                        .foregroundStyle(PocketTheme.accent)
-                                }
-                            }
-                        }
-                        Spacer()
-                        if host.pendingApprovalsCount > 0 {
-                            Text("\(host.pendingApprovalsCount)")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(PocketTheme.warn, in: Capsule())
-                        }
-                        if isSelected {
-                            Image(systemName: "checkmark")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(PocketTheme.accent)
-                        }
-                    }
-                    .contentShape(Rectangle())
+                    .disabled(!host.enabled)
+                    .accessibilityIdentifier("nativeHome.host.\(host.id)")
                 }
-                .buttonStyle(.plain)
-                .disabled(!host.enabled)
-                .contextMenu {
+                if let activeHost {
+                    Divider()
                     Menu {
                         Button {
-                            profileStore.setHostColorTag(nil, forHostID: host.id, onServerID: profile.id)
+                            profileStore.setHostColorTag(nil, forHostID: activeHost.id, onServerID: profile.id)
                         } label: {
                             Label(
                                 "None",
-                                systemImage: profile.hostColorTags[host.id] == nil ? "checkmark" : "nosign"
+                                systemImage: profile.hostColorTags[activeHost.id] == nil ? "checkmark" : "nosign"
                             )
                         }
                         ForEach(HostColorTag.allCases) { tag in
                             Button {
-                                profileStore.setHostColorTag(tag, forHostID: host.id, onServerID: profile.id)
+                                profileStore.setHostColorTag(tag, forHostID: activeHost.id, onServerID: profile.id)
                             } label: {
                                 Label(
                                     tag.displayName,
-                                    systemImage: profile.hostColorTags[host.id] == tag ? "checkmark.circle.fill" : "circle.fill"
+                                    systemImage: profile.hostColorTags[activeHost.id] == tag ? "checkmark.circle.fill" : "circle.fill"
                                 )
                             }
                         }
@@ -1064,28 +1022,112 @@ public struct NativeHomeView: View {
                         Label("Safety Color Tag", systemImage: "tag")
                     }
                 }
-                .accessibilityIdentifier("nativeHome.host.\(host.id)")
+            } label: {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill((activeHost?.online ?? false) ? PocketTheme.ok : PocketTheme.borderStrong)
+                        .frame(width: 8, height: 8)
+                    Text(activeHost?.label ?? "Select Host")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PocketTheme.text)
+                        .lineLimit(1)
+                    if let activeHost, let hostTag = profile.hostColorTags[activeHost.id] {
+                        HostColorBadgePill(
+                            tag: hostTag,
+                            label: hostTag.displayName,
+                            compact: true
+                        )
+                    }
+                    if let activeHost, activeHost.runningCount > 0 {
+                        Text("· \(activeHost.runningCount) running")
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            .lineLimit(1)
+                    } else if let activeHost, !activeHost.online {
+                        Text("· Offline")
+                            .font(.caption)
+                            .foregroundStyle(PocketTheme.textDim)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    if otherApprovals > 0 {
+                        Text("\(otherApprovals)")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(PocketTheme.warn, in: Capsule())
+                    }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(PocketTheme.textDim)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(PocketTheme.elevated)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(PocketTheme.border, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
             }
-        } header: {
-            Text("Hosts")
-                .accessibilityIdentifier("nativeHome.section.hosts")
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .listRowInsets(EdgeInsets(top: 4, leading: 10, bottom: 4, trailing: 10))
+            .listRowBackground(Color.clear)
+            .accessibilityIdentifier("nativeHome.hostSwitcher")
         }
     }
 
+    private var autoApproveHeaderBadge: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "bolt.shield.fill")
+                .font(.system(size: 9))
+            Text("Auto-approve")
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(PocketTheme.warn)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1.5)
+        .background(PocketTheme.warn.opacity(0.12), in: Capsule())
+        .textCase(nil)
+    }
+
     private var codingSessionsSection: some View {
-        Section {
+        let allRawPaths = (homeStore.sessions + homeStore.shells).map { $0.cwd.isEmpty ? $0.workspaceLabel : $0.cwd }
+        let shortPaths = FleetSessionRowFormatter.shortWorkspaceLabels(for: allRawPaths)
+        let autoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
+            flags: homeStore.sessions.map(\.skipPermissionsEnabled)
+        )
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
+        return Section {
             ForEach(homeStore.filteredSessions) { session in
-                codingSessionRow(session)
+                let rawPath = session.cwd.isEmpty ? session.workspaceLabel : session.cwd
+                codingSessionRow(
+                    session,
+                    shortWorkspace: shortPaths[rawPath] ?? FleetSessionRowFormatter.shortWorkspaceName(rawPath),
+                    showAutoApproveShield: autoApproveMode == .perRow && session.skipPermissionsEnabled,
+                    nowMs: nowMs
+                )
             }
             ForEach(homeStore.filteredShells) { shell in
-                terminalShellRow(shell)
+                let rawPath = shell.cwd.isEmpty ? shell.workspaceLabel : shell.cwd
+                terminalShellRow(
+                    shell,
+                    shortWorkspace: shortPaths[rawPath] ?? FleetSessionRowFormatter.shortWorkspaceName(rawPath),
+                    nowMs: nowMs
+                )
             }
         } header: {
-            HStack {
-                Text("Coding Agents & Sessions")
-                if let hostLabel = homeStore.selectedHostLabel, profile.kind == .hub {
-                    Text("· \(hostLabel)")
-                        .foregroundStyle(PocketTheme.textDim)
+            HStack(spacing: 6) {
+                Text("Coding Agents")
+                Spacer(minLength: 4)
+                if autoApproveMode == .sectionHeader {
+                    autoApproveHeaderBadge
                 }
             }
             .accessibilityIdentifier("nativeHome.section.sessions")
@@ -1093,11 +1135,22 @@ public struct NativeHomeView: View {
     }
 
     @ViewBuilder
-    private func codingSessionRow(_ session: FleetSessionItem) -> some View {
+    private func codingSessionRow(
+        _ session: FleetSessionItem,
+        shortWorkspace: String,
+        showAutoApproveShield: Bool,
+        nowMs: Int64
+    ) -> some View {
         let isSelected = session.nativeChatTarget != nil && router.selectedTarget == session.nativeChatTarget
         let primaryColor: Color = isSelected ? .white : PocketTheme.text
         let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
         let pinColor: Color = isSelected ? .white : PocketTheme.accent
+        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: session.updatedAtMs, nowMs: nowMs)
+        let subtitle = FleetSessionRowFormatter.sessionSubtitle(
+            shortWorkspace: shortWorkspace,
+            agent: session.agent,
+            displayName: session.agentDisplayName
+        )
 
         let rowBody = HStack(spacing: 10) {
             sessionStatusDot(
@@ -1118,32 +1171,29 @@ public struct NativeHomeView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(primaryColor)
                         .lineLimit(1)
-                }
-                HStack(spacing: 6) {
-                    Text(session.agentDisplayName)
-                        .font(.caption)
-                        .foregroundStyle(secondaryColor)
-                    if !session.workspaceLabel.isEmpty {
-                        Text("· \(session.workspaceLabel)")
-                            .font(.caption)
+                        .layoutPriority(1)
+                    Spacer(minLength: 4)
+                    if !relativeTime.isEmpty {
+                        Text(relativeTime)
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(secondaryColor)
                             .lineLimit(1)
-                    }
-                    if session.skipPermissionsEnabled {
-                        Text("Auto-approve")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(isSelected ? .white : PocketTheme.warn)
+                            .fixedSize()
                     }
                 }
-            }
-
-            Spacer(minLength: 4)
-
-            if let model = session.model, !model.isEmpty {
-                Text(model)
-                    .font(.caption2)
-                    .foregroundStyle(secondaryColor)
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(secondaryColor)
+                        .lineLimit(1)
+                    if showAutoApproveShield {
+                        Spacer(minLength: 2)
+                        Image(systemName: "bolt.shield.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(isSelected ? .white : PocketTheme.warn)
+                            .accessibilityLabel("Auto-approve enabled")
+                    }
+                }
             }
         }
         .padding(.vertical, 2)
@@ -1231,17 +1281,22 @@ public struct NativeHomeView: View {
             }
             .accessibilityIdentifier("nativeHome.session.\(session.sessionID)")
         } else {
-            terminalShellRow(session)
+            terminalShellRow(session, shortWorkspace: shortWorkspace, nowMs: nowMs)
         }
     }
 
     @ViewBuilder
-    private func terminalShellRow(_ shell: FleetSessionItem) -> some View {
+    private func terminalShellRow(
+        _ shell: FleetSessionItem,
+        shortWorkspace: String,
+        nowMs: Int64
+    ) -> some View {
         let nativeTarget = shell.nativeTerminalTarget
         let useNative = router.shouldUseNativeTerminal && nativeTarget != nil
         let isSelected = useNative && router.selectedTarget == nativeTarget
         let primaryColor: Color = isSelected ? .white : PocketTheme.text
         let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
+        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: shell.updatedAtMs, nowMs: nowMs)
 
         let rowContent = HStack(spacing: 10) {
             Image(systemName: "terminal.fill")
@@ -1260,21 +1315,32 @@ public struct NativeHomeView: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(primaryColor)
                         .lineLimit(1)
+                        .layoutPriority(1)
+                    Spacer(minLength: 4)
+                    if !relativeTime.isEmpty {
+                        Text(relativeTime)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(secondaryColor)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 }
-                Text(
-                    shell.workspaceLabel.isEmpty
-                        ? (useNative ? "Native Terminal" : "Terminal (WebView)")
-                        : "\(shell.workspaceLabel) · \(useNative ? "Native PTY" : "Terminal")"
-                )
-                .font(.caption)
-                .foregroundStyle(secondaryColor)
-                .lineLimit(1)
-            }
-            Spacer()
-            if !useNative {
-                Image(systemName: "arrow.up.right.square")
+                HStack(spacing: 4) {
+                    Text(
+                        shortWorkspace.isEmpty
+                            ? (useNative ? "Native Terminal" : "Terminal (WebView)")
+                            : "\(shortWorkspace) · \(useNative ? "Native PTY" : "Terminal")"
+                    )
                     .font(.caption)
                     .foregroundStyle(secondaryColor)
+                    .lineLimit(1)
+                    if !useNative {
+                        Spacer(minLength: 2)
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.caption)
+                            .foregroundStyle(secondaryColor)
+                    }
+                }
             }
         }
         .padding(.vertical, 2)
@@ -1372,9 +1438,18 @@ public struct NativeHomeView: View {
 
     private var pocketAgentsSection: some View {
         let partition = homeStore.partitionedPlannerChats
+        let autoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
+            flags: homeStore.plannerChats.map(\.skipToolApprovalsEnabled)
+        )
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+
         return Section {
             ForEach(partition.regular) { chat in
-                plannerChatRow(chat)
+                plannerChatRow(
+                    chat,
+                    showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                    nowMs: nowMs
+                )
             }
             if !partition.scheduled.isEmpty {
                 DisclosureGroup(
@@ -1384,7 +1459,11 @@ public struct NativeHomeView: View {
                     )
                 ) {
                     ForEach(partition.scheduled) { chat in
-                        plannerChatRow(chat)
+                        plannerChatRow(
+                            chat,
+                            showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                            nowMs: nowMs
+                        )
                     }
                 } label: {
                     HStack(spacing: 8) {
@@ -1415,17 +1494,28 @@ public struct NativeHomeView: View {
                 .accessibilityIdentifier("nativeHome.planner.scheduledFolder")
             }
         } header: {
-            Text("Pocket Agents")
-                .accessibilityIdentifier("nativeHome.section.pocketAgents")
+            HStack(spacing: 6) {
+                Text("Pocket Agents")
+                Spacer(minLength: 4)
+                if autoApproveMode == .sectionHeader {
+                    autoApproveHeaderBadge
+                }
+            }
+            .accessibilityIdentifier("nativeHome.section.pocketAgents")
         }
     }
 
     @ViewBuilder
-    private func plannerChatRow(_ chat: FleetPlannerChatItem) -> some View {
+    private func plannerChatRow(
+        _ chat: FleetPlannerChatItem,
+        showAutoApproveShield: Bool,
+        nowMs: Int64
+    ) -> some View {
         let isSelected = router.selectedTarget == chat.nativeChatTarget
         let primaryColor: Color = isSelected ? .white : PocketTheme.text
         let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
         let pinColor: Color = isSelected ? .white : PocketTheme.accent
+        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: chat.lastActivityAtMs, nowMs: nowMs)
 
         NavigationLink(value: chat.nativeChatTarget) {
                     HStack(spacing: 10) {
@@ -1445,19 +1535,30 @@ public struct NativeHomeView: View {
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(primaryColor)
                                     .lineLimit(1)
+                                    .layoutPriority(1)
+                                Spacer(minLength: 4)
+                                if !relativeTime.isEmpty {
+                                    Text(relativeTime)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(secondaryColor)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                }
                             }
-                            HStack(spacing: 6) {
+                            HStack(spacing: 4) {
                                 Text(chat.workspaceName)
                                     .font(.caption)
                                     .foregroundStyle(secondaryColor)
-                                if chat.skipToolApprovalsEnabled {
-                                    Text("Auto-approve")
-                                        .font(.caption2.weight(.semibold))
+                                    .lineLimit(1)
+                                if showAutoApproveShield {
+                                    Spacer(minLength: 2)
+                                    Image(systemName: "bolt.shield.fill")
+                                        .font(.system(size: 10))
                                         .foregroundStyle(isSelected ? .white : PocketTheme.warn)
+                                        .accessibilityLabel("Auto-approve enabled")
                                 }
                             }
                         }
-                        Spacer()
                     }
                     .padding(.vertical, 2)
                 }
