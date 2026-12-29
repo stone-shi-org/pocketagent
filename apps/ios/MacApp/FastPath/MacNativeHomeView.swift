@@ -63,6 +63,7 @@ public struct MacNativeHomeView: View {
     @State private var sessionPendingStop: FleetSessionItem?
     @State private var expandedProjectIDs: Set<String> = []
     @State private var expandedApprovalIDs: Set<String> = []
+    @State private var isScheduledChatsExpanded = false
     @State private var showingDiscardNoteDraftAlert = false
 
     public init(
@@ -1502,8 +1503,53 @@ public struct MacNativeHomeView: View {
     }
 
     private var pocketAgentsSection: some View {
-        Section("Pocket Agents") {
-            ForEach(homeStore.filteredPlannerChats) { chat in
+        let partition = homeStore.partitionedPlannerChats
+        return Section("Pocket Agents") {
+            ForEach(partition.regular) { chat in
+                plannerChatRow(chat)
+            }
+            if !partition.scheduled.isEmpty {
+                DisclosureGroup(
+                    isExpanded: Binding(
+                        get: { homeStore.isSearching || isScheduledChatsExpanded },
+                        set: { isScheduledChatsExpanded = $0 }
+                    )
+                ) {
+                    ForEach(partition.scheduled) { chat in
+                        plannerChatRow(chat)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("Scheduled")
+                            .font(.subheadline.weight(.medium))
+                        Text("\(partition.scheduled.count)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                        if partition.scheduledApprovalCount > 0 {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                        } else if partition.scheduledBusyCount > 0 {
+                            Circle()
+                                .fill(Color.accentColor)
+                                .frame(width: 6, height: 6)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                }
+                .accessibilityIdentifier("macNativeHome.planner.scheduledFolder")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func plannerChatRow(_ chat: FleetPlannerChatItem) -> some View {
                 NavigationLink(value: chat.nativeChatTarget) {
                     HStack(spacing: 8) {
                         plannerStatusDot(
@@ -1589,8 +1635,6 @@ public struct MacNativeHomeView: View {
                     }
                 }
                 .accessibilityIdentifier("macNativeHome.planner.\(chat.chatID)")
-            }
-        }
     }
 
     private var effectiveVaults: [FleetVaultItem] {

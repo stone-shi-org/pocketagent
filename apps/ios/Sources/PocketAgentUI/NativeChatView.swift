@@ -37,6 +37,7 @@ public struct NativeChatView: View {
     @State private var expandedToolIDs: Set<String> = []
     @State private var expandedThinkingIDs: Set<String> = []
     @State private var expandedApprovalIDs: Set<String> = []
+    @State private var expandedPromptIDs: Set<String> = []
     @State private var copiedCodeBlockID: String?
     @State private var dictationBaseText: String = ""
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
@@ -162,6 +163,7 @@ public struct NativeChatView: View {
             }
 
             transcriptScrollView
+                .frame(maxHeight: .infinity)
 
             if !chatStore.pendingBrowserHelps.isEmpty {
                 pendingBrowserHelpsDock
@@ -490,9 +492,10 @@ public struct NativeChatView: View {
     // MARK: - Transcript
 
     private var transcriptScrollView: some View {
-        ScrollViewReader { proxy in
+        let turnGroups = NativeChatTurnGrouper.group(chatStore.timeline)
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 12, pinnedViews: [.sectionHeaders]) {
                     if chatStore.isLoadingHistory && chatStore.timeline.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
@@ -505,25 +508,21 @@ public struct NativeChatView: View {
                     } else if chatStore.timeline.isEmpty && !chatStore.isStreaming {
                         emptyChatPlaceholder
                     } else {
-                        ForEach(chatStore.timeline) { item in
-                            let isJumpHighlighted = chatStore.highlightedTimelineItemID == item.id
-                            timelineRow(item)
-                                .padding(isJumpHighlighted ? 6 : 0)
-                                .background {
-                                    if isJumpHighlighted {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .fill(PocketTheme.accent.opacity(0.11))
+                        ForEach(turnGroups) { group in
+                            if let prompt = group.promptItem {
+                                Section {
+                                    ForEach(group.bodyItems) { item in
+                                        highlightedTimelineRow(item)
                                     }
+                                } header: {
+                                    pinnedPromptHeader(prompt)
+                                        .id(prompt.id)
                                 }
-                                .overlay {
-                                    if isJumpHighlighted {
-                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                            .stroke(PocketTheme.accent.opacity(0.65), lineWidth: 1.5)
-                                    }
+                            } else {
+                                ForEach(group.bodyItems) { item in
+                                    highlightedTimelineRow(item)
                                 }
-                                .animation(.easeInOut(duration: 0.25), value: isJumpHighlighted)
-                                .id(item.id)
-                                .accessibilityAddTraits(isJumpHighlighted ? [.isSelected] : [])
+                            }
                         }
                     }
 
@@ -643,15 +642,89 @@ public struct NativeChatView: View {
         }
     }
 
-    private func userMessageBubble(text: String, attachmentNames: [String]) -> some View {
+    @ViewBuilder
+    private func highlightedTimelineRow(_ item: NativeChatTimelineItem) -> some View {
+        let isJumpHighlighted = chatStore.highlightedTimelineItemID == item.id
+        timelineRow(item)
+            .padding(isJumpHighlighted ? 6 : 0)
+            .background {
+                if isJumpHighlighted {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(PocketTheme.accent.opacity(0.11))
+                }
+            }
+            .overlay {
+                if isJumpHighlighted {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(PocketTheme.accent.opacity(0.65), lineWidth: 1.5)
+                }
+            }
+            .animation(.easeInOut(duration: 0.25), value: isJumpHighlighted)
+            .id(item.id)
+            .accessibilityAddTraits(isJumpHighlighted ? [.isSelected] : [])
+    }
+
+    @ViewBuilder
+    private func pinnedPromptHeader(_ item: NativeChatTimelineItem) -> some View {
+        if case .message(let id, .user, let text, let attachmentNames, _, _) = item {
+            let isExpandable = text.count > 160 || text.components(separatedBy: "\n").count > 3
+            let isExpanded = expandedPromptIDs.contains(id)
+            let isJumpHighlighted = chatStore.highlightedTimelineItemID == item.id
+            VStack(spacing: 0) {
+                userMessageBubble(
+                    text: text,
+                    attachmentNames: attachmentNames,
+                    lineLimit: (isExpandable && !isExpanded) ? 3 : nil,
+                    toggleHint: isExpandable ? (isExpanded ? "Show less" : "Show more") : nil
+                )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard isExpandable else { return }
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        if isExpanded {
+                            expandedPromptIDs.remove(id)
+                        } else {
+                            expandedPromptIDs.insert(id)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .padding(isJumpHighlighted ? 4 : 0)
+                .overlay {
+                    if isJumpHighlighted {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(PocketTheme.accent.opacity(0.65), lineWidth: 1.5)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .background(PocketTheme.background.opacity(0.96))
+            .accessibilityAddTraits(isJumpHighlighted ? [.isSelected] : [])
+        }
+    }
+
+    private func userMessageBubble(
+        text: String,
+        attachmentNames: [String],
+        lineLimit: Int? = nil,
+        toggleHint: String? = nil
+    ) -> some View {
         HStack {
             Spacer(minLength: 44)
             VStack(alignment: .trailing, spacing: 6) {
                 if !text.isEmpty {
                     Text(text)
-                        .font(.body)
+                        .font(.system(size: 15))
+                        .lineSpacing(3)
                         .foregroundStyle(.white)
+                        .lineLimit(lineLimit)
+                        .truncationMode(.tail)
                         .textSelection(.enabled)
+                }
+                if let toggleHint {
+                    Text(toggleHint)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.82))
                 }
                 if !attachmentNames.isEmpty {
                     HStack(spacing: 6) {
@@ -678,24 +751,24 @@ public struct NativeChatView: View {
         isStreaming: Bool,
         isInterim: Bool
     ) -> some View {
-        let segments = NativeMarkdownBlockParser.parse(text)
-        return VStack(alignment: .leading, spacing: 8) {
-            ForEach(segments) { segment in
-                switch segment {
-                case .prose(_, let prose):
-                    markdownText(prose)
-                        .font(isInterim ? .callout : .body)
-                        .foregroundStyle(isInterim ? PocketTheme.textDim : PocketTheme.text)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                case .codeBlock(let segID, let language, let code):
-                    codeBlockCard(
-                        blockID: "\(id):\(segID)",
-                        language: language,
-                        code: code
-                    )
-                }
+        let blocks = NativeNoteMarkdownParser.parse(
+            text,
+            parseFrontmatter: false,
+            parseObsidianInline: false
+        ).blocks
+        let baseSize: CGFloat = isInterim ? 14 : 15
+        let baseColor: Color = isInterim ? PocketTheme.textDim : PocketTheme.text
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+                let prev = idx > 0 ? blocks[idx - 1] : nil
+                chatMarkdownBlockView(
+                    messageID: id,
+                    blockIndex: idx,
+                    block: block,
+                    baseSize: baseSize,
+                    baseColor: baseColor
+                )
+                .padding(.top, chatBlockTopSpacing(for: block, previous: prev, isFirst: idx == 0))
             }
 
             if isStreaming {
@@ -707,21 +780,283 @@ public struct NativeChatView: View {
                         .font(.caption2)
                         .foregroundStyle(PocketTheme.textDim)
                 }
+                .padding(.top, 6)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 2)
     }
 
-    private func markdownText(_ raw: String) -> Text {
-        if let attributed = try? AttributedString(
+    private static func isChatListBlock(_ block: NativeNoteMarkdownBlock) -> Bool {
+        switch block {
+        case .bulletItem, .numberedItem, .checklistItem: return true
+        default: return false
+        }
+    }
+
+    private func chatBlockTopSpacing(
+        for block: NativeNoteMarkdownBlock,
+        previous: NativeNoteMarkdownBlock?,
+        isFirst: Bool
+    ) -> CGFloat {
+        guard !isFirst, let previous else { return 0 }
+        switch block {
+        case .heading(let level, _, _):
+            return level <= 2 ? 14 : 11
+        case .codeBlock, .table, .callout, .blockquote:
+            return 8
+        case .divider:
+            return 8
+        case .bulletItem, .numberedItem, .checklistItem:
+            return Self.isChatListBlock(previous) ? 4 : 6
+        case .paragraph:
+            if case .heading = previous { return 4 }
+            return 8
+        }
+    }
+
+    @ViewBuilder
+    private func chatMarkdownBlockView(
+        messageID: String,
+        blockIndex: Int,
+        block: NativeNoteMarkdownBlock,
+        baseSize: CGFloat,
+        baseColor: Color
+    ) -> some View {
+        switch block {
+        case .heading(let level, let headingText, _):
+            styledInlineMarkdown(headingText, fontSize: chatHeadingSize(level), weight: level <= 2 ? .bold : .semibold, color: PocketTheme.text)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .paragraph(let segments):
+            let raw = plainMarkdownText(from: segments)
+            styledInlineMarkdown(raw, fontSize: baseSize, weight: .regular, color: baseColor)
+                .lineSpacing(4)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .bulletItem(let segments, let indentLevel):
+            let raw = plainMarkdownText(from: segments)
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(indentLevel == 0 ? "•" : "◦")
+                    .font(.system(size: baseSize, weight: .semibold))
+                    .foregroundStyle(PocketTheme.textDim)
+                    .frame(width: 10, alignment: .center)
+                styledInlineMarkdown(raw, fontSize: baseSize, weight: .regular, color: baseColor)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, 4 + CGFloat(indentLevel) * 16)
+
+        case .numberedItem(let number, let segments, let indentLevel):
+            let raw = plainMarkdownText(from: segments)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("\(number).")
+                    .font(.system(size: baseSize, weight: .medium).monospacedDigit())
+                    .foregroundStyle(PocketTheme.textDim)
+                    .frame(minWidth: 18, alignment: .trailing)
+                styledInlineMarkdown(raw, fontSize: baseSize, weight: .regular, color: baseColor)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, 2 + CGFloat(indentLevel) * 16)
+
+        case .checklistItem(_, _, let checked, let segments, let indentLevel):
+            let raw = plainMarkdownText(from: segments)
+            HStack(alignment: .top, spacing: 7) {
+                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 15))
+                    .foregroundStyle(checked ? PocketTheme.ok : PocketTheme.textDim)
+                    .padding(.top, 2)
+                styledInlineMarkdown(raw, fontSize: baseSize, weight: .regular, color: checked ? PocketTheme.textDim : baseColor, strikethrough: checked)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, 2 + CGFloat(indentLevel) * 16)
+
+        case .blockquote(let segments):
+            let raw = plainMarkdownText(from: segments)
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(PocketTheme.borderStrong)
+                    .frame(width: 3)
+                styledInlineMarkdown(raw, fontSize: baseSize, weight: .regular, color: PocketTheme.textDim, italic: true)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 2)
+
+        case .callout(let kind, let title, _, _, let bodyLines):
+            let label = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? kind.capitalized : title
+            let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(label)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(PocketTheme.accent)
+                if !body.isEmpty {
+                    styledInlineMarkdown(body, fontSize: 14, weight: .regular, color: baseColor)
+                        .lineSpacing(3.5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(PocketTheme.border, lineWidth: 1)
+            )
+
+        case .table(let headers, let alignments, let rows):
+            chatMarkdownTableView(headers: headers, alignments: alignments, rows: rows)
+
+        case .divider:
+            Divider()
+                .overlay(PocketTheme.border)
+                .padding(.vertical, 4)
+
+        case .codeBlock(let language, let code):
+            codeBlockCard(
+                blockID: "\(messageID):b\(blockIndex)",
+                language: language,
+                code: code
+            )
+        }
+    }
+
+    private func chatHeadingSize(_ level: Int) -> CGFloat {
+        switch level {
+        case 1: return 20
+        case 2: return 18
+        case 3: return 16
+        default: return 15
+        }
+    }
+
+    private func plainMarkdownText(from segments: [NativeMarkdownInlineSegment]) -> String {
+        segments.compactMap { seg in
+            if case .text(let s) = seg { return s }
+            return nil
+        }.joined()
+    }
+
+    private func chatMarkdownTableView(
+        headers: [[NativeMarkdownInlineSegment]],
+        alignments: [NativeMarkdownTableAlignment],
+        rows: [[[NativeMarkdownInlineSegment]]]
+    ) -> some View {
+        let colCount = max(headers.count, alignments.count)
+        let widths: [CGFloat] = (0..<colCount).map { col in
+            var maxLen = col < headers.count ? plainMarkdownText(from: headers[col]).count : 0
+            for row in rows where col < row.count {
+                maxLen = max(maxLen, plainMarkdownText(from: row[col]).count)
+            }
+            return min(220, max(88, CGFloat(maxLen) * 7.6 + 24))
+        }
+        let totalWidth = widths.reduce(0, +)
+        func align(_ col: Int) -> Alignment {
+            guard col < alignments.count else { return .leading }
+            switch alignments[col] {
+            case .leading: return .leading
+            case .center: return .center
+            case .trailing: return .trailing
+            }
+        }
+        return ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<colCount, id: \.self) { col in
+                        let cell = col < headers.count ? plainMarkdownText(from: headers[col]) : ""
+                        styledInlineMarkdown(cell, fontSize: 13, weight: .semibold, color: PocketTheme.text)
+                            .frame(width: max(40, widths[col] - 18), alignment: align(col))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 7)
+                    }
+                }
+                .frame(width: totalWidth, alignment: .leading)
+                .background(PocketTheme.elevated)
+                Divider()
+                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(0..<colCount, id: \.self) { col in
+                            let cell = col < row.count ? plainMarkdownText(from: row[col]) : ""
+                            styledInlineMarkdown(cell, fontSize: 13, weight: .regular, color: PocketTheme.text)
+                                .frame(width: max(40, widths[col] - 18), alignment: align(col))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 7)
+                        }
+                    }
+                    .frame(width: totalWidth, alignment: .leading)
+                    .background(rIdx.isMultiple(of: 2) ? PocketTheme.background : PocketTheme.elevated.opacity(0.45))
+                    if rIdx + 1 < rows.count { Divider() }
+                }
+            }
+            .frame(width: totalWidth, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(PocketTheme.border, lineWidth: 1)
+            )
+            .padding(.bottom, 2)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func styledInlineMarkdown(
+        _ raw: String,
+        fontSize: CGFloat,
+        weight: Font.Weight,
+        color: Color,
+        italic: Bool = false,
+        strikethrough: Bool = false
+    ) -> Text {
+        let baseFont: Font = .system(size: fontSize, weight: weight)
+        let codeFont: Font = .system(size: max(11.5, fontSize - 2), weight: .regular, design: .monospaced)
+        if var attributed = try? AttributedString(
             markdown: raw,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
-            return Text(attributed)
+            let codeRanges = attributed.runs.compactMap { run in
+                run.inlinePresentationIntent?.contains(.code) == true ? run.range : nil
+            }
+            let linkRanges = attributed.runs.compactMap { run in
+                run.link != nil ? run.range : nil
+            }
+            for range in codeRanges {
+                attributed[range].font = codeFont
+                attributed[range].backgroundColor = PocketTheme.elevated
+                attributed[range].foregroundColor = PocketTheme.ink
+            }
+            for range in linkRanges {
+                attributed[range].foregroundColor = PocketTheme.accent
+            }
+            var view = Text(attributed).font(baseFont).foregroundStyle(color)
+            if italic { view = view.italic() }
+            if strikethrough { view = view.strikethrough(true, color: color) }
+            return view
         }
-        return Text(raw)
+        var fallback = Text(raw).font(baseFont).foregroundStyle(color)
+        if italic { fallback = fallback.italic() }
+        if strikethrough { fallback = fallback.strikethrough(true, color: color) }
+        return fallback
     }
 
     private func codeBlockCard(blockID: String, language: String?, code: String) -> some View {

@@ -185,6 +185,39 @@ sealed class NativeMarkdownSegment {
     data class CodeBlock(override val id: String, val language: String?, val code: String) : NativeMarkdownSegment()
 }
 
+data class NativeChatTurnGroup(
+    val id: String,
+    val promptItem: NativeChatTimelineItem?,
+    val bodyItems: List<NativeChatTimelineItem>,
+)
+
+object NativeChatTurnGrouper {
+    fun group(timeline: List<NativeChatTimelineItem>): List<NativeChatTurnGroup> {
+        val groups = ArrayList<NativeChatTurnGroup>()
+        var currentPrompt: NativeChatTimelineItem? = null
+        var currentBody = ArrayList<NativeChatTimelineItem>()
+
+        fun flush() {
+            if (currentPrompt == null && currentBody.isEmpty()) return
+            val id = currentPrompt?.stableId ?: "turn:preamble"
+            groups.add(NativeChatTurnGroup(id = id, promptItem = currentPrompt, bodyItems = currentBody))
+            currentPrompt = null
+            currentBody = ArrayList()
+        }
+
+        for (item in timeline) {
+            if (item is NativeChatTimelineItem.Message && item.role == NativeChatEntryRole.USER) {
+                flush()
+                currentPrompt = item
+            } else {
+                currentBody.add(item)
+            }
+        }
+        flush()
+        return groups
+    }
+}
+
 object NativeMarkdownBlockParser {
     fun parse(markdown: String): List<NativeMarkdownSegment> {
         if (markdown.isEmpty()) return emptyList()

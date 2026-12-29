@@ -12,6 +12,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -20,9 +21,11 @@ import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -53,6 +56,8 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -105,12 +110,16 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -139,11 +148,14 @@ import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeChatTimelineItem
 import com.shifamily.pocketagent.core.NativeChatToolCallItem
 import com.shifamily.pocketagent.core.NativeChatToolStatus
+import com.shifamily.pocketagent.core.NativeChatTurnGrouper
 import com.shifamily.pocketagent.core.NativeCodeHighlighter
 import com.shifamily.pocketagent.core.NativeCodeTokenKind
 import com.shifamily.pocketagent.core.NativeHapticStyle
-import com.shifamily.pocketagent.core.NativeMarkdownBlockParser
-import com.shifamily.pocketagent.core.NativeMarkdownSegment
+import com.shifamily.pocketagent.core.NativeMarkdownInlineSegment
+import com.shifamily.pocketagent.core.NativeMarkdownTableAlignment
+import com.shifamily.pocketagent.core.NativeNoteMarkdownBlock
+import com.shifamily.pocketagent.core.NativeNoteMarkdownParser
 import com.shifamily.pocketagent.core.NativePromptQueueMoveDirection
 import com.shifamily.pocketagent.core.NativeQueuedPromptItem
 import com.shifamily.pocketagent.core.NativeQueuedPromptOrigin
@@ -176,6 +188,7 @@ import java.util.UUID
  * - Dictation, Live Text OCR, and Diff Viewer "Ask Agent" only pre-fill the composer
  *   (NEVER auto-sending).
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun NativeChatScreen(
     activity: FragmentActivity,
@@ -212,6 +225,7 @@ fun NativeChatScreen(
     var pendingDictationAfterPermission by remember { mutableStateOf(false) }
     var dictationBaseDraft by remember { mutableStateOf("") }
     var wasStreaming by remember(target.id) { mutableStateOf(false) }
+    var expandedPromptIds by remember(target.id) { mutableStateOf(emptySet<String>()) }
 
     LaunchedEffect(uiState.isStreaming, isLocked, target.id) {
         if (!isLocked && wasStreaming && !uiState.isStreaming) {
@@ -242,6 +256,7 @@ fun NativeChatScreen(
         if (isLocked) {
             editingQueuedPrompt = null
             editingQueuedPromptText = ""
+            expandedPromptIds = emptySet()
             speechRecognizer.handleAppLock()
         }
     }
@@ -752,6 +767,7 @@ fun NativeChatScreen(
                     )
                 }
             } else {
+                val turnGroups = remember(uiState.timeline) { NativeChatTurnGrouper.group(uiState.timeline) }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier
@@ -760,76 +776,124 @@ fun NativeChatScreen(
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    items(
-                        items = uiState.timeline,
-                        key = { it.stableId },
-                    ) { item ->
-                        val isJumpHighlighted = uiState.highlightedTimelineItemId == item.stableId
-                        val rowModifier = if (isJumpHighlighted) {
-                            Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(PocketColors.Accent.copy(alpha = 0.11f))
-                                .border(
-                                    width = 1.5.dp,
-                                    color = PocketColors.Accent.copy(alpha = 0.65f),
-                                    shape = RoundedCornerShape(12.dp),
-                                )
-                                .padding(6.dp)
-                                .testTag("fastpath.chat.highlightedItem")
-                        } else {
-                            Modifier.fillMaxWidth()
-                        }
-                        Box(modifier = rowModifier) {
-                        when (item) {
-                            is NativeChatTimelineItem.Message -> ChatMessageRow(
-                                item = item,
-                                onCopyCode = { code ->
-                                    copyToClipboard(context, "Code", code)
-                                    onHaptic(NativeHapticStyle.LIGHT)
-                                },
-                            )
-
-                            is NativeChatTimelineItem.Thinking -> CollapsibleThinkingPill(item = item)
-
-                            is NativeChatTimelineItem.ToolCall -> CollapsibleToolCallPill(tool = item.tool)
-
-                            is NativeChatTimelineItem.BrowserHelp -> {
-                                val helpReq = item.request
-                                val openReq = NativeBrowserOpenRequest(
-                                    browserId = helpReq.browserId,
-                                    hostId = target.hostId,
-                                    label = target.displayTitle,
-                                    initialHelpId = helpReq.id,
-                                    initialHelpReason = helpReq.reason,
-                                    initialChatId = (target as? FastPathTargetSelection.PlannerChat)?.chatId,
-                                    initialChatTitle = target.displayTitle,
-                                )
-                                NativeBrowserHelpInlineCard(
-                                    title = "Browser help needed",
-                                    reason = helpReq.reason,
-                                    hostBadge = colorBadge,
-                                    resolvedOutcome = helpReq.resolvedOutcome,
-                                    onOpenBrowser = {
-                                        onHaptic(NativeHapticStyle.LIGHT)
-                                        if (onOpenBrowser != null) {
-                                            onOpenBrowser(openReq)
+                    turnGroups.forEach { group ->
+                        val prompt = group.promptItem
+                        if (prompt is NativeChatTimelineItem.Message) {
+                            stickyHeader(key = prompt.stableId) {
+                                val isJumpHighlighted = uiState.highlightedTimelineItemId == prompt.stableId
+                                val isExpandable = prompt.text.length > 160 || prompt.text.count { it == '\n' } >= 3
+                                val isExpanded = prompt.id in expandedPromptIds
+                                val headerModifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(PocketColors.Background.copy(alpha = 0.96f))
+                                    .padding(vertical = 3.dp)
+                                    .then(
+                                        if (isJumpHighlighted) {
+                                            Modifier
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .border(1.5.dp, PocketColors.Accent.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                                                .padding(4.dp)
+                                                .testTag("fastpath.chat.highlightedItem")
                                         } else {
-                                            onOpenFullWebView(openReq.fullWebHashRoute)
-                                        }
-                                    },
-                                    onOpenFullWeb = {
-                                        onHaptic(NativeHapticStyle.LIGHT)
-                                        onOpenFullWebView(openReq.fullWebHashRoute)
-                                    },
-                                    testTagPrefix = "nativeChat.browserHelp.${helpReq.id}",
-                                )
+                                            Modifier
+                                        },
+                                    )
+                                Box(modifier = headerModifier) {
+                                    ChatMessageRow(
+                                        item = prompt,
+                                        onCopyCode = {},
+                                        userMaxLines = if (isExpandable && !isExpanded) 3 else Int.MAX_VALUE,
+                                        userToggleHint = if (isExpandable) {
+                                            if (isExpanded) "Show less" else "Show more"
+                                        } else {
+                                            null
+                                        },
+                                        onToggleUserExpand = if (isExpandable) {
+                                            {
+                                                expandedPromptIds = if (isExpanded) {
+                                                    expandedPromptIds - prompt.id
+                                                } else {
+                                                    expandedPromptIds + prompt.id
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                    )
+                                }
                             }
-
-                            is NativeChatTimelineItem.Notice -> NoticePillRow(item = item)
-
-                            is NativeChatTimelineItem.TurnFooter -> TurnFooterRow(item = item)
                         }
+                        items(
+                            items = group.bodyItems,
+                            key = { it.stableId },
+                        ) { item ->
+                            val isJumpHighlighted = uiState.highlightedTimelineItemId == item.stableId
+                            val rowModifier = if (isJumpHighlighted) {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(PocketColors.Accent.copy(alpha = 0.11f))
+                                    .border(
+                                        width = 1.5.dp,
+                                        color = PocketColors.Accent.copy(alpha = 0.65f),
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                    .padding(6.dp)
+                                    .testTag("fastpath.chat.highlightedItem")
+                            } else {
+                                Modifier.fillMaxWidth()
+                            }
+                            Box(modifier = rowModifier) {
+                                when (item) {
+                                    is NativeChatTimelineItem.Message -> ChatMessageRow(
+                                        item = item,
+                                        onCopyCode = { code ->
+                                            copyToClipboard(context, "Code", code)
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                        },
+                                    )
+
+                                    is NativeChatTimelineItem.Thinking -> CollapsibleThinkingPill(item = item)
+
+                                    is NativeChatTimelineItem.ToolCall -> CollapsibleToolCallPill(tool = item.tool)
+
+                                    is NativeChatTimelineItem.BrowserHelp -> {
+                                        val helpReq = item.request
+                                        val openReq = NativeBrowserOpenRequest(
+                                            browserId = helpReq.browserId,
+                                            hostId = target.hostId,
+                                            label = target.displayTitle,
+                                            initialHelpId = helpReq.id,
+                                            initialHelpReason = helpReq.reason,
+                                            initialChatId = (target as? FastPathTargetSelection.PlannerChat)?.chatId,
+                                            initialChatTitle = target.displayTitle,
+                                        )
+                                        NativeBrowserHelpInlineCard(
+                                            title = "Browser help needed",
+                                            reason = helpReq.reason,
+                                            hostBadge = colorBadge,
+                                            resolvedOutcome = helpReq.resolvedOutcome,
+                                            onOpenBrowser = {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                if (onOpenBrowser != null) {
+                                                    onOpenBrowser(openReq)
+                                                } else {
+                                                    onOpenFullWebView(openReq.fullWebHashRoute)
+                                                }
+                                            },
+                                            onOpenFullWeb = {
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                                onOpenFullWebView(openReq.fullWebHashRoute)
+                                            },
+                                            testTagPrefix = "nativeChat.browserHelp.${helpReq.id}",
+                                        )
+                                    }
+
+                                    is NativeChatTimelineItem.Notice -> NoticePillRow(item = item)
+
+                                    is NativeChatTimelineItem.TurnFooter -> TurnFooterRow(item = item)
+                                }
+                            }
                         }
                     }
                 }
@@ -1334,6 +1398,9 @@ fun NativeChatScreen(
 private fun ChatMessageRow(
     item: NativeChatTimelineItem.Message,
     onCopyCode: (String) -> Unit,
+    userMaxLines: Int = Int.MAX_VALUE,
+    userToggleHint: String? = null,
+    onToggleUserExpand: (() -> Unit)? = null,
 ) {
     val isUser = item.role == NativeChatEntryRole.USER
     Row(
@@ -1346,6 +1413,7 @@ private fun ChatMessageRow(
                 color = PocketColors.Accent,
                 modifier = Modifier
                     .widthIn(max = 520.dp)
+                    .then(if (onToggleUserExpand != null) Modifier.clickable(onClick = onToggleUserExpand) else Modifier)
                     .testTag("fastpath.chat.userMessage"),
             ) {
                 SelectionContainer {
@@ -1356,8 +1424,18 @@ private fun ChatMessageRow(
                         if (item.text.isNotEmpty()) {
                             Text(
                                 text = item.text,
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp, lineHeight = 21.sp),
                                 color = Color.White,
+                                maxLines = userMaxLines,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (userToggleHint != null) {
+                            Text(
+                                text = userToggleHint,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White.copy(alpha = 0.84f),
+                                modifier = Modifier.align(Alignment.End),
                             )
                         }
                         if (item.attachmentNames.isNotEmpty()) {
@@ -1371,37 +1449,39 @@ private fun ChatMessageRow(
                 }
             }
         } else {
-            val segments = remember(item.text) { NativeMarkdownBlockParser.parse(item.text) }
+            val blocks = remember(item.text) {
+                NativeNoteMarkdownParser.parse(
+                    item.text,
+                    parseFrontmatter = false,
+                    parseObsidianInline = false,
+                ).blocks
+            }
+            val baseColor = if (item.isInterim) PocketColors.TextDim else PocketColors.Text
+            val baseFontSize = if (item.isInterim) 13.5.sp else 14.5.sp
+            val baseLineHeight = if (item.isInterim) 20.sp else 22.sp
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = 720.dp)
                     .testTag("fastpath.chat.assistantMessage"),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                segments.forEach { seg ->
-                    when (seg) {
-                        is NativeMarkdownSegment.Prose -> {
-                            SelectionContainer {
-                                Text(
-                                    text = remember(seg.text) { buildStyledMarkdownProse(seg.text) },
-                                    style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
-                                    color = if (item.isInterim) PocketColors.TextDim else PocketColors.Text,
-                                )
-                            }
-                        }
-
-                        is NativeMarkdownSegment.CodeBlock -> {
-                            SyntaxTintedCodeCard(
-                                language = seg.language,
-                                code = seg.code,
-                                onCopy = { onCopyCode(seg.code) },
-                            )
-                        }
+                blocks.forEachIndexed { idx, block ->
+                    val prev = if (idx > 0) blocks[idx - 1] else null
+                    val topGap = chatMarkdownTopGapDp(block, prev)
+                    if (topGap > 0) {
+                        Spacer(modifier = Modifier.height(topGap.dp))
                     }
+                    ChatMarkdownBlock(
+                        block = block,
+                        baseColor = baseColor,
+                        baseFontSize = baseFontSize,
+                        baseLineHeight = baseLineHeight,
+                        onCopyCode = onCopyCode,
+                    )
                 }
                 if (item.isStreaming) {
                     Row(
+                        modifier = Modifier.padding(top = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -2114,65 +2194,356 @@ private fun buildHighlightedCodeString(code: String): AnnotatedString = buildAnn
     }
 }
 
-/** Lightweight inline Markdown renderer (headers, bold, italic, inline code, bullets). */
-private fun buildStyledMarkdownProse(raw: String): AnnotatedString = buildAnnotatedString {
-    val lines = raw.split('\n')
-    lines.forEachIndexed { lineIndex, line ->
-        if (lineIndex > 0) append('\n')
-        val trimmed = line.trimStart()
-        when {
-            trimmed.startsWith("### ") -> withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, fontSize = 15.sp)) {
-                appendInlineMarkdown(trimmed.removePrefix("### "))
+private fun isChatListBlock(block: NativeNoteMarkdownBlock): Boolean =
+    block is NativeNoteMarkdownBlock.BulletItem ||
+        block is NativeNoteMarkdownBlock.NumberedItem ||
+        block is NativeNoteMarkdownBlock.ChecklistItem
+
+private fun chatMarkdownTopGapDp(block: NativeNoteMarkdownBlock, prev: NativeNoteMarkdownBlock?): Int {
+    if (prev == null) return 0
+    return when (block) {
+        is NativeNoteMarkdownBlock.Heading -> if (block.level <= 2) 14 else 11
+        is NativeNoteMarkdownBlock.CodeBlock,
+        is NativeNoteMarkdownBlock.Table,
+        is NativeNoteMarkdownBlock.Callout,
+        is NativeNoteMarkdownBlock.Blockquote,
+        is NativeNoteMarkdownBlock.Divider,
+        -> 8
+
+        is NativeNoteMarkdownBlock.BulletItem,
+        is NativeNoteMarkdownBlock.NumberedItem,
+        is NativeNoteMarkdownBlock.ChecklistItem,
+        -> if (isChatListBlock(prev)) 4 else 6
+
+        is NativeNoteMarkdownBlock.Paragraph -> if (prev is NativeNoteMarkdownBlock.Heading) 4 else 8
+    }
+}
+
+private fun plainMarkdownText(segments: List<NativeMarkdownInlineSegment>): String =
+    segments.filterIsInstance<NativeMarkdownInlineSegment.Text>().joinToString("") { it.value }
+
+@Composable
+private fun ChatMarkdownBlock(
+    block: NativeNoteMarkdownBlock,
+    baseColor: Color,
+    baseFontSize: androidx.compose.ui.unit.TextUnit,
+    baseLineHeight: androidx.compose.ui.unit.TextUnit,
+    onCopyCode: (String) -> Unit,
+) {
+    when (block) {
+        is NativeNoteMarkdownBlock.Heading -> {
+            val size = when (block.level) {
+                1 -> 19.sp
+                2 -> 17.sp
+                3 -> 15.5.sp
+                else -> 14.5.sp
             }
-            trimmed.startsWith("## ") -> withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = 16.sp)) {
-                appendInlineMarkdown(trimmed.removePrefix("## "))
+            val weight = if (block.level <= 2) FontWeight.Bold else FontWeight.SemiBold
+            SelectionContainer {
+                Text(
+                    text = remember(block.text) { buildInlineMarkdown(block.text) },
+                    style = MaterialTheme.typography.titleMedium.copy(fontSize = size, fontWeight = weight, lineHeight = (size.value + 6).sp),
+                    color = PocketColors.Text,
+                )
             }
-            trimmed.startsWith("# ") -> withStyle(SpanStyle(fontWeight = FontWeight.Bold, fontSize = 17.sp)) {
-                appendInlineMarkdown(trimmed.removePrefix("# "))
+        }
+
+        is NativeNoteMarkdownBlock.Paragraph -> {
+            val raw = remember(block.segments) { plainMarkdownText(block.segments) }
+            SelectionContainer {
+                Text(
+                    text = remember(raw) { buildInlineMarkdown(raw) },
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = baseFontSize, lineHeight = baseLineHeight),
+                    color = baseColor,
+                )
             }
-            trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
-                append("• ")
-                appendInlineMarkdown(trimmed.drop(2))
+        }
+
+        is NativeNoteMarkdownBlock.BulletItem -> {
+            val raw = remember(block.segments) { plainMarkdownText(block.segments) }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (4 + block.indentLevel * 16).dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Text(
+                    text = if (block.indentLevel == 0) "•" else "◦",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = baseFontSize, fontWeight = FontWeight.SemiBold, lineHeight = baseLineHeight),
+                    color = PocketColors.TextDim,
+                    modifier = Modifier.width(14.dp),
+                )
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = remember(raw) { buildInlineMarkdown(raw) },
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = baseFontSize, lineHeight = baseLineHeight),
+                        color = baseColor,
+                    )
+                }
             }
-            else -> appendInlineMarkdown(line)
+        }
+
+        is NativeNoteMarkdownBlock.NumberedItem -> {
+            val raw = remember(block.segments) { plainMarkdownText(block.segments) }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (2 + block.indentLevel * 16).dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Text(
+                    text = "${block.number}.",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = baseFontSize, fontWeight = FontWeight.Medium, lineHeight = baseLineHeight),
+                    color = PocketColors.TextDim,
+                    textAlign = TextAlign.End,
+                    modifier = Modifier
+                        .widthIn(min = 20.dp)
+                        .padding(end = 6.dp),
+                )
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = remember(raw) { buildInlineMarkdown(raw) },
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = baseFontSize, lineHeight = baseLineHeight),
+                        color = baseColor,
+                    )
+                }
+            }
+        }
+
+        is NativeNoteMarkdownBlock.ChecklistItem -> {
+            val raw = remember(block.segments) { plainMarkdownText(block.segments) }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = (2 + block.indentLevel * 16).dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Icon(
+                    imageVector = if (block.checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                    contentDescription = null,
+                    tint = if (block.checked) PocketColors.Ok else PocketColors.TextDim,
+                    modifier = Modifier
+                        .padding(top = 2.dp)
+                        .size(16.dp),
+                )
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = remember(raw) { buildInlineMarkdown(raw) },
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = baseFontSize,
+                            lineHeight = baseLineHeight,
+                            textDecoration = if (block.checked) TextDecoration.LineThrough else TextDecoration.None,
+                        ),
+                        color = if (block.checked) PocketColors.TextDim else baseColor,
+                    )
+                }
+            }
+        }
+
+        is NativeNoteMarkdownBlock.Blockquote -> {
+            val raw = remember(block.segments) { plainMarkdownText(block.segments) }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(IntrinsicSize.Min)
+                    .padding(vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(3.dp)
+                        .fillMaxHeight()
+                        .background(PocketColors.BorderStrong, RoundedCornerShape(2.dp)),
+                )
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = remember(raw) { buildInlineMarkdown(raw) },
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = baseFontSize,
+                            lineHeight = baseLineHeight,
+                            fontStyle = FontStyle.Italic,
+                        ),
+                        color = PocketColors.TextDim,
+                    )
+                }
+            }
+        }
+
+        is NativeNoteMarkdownBlock.Callout -> {
+            val label = block.title.trim().ifEmpty { block.kind.replaceFirstChar { it.uppercaseChar() } }
+            val body = remember(block.bodyLines) { block.bodyLines.joinToString("\n").trim() }
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = PocketColors.Elevated,
+                border = BorderStroke(1.dp, PocketColors.Border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = PocketColors.Accent,
+                    )
+                    if (body.isNotEmpty()) {
+                        SelectionContainer {
+                            Text(
+                                text = remember(body) { buildInlineMarkdown(body) },
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp, lineHeight = 20.sp),
+                                color = baseColor,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        is NativeNoteMarkdownBlock.Table -> {
+            val colCount = maxOf(block.headers.size, block.alignments.size)
+            val widths = remember(block) {
+                (0 until colCount).map { col ->
+                    var maxLen = if (col < block.headers.size) plainMarkdownText(block.headers[col]).length else 0
+                    for (row in block.rows) {
+                        if (col < row.size) maxLen = maxOf(maxLen, plainMarkdownText(row[col]).length)
+                    }
+                    (maxLen * 7.6f + 24f).coerceIn(88f, 220f).dp
+                }
+            }
+            fun textAlign(col: Int): TextAlign = when (block.alignments.getOrNull(col)) {
+                NativeMarkdownTableAlignment.CENTER -> TextAlign.Center
+                NativeMarkdownTableAlignment.TRAILING -> TextAlign.End
+                else -> TextAlign.Start
+            }
+            Box(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = PocketColors.Background,
+                    border = BorderStroke(1.dp, PocketColors.Border),
+                ) {
+                    Column {
+                        Row(modifier = Modifier.background(PocketColors.Elevated)) {
+                            for (col in 0 until colCount) {
+                                val cell = if (col < block.headers.size) plainMarkdownText(block.headers[col]) else ""
+                                Text(
+                                    text = remember(cell) { buildInlineMarkdown(cell) },
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold, lineHeight = 18.sp),
+                                    color = PocketColors.Text,
+                                    textAlign = textAlign(col),
+                                    modifier = Modifier.width(widths[col]).padding(horizontal = 9.dp, vertical = 7.dp),
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = PocketColors.Border)
+                        block.rows.forEachIndexed { rIdx, row ->
+                            val rowBg = if (rIdx % 2 == 0) PocketColors.Background else PocketColors.Elevated.copy(alpha = 0.45f)
+                            Row(modifier = Modifier.background(rowBg)) {
+                                for (col in 0 until colCount) {
+                                    val cell = if (col < row.size) plainMarkdownText(row[col]) else ""
+                                    Text(
+                                        text = remember(cell) { buildInlineMarkdown(cell) },
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                                        color = PocketColors.Text,
+                                        textAlign = textAlign(col),
+                                        modifier = Modifier.width(widths[col]).padding(horizontal = 9.dp, vertical = 7.dp),
+                                    )
+                                }
+                            }
+                            if (rIdx + 1 < block.rows.size) HorizontalDivider(color = PocketColors.Border)
+                        }
+                    }
+                }
+            }
+        }
+
+        is NativeNoteMarkdownBlock.Divider -> {
+            HorizontalDivider(color = PocketColors.Border, modifier = Modifier.padding(vertical = 4.dp))
+        }
+
+        is NativeNoteMarkdownBlock.CodeBlock -> {
+            SyntaxTintedCodeCard(
+                language = block.language,
+                code = block.code,
+                onCopy = { onCopyCode(block.code) },
+            )
         }
     }
+}
+
+private fun buildInlineMarkdown(raw: String): AnnotatedString = buildAnnotatedString {
+    appendInlineMarkdown(raw)
 }
 
 private fun AnnotatedString.Builder.appendInlineMarkdown(text: String) {
     var i = 0
     while (i < text.length) {
-        if (text.startsWith("**", i)) {
-            val end = text.indexOf("**", i + 2)
-            if (end > i + 2) {
-                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
-                    append(text.substring(i + 2, end))
-                }
-                i = end + 2
-                continue
-            }
-        }
         if (text[i] == '`') {
             val end = text.indexOf('`', i + 1)
             if (end > i + 1) {
                 withStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
+                        fontSize = 12.5.sp,
                         background = PocketColors.Elevated,
                         color = PocketColors.Ink,
                     ),
                 ) {
-                    append(" ${text.substring(i + 1, end)} ")
+                    append("\u00A0${text.substring(i + 1, end)}\u00A0")
                 }
                 i = end + 1
                 continue
             }
         }
-        if (text[i] == '*' && (i + 1 < text.length && text[i + 1] != '*')) {
+        if (text[i] == '[') {
+            val closeBracket = text.indexOf(']', i + 1)
+            if (closeBracket > i + 1 && closeBracket + 1 < text.length && text[closeBracket + 1] == '(') {
+                val closeParen = text.indexOf(')', closeBracket + 2)
+                if (closeParen > closeBracket + 2) {
+                    val label = text.substring(i + 1, closeBracket)
+                    val url = text.substring(closeBracket + 2, closeParen).trim()
+                    val linkStyle = SpanStyle(color = PocketColors.Accent, textDecoration = TextDecoration.Underline)
+                    if (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) {
+                        val start = length
+                        appendInlineMarkdown(label)
+                        addLink(LinkAnnotation.Url(url = url, styles = TextLinkStyles(style = linkStyle)), start, length)
+                    } else {
+                        // Non-HTTP(S) links (e.g. file://) render as accented text without firing unsafe Android intents.
+                        withStyle(SpanStyle(color = PocketColors.Accent)) {
+                            appendInlineMarkdown(label)
+                        }
+                    }
+                    i = closeParen + 1
+                    continue
+                }
+            }
+        }
+        if (text.startsWith("**", i)) {
+            val end = text.indexOf("**", i + 2)
+            if (end > i + 2) {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                    appendInlineMarkdown(text.substring(i + 2, end))
+                }
+                i = end + 2
+                continue
+            }
+        }
+        if (text.startsWith("~~", i)) {
+            val end = text.indexOf("~~", i + 2)
+            if (end > i + 2) {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
+                    appendInlineMarkdown(text.substring(i + 2, end))
+                }
+                i = end + 2
+                continue
+            }
+        }
+        if (text[i] == '*' && i + 1 < text.length && text[i + 1] != '*') {
             val end = text.indexOf('*', i + 1)
             if (end > i + 1) {
                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                    append(text.substring(i + 1, end))
+                    appendInlineMarkdown(text.substring(i + 1, end))
                 }
                 i = end + 1
                 continue

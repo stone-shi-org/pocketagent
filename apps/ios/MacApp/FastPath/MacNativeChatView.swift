@@ -43,6 +43,7 @@ public struct MacNativeChatView: View {
     @State private var expandedToolIDs: Set<String> = []
     @State private var expandedThinkingIDs: Set<String> = []
     @State private var expandedApprovalIDs: Set<String> = []
+    @State private var expandedPromptIDs: Set<String> = []
     @State private var copiedCodeBlockID: String?
     @State private var dictationBaseText: String = ""
     @State private var editingQueuedItem: NativeQueuedPromptItem?
@@ -369,9 +370,10 @@ public struct MacNativeChatView: View {
     // MARK: - Transcript
 
     private var transcriptScrollView: some View {
-        ScrollViewReader { proxy in
+        let turnGroups = NativeChatTurnGrouper.group(chatStore.timeline)
+        return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 12, pinnedViews: [.sectionHeaders]) {
                     if chatStore.isLoadingHistory && chatStore.timeline.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
@@ -385,24 +387,21 @@ public struct MacNativeChatView: View {
                     } else if chatStore.timeline.isEmpty && !chatStore.isStreaming {
                         emptyChatPlaceholder
                     } else {
-                        ForEach(chatStore.timeline) { item in
-                            let isHighlighted = chatStore.highlightedTimelineItemID == item.id
-                            timelineRow(item)
-                                .padding(isHighlighted ? 6 : 0)
-                                .background {
-                                    if isHighlighted {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Color.accentColor.opacity(0.12))
+                        ForEach(turnGroups) { group in
+                            if let prompt = group.promptItem {
+                                Section {
+                                    ForEach(group.bodyItems) { item in
+                                        highlightedTimelineRow(item)
                                     }
+                                } header: {
+                                    pinnedPromptHeader(prompt)
+                                        .id(prompt.id)
                                 }
-                                .overlay {
-                                    if isHighlighted {
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .stroke(Color.accentColor.opacity(0.6), lineWidth: 1.5)
-                                    }
+                            } else {
+                                ForEach(group.bodyItems) { item in
+                                    highlightedTimelineRow(item)
                                 }
-                                .animation(.easeInOut(duration: 0.2), value: isHighlighted)
-                                .id(item.id)
+                            }
                         }
                     }
 
@@ -520,15 +519,87 @@ public struct MacNativeChatView: View {
         }
     }
 
-    private func userMessageBubble(text: String, attachmentNames: [String]) -> some View {
+    @ViewBuilder
+    private func highlightedTimelineRow(_ item: NativeChatTimelineItem) -> some View {
+        let isHighlighted = chatStore.highlightedTimelineItemID == item.id
+        timelineRow(item)
+            .padding(isHighlighted ? 6 : 0)
+            .background {
+                if isHighlighted {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.12))
+                }
+            }
+            .overlay {
+                if isHighlighted {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color.accentColor.opacity(0.6), lineWidth: 1.5)
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: isHighlighted)
+            .id(item.id)
+    }
+
+    @ViewBuilder
+    private func pinnedPromptHeader(_ item: NativeChatTimelineItem) -> some View {
+        if case .message(let id, .user, let text, let attachmentNames, _, _) = item {
+            let isExpandable = text.count > 220 || text.components(separatedBy: "\n").count > 3
+            let isExpanded = expandedPromptIDs.contains(id)
+            let isHighlighted = chatStore.highlightedTimelineItemID == item.id
+            VStack(spacing: 0) {
+                userMessageBubble(
+                    text: text,
+                    attachmentNames: attachmentNames,
+                    lineLimit: (isExpandable && !isExpanded) ? 3 : nil,
+                    toggleHint: isExpandable ? (isExpanded ? "Show less" : "Show more") : nil
+                )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    guard isExpandable else { return }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isExpanded {
+                            expandedPromptIDs.remove(id)
+                        } else {
+                            expandedPromptIDs.insert(id)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .padding(isHighlighted ? 4 : 0)
+                .overlay {
+                    if isHighlighted {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.accentColor.opacity(0.6), lineWidth: 1.5)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .background(Color(nsColor: .windowBackgroundColor).opacity(0.96))
+        }
+    }
+
+    private func userMessageBubble(
+        text: String,
+        attachmentNames: [String],
+        lineLimit: Int? = nil,
+        toggleHint: String? = nil
+    ) -> some View {
         HStack {
             Spacer(minLength: 72)
             VStack(alignment: .trailing, spacing: 6) {
                 if !text.isEmpty {
                     Text(text)
-                        .font(.body)
+                        .font(.system(size: 13.5))
+                        .lineSpacing(3)
                         .foregroundStyle(.white)
+                        .lineLimit(lineLimit)
+                        .truncationMode(.tail)
                         .textSelection(.enabled)
+                }
+                if let toggleHint {
+                    Text(toggleHint)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.84))
                 }
                 if !attachmentNames.isEmpty {
                     HStack(spacing: 6) {
@@ -555,24 +626,24 @@ public struct MacNativeChatView: View {
         isStreaming: Bool,
         isInterim: Bool
     ) -> some View {
-        let segments = NativeMarkdownBlockParser.parse(text)
-        return VStack(alignment: .leading, spacing: 8) {
-            ForEach(segments) { segment in
-                switch segment {
-                case .prose(_, let prose):
-                    markdownText(prose)
-                        .font(isInterim ? .callout : .body)
-                        .foregroundStyle(isInterim ? .secondary : .primary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                case .codeBlock(let segID, let language, let code):
-                    codeBlockCard(
-                        blockID: "\(id):\(segID)",
-                        language: language,
-                        code: code
-                    )
-                }
+        let blocks = NativeNoteMarkdownParser.parse(
+            text,
+            parseFrontmatter: false,
+            parseObsidianInline: false
+        ).blocks
+        let baseSize: CGFloat = isInterim ? 12.5 : 13.5
+        let baseColor: Color = isInterim ? .secondary : .primary
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+                let prev = idx > 0 ? blocks[idx - 1] : nil
+                chatMarkdownBlockView(
+                    messageID: id,
+                    blockIndex: idx,
+                    block: block,
+                    baseSize: baseSize,
+                    baseColor: baseColor
+                )
+                .padding(.top, chatBlockTopSpacing(for: block, previous: prev, isFirst: idx == 0))
             }
 
             if isStreaming {
@@ -584,21 +655,266 @@ public struct MacNativeChatView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                .padding(.top, 6)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 2)
     }
 
-    private func markdownText(_ raw: String) -> Text {
-        if let attributed = try? AttributedString(
+    private static func isChatListBlock(_ block: NativeNoteMarkdownBlock) -> Bool {
+        switch block {
+        case .bulletItem, .numberedItem, .checklistItem: return true
+        default: return false
+        }
+    }
+
+    private func chatBlockTopSpacing(
+        for block: NativeNoteMarkdownBlock,
+        previous: NativeNoteMarkdownBlock?,
+        isFirst: Bool
+    ) -> CGFloat {
+        guard !isFirst, let previous else { return 0 }
+        switch block {
+        case .heading(let level, _, _):
+            return level <= 2 ? 12 : 9
+        case .codeBlock, .table, .callout, .blockquote, .divider:
+            return 8
+        case .bulletItem, .numberedItem, .checklistItem:
+            return Self.isChatListBlock(previous) ? 3.5 : 5
+        case .paragraph:
+            if case .heading = previous { return 3 }
+            return 7
+        }
+    }
+
+    @ViewBuilder
+    private func chatMarkdownBlockView(
+        messageID: String,
+        blockIndex: Int,
+        block: NativeNoteMarkdownBlock,
+        baseSize: CGFloat,
+        baseColor: Color
+    ) -> some View {
+        switch block {
+        case .heading(let level, let headingText, _):
+            let size: CGFloat = level == 1 ? 18 : (level == 2 ? 16 : (level == 3 ? 14.5 : 13.5))
+            styledInlineMarkdown(headingText, fontSize: size, weight: level <= 2 ? .bold : .semibold, color: .primary)
+                .lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .paragraph(let segments):
+            styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: baseColor)
+                .lineSpacing(3.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .bulletItem(let segments, let indentLevel):
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(indentLevel == 0 ? "•" : "◦")
+                    .font(.system(size: baseSize, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 10, alignment: .center)
+                styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: baseColor)
+                    .lineSpacing(3.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, 4 + CGFloat(indentLevel) * 16)
+
+        case .numberedItem(let number, let segments, let indentLevel):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("\(number).")
+                    .font(.system(size: baseSize, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 18, alignment: .trailing)
+                styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: baseColor)
+                    .lineSpacing(3.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, 2 + CGFloat(indentLevel) * 16)
+
+        case .checklistItem(_, _, let checked, let segments, let indentLevel):
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(checked ? Color.green : .secondary)
+                    .padding(.top, 2)
+                styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: checked ? .secondary : baseColor, strikethrough: checked)
+                    .lineSpacing(3.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, 2 + CGFloat(indentLevel) * 16)
+
+        case .blockquote(let segments):
+            HStack(alignment: .top, spacing: 9) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.secondary.opacity(0.45))
+                    .frame(width: 3)
+                styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: .secondary, italic: true)
+                    .lineSpacing(3.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 2)
+
+        case .callout(let kind, let title, _, _, let bodyLines):
+            let label = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? kind.capitalized : title
+            let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(label)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                if !body.isEmpty {
+                    styledInlineMarkdown(body, fontSize: 13, weight: .regular, color: baseColor)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+            )
+
+        case .table(let headers, let alignments, let rows):
+            chatMarkdownTableView(headers: headers, alignments: alignments, rows: rows)
+
+        case .divider:
+            Divider().padding(.vertical, 3)
+
+        case .codeBlock(let language, let code):
+            codeBlockCard(
+                blockID: "\(messageID):b\(blockIndex)",
+                language: language,
+                code: code
+            )
+        }
+    }
+
+    private func plainMarkdownText(from segments: [NativeMarkdownInlineSegment]) -> String {
+        segments.compactMap { seg in
+            if case .text(let s) = seg { return s }
+            return nil
+        }.joined()
+    }
+
+    private func chatMarkdownTableView(
+        headers: [[NativeMarkdownInlineSegment]],
+        alignments: [NativeMarkdownTableAlignment],
+        rows: [[[NativeMarkdownInlineSegment]]]
+    ) -> some View {
+        let colCount = max(headers.count, alignments.count)
+        let widths: [CGFloat] = (0..<colCount).map { col in
+            var maxLen = col < headers.count ? plainMarkdownText(from: headers[col]).count : 0
+            for row in rows where col < row.count {
+                maxLen = max(maxLen, plainMarkdownText(from: row[col]).count)
+            }
+            return min(260, max(92, CGFloat(maxLen) * 7.2 + 24))
+        }
+        let totalWidth = widths.reduce(0, +)
+        func align(_ col: Int) -> Alignment {
+            guard col < alignments.count else { return .leading }
+            switch alignments[col] {
+            case .leading: return .leading
+            case .center: return .center
+            case .trailing: return .trailing
+            }
+        }
+        return ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<colCount, id: \.self) { col in
+                        let cell = col < headers.count ? plainMarkdownText(from: headers[col]) : ""
+                        styledInlineMarkdown(cell, fontSize: 12.5, weight: .semibold, color: .primary)
+                            .frame(width: max(40, widths[col] - 18), alignment: align(col))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                    }
+                }
+                .frame(width: totalWidth, alignment: .leading)
+                .background(Color.primary.opacity(0.055))
+                Divider()
+                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(0..<colCount, id: \.self) { col in
+                            let cell = col < row.count ? plainMarkdownText(from: row[col]) : ""
+                            styledInlineMarkdown(cell, fontSize: 12.5, weight: .regular, color: .primary)
+                                .frame(width: max(40, widths[col] - 18), alignment: align(col))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                        }
+                    }
+                    .frame(width: totalWidth, alignment: .leading)
+                    .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.025))
+                    if rIdx + 1 < rows.count { Divider() }
+                }
+            }
+            .frame(width: totalWidth, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color.primary.opacity(0.12), lineWidth: 1)
+            )
+            .padding(.bottom, 2)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func styledInlineMarkdown(
+        _ raw: String,
+        fontSize: CGFloat,
+        weight: Font.Weight,
+        color: Color,
+        italic: Bool = false,
+        strikethrough: Bool = false
+    ) -> Text {
+        let baseFont: Font = .system(size: fontSize, weight: weight)
+        let codeFont: Font = .system(size: max(11, fontSize - 1.5), weight: .regular, design: .monospaced)
+        if var attributed = try? AttributedString(
             markdown: raw,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
         ) {
-            return Text(attributed)
+            let codeRanges = attributed.runs.compactMap { run in
+                run.inlinePresentationIntent?.contains(.code) == true ? run.range : nil
+            }
+            let linkRanges = attributed.runs.compactMap { run in
+                run.link != nil ? run.range : nil
+            }
+            for range in codeRanges {
+                attributed[range].font = codeFont
+                attributed[range].backgroundColor = Color.primary.opacity(0.075)
+                attributed[range].foregroundColor = .primary
+            }
+            for range in linkRanges {
+                attributed[range].foregroundColor = .accentColor
+            }
+            var view = Text(attributed).font(baseFont).foregroundStyle(color)
+            if italic { view = view.italic() }
+            if strikethrough { view = view.strikethrough(true, color: color) }
+            return view
         }
-        return Text(raw)
+        var fallback = Text(raw).font(baseFont).foregroundStyle(color)
+        if italic { fallback = fallback.italic() }
+        if strikethrough { fallback = fallback.strikethrough(true, color: color) }
+        return fallback
     }
 
     private func codeBlockCard(blockID: String, language: String?, code: String) -> some View {

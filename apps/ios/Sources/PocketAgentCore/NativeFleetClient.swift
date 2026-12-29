@@ -358,6 +358,8 @@ public struct FleetPlannerChatItem: Identifiable, Equatable, Hashable, Sendable 
     public let unread: Bool
     public var pinned: Bool
     public let skipToolApprovalsEnabled: Bool
+    public let parentChatID: String?
+    public let cronJobID: String?
     public let lastActivityAtMs: Int64
 
     public init(
@@ -374,6 +376,8 @@ public struct FleetPlannerChatItem: Identifiable, Equatable, Hashable, Sendable 
         unread: Bool = false,
         pinned: Bool = false,
         skipToolApprovalsEnabled: Bool = false,
+        parentChatID: String? = nil,
+        cronJobID: String? = nil,
         lastActivityAtMs: Int64 = 0
     ) {
         self.id = "\(hostID ?? "local"):planner:\(chatID)"
@@ -390,6 +394,8 @@ public struct FleetPlannerChatItem: Identifiable, Equatable, Hashable, Sendable 
         self.unread = unread
         self.pinned = pinned
         self.skipToolApprovalsEnabled = skipToolApprovalsEnabled
+        self.parentChatID = parentChatID
+        self.cronJobID = cronJobID
         self.lastActivityAtMs = lastActivityAtMs
     }
 
@@ -980,6 +986,69 @@ private struct FleetProjectsResponseDTO: Decodable {
     let browsers: [BrowserTreeEntryDTO]?
 }
 
+/// Splits Pocket Agent chats into regular chats (plus any explicitly pinned
+/// scheduled chats) and unpinned scheduled-job chats (mirroring
+/// `packages/protocol/src/agent-summary.ts`'s `isScheduledPlannerChat`).
+public struct FleetPlannerChatPartition: Equatable, Sendable {
+    public let regular: [FleetPlannerChatItem]
+    public let scheduled: [FleetPlannerChatItem]
+
+    public init(regular: [FleetPlannerChatItem], scheduled: [FleetPlannerChatItem]) {
+        self.regular = regular
+        self.scheduled = scheduled
+    }
+
+    public var scheduledBusyCount: Int {
+        scheduled.filter(\.isBusy).count
+    }
+
+    public var scheduledApprovalCount: Int {
+        scheduled.filter(\.awaitingApproval).count
+    }
+}
+
+public extension FleetPlannerChatItem {
+    /// Partitions `visible` chats using `all` as the parent-lookup table so
+    /// filtering out a parent cron chat during search still keeps its descendant
+    /// subagent chat classified as scheduled. Explicitly pinned chats stay in `regular`.
+    static func partition(
+        visible: [FleetPlannerChatItem],
+        all: [FleetPlannerChatItem]
+    ) -> FleetPlannerChatPartition {
+        var byKey: [String: FleetPlannerChatItem] = [:]
+        byKey.reserveCapacity(all.count)
+        for item in all {
+            byKey["\(item.hostID ?? "local"):\(item.chatID)"] = item
+        }
+
+        func isScheduled(_ chat: FleetPlannerChatItem) -> Bool {
+            var current: FleetPlannerChatItem? = chat
+            var seen: Set<String> = []
+            while let cur = current {
+                if let cron = cur.cronJobID, !cron.isEmpty {
+                    return true
+                }
+                let key = "\(cur.hostID ?? "local"):\(cur.chatID)"
+                guard seen.insert(key).inserted else { return false }
+                guard let parentID = cur.parentChatID, !parentID.isEmpty else { return false }
+                current = byKey["\(cur.hostID ?? "local"):\(parentID)"]
+            }
+            return false
+        }
+
+        var regular: [FleetPlannerChatItem] = []
+        var scheduled: [FleetPlannerChatItem] = []
+        for item in visible {
+            if !item.pinned && isScheduled(item) {
+                scheduled.append(item)
+            } else {
+                regular.append(item)
+            }
+        }
+        return FleetPlannerChatPartition(regular: regular, scheduled: scheduled)
+    }
+}
+
 private struct FleetSessionsResponseDTO: Decodable {
     struct SessionDTO: Decodable {
         let id: String
@@ -1016,6 +1085,8 @@ private struct FleetPlannerChatsResponseDTO: Decodable {
         let createdAt: Int64?
         let lastActivityAt: Int64?
         let skipToolApprovalsEnabled: Bool?
+        let parentChatId: String?
+        let cronJobId: String?
         let busy: Bool?
         let awaitingApproval: Bool?
         let pendingApprovalId: String?
@@ -1319,6 +1390,8 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                     unread: row.unread ?? false,
                     pinned: row.pinned ?? false,
                     skipToolApprovalsEnabled: row.skipToolApprovalsEnabled ?? false,
+                    parentChatID: row.parentChatId,
+                    cronJobID: row.cronJobId,
                     lastActivityAtMs: row.lastActivityAt ?? row.createdAt ?? 0
                 )
                 plannerChats.append(item)

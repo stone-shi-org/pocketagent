@@ -254,6 +254,7 @@ fun NativeHomeScreen(
     var confirmingStopSession by remember { mutableStateOf<FleetSessionItem?>(null) }
     var editingHostColor by remember { mutableStateOf<FleetHostItem?>(null) }
     var inspectorCollapsedSidebar by remember { mutableStateOf(false) }
+    var scheduledChatsExpanded by remember { mutableStateOf(false) }
 
     val inspectorStateState = workspaceInspectorHandle?.inspectorStore?.state?.collectAsState()
     val isInspectorOpen = inspectorStateState?.value?.isInspectorOpen == true
@@ -1321,10 +1322,12 @@ fun NativeHomeScreen(
 
                     // 4. Pocket Agents
                     if (plannerChats.isNotEmpty()) {
+                        val plannerPartition = homeState.partitionedPlannerChats
+                        val showScheduled = homeState.isSearching || scheduledChatsExpanded
                         item(key = "header.planner") {
                             HomeSectionHeader(title = "Pocket Agents", count = plannerChats.size)
                         }
-                        items(plannerChats, key = { "planner:${it.id}" }) { chat ->
+                        items(plannerPartition.regular, key = { "planner:${it.id}" }) { chat ->
                             HomePlannerChatRow(
                                 chat = chat,
                                 isSelected = selectedTarget?.id == chat.nativeChatTarget.id,
@@ -1340,6 +1343,85 @@ fun NativeHomeScreen(
                                 onOpenAdjacent = { onOpenAdjacentWindow(chat.hashRoute) },
                                 onViewDiff = { chat.diffViewerRequest?.let(onOpenDiffViewer) },
                             )
+                        }
+                        if (plannerPartition.scheduled.isNotEmpty()) {
+                            item(key = "planner.scheduled.folder") {
+                                Surface(
+                                    onClick = {
+                                        onHaptic(NativeHapticStyle.SELECTION)
+                                        scheduledChatsExpanded = !showScheduled
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = PocketColors.Elevated.copy(alpha = 0.7f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("fastpath.home.planner.scheduledFolder"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Schedule,
+                                            contentDescription = null,
+                                            tint = PocketColors.TextDim,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = "Scheduled",
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                            color = PocketColors.Text,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        if (plannerPartition.scheduledApprovalCount > 0 || plannerPartition.scheduledBusyCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(7.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (plannerPartition.scheduledApprovalCount > 0) PocketColors.Warn else PocketColors.Accent,
+                                                    ),
+                                            )
+                                        }
+                                        Text(
+                                            text = plannerPartition.scheduled.size.toString(),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = PocketColors.TextDim,
+                                            modifier = Modifier
+                                                .background(PocketColors.Background, CircleShape)
+                                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                                        )
+                                        Icon(
+                                            imageVector = if (showScheduled) Icons.Rounded.KeyboardArrowDown else Icons.Rounded.ChevronRight,
+                                            contentDescription = if (showScheduled) "Collapse scheduled" else "Expand scheduled",
+                                            tint = PocketColors.TextDim,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                            }
+                            if (showScheduled) {
+                                items(plannerPartition.scheduled, key = { "planner:${it.id}" }) { chat ->
+                                    Box(modifier = Modifier.fillMaxWidth().padding(start = 14.dp)) {
+                                        HomePlannerChatRow(
+                                            chat = chat,
+                                            isSelected = selectedTarget?.id == chat.nativeChatTarget.id,
+                                            supportsMultiWindow = layoutProfile.supportsMultiWindow,
+                                            onTap = { onSelectTarget(chat.nativeChatTarget) },
+                                            onTogglePin = {
+                                                scope.launch { homeStore.togglePinPlannerChat(chat, profile) }
+                                                onHaptic(NativeHapticStyle.LIGHT)
+                                            },
+                                            onOpenFullWeb = {
+                                                onOpenWebViewRoute(chat.hashRoute, WebViewHandoffReason.FULL_WEB_VIEW)
+                                            },
+                                            onOpenAdjacent = { onOpenAdjacentWindow(chat.hashRoute) },
+                                            onViewDiff = { chat.diffViewerRequest?.let(onOpenDiffViewer) },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
 

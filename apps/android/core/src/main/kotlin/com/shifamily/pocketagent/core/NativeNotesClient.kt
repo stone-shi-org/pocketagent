@@ -1137,10 +1137,21 @@ object NativeNoteMarkdownParser {
      * Parses Markdown into structured blocks while preserving exact 1-based line numbers
      * for `- [ ]` / `- [x]` checkboxes so `POST /tasks/toggle` targets the exact line.
      */
-    fun parse(raw: String): ParsedNativeMarkdownDocument {
+    fun parse(
+        raw: String,
+        parseFrontmatter: Boolean = true,
+        parseObsidianInline: Boolean = true,
+    ): ParsedNativeMarkdownDocument {
         val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
         val lines = normalized.split('\n')
-        val (frontmatter, startIdx) = parseFrontmatter(raw)
+        val (frontmatter, startIdx) = if (parseFrontmatter) {
+            parseFrontmatter(raw)
+        } else {
+            NativeNoteFrontmatter() to 0
+        }
+
+        fun inline(text: String): List<NativeMarkdownInlineSegment> =
+            if (parseObsidianInline) parseInlineSegments(text) else listOf(NativeMarkdownInlineSegment.Text(text))
 
         val blocks = ArrayList<NativeNoteMarkdownBlock>()
         val paragraphBuffer = ArrayList<String>()
@@ -1149,7 +1160,7 @@ object NativeNoteMarkdownParser {
             if (paragraphBuffer.isEmpty()) return
             val joined = paragraphBuffer.joinToString("\n").trim()
             if (joined.isNotEmpty()) {
-                blocks.add(NativeNoteMarkdownBlock.Paragraph(parseInlineSegments(joined)))
+                blocks.add(NativeNoteMarkdownBlock.Paragraph(inline(joined)))
             }
             paragraphBuffer.clear()
         }
@@ -1215,7 +1226,7 @@ object NativeNoteMarkdownParser {
                     val headerCells = splitTableRow(rawLine)
                     if (headerCells.isNotEmpty() && headerCells.size == alignments.size) {
                         flushParagraph()
-                        val parsedHeaders = headerCells.map { parseInlineSegments(it) }
+                        val parsedHeaders = headerCells.map { inline(it) }
                         val parsedRows = ArrayList<List<List<NativeMarkdownInlineSegment>>>()
                         idx += 2
                         while (idx < lines.size) {
@@ -1225,7 +1236,7 @@ object NativeNoteMarkdownParser {
                             val cells = splitTableRow(rowLine)
                             if (cells.isEmpty()) break
                             val normalizedCells = (0 until alignments.size).map { col ->
-                                parseInlineSegments(if (col < cells.size) cells[col] else "")
+                                inline(if (col < cells.size) cells[col] else "")
                             }
                             parsedRows.add(normalizedCells)
                             idx += 1
@@ -1280,7 +1291,7 @@ object NativeNoteMarkdownParser {
                 }
                 val joined = quoteLines.joinToString("\n").trim()
                 if (joined.isNotEmpty()) {
-                    blocks.add(NativeNoteMarkdownBlock.Blockquote(parseInlineSegments(joined)))
+                    blocks.add(NativeNoteMarkdownBlock.Blockquote(inline(joined)))
                 }
                 continue
             }
@@ -1294,7 +1305,7 @@ object NativeNoteMarkdownParser {
                         line = task.line,
                         statusChar = task.statusChar,
                         checked = task.checked,
-                        segments = parseInlineSegments(task.text),
+                        segments = inline(task.text),
                         indentLevel = task.indentLevel,
                     ),
                 )
@@ -1306,7 +1317,7 @@ object NativeNoteMarkdownParser {
             val bullet = parseBulletLine(rawLine)
             if (bullet != null) {
                 flushParagraph()
-                blocks.add(NativeNoteMarkdownBlock.BulletItem(parseInlineSegments(bullet.first), bullet.second))
+                blocks.add(NativeNoteMarkdownBlock.BulletItem(inline(bullet.first), bullet.second))
                 idx += 1
                 continue
             }
@@ -1318,7 +1329,7 @@ object NativeNoteMarkdownParser {
                 blocks.add(
                     NativeNoteMarkdownBlock.NumberedItem(
                         number = numbered.first,
-                        segments = parseInlineSegments(numbered.second),
+                        segments = inline(numbered.second),
                         indentLevel = numbered.third,
                     ),
                 )

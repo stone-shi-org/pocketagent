@@ -1131,12 +1131,22 @@ public enum NativeNoteMarkdownParser {
     /// Parses Markdown into structured blocks while preserving exact 1-based line
     /// numbers for `- [ ]` / `- [x]` checkboxes so `POST /tasks/toggle` targets the
     /// exact line in the source document.
-    public static func parse(_ raw: String) -> ParsedNativeMarkdownDocument {
+    public static func parse(
+        _ raw: String,
+        parseFrontmatter shouldParseFrontmatter: Bool = true,
+        parseObsidianInline: Bool = true
+    ) -> ParsedNativeMarkdownDocument {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
-        let (frontmatter, startIdx) = parseFrontmatter(from: raw)
+        let (frontmatter, startIdx) = shouldParseFrontmatter
+            ? parseFrontmatter(from: raw)
+            : (NativeNoteFrontmatter(), 0)
+
+        func inline(_ text: String) -> [NativeMarkdownInlineSegment] {
+            parseObsidianInline ? parseInlineSegments(text) : [.text(text)]
+        }
 
         var blocks: [NativeNoteMarkdownBlock] = []
         var paragraphBuffer: [String] = []
@@ -1145,7 +1155,7 @@ public enum NativeNoteMarkdownParser {
             guard !paragraphBuffer.isEmpty else { return }
             let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
-                blocks.append(.paragraph(segments: parseInlineSegments(joined)))
+                blocks.append(.paragraph(segments: inline(joined)))
             }
             paragraphBuffer.removeAll()
         }
@@ -1207,7 +1217,7 @@ public enum NativeNoteMarkdownParser {
                 let headerCells = splitTableRow(rawLine)
                 if !headerCells.isEmpty && headerCells.count == alignments.count {
                     flushParagraph()
-                    let parsedHeaders = headerCells.map { parseInlineSegments($0) }
+                    let parsedHeaders = headerCells.map { inline($0) }
                     var parsedRows: [[[NativeMarkdownInlineSegment]]] = []
                     idx += 2
                     while idx < lines.count {
@@ -1221,7 +1231,7 @@ public enum NativeNoteMarkdownParser {
                         var normalizedCells: [[NativeMarkdownInlineSegment]] = []
                         for col in 0..<alignments.count {
                             let rawCell = col < cells.count ? cells[col] : ""
-                            normalizedCells.append(parseInlineSegments(rawCell))
+                            normalizedCells.append(inline(rawCell))
                         }
                         parsedRows.append(normalizedCells)
                         idx += 1
@@ -1272,7 +1282,7 @@ public enum NativeNoteMarkdownParser {
                 }
                 let joined = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !joined.isEmpty {
-                    blocks.append(.blockquote(segments: parseInlineSegments(joined)))
+                    blocks.append(.blockquote(segments: inline(joined)))
                 }
                 continue
             }
@@ -1284,7 +1294,7 @@ public enum NativeNoteMarkdownParser {
                     line: task.line,
                     statusChar: task.statusChar,
                     checked: task.checked,
-                    segments: parseInlineSegments(task.text),
+                    segments: inline(task.text),
                     indentLevel: task.indentLevel
                 ))
                 idx += 1
@@ -1295,7 +1305,7 @@ public enum NativeNoteMarkdownParser {
             if let bullet = parseBulletLine(rawLine) {
                 flushParagraph()
                 blocks.append(.bulletItem(
-                    segments: parseInlineSegments(bullet.text),
+                    segments: inline(bullet.text),
                     indentLevel: bullet.indentLevel
                 ))
                 idx += 1
@@ -1307,7 +1317,7 @@ public enum NativeNoteMarkdownParser {
                 flushParagraph()
                 blocks.append(.numberedItem(
                     number: numbered.number,
-                    segments: parseInlineSegments(numbered.text),
+                    segments: inline(numbered.text),
                     indentLevel: numbered.indentLevel
                 ))
                 idx += 1

@@ -223,6 +223,51 @@ public enum NativeMarkdownSegment: Identifiable, Equatable, Sendable {
     }
 }
 
+/// One conversational turn slice for sticky pinned user-prompt headers in native
+/// chat transcripts (`promptItem == nil` holds any items preceding the first user prompt).
+public struct NativeChatTurnGroup: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let promptItem: NativeChatTimelineItem?
+    public let bodyItems: [NativeChatTimelineItem]
+
+    public init(
+        id: String,
+        promptItem: NativeChatTimelineItem?,
+        bodyItems: [NativeChatTimelineItem]
+    ) {
+        self.id = id
+        self.promptItem = promptItem
+        self.bodyItems = bodyItems
+    }
+}
+
+public enum NativeChatTurnGrouper {
+    public static func group(_ timeline: [NativeChatTimelineItem]) -> [NativeChatTurnGroup] {
+        var groups: [NativeChatTurnGroup] = []
+        var currentPrompt: NativeChatTimelineItem?
+        var currentBody: [NativeChatTimelineItem] = []
+
+        func flush() {
+            guard currentPrompt != nil || !currentBody.isEmpty else { return }
+            let groupID = currentPrompt?.id ?? "turn:preamble"
+            groups.append(NativeChatTurnGroup(id: groupID, promptItem: currentPrompt, bodyItems: currentBody))
+            currentPrompt = nil
+            currentBody.removeAll(keepingCapacity: true)
+        }
+
+        for item in timeline {
+            if case .message(_, .user, _, _, _, _) = item {
+                flush()
+                currentPrompt = item
+            } else {
+                currentBody.append(item)
+            }
+        }
+        flush()
+        return groups
+    }
+}
+
 public enum NativeMarkdownBlockParser {
     public static func parse(_ markdown: String) -> [NativeMarkdownSegment] {
         guard !markdown.isEmpty else { return [] }

@@ -63,6 +63,7 @@ public struct NativeHomeView: View {
     @State private var sessionPendingStop: FleetSessionItem?
     @State private var expandedProjectIDs: Set<String> = []
     @State private var expandedApprovalIDs: Set<String> = []
+    @State private var isScheduledChatsExpanded = false
     @State private var showingDiscardNoteDraftAlert = false
 
     public init(
@@ -1370,14 +1371,63 @@ public struct NativeHomeView: View {
     }
 
     private var pocketAgentsSection: some View {
-        Section {
-            ForEach(homeStore.filteredPlannerChats) { chat in
-                let isSelected = router.selectedTarget == chat.nativeChatTarget
-                let primaryColor: Color = isSelected ? .white : PocketTheme.text
-                let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
-                let pinColor: Color = isSelected ? .white : PocketTheme.accent
+        let partition = homeStore.partitionedPlannerChats
+        return Section {
+            ForEach(partition.regular) { chat in
+                plannerChatRow(chat)
+            }
+            if !partition.scheduled.isEmpty {
+                DisclosureGroup(
+                    isExpanded: Binding(
+                        get: { homeStore.isSearching || isScheduledChatsExpanded },
+                        set: { isScheduledChatsExpanded = $0 }
+                    )
+                ) {
+                    ForEach(partition.scheduled) { chat in
+                        plannerChatRow(chat)
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.subheadline)
+                            .foregroundStyle(PocketTheme.textDim)
+                        Text("Scheduled")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(PocketTheme.text)
+                        Text("\(partition.scheduled.count)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(PocketTheme.textDim)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(PocketTheme.elevated, in: Capsule())
+                        if partition.scheduledApprovalCount > 0 {
+                            Circle()
+                                .fill(PocketTheme.warn)
+                                .frame(width: 7, height: 7)
+                        } else if partition.scheduledBusyCount > 0 {
+                            Circle()
+                                .fill(PocketTheme.accent)
+                                .frame(width: 7, height: 7)
+                        }
+                        Spacer()
+                    }
+                }
+                .accessibilityIdentifier("nativeHome.planner.scheduledFolder")
+            }
+        } header: {
+            Text("Pocket Agents")
+                .accessibilityIdentifier("nativeHome.section.pocketAgents")
+        }
+    }
 
-                NavigationLink(value: chat.nativeChatTarget) {
+    @ViewBuilder
+    private func plannerChatRow(_ chat: FleetPlannerChatItem) -> some View {
+        let isSelected = router.selectedTarget == chat.nativeChatTarget
+        let primaryColor: Color = isSelected ? .white : PocketTheme.text
+        let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
+        let pinColor: Color = isSelected ? .white : PocketTheme.accent
+
+        NavigationLink(value: chat.nativeChatTarget) {
                     HStack(spacing: 10) {
                         plannerStatusDot(
                             isBusy: chat.isBusy,
@@ -1461,11 +1511,6 @@ public struct NativeHomeView: View {
                     }
                 }
                 .accessibilityIdentifier("nativeHome.planner.\(chat.chatID)")
-            }
-        } header: {
-            Text("Pocket Agents")
-                .accessibilityIdentifier("nativeHome.section.pocketAgents")
-        }
     }
 
     private var effectiveVaults: [FleetVaultItem] {

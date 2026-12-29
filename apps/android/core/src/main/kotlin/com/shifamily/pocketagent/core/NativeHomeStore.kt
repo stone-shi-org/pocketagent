@@ -78,6 +78,9 @@ data class NativeHomeUiState(
             }
         }
 
+    val isSearching: Boolean
+        get() = normalizedQuery.isNotEmpty()
+
     val filteredPlannerChats: List<FleetPlannerChatItem>
         get() {
             if (isLocked) return emptyList()
@@ -88,6 +91,9 @@ data class NativeHomeUiState(
                     c.workspaceName.lowercase().contains(q)
             }
         }
+
+    val partitionedPlannerChats: FleetPlannerChatPartition
+        get() = partitionPlannerChats(visible = filteredPlannerChats, all = plannerChats)
 
     val filteredProjects: List<FleetProjectItem>
         get() {

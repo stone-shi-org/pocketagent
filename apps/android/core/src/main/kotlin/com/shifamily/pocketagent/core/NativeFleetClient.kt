@@ -281,6 +281,8 @@ data class FleetPlannerChatItem(
     val unread: Boolean = false,
     val pinned: Boolean = false,
     val skipToolApprovalsEnabled: Boolean = false,
+    val parentChatId: String? = null,
+    val cronJobId: String? = null,
     val lastActivityAtMs: Long = 0L,
 ) {
     val id: String = "${hostId ?: "local"}:planner:$chatId"
@@ -786,6 +788,54 @@ private data class FleetSessionsResponseDto(
     )
 }
 
+data class FleetPlannerChatPartition(
+    val regular: List<FleetPlannerChatItem>,
+    val scheduled: List<FleetPlannerChatItem>,
+) {
+    val scheduledBusyCount: Int get() = scheduled.count { it.isBusy }
+    val scheduledApprovalCount: Int get() = scheduled.count { it.awaitingApproval }
+}
+
+/**
+ * Splits [visible] Pocket Agent chats into regular chats (plus explicitly pinned
+ * scheduled chats) and unpinned scheduled-job chats, mirroring
+ * `packages/protocol/src/agent-summary.ts`'s `isScheduledPlannerChat`.
+ */
+fun partitionPlannerChats(
+    visible: List<FleetPlannerChatItem>,
+    all: List<FleetPlannerChatItem>,
+): FleetPlannerChatPartition {
+    val byKey = HashMap<String, FleetPlannerChatItem>(all.size * 2)
+    for (item in all) {
+        byKey["${item.hostId ?: "local"}:${item.chatId}"] = item
+    }
+
+    fun isScheduled(chat: FleetPlannerChatItem): Boolean {
+        var cur: FleetPlannerChatItem? = chat
+        val seen = HashSet<String>()
+        while (cur != null) {
+            if (!cur.cronJobId.isNullOrEmpty()) return true
+            val key = "${cur.hostId ?: "local"}:${cur.chatId}"
+            if (!seen.add(key)) return false
+            val parentId = cur.parentChatId
+            if (parentId.isNullOrEmpty()) return false
+            cur = byKey["${cur.hostId ?: "local"}:$parentId"]
+        }
+        return false
+    }
+
+    val regular = ArrayList<FleetPlannerChatItem>()
+    val scheduled = ArrayList<FleetPlannerChatItem>()
+    for (item in visible) {
+        if (!item.pinned && isScheduled(item)) {
+            scheduled.add(item)
+        } else {
+            regular.add(item)
+        }
+    }
+    return FleetPlannerChatPartition(regular = regular, scheduled = scheduled)
+}
+
 @Serializable
 private data class FleetPlannerChatsResponseDto(
     val chats: List<ChatDto> = emptyList(),
@@ -800,6 +850,8 @@ private data class FleetPlannerChatsResponseDto(
         val createdAt: Long? = null,
         val lastActivityAt: Long? = null,
         val skipToolApprovalsEnabled: Boolean? = null,
+        val parentChatId: String? = null,
+        val cronJobId: String? = null,
         val busy: Boolean? = null,
         val awaitingApproval: Boolean? = null,
         val pendingApprovalId: String? = null,
@@ -1053,6 +1105,8 @@ class NativeFleetClient(
                 unread = row.unread ?: false,
                 pinned = row.pinned ?: false,
                 skipToolApprovalsEnabled = row.skipToolApprovalsEnabled ?: false,
+                parentChatId = row.parentChatId,
+                cronJobId = row.cronJobId,
                 lastActivityAtMs = row.lastActivityAt ?: row.createdAt ?: 0L,
             )
             plannerChats.add(item)

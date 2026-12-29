@@ -96,6 +96,10 @@ public final class NativeHomeStore: ObservableObject {
         }
     }
 
+    public var isSearching: Bool {
+        !normalizedQuery.isEmpty
+    }
+
     public var filteredPlannerChats: [FleetPlannerChatItem] {
         guard !isLocked else { return [] }
         let q = normalizedQuery
@@ -104,6 +108,10 @@ public final class NativeHomeStore: ObservableObject {
             c.displayTitle.lowercased().contains(q)
                 || c.workspaceName.lowercased().contains(q)
         }
+    }
+
+    public var partitionedPlannerChats: FleetPlannerChatPartition {
+        FleetPlannerChatItem.partition(visible: filteredPlannerChats, all: plannerChats)
     }
 
     public var filteredProjects: [FleetProjectItem] {
