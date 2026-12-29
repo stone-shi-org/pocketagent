@@ -1,0 +1,104 @@
+---
+# Manual-only Bamboo plan that builds `FreeRelease` on `MBP` and installs it
+# directly onto paired iPhone and/or iPad devices over Wi-Fi (or USB) using
+# `apps/ios/scripts/install-device.sh` (`xcodebuild` + `xcrun devicectl`).
+#
+# ## Notes
+#
+#   - Manual-only on purpose (do not trigger on every git push, or builds will
+#     fail / disrupt devices whenever you are away from home Wi-Fi). You may add
+#     a weekly cron trigger in Bamboo UI to refresh before the 7-day free-account
+#     signing expiry.
+#   - Requires `MBP`'s login keychain to be unlocked (the Bamboo agent runs as a
+#     per-user GUI LaunchAgent) and target devices paired once over USB in Xcode.
+#   - Override plan variables at runtime via "Run customized":
+#       IOS_DEVICE        "all" (default) or a specific device name/UUID/UDID
+#       DEVELOPMENT_TEAM  10-char Apple Team ID (empty = auto-detect if 1 cert)
+#       IOS_BUNDLE_ID     optional reverse-DNS override (empty = default)
+#       IOS_LAUNCH        "0" (default, --no-launch) or "1" to launch after install
+#       IOS_ALLOW_PARTIAL "1" (default, succeed if >=1 device installs) or "0"
+version: 2
+
+plan:
+  project-key: PA
+  key: PAIOSPUSH
+  name: pocketagent-ios-wifi-push
+  description: >-
+    Manually builds PocketAgent (FreeRelease) on MBP and installs it onto paired
+    iPhone/iPad devices over Wi-Fi via xcrun devicectl.
+
+variables:
+  IOS_DEVICE: all
+  DEVELOPMENT_TEAM: ''
+  IOS_BUNDLE_ID: ''
+  IOS_LAUNCH: '0'
+  IOS_ALLOW_PARTIAL: '1'
+
+stages:
+  - iOS Wi-Fi Push:
+      manual: false
+      final: false
+      jobs:
+        - Build and Push to Devices
+
+Build and Push to Devices:
+  key: IOSP1
+  tasks:
+    - checkout:
+        description: Checkout Default Repository
+        force-clean-build: false
+    - script:
+        description: Build and install iOS app over Wi-Fi
+        interpreter: SHELL
+        scripts:
+          - |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+            cd apps/ios
+            ARGS=()
+            DEVICE="${bamboo_IOS_DEVICE:-all}"
+            if [[ "$DEVICE" == "all" || -z "$DEVICE" ]]; then
+              ARGS+=(--all)
+            else
+              ARGS+=(--device "$DEVICE")
+            fi
+            if [[ -n "${bamboo_DEVELOPMENT_TEAM:-}" ]]; then
+              export DEVELOPMENT_TEAM="${bamboo_DEVELOPMENT_TEAM}"
+            fi
+            if [[ -n "${bamboo_IOS_BUNDLE_ID:-}" ]]; then
+              ARGS+=(--bundle-id "${bamboo_IOS_BUNDLE_ID}")
+            fi
+            if [[ "${bamboo_IOS_LAUNCH:-0}" != "1" ]]; then
+              ARGS+=(--no-launch)
+            fi
+            if [[ "${bamboo_IOS_ALLOW_PARTIAL:-1}" == "1" ]]; then
+              ARGS+=(--allow-partial)
+            fi
+            caffeinate -di ./scripts/install-device.sh "${ARGS[@]}"
+
+  requirements:
+    - pocketagent.macos.agent
+
+triggers: []
+
+branches:
+  create: manually
+  delete: never
+
+notifications:
+  - events:
+      - plan-failed
+    recipients:
+      # Deliberately blank in git (same invariant as bamboo-specs.yaml).
+      - webhook:
+          name: Notify Pocket Agent
+          url: ''
+
+labels:
+  - ios
+  - wifi-push
+  - manual
+
+other:
+  concurrent-build-plugin: system-default

@@ -31,6 +31,7 @@ DEVICE_ARG=""
 INSTALL_ALL=0
 LIST_ONLY=0
 LAUNCH=1
+ALLOW_PARTIAL=0
 BUNDLE_ID_OVERRIDE="${PRODUCT_BUNDLE_IDENTIFIER:-}"
 
 while [[ $# -gt 0 ]]; do
@@ -72,6 +73,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-launch)
       LAUNCH=0
+      shift
+      ;;
+    --allow-partial)
+      ALLOW_PARTIAL=1
       shift
       ;;
     -h|--help)
@@ -243,7 +248,7 @@ if not ios_devices:
 
 if install_all:
     for row in ios_devices:
-        print("\t".join(row[:4]))
+        print("\t".join(row))
     sys.exit(0)
 
 if query:
@@ -255,7 +260,7 @@ if query:
     if not matches:
         matches = [row for row in ios_devices if q in row[2].lower()]
     if len(matches) == 1:
-        print("\t".join(matches[0][:4]))
+        print("\t".join(matches[0]))
         sys.exit(0)
     if len(matches) > 1:
         sys.stderr.write(f"error: '{query}' matched multiple devices:\n")
@@ -268,7 +273,7 @@ if query:
     sys.exit(2)
 
 if len(ios_devices) == 1:
-    print("\t".join(ios_devices[0][:4]))
+    print("\t".join(ios_devices[0]))
     sys.exit(0)
 
 sys.stderr.write("error: multiple paired iOS/iPadOS devices found. Pass --device \"<name>\" or --all:\n")
@@ -301,9 +306,20 @@ esac
 echo "==> Generating PocketAgent.xcodeproj via XcodeGen"
 "${SCRIPT_DIR}/generate.sh"
 
-# Use the first resolved device's UDID as xcodebuild destination when available
-# so Xcode's automatic provisioning can register it cleanly; otherwise generic/iOS.
-IFS=$'\t' read -r _FIRST_ID FIRST_UDID _FIRST_NAME _FIRST_TRANSPORT <<< "${RESOLVED_DEVICES[0]}"
+# Prefer the first connected device's UDID as xcodebuild destination when available
+# so an offline device doesn't block automatic provisioning; otherwise fall back to
+# the first resolved device's UDID or generic/platform=iOS.
+FIRST_UDID=""
+for entry in "${RESOLVED_DEVICES[@]}"; do
+  IFS=$'\t' read -r _ID _UDID _NAME _TRANSPORT _TUNNEL <<< "$entry"
+  if [[ -z "$FIRST_UDID" && -n "$_UDID" ]]; then
+    FIRST_UDID="$_UDID"
+  fi
+  if [[ "$_TUNNEL" == "connected" && -n "$_UDID" ]]; then
+    FIRST_UDID="$_UDID"
+    break
+  fi
+done
 if [[ -n "$FIRST_UDID" ]]; then
   DESTINATION="id=${FIRST_UDID}"
 else
@@ -335,15 +351,35 @@ if [[ ! -d "$APP_PATH" ]]; then
   exit 1
 fi
 
+SUCCEEDED=()
+FAILED=()
 for entry in "${RESOLVED_DEVICES[@]}"; do
-  IFS=$'\t' read -r DEV_ID _DEV_UDID DEV_NAME DEV_TRANSPORT <<< "$entry"
+  IFS=$'\t' read -r DEV_ID _DEV_UDID DEV_NAME DEV_TRANSPORT _DEV_TUNNEL <<< "$entry"
   echo "==> Installing onto ${DEV_NAME} (${DEV_TRANSPORT})..."
-  xcrun devicectl device install app --device "$DEV_ID" "$APP_PATH"
-  if [[ "$LAUNCH" == "1" ]]; then
-    echo "==> Launching ${BUNDLE_ID} on ${DEV_NAME} (no debugger attached)..."
-    xcrun devicectl device process launch --device "$DEV_ID" "$BUNDLE_ID" || \
-      echo "note: app installed cleanly; unlock ${DEV_NAME} (or trust Personal Team in Settings -> VPN & Device Management) to launch."
+  if xcrun devicectl device install app --device "$DEV_ID" "$APP_PATH"; then
+    SUCCEEDED+=("${DEV_NAME}")
+    if [[ "$LAUNCH" == "1" ]]; then
+      echo "==> Launching ${BUNDLE_ID} on ${DEV_NAME} (no debugger attached)..."
+      xcrun devicectl device process launch --device "$DEV_ID" "$BUNDLE_ID" || \
+        echo "note: app installed cleanly; unlock ${DEV_NAME} (or trust Personal Team in Settings -> VPN & Device Management) to launch."
+    fi
+  else
+    echo "warning: failed to install onto ${DEV_NAME} (${DEV_TRANSPORT}) — device may be offline, asleep, or locked." >&2
+    FAILED+=("${DEV_NAME}")
   fi
 done
+
+echo "==> Install summary (${CONFIG}): ${#SUCCEEDED[@]} succeeded, ${#FAILED[@]} failed."
+if [[ "${#SUCCEEDED[@]}" -gt 0 ]]; then
+  printf '  - ok: %s\n' "${SUCCEEDED[@]}"
+fi
+if [[ "${#FAILED[@]}" -gt 0 ]]; then
+  printf '  - failed: %s\n' "${FAILED[@]}" >&2
+  if [[ "$ALLOW_PARTIAL" == "1" && "${#SUCCEEDED[@]}" -gt 0 ]]; then
+    echo "note: --allow-partial set and at least one device succeeded; exiting 0."
+  else
+    exit 1
+  fi
+fi
 
 echo "==> Done! Installed ${CONFIG} build (${APP_PATH})."

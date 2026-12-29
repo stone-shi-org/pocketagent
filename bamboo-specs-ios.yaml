@@ -1,0 +1,86 @@
+---
+# Separate, non-blocking Bamboo plan for unsigned iOS / iPadOS `.ipa` builds
+# (for sideloading on iPhone/iPad via SideStore or AltStore).
+#
+# ## Why this is a separate plan
+#
+# iOS builds require Apple hardware running Xcode (`mbp`). Keeping `PA-PAIOS`
+# isolated from `PA-PD` ensures Linux Docker & Android APK builds never stall
+# when `mbp` is asleep. Triggered automatically by `bamboo-notifier` on `master`
+# pushes that touch iOS paths (or run manually in Bamboo).
+#
+# ## Setup
+#
+#   1. Runs on the `MBP` macOS remote agent (`pocketagent.macos.agent` capability).
+#   2. In Bamboo UI, ensure `MBP` is dedicated to `PA-PAMAC`, `PA-PAIOS`, and
+#      `PA-PAIOSPUSH` (never `PA-PD` or other Linux Docker plans).
+#   3. Zero Apple ID or signing secrets required — the `.ipa` is unsigned and
+#      re-signed on-device by SideStore/AltStore (1 App ID, zero paid entitlements).
+version: 2
+
+plan:
+  project-key: PA
+  key: PAIOS
+  name: pocketagent-ios-ipa
+  description: >-
+    Runs SwiftPM PocketAgentCoreTests and packages an unsigned iOS/iPadOS
+    PocketAgent .ipa (FreeRelease, for SideStore/AltStore) plus SHA-256
+    checksums on the dedicated macOS remote agent (MBP).
+
+stages:
+  - iOS Unsigned IPA:
+      manual: false
+      final: false
+      jobs:
+        - iOS Test and IPA
+
+iOS Test and IPA:
+  key: IOS1
+  tasks:
+    - checkout:
+        description: Checkout Default Repository
+        force-clean-build: false
+    - script:
+        description: Build unsigned iOS IPA
+        interpreter: SHELL
+        scripts:
+          - |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+            cd apps/ios
+            rm -rf build/ios
+            caffeinate -di ./scripts/build-ios-ipa.sh --test
+
+  artifacts:
+    - name: ios-artifacts
+      location: apps/ios/build/ios
+      pattern: '*.ipa,*.sha256,SHA256SUMS.txt'
+      shared: true
+      required: false
+
+  requirements:
+    - pocketagent.macos.agent
+
+triggers: []
+
+branches:
+  create: manually
+  delete: never
+
+notifications:
+  - events:
+      - plan-failed
+    recipients:
+      # Deliberately blank in git (same invariant as bamboo-specs.yaml).
+      - webhook:
+          name: Notify Pocket Agent
+          url: ''
+
+labels:
+  - ios
+  - ipa
+  - non-blocking
+
+other:
+  concurrent-build-plugin: system-default
