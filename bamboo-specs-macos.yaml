@@ -1,0 +1,88 @@
+---
+# Separate, non-blocking Bamboo plan for native macOS app builds & DMG packaging.
+#
+# ## Why this is a separate plan
+#
+# macOS builds require Apple hardware running Xcode + `hdiutil` (cannot run on the
+# Linux `build-server` agent). Keeping `PA-PAMAC` isolated from `PA-PD` ensures that
+# when `mbp` is asleep or away, Linux Docker and Android APK builds never stall.
+#
+# ## One-time setup (already applied on `mbp` + Bamboo)
+#
+#   1. Install Bamboo 12.1.x Remote Agent on `mbp` pinned to Java 21 as a per-user
+#      GUI LaunchAgent (`~/Library/LaunchAgents/com.atlassian.bamboo-agent.plist`).
+#   2. Add custom capability `pocketagent.macos.agent=true` in
+#      `~/bamboo-agent-home/bin/bamboo-capabilities.properties`.
+#   3. In Bamboo UI, approve the `mbp` agent and **Dedicate** it exclusively to
+#      `PA-PAMAC` (so `mbp`'s local `docker` binary never pulls Linux Docker plans).
+#   4. Free/ad-hoc signing (`--ad-hoc`) runs indefinitely with zero paid Apple ID;
+#      for signed & notarized `PaidRelease` DMGs later, invoke
+#      `apps/ios/scripts/archive-macos-release.sh` with a `$99/yr` Team ID & notary creds.
+version: 2
+
+plan:
+  project-key: PA
+  key: PAMAC
+  name: pocketagent-macos-dmg
+  description: >-
+    Runs SwiftPM PocketAgentCoreTests and builds the native macOS 14+ PocketAgent
+    app (FreeRelease, ad-hoc signed) plus a compressed .dmg and SHA-256 checksum
+    on the dedicated macOS remote agent (mbp).
+
+stages:
+  - macOS Build:
+      manual: false
+      final: false
+      jobs:
+        - macOS Test and DMG
+
+macOS Test and DMG:
+  key: MAC1
+  tasks:
+    - checkout:
+        description: Checkout Default Repository
+        force-clean-build: false
+    - script:
+        description: Build, test, and package macOS DMG
+        interpreter: SHELL
+        scripts:
+          - |-
+            #!/usr/bin/env bash
+            set -euo pipefail
+            export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+            cd apps/ios
+            rm -rf build/macos
+            caffeinate -di ./scripts/build-macos.sh --ad-hoc --test --dmg
+
+  artifacts:
+    - name: macos-artifacts
+      location: apps/ios/build/macos
+      pattern: '*.dmg,*.sha256,SHA256SUMS.txt'
+      shared: true
+      required: false
+
+  requirements:
+    - pocketagent.macos.agent
+
+triggers: []
+
+branches:
+  create: manually
+  delete: never
+
+notifications:
+  - events:
+      - plan-failed
+    recipients:
+      # Deliberately blank in git (same invariant as bamboo-specs.yaml).
+      - webhook:
+          name: Notify Pocket Agent
+          url: ''
+
+labels:
+  - macos
+  - dmg
+  - non-blocking
+
+other:
+  concurrent-build-plugin: system-default

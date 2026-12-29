@@ -20,6 +20,8 @@ set -euo pipefail
 #   ./scripts/build-macos.sh --ad-hoc            # Force ad-hoc signing (zero Apple ID required)
 #   ./scripts/build-macos.sh --test --open       # Run SwiftPM Core tests, build, and launch
 #   ./scripts/build-macos.sh --install           # Copy built app to ~/Applications/PocketAgent.app
+#   ./scripts/build-macos.sh --dmg               # Also package compressed .dmg (+ Applications symlink & SHA256SUMS.txt)
+#   ./scripts/build-macos.sh --dmg-version 1.0   # Override version label used in DMG filename (default: package.json + build/sha)
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: build-macos.sh must run on macOS 14+ (mbp) with Xcode installed." >&2
@@ -32,6 +34,8 @@ FORCE_ADHOC=0
 RUN_TESTS=0
 INSTALL_APP=0
 OPEN_APP=0
+BUILD_DMG=0
+DMG_VERSION=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 OUT_DIR="${IOS_DIR}/build/macos"
@@ -73,6 +77,18 @@ while [[ $# -gt 0 ]]; do
       OPEN_APP=1
       shift
       ;;
+    --dmg)
+      BUILD_DMG=1
+      shift
+      ;;
+    --dmg-version)
+      DMG_VERSION="${2:-}"
+      if [[ -z "$DMG_VERSION" ]]; then
+        echo "error: --dmg-version requires a version string." >&2
+        exit 1
+      fi
+      shift 2
+      ;;
     -h|--help)
       sed -n '3,24p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -90,6 +106,14 @@ for cmd in xcodegen xcodebuild swift; do
     exit 1
   fi
 done
+if [[ "$BUILD_DMG" == "1" ]]; then
+  for cmd in ditto hdiutil shasum; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      echo "error: required command '$cmd' (for --dmg) is not installed on this Mac." >&2
+      exit 1
+    fi
+  done
+fi
 
 if [[ "$RUN_TESTS" == "1" ]]; then
   echo "==> Running PocketAgentCoreTests via swift test (macOS)"
@@ -212,6 +236,53 @@ cp -R "${BUILT_APP}" "${DEST_APP}"
 
 echo "==> Built runnable macOS companion app:"
 echo "    ${DEST_APP}"
+
+if [[ "$BUILD_DMG" == "1" ]]; then
+  REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
+  if [[ -z "$DMG_VERSION" ]]; then
+    PKG_VER=""
+    if [[ -f "${REPO_ROOT}/package.json" ]]; then
+      PKG_VER="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/package.json" | head -n 1 || true)"
+    fi
+    PKG_VER="${PKG_VER:-0.1.0}"
+    if [[ -n "${bamboo_buildNumber:-}" ]]; then
+      DMG_VERSION="${PKG_VER}-${bamboo_buildNumber}"
+    elif GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=8 HEAD 2>/dev/null)"; then
+      DMG_VERSION="${PKG_VER}-${GIT_SHA}"
+    else
+      DMG_VERSION="${PKG_VER}"
+    fi
+  fi
+  if [[ "$DMG_VERSION" == */* ]]; then
+    echo "error: --dmg-version must not contain '/' (got: ${DMG_VERSION})." >&2
+    exit 1
+  fi
+  SIGN_SUFFIX="adhoc"
+  if [[ "$FORCE_ADHOC" == "0" && -n "$TEAM_ID" ]]; then
+    SIGN_SUFFIX="dev"
+  fi
+  DMG_ARCH="$(uname -m)"
+  DMG_NAME="PocketAgent-${DMG_VERSION}-macOS-${DMG_ARCH}-${SIGN_SUFFIX}.dmg"
+  DMG_PATH="${OUT_DIR}/${DMG_NAME}"
+  DMG_STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pa-macos-dmg.XXXXXX")"
+  trap 'rm -rf "${DMG_STAGE:-}"' EXIT
+  ditto "${DEST_APP}" "${DMG_STAGE}/PocketAgent.app"
+  ln -s /Applications "${DMG_STAGE}/Applications"
+  rm -f "${DMG_PATH}"
+  echo "==> Creating compressed DMG: ${DMG_PATH}"
+  hdiutil create \
+    -volname "PocketAgent" \
+    -srcfolder "${DMG_STAGE}" \
+    -ov \
+    -format UDZO \
+    "${DMG_PATH}"
+  rm -rf "${DMG_STAGE}"
+  trap - EXIT
+  (cd "${OUT_DIR}" && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256" && shasum -a 256 "${DMG_NAME}" > SHA256SUMS.txt)
+  echo "==> Packaged macOS DMG:"
+  echo "    ${DMG_PATH}"
+  echo "    ${DMG_PATH}.sha256"
+fi
 
 if [[ "$INSTALL_APP" == "1" ]]; then
   USER_APPS="${HOME}/Applications"
