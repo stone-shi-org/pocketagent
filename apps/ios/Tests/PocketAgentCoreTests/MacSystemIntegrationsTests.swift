@@ -335,6 +335,67 @@ final class MacSystemIntegrationsTests: XCTestCase {
         XCTAssertEqual(machine.status, .idle)
     }
 
+    func testFloatingMiniMonitorExplicitWebRequestEnablesOnlyWhenEligible() {
+        let activePayload = PiPStatusSyncPayload(
+            activeKind: .agent,
+            agentKind: .coding,
+            phase: .running,
+            pendingApprovals: 0,
+            runningAgents: 1,
+            ciPhase: nil,
+            startedAtEpochSec: 1_000
+        )
+
+        var machine = MacFloatingMiniMonitorStateMachine(
+            isFeatureEnabled: false,
+            isAuthenticated: false,
+            isLocked: true
+        )
+        machine.applyStatus(activePayload, nowEpochSec: 1_010)
+
+        // Locked -> denied without flipping opt-in flag.
+        let locked = machine.handleExplicitWebRequest(true)
+        XCTAssertEqual(locked.result, .deniedLocked)
+        XCTAssertFalse(locked.didEnableFeature)
+        XCTAssertFalse(machine.isFeatureEnabled)
+
+        // Unlocked but signed out -> denied without flipping opt-in flag.
+        machine.setLocked(false)
+        let signedOut = machine.handleExplicitWebRequest(true)
+        XCTAssertEqual(signedOut.result, .deniedUnauthenticated)
+        XCTAssertFalse(signedOut.didEnableFeature)
+        XCTAssertFalse(machine.isFeatureEnabled)
+
+        // Signed in but idle -> denied without flipping opt-in flag.
+        machine.setAuthenticated(true)
+        machine.applyStatus(.idle, nowEpochSec: 1_020)
+        let idle = machine.handleExplicitWebRequest(true)
+        XCTAssertEqual(idle.result, .deniedIdle)
+        XCTAssertFalse(idle.didEnableFeature)
+        XCTAssertFalse(machine.isFeatureEnabled)
+
+        // Signed in, unlocked, active -> explicit click enables and shows pill.
+        machine.applyStatus(activePayload, nowEpochSec: 1_030)
+        let shown = machine.handleExplicitWebRequest(true)
+        XCTAssertEqual(shown.result, .shown)
+        XCTAssertTrue(shown.didEnableFeature)
+        XCTAssertTrue(machine.isFeatureEnabled)
+        XCTAssertTrue(machine.shouldShowPanel)
+
+        // Second click while already enabled does not report a new enable transition.
+        let reshown = machine.handleExplicitWebRequest(true)
+        XCTAssertEqual(reshown.result, .shown)
+        XCTAssertFalse(reshown.didEnableFeature)
+        XCTAssertTrue(machine.shouldShowPanel)
+
+        // Explicit hide collapses the pill without erasing the enabled preference.
+        let hidden = machine.handleExplicitWebRequest(false)
+        XCTAssertEqual(hidden.result, .hidden)
+        XCTAssertFalse(hidden.didEnableFeature)
+        XCTAssertTrue(machine.isFeatureEnabled)
+        XCTAssertFalse(machine.shouldShowPanel)
+    }
+
     // MARK: - 7. On-Device Apple Intelligence Policy (macOS 26 Guarded, Default OFF, Lock-Gated)
 
     func testOnDeviceSummaryPolicyDefaultOffLockGatedAndAvailabilityGuarded() {

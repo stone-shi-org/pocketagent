@@ -79,12 +79,28 @@ public final class MacFloatingMiniMonitorController: ObservableObject {
         reconcilePanel()
     }
 
-    /// Explicit user toggle from Menu Bar, Navigation menu, or WebView `setPiPMonitor`.
+    /// Explicit user toggle from Menu Bar or Navigation menu.
     @discardableResult
     public func setPanelPinned(_ active: Bool) -> Bool {
         let running = stateMachine.setPanelPinned(active)
-        reconcilePanel()
+        reconcilePanel(bringToFront: active && running)
         return running
+    }
+
+    /// Explicit user toggle from the WebView "PiP Monitor" button (`setPiPMonitor`).
+    /// Persists the opt-in preference only when the pill is actually eligible to show.
+    @discardableResult
+    public func handleExplicitWebRequest(_ active: Bool) -> MacFloatingMiniMonitorRequestResult {
+        let outcome = stateMachine.handleExplicitWebRequest(active)
+        if outcome.didEnableFeature {
+            preferences.setEnabled(true)
+            isFeatureEnabled = true
+        }
+        reconcilePanel(bringToFront: active && outcome.result == .shown)
+        if outcome.result == .shown && !isPanelVisible {
+            return .deniedIdle
+        }
+        return outcome.result
     }
 
     public func togglePanel() {
@@ -144,7 +160,7 @@ public final class MacFloatingMiniMonitorController: ObservableObject {
 
     // MARK: - Panel Lifecycle
 
-    private func reconcilePanel() {
+    private func reconcilePanel(bringToFront: Bool = false) {
         syncPublishedFlags()
         guard stateMachine.shouldShowPanel else {
             teardownPanelRuntime()
@@ -160,7 +176,7 @@ public final class MacFloatingMiniMonitorController: ObservableObject {
             positionPanelDefaultCorner(panel)
             hasPositionedPanel = true
         }
-        if !panel.isVisible {
+        if !panel.isVisible || bringToFront {
             panel.orderFrontRegardless()
         }
         startTickerIfNeeded()

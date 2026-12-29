@@ -1082,6 +1082,10 @@ struct MacWebViewRepresentable: NSViewRepresentable {
 
             case .syncNavState(let payload):
                 voiceModeStore.syncPendingApprovalsCount(payload.pendingApprovals)
+                appState.floatingMonitor.setLocked(appState.isLocked)
+                if payload.showDock || payload.routeKind != .other || payload.pendingApprovals > 0 || payload.runningAgents > 0 {
+                    appState.floatingMonitor.setAuthenticated(true)
+                }
                 appState.floatingMonitor.applyNavCounts(
                     runningAgents: payload.runningAgents,
                     pendingApprovals: payload.pendingApprovals
@@ -1126,9 +1130,35 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                 }
 
             case .setPiPMonitor(let active):
-                _ = appState.floatingMonitor.setPanelPinned(active)
+                appState.floatingMonitor.setLocked(appState.isLocked)
+                if appState.isAuthenticated {
+                    appState.floatingMonitor.setAuthenticated(true)
+                }
+                let result = appState.floatingMonitor.handleExplicitWebRequest(active)
+                if active {
+                    switch result {
+                    case .shown:
+                        break
+                    case .deniedIdle:
+                        onToast(NativeToastPayload(
+                            kind: .info,
+                            message: "No active agents, approvals, or CI builds to monitor."
+                        ))
+                    case .deniedUnauthenticated:
+                        onToast(NativeToastPayload(
+                            kind: .info,
+                            message: "Sign in to open the floating status monitor."
+                        ))
+                    case .deniedLocked, .hidden:
+                        break
+                    }
+                }
 
             case .syncPiPStatus(let payload):
+                appState.floatingMonitor.setLocked(appState.isLocked)
+                if payload.hasMonitorableActivity {
+                    appState.floatingMonitor.setAuthenticated(true)
+                }
                 appState.floatingMonitor.applyStatus(payload)
 
             case .openNativePdfInk(let req):

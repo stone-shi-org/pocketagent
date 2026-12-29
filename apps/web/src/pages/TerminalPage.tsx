@@ -8,6 +8,7 @@ import { TerminalConnection, type ConnectionState } from '../api/ws-client.js';
 import { createTerminal } from '../terminal/create-terminal.js';
 import { MobileKeyBar, ctrlSequence } from '../components/MobileKeyBar.js';
 import { ConfirmDialog } from '../components/ConfirmDialog.js';
+import { SessionDiffDialog } from '../components/SessionDiffDialog.js';
 import { ConnectionBadge, StatusBadge } from '../components/StatusBadge.js';
 import {
   DisclosureDrawer,
@@ -136,6 +137,10 @@ export function TerminalPage({
   const [hints, setHints] = useState<TerminalHintKind[]>([]);
   const [ctrlActive, setCtrlActive] = useState(false);
   const [showDisclosures, setShowDisclosures] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
+  useEffect(() => {
+    setDiffOpen(false);
+  }, [sessionId]);
   const [fatal, setFatal] = useState<string | null>(null);
   // PA-36: narrower than `fatal` on purpose — see `AgentPage`'s identical
   // state for why a protocol-mismatch fatal must not auto-close the tab.
@@ -937,13 +942,18 @@ export function TerminalPage({
             {trackpadEnabled ? 'Pad ON' : 'Pad'}
           </button>
         )}
-        {isNativeApp() && nativeBridge.capabilities.diffViewer && (
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="Open native Git Diff viewer"
-            title="Review working-tree Git Diff"
-            onClick={() => {
+        <button
+          type="button"
+          className={`icon-btn${diffOpen ? ' active' : ''}`}
+          aria-expanded={!nativeBridge.capabilities.diffViewer ? diffOpen : undefined}
+          aria-label={
+            nativeBridge.capabilities.diffViewer
+              ? 'Open native Git Diff viewer'
+              : 'Open Git Diff viewer'
+          }
+          title="Review working-tree Git Diff"
+          onClick={() => {
+            if (nativeBridge.capabilities.diffViewer) {
               nativeBridge.haptic('light');
               nativeBridge.openDiffViewer({
                 sessionId,
@@ -951,11 +961,13 @@ export function TerminalPage({
                 kind: 'session',
                 transport: 'terminal',
               });
-            }}
-          >
-            Diff
-          </button>
-        )}
+            } else {
+              setDiffOpen(true);
+            }
+          }}
+        >
+          Diff
+        </button>
         {isNativeApp() && alive && (
           <button
             type="button"
@@ -1092,6 +1104,10 @@ export function TerminalPage({
         onToggleCtrl={() => setCtrlActive((v) => !v)}
         disabled={inputDisabled}
       />
+
+      {diffOpen && !nativeBridge.capabilities.diffViewer && (
+        <SessionDiffDialog sessionId={sessionId} onClose={() => setDiffOpen(false)} />
+      )}
 
       {confirmingStop && (
         <ConfirmDialog

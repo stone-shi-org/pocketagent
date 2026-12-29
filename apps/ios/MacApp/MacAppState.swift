@@ -316,6 +316,7 @@ public final class MacAppState: ObservableObject {
         let spotlight = MacSpotlightIndexManager.shared
         let handoff = HandoffManager.shared
         let monitor = MacFloatingMiniMonitorController.shared
+        monitor.setLocked(lockManager.isLocked)
         let summary = MacOnDeviceSummaryManager.shared
         let iCloudSync = MacICloudProfileSyncManager.shared
         let remotePush = MacRemotePushManager.shared

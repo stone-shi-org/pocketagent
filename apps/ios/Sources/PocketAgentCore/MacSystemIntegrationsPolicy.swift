@@ -320,6 +320,15 @@ public enum MacFloatingMiniMonitorPolicy {
     }
 }
 
+/// Outcome of an explicit user toggle from the WebView's "PiP Monitor" button.
+public enum MacFloatingMiniMonitorRequestResult: Equatable, Sendable {
+    case shown
+    case hidden
+    case deniedLocked
+    case deniedUnauthenticated
+    case deniedIdle
+}
+
 /// Foundation-only state machine for the macOS always-on-top compact `NSPanel` status pill.
 ///
 /// Enforces:
@@ -401,6 +410,46 @@ public struct MacFloatingMiniMonitorStateMachine: Equatable, Sendable {
             _ = inner.markDidStart()
         }
         return shouldShowPanel
+    }
+
+    /// Handles an explicit user click on the WebView "PiP Monitor" button.
+    ///
+    /// Unlike passive background updates (which stay silent while `isFeatureEnabled` is OFF),
+    /// clicking the visible "PiP Monitor" button is an explicit user opt-in matching iOS: when
+    /// unlocked, authenticated, and active, it enables the feature and pins the panel (reporting
+    /// `didEnableFeature = true` so the caller persists the preference). When locked, signed out,
+    /// or idle, it refuses cleanly without flipping the persisted preference.
+    @discardableResult
+    public mutating func handleExplicitWebRequest(
+        _ active: Bool
+    ) -> (result: MacFloatingMiniMonitorRequestResult, didEnableFeature: Bool) {
+        if !active {
+            _ = inner.setOptedIn(false)
+            return (.hidden, false)
+        }
+        guard AppLockPolicy.allowsPiPMonitor(isLocked: inner.isLocked) else {
+            _ = inner.setOptedIn(false)
+            return (.deniedLocked, false)
+        }
+        guard inner.isAuthenticated else {
+            _ = inner.setOptedIn(false)
+            return (.deniedUnauthenticated, false)
+        }
+        guard inner.status.hasMonitorableActivity else {
+            _ = inner.setOptedIn(false)
+            return (.deniedIdle, false)
+        }
+        let wasEnabled = isFeatureEnabled
+        isFeatureEnabled = true
+        let allowed = inner.setOptedIn(true)
+        if allowed {
+            _ = inner.markDidStart()
+        }
+        let didShow = shouldShowPanel
+        if !didShow && !wasEnabled {
+            isFeatureEnabled = false
+        }
+        return (didShow ? .shown : .deniedIdle, !wasEnabled && didShow)
     }
 
     public mutating func setLocked(_ locked: Bool) {

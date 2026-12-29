@@ -64,6 +64,7 @@ import type { AnchoredRect } from './annotations/helpers.js';
 import { Transcript, type TranscriptJumpTarget } from './Transcript.js';
 import { QuickLookMarkupContext, SessionImageHrefContext } from './FileChips.js';
 import { SessionArtifactsPanel } from './SessionArtifactsPanel.js';
+import { SessionDiffDialog } from './SessionDiffDialog.js';
 import { matchSessionArtifact } from '../agent/session-artifacts-command.js';
 import {
   defaultLocalCommandRegistry,
@@ -446,6 +447,7 @@ export function AgentPane({
   const [artifactsSupported, setArtifactsSupported] = useState(false);
   const [artifacts, setArtifacts] = useState<SessionArtifact[]>([]);
   const [artifactsOpen, setArtifactsOpen] = useState(false);
+  const [diffOpen, setDiffOpen] = useState(false);
   const [artifactsLoading, setArtifactsLoading] = useState(false);
   const [artifactsError, setArtifactsError] = useState<string | null>(null);
   const [selectedArtifactName, setSelectedArtifactName] = useState<string | null>(null);
@@ -1410,6 +1412,10 @@ export function AgentPane({
       cancelled = true;
     };
   }, [api, sessionId, session?.agentSessionId, turnsFinished]);
+
+  useEffect(() => {
+    setDiffOpen(false);
+  }, [sessionId]);
 
   useEffect(() => {
     if (artifactsOpen) {
@@ -2687,11 +2693,11 @@ export function AgentPane({
             {transcript.files.length} file{transcript.files.length === 1 ? '' : 's'} touched
           </button>
         )}
-        {nativeBridge.capabilities.diffViewer && (
-          <button
-            type="button"
-            className="chip"
-            onClick={() => {
+        <button
+          type="button"
+          className={`chip session-diff-chip${diffOpen ? ' active' : ''}`}
+          onClick={() => {
+            if (nativeBridge.capabilities.diffViewer) {
               nativeBridge.haptic('light');
               nativeBridge.openDiffViewer({
                 sessionId,
@@ -2699,14 +2705,27 @@ export function AgentPane({
                 kind: 'session',
                 transport: 'structured',
               });
-            }}
-            aria-label="Open native Git Diff and artifact reviewer"
-            title="Review Git Diff & session artifacts"
-          >
-            <Icon name="code" size={13} />
-            <span>Diff</span>
-          </button>
-        )}
+            } else {
+              setDiffOpen((v) => !v);
+            }
+          }}
+          aria-expanded={!nativeBridge.capabilities.diffViewer ? diffOpen : undefined}
+          aria-label={
+            nativeBridge.capabilities.diffViewer
+              ? 'Open native Git Diff and artifact reviewer'
+              : diffOpen
+                ? 'Close Git Diff dialog'
+                : 'Open Git Diff dialog'
+          }
+          title={
+            nativeBridge.capabilities.diffViewer
+              ? 'Review Git Diff & session artifacts'
+              : 'Review working-tree Git Diff'
+          }
+        >
+          <Icon name="code" size={13} />
+          <span>Diff</span>
+        </button>
         {showArtifactsUi && (
           <button
             type="button"
@@ -3157,6 +3176,10 @@ export function AgentPane({
         />
       )}
       </div>
+
+      {diffOpen && !nativeBridge.capabilities.diffViewer && (
+        <SessionDiffDialog sessionId={sessionId} onClose={() => setDiffOpen(false)} />
+      )}
 
       {pendingAddDir && (
         <ConfirmDialog
