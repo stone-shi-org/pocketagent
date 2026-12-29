@@ -1,0 +1,107 @@
+---
+# Separate, non-blocking Bamboo plan for Android APK tests and builds.
+#
+# ## Why a separate plan is also provided
+#
+# `bamboo-specs.yaml` (`PA-PA`) already invokes `./scripts/build-android.sh` (which
+# skips in <1s when `apps/android/**` is unchanged). If you prefer to keep Android
+# builds isolated so a Gradle/Android SDK failure or disk spike never blocks Linux
+# Docker image builds (`PA-PD`), create this standalone plan (`PA-PAAND`) in the
+# Bamboo UI — mirroring `bamboo-specs-windows.yaml` (`PA-PAWIN`).
+#
+# Runs on the existing Linux Docker `build-server` agent (`system.docker.executable`)
+# via `docker/Dockerfile.android-builder` (OpenJDK 21 + Android SDK API 37.0).
+#
+# ## One-time setup in Bamboo UI
+#
+#   1. Create plan `PA-PAAND` (`pocketagent-android-apk`) linked to this repo,
+#      with one Script task running `./scripts/build-android.sh` (and the JUnit
+#      parser + `android-artifacts` definition below).
+#   2. Out of the box (zero variables), it builds installable debug APKs
+#      (`pocketagent-<ver>-<code>-debug.apk` and `pocketagent-wear-...-debug.apk`).
+#   3. To switch automatically to **signed release APKs**, add these plan variables
+#      in Bamboo (Bamboo masks any variable whose name contains PASSWORD or SECRET):
+#        - `POCKETAGENT_KEYSTORE_BASE64_SECRET` (base64 of your `.jks`, or use
+#          `POCKETAGENT_KEYSTORE_PATH` pointing to a file on the agent outside git)
+#        - `POCKETAGENT_KEYSTORE_PASSWORD`
+#        - `POCKETAGENT_KEY_ALIAS`
+#        - `POCKETAGENT_KEY_PASSWORD` (optional; defaults to keystore password)
+#        - `POCKETAGENT_RELEASE_MINIFY` (optional; `true` enables R8)
+#      Optional Firebase push config (never commit `google-services.json`):
+#        - `POCKETAGENT_FCM_APP_ID`, `POCKETAGENT_FCM_API_KEY`,
+#          `POCKETAGENT_FCM_PROJECT_ID`, `POCKETAGENT_FCM_SENDER_ID`
+#   4. Leave `notifications` webhook `url` empty in git; configure in the UI only.
+version: 2
+
+plan:
+  project-key: PA
+  key: PAAND
+  name: pocketagent-android-apk
+  description: >-
+    Runs Android JVM unit tests (:core:test, :app:testDebugUnitTest) and builds
+    Phone + Wear OS APKs inside the headless Android SDK Docker builder
+    (docker/Dockerfile.android-builder). Auto-builds signed release APKs when
+    POCKETAGENT_KEYSTORE_* variables are configured, or debug APKs otherwise.
+
+stages:
+  - Android Build:
+      manual: false
+      final: false
+      jobs:
+        - Android Test and APK
+
+Android Test and APK:
+  key: AND1
+  tasks:
+    - checkout:
+        description: Checkout Default Repository
+        force-clean-build: false
+    - script:
+        description: Test and build Android APKs
+        interpreter: SHELL
+        scripts:
+          - |-
+            set -uo pipefail
+            ./scripts/build-android.sh
+            exit $?
+    - test-parser:
+        type: junit
+        description: Parse Android JUnit results
+        ignore-time: false
+        test-results:
+          - 'test-reports/android-*.xml'
+
+  artifacts:
+    - name: android-artifacts
+      location: android-artifacts
+      pattern: '**/*'
+      shared: true
+      required: false
+
+  requirements:
+    - system.docker.executable
+
+triggers:
+  - polling:
+      period: 180
+
+branches:
+  create: manually
+  delete: never
+
+notifications:
+  - events:
+      - plan-failed
+    recipients:
+      # Deliberately blank in git (same invariant as bamboo-specs.yaml).
+      - webhook:
+          name: Notify Pocket Agent
+          url: ''
+
+labels:
+  - android
+  - apk
+  - non-blocking
+
+other:
+  concurrent-build-plugin: system-default

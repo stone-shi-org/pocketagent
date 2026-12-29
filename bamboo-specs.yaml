@@ -92,6 +92,17 @@ Default Job:
               exit $compat_status
             fi
 
+            # Build (or reuse cached) Android Phone + Wear APKs inside the headless Android SDK
+            # builder image when apps/android/** or docker/Dockerfile.android-builder changes.
+            # Auto-builds signed release APKs if POCKETAGENT_KEYSTORE_* Bamboo variables are set,
+            # otherwise builds installable debug APKs. Emits JUnit XML under test-reports/.
+            ./scripts/build-android.sh
+            android_status=$?
+            if [ $android_status -ne 0 ]; then
+              echo "Android APK build/tests failed."
+              exit $android_status
+            fi
+
             # Build (and on master/tagged builds, independently publish) the Zhihu Bridge
             # sidecar ONLY when services/zhihu-bridge/** changes (PA-344).
             # Non-default plan branches verify locally without pushing; master/tagged
@@ -152,6 +163,11 @@ Default Job:
       required: false
     - name: holder-artifacts
       location: holder-artifacts
+      pattern: '**/*'
+      shared: true
+      required: false
+    - name: android-artifacts
+      location: android-artifacts
       pattern: '**/*'
       shared: true
       required: false

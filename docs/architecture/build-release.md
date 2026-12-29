@@ -238,3 +238,14 @@ pnpm zhihu-bridge:check                                   # cached npm ci + vite
 ./scripts/build-zhihu-bridge.sh --force --push            # bypass skip check and force rebuild + publish
 PA_PLATFORM=linux/amd64 ./scripts/build-zhihu-bridge.sh -r registry.example.com/ns --push
 ```
+
+## Android APK build in Bamboo
+
+`apps/android/` stays outside the pnpm workspace (no `package.json`), `./test.sh`, and server/hub Docker contexts (excluded in `.dockerignore`). Bamboo builds Android Phone + Wear OS APKs on the existing Linux Docker agent (`system.docker.executable`) via two files:
+
+- **`docker/Dockerfile.android-builder`:** `eclipse-temurin:21-jdk-noble` with pinned Android `cmdline-tools` 24.0 (`17093898`, SHA-1 verified), `platform-tools`, `platforms;android-37.0`, and `build-tools;36.0.0` + `build-tools;37.0.0` (matching `homesrv`). Built with zero build context (`docker build -t ... - < docker/Dockerfile.android-builder`).
+- **`scripts/build-android.sh`:** Docker-outside-of-Docker-safe wrapper matching `scripts/build-holder.sh` (`tar | docker cp` in, named volume `pocketagent-android-gradle-cache` for Gradle, `docker cp` out).
+  - **Content-hashed reuse:** hashes `apps/android/**` (excluding `build/`, `.gradle/`, `.kotlin/`, and secret files) plus `docker/Dockerfile.android-builder` into `${HOME}/.cache/pocketagent-android/<key>/`. Implicit `bamboo_buildNumber` is excluded from the cache key so unrelated commits skip Gradle in under a second while still advancing `versionCode` whenever Android sources change (or on `--force` / `--version-code`).
+  - **Modes (`--mode auto|debug|release|unsigned`):** `auto` (default) builds signed release APKs via `apps/android/scripts/build-release.sh` when `POCKETAGENT_KEYSTORE_PATH` (or `POCKETAGENT_KEYSTORE_BASE64` / Bamboo `bamboo_POCKETAGENT_KEYSTORE_BASE64_SECRET`) plus `POCKETAGENT_KEYSTORE_PASSWORD` and `POCKETAGENT_KEY_ALIAS` are provided; otherwise it builds directly installable debug APKs. Signing secrets are delivered strictly via a `0600` `--env-file` (and `docker cp` for the keystore, deleted on exit) — never in CLI argv or image layers.
+  - **Outputs:** `android-artifacts/pocketagent-<ver>-<code>-<mode>.apk`, `pocketagent-wear-<ver>-<code>-<mode>.apk`, `SHA256SUMS.txt`, and `test-reports/android-{core,app}-TEST-*.xml` (extracted even on test failure so Bamboo's JUnit parser reports the failing tests).
+- **Bamboo plans:** wired into `bamboo-specs.yaml` (`./scripts/build-android.sh` + `android-artifacts` artifact) and also provided as a standalone non-blocking spec `bamboo-specs-android.yaml` (`PA-PAAND`, mirroring `bamboo-specs-windows.yaml`). Because this Bamboo server has no plan-creation REST endpoint and `PA-PD` is UI-managed, adding the script call + artifact definition in `PA-PD` (or creating `PA-PAAND`) is a one-time Bamboo UI step.

@@ -36,6 +36,9 @@ helpers/**/*.exe
 holder/target/
 holder-artifacts/
 
+# Android APK CI artifacts built by scripts/build-android.sh. Never commit APKs or keystores.
+android-artifacts/
+
 # Apple APNs signing keys & certificates (PA-337). Never commit `.p8` / `.p12`.
 *.p8
 *.p12

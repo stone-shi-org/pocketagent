@@ -69,6 +69,16 @@ apps/ios/xtool/
 apps/ios/*.xcodeproj/
 apps/ios/DerivedData/
 
-# Apple APNs signing keys & certificates (PA-337). Never bundle `.p8` / `.p12` into images.
+# Native Android app & CI artifacts — built separately by scripts/build-android.sh
+# via docker/Dockerfile.android-builder (stdin context). Never needed in server/hub images.
+apps/android/
+android-artifacts/
+
+# Apple & Android signing keys / certificates. Never bundle into images.
 **/*.p8
 **/*.p12
+**/*.pfx
+**/*.jks
+**/*.keystore
+**/keystore.properties
+**/google-services.json

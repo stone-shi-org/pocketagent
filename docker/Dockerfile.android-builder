@@ -1,0 +1,45 @@
+# Lightweight headless Android SDK builder image for CI (Bamboo) and local Docker builds.
+#
+# Matches the pinned Android toolchain used on homesrv:
+#   - OpenJDK 21 (AGP 9.0.1 + Gradle 9.1.0 + Kotlin 2.3.20)
+#   - Android SDK Command-line Tools 24.0 (revision 17093898)
+#   - platform-tools, platforms;android-37.0, build-tools;37.0.0
+#
+# Build directly via stdin (zero build context; `.dockerignore` is irrelevant):
+#   docker build -t pocketagent-android-builder:sdk37 - < docker/Dockerfile.android-builder
+#
+# No repository code, keystores, or credentials ever enter this image.
+FROM eclipse-temurin:21-jdk-noble
+
+ARG CMDLINE_TOOLS_REV=17093898
+ARG CMDLINE_TOOLS_SHA1=004febf4fc1c08a429c3a8bb9811ce5b48c69652
+ARG ANDROID_PLATFORM=android-37.0
+ARG ANDROID_BUILD_TOOLS=37.0.0
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    GRADLE_USER_HOME=/root/.gradle
+
+ENV PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}:${PATH}"
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p "${ANDROID_HOME}/cmdline-tools" /work/apps/android \
+    && curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${CMDLINE_TOOLS_REV}_latest.zip" \
+         -o /tmp/cmdline-tools.zip \
+    && echo "${CMDLINE_TOOLS_SHA1}  /tmp/cmdline-tools.zip" | sha1sum -c - \
+    && unzip -q /tmp/cmdline-tools.zip -d "${ANDROID_HOME}/cmdline-tools" \
+    && mv "${ANDROID_HOME}/cmdline-tools/cmdline-tools" "${ANDROID_HOME}/cmdline-tools/latest" \
+    && rm -f /tmp/cmdline-tools.zip \
+    && (yes || true) | sdkmanager --sdk_root="${ANDROID_HOME}" --licenses >/dev/null \
+    && sdkmanager --sdk_root="${ANDROID_HOME}" --install \
+         "cmdline-tools;latest" \
+         "platform-tools" \
+         "platforms;${ANDROID_PLATFORM}" \
+         "build-tools;36.0.0" \
+         "build-tools;${ANDROID_BUILD_TOOLS}" \
+    && rm -rf "${ANDROID_HOME}/.temp"
+
+WORKDIR /work/apps/android
