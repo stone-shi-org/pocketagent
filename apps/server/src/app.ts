@@ -166,6 +166,7 @@ import { telegramRoutes } from './routes/telegram.js';
 import { capabilitiesRoutes } from './routes/capabilities.js';
 import { ensureHardwareProbed } from './capabilities/hardware.js';
 import { chatReadRoutes } from './routes/chat-read.js';
+import { chatTrashRoutes } from './routes/chat-trash.js';
 import { promptHistoryRoutes } from './routes/prompt-history.js';
 import { autocompleteMetricsRoutes } from './routes/autocomplete-metrics.js';
 import { clientErrorsRoutes } from './routes/client-errors.js';
@@ -2469,6 +2470,7 @@ export async function buildApp(options: BuildAppOptions): Promise<BuiltApp> {
   await app.register(webhookRoutingRoutes);
   await app.register(sessionRoutes);
   await app.register(chatReadRoutes);
+  await app.register(chatTrashRoutes);
   await app.register(promptHistoryRoutes);
   await app.register(autocompleteMetricsRoutes);
   await app.register(clientErrorsRoutes);

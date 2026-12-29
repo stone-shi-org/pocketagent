@@ -28,6 +28,7 @@ export type StoredRouteShape =
   | { name: 'planner-chat'; chatId: string }
   | { name: 'agents' }
   | { name: 'search-chats'; query?: string }
+  | { name: 'trash' }
   | { name: 'settings' }
   | { name: 'providers' }
   | { name: 'cron' }
@@ -64,6 +65,7 @@ function isStoredRouteShape(value: unknown): value is StoredRouteShape {
   if (entry.name === 'search-chats') {
     return entry.query === undefined || typeof entry.query === 'string';
   }
+  if (entry.name === 'trash') return true;
   if (entry.name === 'settings') return true;
   if (entry.name === 'providers') return true;
   if (entry.name === 'cron') return true;

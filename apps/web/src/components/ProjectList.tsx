@@ -2472,17 +2472,23 @@ export function LiveOnlyToggle({
   );
 }
 
-/** Side-by-side Running + Pinned filters under the search field in both layouts. */
+/** Side-by-side Running + Pinned filters under the search field in both layouts, with an optional recycle bin icon button. */
 export function HomeFilterToggles({
   liveOnly,
   onLiveOnlyChange,
   pinnedOnly,
   onPinnedOnlyChange,
+  onOpenTrash,
+  trashActive = false,
+  trashTitle = 'Recycle bin',
 }: {
   liveOnly: boolean;
   onLiveOnlyChange: (value: boolean) => void;
   pinnedOnly: boolean;
   onPinnedOnlyChange: (value: boolean) => void;
+  onOpenTrash?: () => void;
+  trashActive?: boolean;
+  trashTitle?: string;
 }): JSX.Element {
   return (
     <div className="home-filter-toggles">
@@ -2502,6 +2508,19 @@ export function HomeFilterToggles({
         />
         Pinned
       </label>
+      {onOpenTrash && (
+        <button
+          type="button"
+          className={`home-filter-trash-btn${trashActive ? ' active' : ''}`}
+          onClick={onOpenTrash}
+          aria-label="Recycle bin"
+          title={trashTitle}
+          aria-pressed={trashActive}
+          data-testid="recycle-bin-btn"
+        >
+          <Icon name="trash" size={15} />
+        </button>
+      )}
     </div>
   );
 }

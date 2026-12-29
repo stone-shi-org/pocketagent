@@ -176,3 +176,26 @@ Nothing in the UI deletes a transcript. "Remove" means: drop the session row
 `hidden_chats` so the next disk scan does not resurrect it. `project_visibility` stores
 *decisions* rather than a hidden list, because build directories are hidden by default and
 an unhide has to be storable too — an explicit row always wins over `AUTO_HIDDEN_DIRS`.
+
+**Recycle bin** (`routes/chat-trash.ts`, `#/trash`, `RecycleBinPage`):
+- **Pocket Agent chats** are soft-deleted by setting `planner_chats.deleted_at` (their JSONL
+  transcript under `<workspace>/.transcripts/<id>.jsonl` is already kept on disk). Cron
+  retention cleanup passes `{ permanent: true }` to `PlannerChatService.remove` so expired
+  automated runs are still hard-deleted instead of cluttering the bin. Soft-deleted planner
+  chats are excluded from normal reads, subagent watch mailbox delivery, and coding-chat
+  parent badge links, and restored via `PlannerChatService.restore` (which marks the chat
+  read and fires `onChatRestored` for transcript-search re-indexing).
+- **Coding-agent chats** removed through `POST /api/chats/remove` or
+  `POST /api/projects/clear-finished` (excluding shell sessions and sessions without an
+  `agent_session_id`, whose terminal buffers live strictly in memory) snapshot their
+  `sessions` row into `trashed_sessions` (deduplicated by `conversation_id`). That lets
+  non-Claude agents (`codex`, `agy`, `pi`, `opencode`) — whose transcripts are not scanned
+  directly from disk by `ProjectService.list` — return to the sidebar with their original
+  metadata and resumable conversation id. Disk-only hidden Claude Code conversations in
+  `hidden_chats` (including those removed before the recycle bin existed) are also listed
+  and restored by calling `unhideChat`.
+- Both `GET /api/chats/trash` and `POST /api/chats/trash/restore` enforce browser cookie or
+  bound Hub `pah_` authentication (`refuseDisallowedPrincipal`), `Cache-Control: no-store`,
+  and workspace containment for coding-agent entries. In the UI, the trash icon sits on the
+  right edge of `HomeFilterToggles` (both desktop and phone) and opens a per-host singleton
+  tab (`r:trash:<hostId>`) on desktop or a full-screen view on phone.

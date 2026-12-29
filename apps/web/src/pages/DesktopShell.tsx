@@ -115,6 +115,7 @@ import {
   PlannerChatPage,
   PlannerPage,
   ProvidersAndModelsPage,
+  RecycleBinPage,
   SessionRoute,
   SettingsPage,
   TranscriptSearchPage,
@@ -185,6 +186,8 @@ function storedToRoute(stored: StoredTabRoute): TabRoute {
       return stored.query !== undefined
         ? { name: 'search-chats', query: stored.query }
         : { name: 'search-chats' };
+    case 'trash':
+      return { name: 'trash' };
     case 'settings':
       return { name: 'settings' };
     case 'providers':
@@ -226,6 +229,8 @@ function routeToStored(route: TabRoute): StoredRouteShape {
       return route.query !== undefined
         ? { name: 'search-chats', query: route.query }
         : { name: 'search-chats' };
+    case 'trash':
+      return { name: 'trash' };
     case 'settings':
       return { name: 'settings' };
     case 'providers':
@@ -260,6 +265,7 @@ type UtilityTabRoute = Exclude<
   | { name: 'planner-chat' }
   | { name: 'agents' }
   | { name: 'search-chats' }
+  | { name: 'trash' }
   | { name: 'browser' }
   | { name: 'notes-vault' }
 >;
@@ -385,6 +391,7 @@ export function DesktopShell({
   const [editHostId, setEditHostId] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<string[]>(loadCollapsedHosts);
   const [searchChatsFocusSeq, setSearchChatsFocusSeq] = useState(0);
+  const [trashRefreshSeq, setTrashRefreshSeq] = useState(0);
   const [jumpNonceByTabId, setJumpNonceByTabId] = useState<Record<string, number>>({});
 
   const hosts = directory.hosts;
@@ -1254,6 +1261,17 @@ export function DesktopShell({
         icon: <Icon name="search" size={14} className="tab-icon" />,
       };
     }
+    if (tab.route.name === 'trash') {
+      return {
+        id: tab.id,
+        title: 'Recycle bin',
+        status: null,
+        preview: tab.preview ?? false,
+        pinned,
+        hostLabel: hostLabelFor(tab.hostId),
+        icon: <Icon name="trash" size={14} className="tab-icon" />,
+      };
+    }
     if (tab.route.name === 'browser') {
       return {
         id: tab.id,
@@ -1810,6 +1828,19 @@ export function DesktopShell({
                 onLiveOnlyChange={setLiveOnly}
                 pinnedOnly={pinnedOnly}
                 onPinnedOnlyChange={setPinnedOnly}
+                onOpenTrash={() => {
+                  setDrawerOpen(false);
+                  if (routeRef.current.name === 'trash' && hereRef.current === here) {
+                    setTrashRefreshSeq((seq) => seq + 1);
+                  }
+                  openPermanentTab(here, { name: 'trash' });
+                }}
+                trashActive={route.name === 'trash'}
+                {...(!singleHost
+                  ? {
+                      trashTitle: `Recycle bin (${hosts.find((h) => h.endpoint.id === here)?.label ?? here})`,
+                    }
+                  : {})}
               />
             </div>
           </>
@@ -2244,6 +2275,25 @@ export function DesktopShell({
                       </Suspense>
                     );
                   })()
+                ) : tab.route.name === 'trash' ? (
+                  <Suspense fallback={<PageFallback />}>
+                    <RecycleBinPage
+                      active={tab.id === activeTabId}
+                      refreshSignal={trashRefreshSeq}
+                      hostLabel={singleHost ? null : (tabHostRecord?.label ?? tab.hostId)}
+                      onRestored={() => void fleet.refreshHost(tab.hostId)}
+                      onOpenRestored={(restored) => {
+                        if (restored.kind === 'planner') {
+                          openPermanentTab(tab.hostId, { name: 'planner-chat', chatId: restored.id });
+                        } else if (restored.kind === 'session') {
+                          openPermanentTab(tab.hostId, { name: 'terminal', sessionId: restored.id });
+                        } else {
+                          openPermanentTab(tab.hostId, { name: 'chat', conversationId: restored.id });
+                        }
+                      }}
+                      onApiError={onApiError}
+                    />
+                  </Suspense>
                 ) : tab.route.name === 'agents' ? (
                   // Dedicated per-host singleton tab so the Kanban board stays
                   // open beside chat and admin tabs; `active` pauses polling and

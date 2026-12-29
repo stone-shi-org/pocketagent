@@ -44,6 +44,9 @@ describe('tabIdFor', () => {
     expect(tabIdFor({ name: 'search-chats' }, H)).toBe('q:search-chats:local');
     expect(tabIdFor({ name: 'search-chats', query: 'oauth' }, H)).toBe('q:search-chats:local');
     expect(tabIdFor({ name: 'search-chats' }, 'dev02')).toBe('q:search-chats:dev02');
+    // Recycle bin is a dedicated singleton tab per host.
+    expect(tabIdFor({ name: 'trash' }, H)).toBe('r:trash:local');
+    expect(tabIdFor({ name: 'trash' }, 'dev02')).toBe('r:trash:dev02');
     // PA-178: a shared browser is its own tab, one per browser per host.
     expect(tabIdFor({ name: 'browser', browserId: 'pocket-a1' }, H)).toBe('b:local:pocket-a1');
     expect(tabIdFor({ name: 'browser', browserId: 'pocket-a1' }, 'dev02')).toBe('b:dev02:pocket-a1');

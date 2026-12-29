@@ -20,6 +20,8 @@ export type Route =
   | { name: 'agents' }
   /** PA-323 (Epic PA-320): Standalone chat transcript search across coding agents and Pocket Agents. */
   | { name: 'search-chats'; query?: string }
+  /** Per-host recycle bin of deleted Pocket Agent and removed coding-agent chats. */
+  | { name: 'trash' }
   /** The full settings page — see `SettingsPage`. */
   | { name: 'settings' }
   /** Providers and Models settings (LLM endpoint, models, TTS/STT, Gemini Live) — see `ProvidersAndModelsPage`. */
@@ -234,6 +236,8 @@ function parse(hash: string): Route {
     return query ? { name: 'search-chats', query } : { name: 'search-chats' };
   }
 
+  if (/^#\/trash$/.exec(hash)) return { name: 'trash' };
+
   const compose = /^#\/new(?:\/(.*))?$/.exec(hash);
   if (compose) {
     const cwd = compose[1] ? decodeURIComponent(compose[1]) : undefined;
@@ -393,6 +397,8 @@ function toHash(route: Route): string {
       return '#/agents';
     case 'search-chats':
       return route.query ? `#/search/chats/${encodeURIComponent(route.query)}` : '#/search/chats';
+    case 'trash':
+      return '#/trash';
     case 'settings':
       return '#/settings';
     case 'providers':

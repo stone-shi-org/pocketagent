@@ -166,3 +166,12 @@ export const HubTranscriptSearchPage = lazyWithRetry(
     })),
   'HubTranscriptSearchPage',
 );
+
+/** Per-host chat recycle bin page (Pocket Agents + coding agents). */
+export const RecycleBinPage = lazyWithRetry(
+  () =>
+    import('./pages/RecycleBinPage.js').then((m) => ({
+      default: m.RecycleBinPage,
+    })),
+  'RecycleBinPage',
+);

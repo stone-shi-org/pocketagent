@@ -143,6 +143,8 @@ export function deriveNativeWindowTitle(
       return { title: 'Search Chats', subtitle: 'Hub' };
     case 'search-chats':
       return host ? { title: 'Search Chats', subtitle: host } : { title: 'Search Chats' };
+    case 'trash':
+      return host ? { title: 'Recycle Bin', subtitle: host } : { title: 'Recycle Bin' };
     case 'settings':
       return host ? { title: 'Settings', subtitle: host } : { title: 'Settings' };
     case 'providers':

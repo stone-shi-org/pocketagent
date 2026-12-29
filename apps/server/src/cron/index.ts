@@ -484,7 +484,7 @@ export class CronService {
           if (chatId) {
             if (this.opts.plannerChats) {
               try {
-                this.opts.plannerChats.remove(chatId);
+                this.opts.plannerChats.remove(chatId, { permanent: true });
               } catch (err) {
                 this.opts.logger?.warn({ chatId, err }, 'failed to remove expired planner chat');
               }
@@ -523,7 +523,7 @@ export class CronService {
       for (const chat of expiredChats) {
         if (this.opts.plannerChats) {
           try {
-            this.opts.plannerChats.remove(chat.id);
+            this.opts.plannerChats.remove(chat.id, { permanent: true });
           } catch (err) {
             this.opts.logger?.warn({ chatId: chat.id, err }, 'failed to remove expired planner chat');
           }

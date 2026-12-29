@@ -15,6 +15,7 @@ const ROUTES: { hash: string; route: Route }[] = [
   { hash: '#/agents', route: { name: 'agents' } },
   { hash: '#/search/chats', route: { name: 'search-chats' } },
   { hash: '#/search/chats/auth%20token', route: { name: 'search-chats', query: 'auth token' } },
+  { hash: '#/trash', route: { name: 'trash' } },
   { hash: '#/settings', route: { name: 'settings' } },
   { hash: '#/providers', route: { name: 'providers' } },
   { hash: '#/cron', route: { name: 'cron' } },

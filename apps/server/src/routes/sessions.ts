@@ -321,7 +321,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     const allSessionsBeforeRemove = sessions.list();
     if (parsed.data.sessionId) {
       try {
-        sessions.forget(parsed.data.sessionId);
+        sessions.forget(parsed.data.sessionId, { trash: true });
       } catch (err) {
         if (err instanceof SessionError) {
           // A missing record is the desired end state, so only a *running*
@@ -336,7 +336,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     }
     if (parsed.data.conversationId) {
       sessions.hideChat(parsed.data.conversationId);
-      sessions.forgetByConversationId(parsed.data.conversationId);
+      sessions.forgetByConversationId(parsed.data.conversationId, { trash: true });
     }
     clearChatPin(db, {
       sessionId: parsed.data.sessionId ?? null,
@@ -360,7 +360,7 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
     const cwd = await resolveProjectCwd(request.body, reply);
     if (cwd === null) return reply;
 
-    let removedSessions = sessions.forgetFinishedIn(cwd);
+    let removedSessions = sessions.forgetFinishedIn(cwd, { trash: true });
     let removedConversations = 0;
     const projectList = await projects.list(sessions.list(), true);
     const targetProject = projectList.find((p) => p.cwd === cwd);
@@ -369,18 +369,19 @@ export const sessionRoutes: FastifyPluginAsync = async (app) => {
       : projectList.flatMap((p) => [p, ...p.worktrees]).filter((p) => p.cwd === cwd);
 
     for (const p of projectsToClear) {
+      const trashOpts = { trash: !p.isDeleted };
       if (p.cwd !== cwd) {
-        removedSessions += sessions.forgetFinishedIn(p.cwd);
+        removedSessions += sessions.forgetFinishedIn(p.cwd, trashOpts);
       }
       for (const chat of [...p.chats, ...p.subagents]) {
         if (chat.live || chat.resuming || chat.pinned) continue;
         if (chat.conversationId) {
           sessions.hideChat(chat.conversationId);
-          sessions.forgetByConversationId(chat.conversationId);
+          sessions.forgetByConversationId(chat.conversationId, trashOpts);
           removedConversations++;
         } else if (chat.sessionId) {
           try {
-            sessions.forget(chat.sessionId);
+            sessions.forget(chat.sessionId, trashOpts);
           } catch {
             /* ignore if session was already removed */
           }

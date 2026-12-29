@@ -38,6 +38,8 @@ describe('ios-navigation (PA-347 View Transitions & smart edge-swipe back)', () 
     expect(getViewTransitionDirection({ name: 'list' }, { name: 'agents' })).toBe('push');
     expect(getViewTransitionDirection({ name: 'list' }, { name: 'settings' })).toBe('push');
     expect(getViewTransitionDirection({ name: 'list' }, { name: 'search-chats' })).toBe('push');
+    expect(getViewTransitionDirection({ name: 'list' }, { name: 'trash' })).toBe('push');
+    expect(getViewTransitionDirection({ name: 'trash' }, { name: 'list' })).toBe('pop');
     expect(getViewTransitionDirection({ name: 'settings' }, { name: 'list' })).toBe('pop');
     expect(getViewTransitionDirection({ name: 'hub' }, { name: 'hub-agents' })).toBe('push');
     expect(getViewTransitionDirection({ name: 'hub-agents' }, { name: 'hub' })).toBe('pop');

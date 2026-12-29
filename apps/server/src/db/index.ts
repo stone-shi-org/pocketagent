@@ -4026,6 +4026,12 @@ export function openDatabase(databasePath: string): Db {
     db.exec('ALTER TABLE planner_chats ADD COLUMN doc_workspace_id TEXT REFERENCES doc_workspaces(id) ON DELETE SET NULL');
     db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_doc_workspace ON planner_chats (doc_workspace_id)');
   }
+  if (plannerChatColumns.size > 0 && !plannerChatColumns.has('deleted_at')) {
+    db.exec('ALTER TABLE planner_chats ADD COLUMN deleted_at INTEGER');
+  }
+  if (plannerChatColumns.size > 0) {
+    db.exec('CREATE INDEX IF NOT EXISTS idx_planner_chats_deleted ON planner_chats (deleted_at DESC)');
+  }
   // PA-165, same positional-migration hazard: `markChatRead` writes this table
   // on every chat view. The epoch is written once, the first time the table
   // exists, and orphaned marks (a pruned session, a deleted chat) are swept.
@@ -4037,7 +4043,7 @@ export function openDatabase(databasePath: string): Db {
   db.exec(`
     DELETE FROM chat_read_marks
      WHERE (kind = 'session' AND id NOT IN (SELECT id FROM sessions))
-        OR (kind = 'planner' AND id NOT IN (SELECT id FROM planner_chats))
+        OR (kind = 'planner' AND id NOT IN (SELECT id FROM planner_chats WHERE deleted_at IS NULL))
   `);
   // PA-170, same positional-migration hazard: ensure `webhooks.auto_route`
   // (defaulting to `'off'` for existing rows) and `webhook_route_cache` exist.
@@ -4479,6 +4485,9 @@ export function openDatabase(databasePath: string): Db {
   // PA-321, same positional-migration hazard: ensure derived transcript search
   // tables, FTS5 virtual table, and triggers exist on existing DBs.
   db.exec(TRANSCRIPT_SEARCH_DDL);
+  // Recycle bin snapshots for removed coding-agent sessions whose on-disk
+  // transcript remains resumable via `agent_session_id`.
+  db.exec(TRASHED_SESSIONS_DDL);
   db.prepare('UPDATE schema_version SET version = ?').run(current);
 
   return db;
@@ -4576,6 +4585,25 @@ export function readHiddenChats(db: Db): Set<string> {
   return new Set(rows.map((r) => r.conversation_id));
 }
 
+export function readHiddenChatEntries(
+  db: Db,
+  limit = 200,
+): Array<{ conversationId: string; createdAt: number }> {
+  const rows = db
+    .prepare(
+      'SELECT conversation_id, created_at FROM hidden_chats ORDER BY created_at DESC LIMIT ?',
+    )
+    .all(limit) as { conversation_id: string; created_at: number }[];
+  return rows.map((r) => ({ conversationId: r.conversation_id, createdAt: r.created_at }));
+}
+
+export function hasHiddenChat(db: Db, conversationId: string): boolean {
+  const row = db
+    .prepare('SELECT 1 AS hit FROM hidden_chats WHERE conversation_id = ?')
+    .get(conversationId) as { hit: number } | undefined;
+  return row !== undefined;
+}
+
 export function hideChat(db: Db, conversationId: string): void {
   db.prepare(
     'INSERT OR IGNORE INTO hidden_chats (conversation_id, created_at) VALUES (?, ?)',
@@ -4584,6 +4612,176 @@ export function hideChat(db: Db, conversationId: string): void {
 
 export function unhideChat(db: Db, conversationId: string): void {
   db.prepare('DELETE FROM hidden_chats WHERE conversation_id = ?').run(conversationId);
+  // If a previously removed conversation is resumed or explicitly unhidden,
+  // drop any archived session snapshot for it so it does not linger in trash.
+  db.prepare('DELETE FROM trashed_sessions WHERE conversation_id = ?').run(conversationId);
+}
+
+const TRASHED_SESSIONS_DDL = `
+  CREATE TABLE IF NOT EXISTS trashed_sessions (
+    id              TEXT PRIMARY KEY,
+    conversation_id TEXT,
+    agent           TEXT NOT NULL,
+    title           TEXT NOT NULL,
+    cwd             TEXT NOT NULL,
+    transport       TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    deleted_at      INTEGER NOT NULL,
+    row_json        TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_trashed_sessions_deleted ON trashed_sessions (deleted_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_trashed_sessions_conv ON trashed_sessions (conversation_id);
+`;
+
+export interface TrashedSessionRow {
+  id: string;
+  conversation_id: string | null;
+  agent: string;
+  title: string;
+  cwd: string;
+  transport: string;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number;
+  row_json: string;
+}
+
+/**
+ * Archive a removed coding-agent `sessions` row so it can be restored later
+ * without changing `sessions` table semantics or letting `pruneOldSessions`
+ * evict it. Deduplicates by `conversation_id` when present so repeated
+ * resume/remove cycles keep only the freshest snapshot.
+ */
+export function insertTrashedSession(
+  db: Db,
+  row: SessionRow,
+  deletedAt = Date.now(),
+): void {
+  const updatedAt = row.last_activity_at ?? row.ended_at ?? row.started_at ?? row.created_at;
+  const tx = db.transaction(() => {
+    if (row.agent_session_id) {
+      // When a single remove/clear-finished call sweeps multiple historical
+      // session rows sharing one `conversation_id`, keep the newest snapshot
+      // rather than letting an older stopped row overwrite a fresher one.
+      const existing = db
+        .prepare(
+          'SELECT id, updated_at, deleted_at FROM trashed_sessions WHERE conversation_id = ? AND id != ? ORDER BY updated_at DESC LIMIT 1',
+        )
+        .get(row.agent_session_id, row.id) as
+        | { id: string; updated_at: number; deleted_at: number }
+        | undefined;
+      if (existing && existing.updated_at > updatedAt && deletedAt - existing.deleted_at <= 5000) {
+        return;
+      }
+      db.prepare('DELETE FROM trashed_sessions WHERE conversation_id = ? AND id != ?').run(
+        row.agent_session_id,
+        row.id,
+      );
+    }
+    db.prepare(
+      `INSERT OR REPLACE INTO trashed_sessions
+         (id, conversation_id, agent, title, cwd, transport, created_at, updated_at, deleted_at, row_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      row.id,
+      row.agent_session_id,
+      row.agent,
+      row.title,
+      row.cwd,
+      row.transport,
+      row.created_at,
+      updatedAt,
+      deletedAt,
+      JSON.stringify(row),
+    );
+  });
+  tx();
+}
+
+export function readTrashedSessions(db: Db, limit = 200): TrashedSessionRow[] {
+  return db
+    .prepare('SELECT * FROM trashed_sessions ORDER BY deleted_at DESC LIMIT ?')
+    .all(limit) as TrashedSessionRow[];
+}
+
+export function readTrashedSession(db: Db, id: string): TrashedSessionRow | null {
+  const row = db.prepare('SELECT * FROM trashed_sessions WHERE id = ?').get(id) as
+    | TrashedSessionRow
+    | undefined;
+  return row ?? null;
+}
+
+export function deleteTrashedSessionsByConversationId(db: Db, conversationId: string): number {
+  return db.prepare('DELETE FROM trashed_sessions WHERE conversation_id = ?').run(conversationId).changes;
+}
+
+/**
+ * Re-insert a previously archived coding-agent session row into `sessions` and
+ * remove any matching `hidden_chats` / `trashed_sessions` entries.
+ *
+ * Clamps `status` away from `starting`/`running` and clears live process ids so
+ * a restored historical row can never masquerade as a live process.
+ */
+export function restoreTrashedSession(
+  db: Db,
+  id: string,
+): { id: string; conversationId: string | null } | null {
+  const tx = db.transaction((): { id: string; conversationId: string | null } | null => {
+    const trashed = readTrashedSession(db, id);
+    if (!trashed) return null;
+    let parsed: Record<string, unknown>;
+    try {
+      const raw: unknown = JSON.parse(trashed.row_json);
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return null;
+      }
+      parsed = { ...(raw as Record<string, unknown>) };
+    } catch {
+      return null;
+    }
+
+    parsed.id = trashed.id;
+    if (parsed.status === 'starting' || parsed.status === 'running') {
+      parsed.status = 'stopped';
+    }
+    parsed.pid = null;
+    if ('holder_process_id' in parsed) parsed.holder_process_id = null;
+
+    if (typeof parsed.planner_chat_id === 'string' && parsed.planner_chat_id.length > 0) {
+      const parentExists = db
+        .prepare('SELECT 1 AS hit FROM planner_chats WHERE id = ?')
+        .get(parsed.planner_chat_id) as { hit: number } | undefined;
+      if (!parentExists) parsed.planner_chat_id = null;
+    }
+
+    const validColumns = new Set(
+      (db.prepare('PRAGMA table_info(sessions)').all() as { name: string }[]).map((c) => c.name),
+    );
+    const cols: string[] = [];
+    const values: unknown[] = [];
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!validColumns.has(key) || value === undefined) continue;
+      cols.push(key);
+      values.push(value);
+    }
+    if (cols.length === 0) return null;
+
+    const placeholders = cols.map(() => '?').join(', ');
+    db.prepare(`INSERT OR IGNORE INTO sessions (${cols.join(', ')}) VALUES (${placeholders})`).run(
+      ...values,
+    );
+
+    if (trashed.conversation_id) {
+      db.prepare('DELETE FROM hidden_chats WHERE conversation_id = ?').run(trashed.conversation_id);
+      db.prepare('DELETE FROM trashed_sessions WHERE conversation_id = ?').run(
+        trashed.conversation_id,
+      );
+    }
+    db.prepare('DELETE FROM trashed_sessions WHERE id = ?').run(trashed.id);
+    return { id: trashed.id, conversationId: trashed.conversation_id };
+  });
+  return tx();
 }
 
 export interface AgentDefaultsRow {
@@ -5271,8 +5469,12 @@ export function readCronRunConversationIds(db: Db): Map<string, string> {
 export function readPlannerChatConversationIds(db: Db): Map<string, string> {
   const rows = db
     .prepare(
-      `SELECT agent_session_id, planner_chat_id FROM sessions
-        WHERE agent_session_id IS NOT NULL AND planner_chat_id IS NOT NULL`,
+      `SELECT s.agent_session_id, s.planner_chat_id
+         FROM sessions s
+         JOIN planner_chats c ON c.id = s.planner_chat_id
+        WHERE s.agent_session_id IS NOT NULL
+          AND s.planner_chat_id IS NOT NULL
+          AND c.deleted_at IS NULL`,
     )
     .all() as { agent_session_id: string; planner_chat_id: string }[];
   return new Map(rows.map((r) => [r.agent_session_id, r.planner_chat_id]));
@@ -5285,11 +5487,22 @@ export function readPlannerChatConversationIds(db: Db): Map<string, string> {
 export function readPlannerChatSessionIds(db: Db): Map<string, string> {
   const rows = db
     .prepare(
-      `SELECT id, planner_chat_id FROM sessions
-        WHERE planner_chat_id IS NOT NULL`,
+      `SELECT s.id, s.planner_chat_id
+         FROM sessions s
+         JOIN planner_chats c ON c.id = s.planner_chat_id
+        WHERE s.planner_chat_id IS NOT NULL
+          AND c.deleted_at IS NULL`,
     )
     .all() as { id: string; planner_chat_id: string }[];
   return new Map(rows.map((r) => [r.id, r.planner_chat_id]));
+}
+
+/** Ids of soft-deleted Pocket Agent chats currently held in the recycle bin. */
+export function readDeletedPlannerChatIds(db: Db): Set<string> {
+  const rows = db
+    .prepare('SELECT id FROM planner_chats WHERE deleted_at IS NOT NULL')
+    .all() as { id: string }[];
+  return new Set(rows.map((r) => r.id));
 }
 
 // ---------------------------------------------------------------------------
@@ -7329,7 +7542,7 @@ export function deliverSubagentWatchToMailbox(
       .run(args.kind, args.subagentId, args.parentChatId).changes;
     if (deleted === 0) return;
     const parentExists = db
-      .prepare('SELECT 1 FROM planner_chats WHERE id = ?')
+      .prepare('SELECT 1 FROM planner_chats WHERE id = ? AND deleted_at IS NULL')
       .get(args.parentChatId);
     if (!parentExists) return;
     insertPlannerMailboxMessage(db, {

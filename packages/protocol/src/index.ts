@@ -62,6 +62,7 @@ export * from './desktop.js';
 export * from './export-import.js';
 export * from './capabilities.js';
 export * from './chat-status.js';
+export * from './chat-trash.js';
 export * from './agent-summary.js';
 export * from './ci-builds.js';
 export * from './page-watch.js';

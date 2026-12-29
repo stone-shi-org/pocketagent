@@ -124,6 +124,7 @@ import {
   insertPlannerChat,
   isAutomatedPlannerChat,
   readDefaultOrFirstPlannerProvider,
+  readDeletedPlannerChats,
   readDisabledToolNames,
   readGlobalDisabledToolNames,
   readPlannerChat,
@@ -137,6 +138,9 @@ import {
   recordPlannerProviderTestResult,
   resolveAnthropicBaseUrlForProvider,
   resolvePlannerModel,
+  restorePlannerChat,
+  softDeletePlannerChat,
+  type DeletedPlannerChatRecord,
   countPlannerQueuedPrompts,
   deletePlannerQueuedPrompt,
   deletePlannerQueuedPromptsForChat,
@@ -2157,6 +2161,7 @@ export class PlannerChatService {
   private readonly chatTurnCompleteListeners = new Set<(chatId: string) => void>();
   private readonly chatClearedListeners = new Set<(chatId: string) => void>();
   private readonly chatDeletedListeners = new Set<(chatId: string) => void>();
+  private readonly chatRestoredListeners = new Set<(chatId: string) => void>();
   private readonly chatTitleChangedListeners = new Set<(chatId: string) => void>();
 
   onChatTurnComplete(listener: (chatId: string) => void): () => void {
@@ -2172,6 +2177,11 @@ export class PlannerChatService {
   onChatDeleted(listener: (chatId: string) => void): () => void {
     this.chatDeletedListeners.add(listener);
     return () => this.chatDeletedListeners.delete(listener);
+  }
+
+  onChatRestored(listener: (chatId: string) => void): () => void {
+    this.chatRestoredListeners.add(listener);
+    return () => this.chatRestoredListeners.delete(listener);
   }
 
   onChatTitleChanged(listener: (chatId: string) => void): () => void {
@@ -3129,7 +3139,19 @@ export class PlannerChatService {
     return this.requireChat(id);
   }
 
-  remove(id: string): boolean {
+  listDeleted(limit = 200): DeletedPlannerChatRecord[] {
+    return readDeletedPlannerChats(this.opts.db, limit);
+  }
+
+  restore(id: string): PlannerChat | null {
+    if (!restorePlannerChat(this.opts.db, id)) return null;
+    // Stamp read so a restored chat does not spuriously pulse unread in the sidebar.
+    markChatRead(this.opts.db, 'planner', id);
+    this.notifyChatLifecycle(this.chatRestoredListeners, id, 'restored');
+    return this.get(id);
+  }
+
+  remove(id: string, opts?: { permanent?: boolean }): boolean {
     // PA-199 (Round 5 Rule A / A6 / Round 6 R6-4): cancel any pending boot
     // re-activation with `{ drain: false }` so its gate entry, triggers, and
     // parent watch settle cleanly WITHOUT kicking off a stray queued/mailbox
@@ -3225,7 +3247,9 @@ export class PlannerChatService {
     );
     deleteChatReadMark(this.opts.db, 'planner', id);
     deletePinnedItem(this.opts.db, 'planner', id);
-    const deleted = deletePlannerChat(this.opts.db, id);
+    const deleted = opts?.permanent
+      ? deletePlannerChat(this.opts.db, id)
+      : softDeletePlannerChat(this.opts.db, id);
     if (deleted) {
       this.notifyChatLifecycle(this.chatDeletedListeners, id, 'deleted');
     }

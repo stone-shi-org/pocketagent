@@ -441,6 +441,9 @@ export class TranscriptSearchService {
           this.deleteSource(transcriptSourceKey('planner', 'planner', chatId));
         });
       }),
+      this.plannerChats.onChatRestored((chatId) => {
+        this.enqueueLiveTask(`planner:${chatId}`, () => this.indexPlannerChat(chatId));
+      }),
     );
   }
 

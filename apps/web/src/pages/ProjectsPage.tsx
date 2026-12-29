@@ -79,6 +79,8 @@ interface Props {
   onOpenHubChatsSearch?: (query?: string) => void;
   /** PA-323: opens standalone Chat Transcript Search (`#/search/chats[/<query>]`). */
   onOpenSearchChats?: (query?: string) => void;
+  /** Opens the per-host chat recycle bin (`#/trash`). */
+  onOpenTrash?: () => void;
   onApiError: (error: unknown) => void;
   onLogout: () => void;
   /** PA-110: the Hub's own view, offered from the host sheet when a Hub serves this page. */
@@ -128,6 +130,7 @@ export function ProjectsPage({
   onOpenHubNotesSearch,
   onOpenHubChatsSearch,
   onOpenSearchChats,
+  onOpenTrash,
   onApiError,
   onLogout,
   onOpenHub,
@@ -294,6 +297,12 @@ export function ProjectsPage({
           onLiveOnlyChange={setLiveOnly}
           pinnedOnly={pinnedOnly}
           onPinnedOnlyChange={setPinnedOnly}
+          {...(onOpenTrash ? { onOpenTrash } : {})}
+          {...(!singleHost
+            ? {
+                trashTitle: `Recycle bin (${hosts.find((h) => h.endpoint.id === here)?.label ?? here})`,
+              }
+            : {})}
         />
         {directory.source === 'hub' && visible.length > 1 && onOpenHubChatsSearch && !liveOnly && !pinnedOnly && (
           <div className="hub-home-chats-entry">

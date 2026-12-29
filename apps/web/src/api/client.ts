@@ -243,8 +243,11 @@ import type {
   UndoTurnResponse,
   ChatReadKind,
   MarkChatReadRequest,
+  RestoreTrashedChatRequest,
+  RestoreTrashedChatResponse,
   SetChatPinRequest,
   SetChatPinResponse,
+  TrashedChatListResponse,
   NoteVaultInfo,
   CalendarRangeResponse,
   OpenPeriodicNoteRequest,
@@ -942,6 +945,16 @@ export function createApiClient(endpoint: HostEndpoint) {
       request<{ ok: true }>('/api/chats/remove', {
         method: 'POST',
         body: JSON.stringify(ids),
+      }),
+
+    /** Lists deleted Pocket Agent and removed coding-agent chats for this host. */
+    listTrashedChats: () => request<TrashedChatListResponse>('/api/chats/trash'),
+
+    /** Restores a deleted Pocket Agent or removed coding-agent chat from the recycle bin. */
+    restoreTrashedChat: (body: RestoreTrashedChatRequest) =>
+      request<RestoreTrashedChatResponse>('/api/chats/trash/restore', {
+        method: 'POST',
+        body: JSON.stringify(body),
       }),
 
     clearFinished: (cwd: string) =>

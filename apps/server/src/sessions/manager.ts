@@ -25,6 +25,7 @@ import {
   deleteHolderSharedServer,
   deleteSessionMcpTokens,
   hideChat,
+  insertTrashedSession,
   isHumanTurnOrigin,
   markStaleSessionsInterrupted,
   pruneOldSessions,
@@ -35,8 +36,10 @@ import {
   readHolderSharedServer,
   readMcpOwnedWork,
   readSessionLastHumanPromptAt,
+  readSessionRow,
   readSetting,
   recordAgentRefresh,
+  restoreTrashedSession,
   unhideChat,
   updateActiveTurnBackgroundCommands,
   updateActiveTurnParkedKind,
@@ -4897,7 +4900,7 @@ export class SessionManager {
    * removing a row for a live process would orphan it, still running with no
    * way back to it.
    */
-  forget(id: string): void {
+  forget(id: string, opts?: { trash?: boolean }): void {
     const live = this.live.get(id);
     if (live?.isAlive() || this.resumingProvider(id) !== null) {
       throw new SessionError(
@@ -4922,11 +4925,22 @@ export class SessionManager {
     deleteActiveTurn(this.opts.db, 'session', id);
     deleteChatReadMark(this.opts.db, 'session', id);
     deleteSessionMcpTokens(this.opts.db, id);
+    if (opts?.trash) {
+      const row = readSessionRow(this.opts.db, id);
+      if (row && isTrashableSessionRow(row)) {
+        insertTrashedSession(this.opts.db, row);
+      }
+    }
     const changes = this.opts.db.prepare('DELETE FROM sessions WHERE id = ?').run(id).changes;
     if (changes === 0 && !live) {
       throw new SessionError(`No such session: ${id}`, 'not_found', 404);
     }
     this.notifyForgotten(id);
+  }
+
+  /** Restore a previously archived coding-agent session from the recycle bin. */
+  restoreTrashedSession(id: string): { id: string; conversationId: string | null } | null {
+    return restoreTrashedSession(this.opts.db, id);
   }
 
   /**
@@ -4954,7 +4968,7 @@ export class SessionManager {
    * Forget every finished session that belongs to a specific conversation id
    * (e.g. after hiding or deleting the conversation).
    */
-  forgetByConversationId(conversationId: string): number {
+  forgetByConversationId(conversationId: string, opts?: { trash?: boolean }): number {
     for (const [id, session] of this.live) {
       if (session.agentSessionId === conversationId && !session.isAlive()) {
         this.live.delete(id);
@@ -4962,14 +4976,17 @@ export class SessionManager {
     }
     const rows = this.opts.db
       .prepare(
-        `SELECT id FROM sessions
+        `SELECT * FROM sessions
           WHERE agent_session_id = ? AND status NOT IN ('starting', 'running')`,
       )
-      .all(conversationId) as { id: string }[];
+      .all(conversationId) as SessionRow[];
     const del = this.opts.db.prepare('DELETE FROM sessions WHERE id = ?');
     let changes = 0;
     for (const row of rows) {
       if (this.resumingProvider(row.id) !== null) continue;
+      if (opts?.trash && isTrashableSessionRow(row)) {
+        insertTrashedSession(this.opts.db, row);
+      }
       changes += del.run(row.id).changes;
     }
     return changes;
@@ -4990,7 +5007,7 @@ export class SessionManager {
   }
 
   /** Forget every finished session in a directory. Running, resuming, and pinned ones are left. */
-  forgetFinishedIn(cwd: string): number {
+  forgetFinishedIn(cwd: string, opts?: { trash?: boolean }): number {
     const pinned = buildEffectiveSessionPins(readAllPinnedItems(this.opts.db), this.list());
     for (const [id, session] of this.live) {
       if (session.spec.cwd === cwd && !session.isAlive()) {
@@ -5000,10 +5017,10 @@ export class SessionManager {
     }
     const rows = this.opts.db
       .prepare(
-        `SELECT id, agent_session_id, adopt_target_id FROM sessions
+        `SELECT * FROM sessions
           WHERE cwd = ? AND status NOT IN ('starting', 'running')`,
       )
-      .all(cwd) as { id: string; agent_session_id: string | null; adopt_target_id: string | null }[];
+      .all(cwd) as SessionRow[];
     const del = this.opts.db.prepare('DELETE FROM sessions WHERE id = ?');
     let changes = 0;
     for (const row of rows) {
@@ -5016,6 +5033,9 @@ export class SessionManager {
         })
       ) {
         continue;
+      }
+      if (opts?.trash && isTrashableSessionRow(row)) {
+        insertTrashedSession(this.opts.db, row);
       }
       changes += del.run(row.id).changes;
     }
@@ -6523,6 +6543,17 @@ export function resolveStructuredStartModelAndEffort(opts: {
     }
   }
   return { model, effort };
+}
+
+/**
+ * Only non-shell coding sessions with an agent conversation id have an on-disk
+ * transcript that can be viewed or resumed after removal. Shell panes and bare
+ * terminal sessions hold their scrollback strictly in memory and are excluded
+ * from the recycle bin.
+ */
+function isTrashableSessionRow(row: SessionRow): boolean {
+  if (row.agent === 'shell' || row.adopt_target_id !== null) return false;
+  return Boolean(row.agent_session_id && row.agent_session_id.length > 0);
 }
 
 

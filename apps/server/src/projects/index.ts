@@ -44,6 +44,7 @@ import {
   AUTO_HIDDEN_DIRS,
   readCronJobs,
   readCronRunConversationIds,
+  readDeletedPlannerChatIds,
   readWebhookDeliveryConversationIds,
   readWebhooks,
   readHiddenChats,
@@ -450,9 +451,11 @@ export class ProjectService {
     }
 
     // PA-75: Provenance for planner-spawned subagents. Keyed on conversation id
-    // and session id.
+    // and session id. Suppress links to soft-deleted planner chats held in the
+    // recycle bin so coding rows do not point at 404 targets until restored.
     const plannerChatByConversation = readPlannerChatConversationIds(this.db);
     const plannerChatBySession = readPlannerChatSessionIds(this.db);
+    const deletedPlannerChats = readDeletedPlannerChatIds(this.db);
     // PA-118: provenance for MCP-started chats — by conversation (the badge's
     // key, for the `representativeSessions` reason above) and by session, for
     // a session whose agent has not reported its conversation id yet.
@@ -495,11 +498,13 @@ export class ProjectService {
       const liveConversation = session.agentSessionId
         ? conversationById.get(session.agentSessionId)
         : undefined;
-      const plannerChatId =
+      const rawPlannerChatId =
         (session.agentSessionId ? plannerChatByConversation.get(session.agentSessionId) : null) ??
         session.plannerChatId ??
         plannerChatBySession.get(session.id) ??
         null;
+      const plannerChatId =
+        rawPlannerChatId && !deletedPlannerChats.has(rawPlannerChatId) ? rawPlannerChatId : null;
       push(byCwd, keyFor(session.cwd), {
         ...chatFromSession(
           session,
@@ -813,6 +818,7 @@ export class ProjectService {
     const webhookByConversation = readWebhookDeliveryConversationIds(this.db);
     const plannerChatByConversation = readPlannerChatConversationIds(this.db);
     const plannerChatBySession = readPlannerChatSessionIds(this.db);
+    const deletedPlannerChats = readDeletedPlannerChatIds(this.db);
     const mcpByConversation = readMcpConversationClients(this.db);
     const mcpBySession = new Map(
       readMcpOwnedTargets(this.db, 'session').map((row) => [row.target_id, row.client_label]),
@@ -871,11 +877,13 @@ export class ProjectService {
       const liveConversation = session.agentSessionId
         ? conversationById.get(session.agentSessionId)
         : undefined;
-      const plannerChatId =
+      const rawPlannerChatId =
         (session.agentSessionId ? plannerChatByConversation.get(session.agentSessionId) : null) ??
         session.plannerChatId ??
         plannerChatBySession.get(session.id) ??
         null;
+      const plannerChatId =
+        rawPlannerChatId && !deletedPlannerChats.has(rawPlannerChatId) ? rawPlannerChatId : null;
 
       const summary = chatFromSession(
         session,

@@ -80,6 +80,7 @@ import {
   PlannerChatPage,
   PlannerPage,
   ProvidersAndModelsPage,
+  RecycleBinPage,
   SessionRoute,
   SettingsPage,
   TranscriptSearchPage,
@@ -1236,6 +1237,7 @@ function AuthenticatedApp({ onAnonymous }: { onAnonymous: () => void }): JSX.Ele
                 : { name: 'search-chats' },
             )
           }
+          onOpenTrash={() => navigate({ name: 'trash' })}
           onApiError={handleApiError}
           onLogout={logout}
           onOpenHub={() => navigate({ name: 'hub' }, { hostId: null })}
@@ -1359,6 +1361,26 @@ function PhoneRoute({
           }
           onOpenSettings={() => navigate({ name: 'settings' })}
           onBack={() => navigate({ name: 'list' })}
+          onApiError={onApiError}
+        />
+      </Suspense>
+    );
+  }
+
+  if (route.name === 'trash') {
+    return (
+      <Suspense fallback={<PageFallback />}>
+        <RecycleBinPage
+          onBack={() => navigate({ name: 'list' })}
+          onOpenRestored={(restored) => {
+            if (restored.kind === 'planner') {
+              navigate({ name: 'planner-chat', chatId: restored.id });
+            } else if (restored.kind === 'session') {
+              navigate({ name: 'terminal', sessionId: restored.id });
+            } else {
+              navigate({ name: 'chat', conversationId: restored.id });
+            }
+          }}
           onApiError={onApiError}
         />
       </Suspense>

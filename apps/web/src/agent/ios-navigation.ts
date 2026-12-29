@@ -99,6 +99,7 @@ export function getRouteSwipeBackPolicy(route: Route, pathname?: string): SwipeB
     case 'hub-templates':
     case 'hub-template':
     case 'search-chats':
+    case 'trash':
     case 'hub-chats-search':
     case 'hub-notes-search':
     case 'browsers':
@@ -181,6 +182,7 @@ export function resolveSwipeBackRoute(
     case 'cron':
     case 'webhooks':
     case 'search-chats':
+    case 'trash':
     case 'browsers':
       return { route: { name: 'list' } };
   }

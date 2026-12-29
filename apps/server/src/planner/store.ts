@@ -2627,7 +2627,10 @@ interface PlannerChatDbRow {
   cron_job_id?: string | null;
   last_effort?: string | null;
   thinking_enabled?: number | null;
+  deleted_at?: number | null;
 }
+
+export type DeletedPlannerChatRecord = PlannerChat & { deletedAt: number };
 
 function chatFromDbRow(row: PlannerChatDbRow): PlannerChat {
   return {
@@ -2662,25 +2665,47 @@ export function readPlannerChats(db: Db, workspaceId?: string): PlannerChat[] {
   const rows = (
     workspaceId
       ? db
-          .prepare(`${SELECT_PLANNER_CHAT_SQL} WHERE c.workspace_id = ? ORDER BY c.last_activity_at DESC`)
+          .prepare(
+            `${SELECT_PLANNER_CHAT_SQL} WHERE c.workspace_id = ? AND c.deleted_at IS NULL ORDER BY c.last_activity_at DESC`,
+          )
           .all(workspaceId)
-      : db.prepare(`${SELECT_PLANNER_CHAT_SQL} ORDER BY c.last_activity_at DESC`).all()
+      : db
+          .prepare(`${SELECT_PLANNER_CHAT_SQL} WHERE c.deleted_at IS NULL ORDER BY c.last_activity_at DESC`)
+          .all()
   ) as PlannerChatDbRow[];
   return rows.map(chatFromDbRow);
 }
 
 export function readPlannerChatsByParentId(db: Db, parentChatId: string): PlannerChat[] {
   const rows = db
-    .prepare(`${SELECT_PLANNER_CHAT_SQL} WHERE c.parent_chat_id = ? ORDER BY c.last_activity_at DESC`)
+    .prepare(
+      `${SELECT_PLANNER_CHAT_SQL} WHERE c.parent_chat_id = ? AND c.deleted_at IS NULL ORDER BY c.last_activity_at DESC`,
+    )
     .all(parentChatId) as PlannerChatDbRow[];
   return rows.map(chatFromDbRow);
 }
 
 export function readPlannerChat(db: Db, id: string): PlannerChat | null {
-  const row = db.prepare(`${SELECT_PLANNER_CHAT_SQL} WHERE c.id = ?`).get(id) as
-    | PlannerChatDbRow
-    | undefined;
+  const row = db
+    .prepare(`${SELECT_PLANNER_CHAT_SQL} WHERE c.id = ? AND c.deleted_at IS NULL`)
+    .get(id) as PlannerChatDbRow | undefined;
   return row ? chatFromDbRow(row) : null;
+}
+
+export function readDeletedPlannerChats(db: Db, limit = 200): DeletedPlannerChatRecord[] {
+  const rows = db
+    .prepare(
+      `${SELECT_PLANNER_CHAT_SQL} WHERE c.deleted_at IS NOT NULL ORDER BY c.deleted_at DESC LIMIT ?`,
+    )
+    .all(limit) as (PlannerChatDbRow & { deleted_at: number })[];
+  return rows.map((row) => ({ ...chatFromDbRow(row), deletedAt: row.deleted_at }));
+}
+
+export function readDeletedPlannerChat(db: Db, id: string): DeletedPlannerChatRecord | null {
+  const row = db
+    .prepare(`${SELECT_PLANNER_CHAT_SQL} WHERE c.id = ? AND c.deleted_at IS NOT NULL`)
+    .get(id) as (PlannerChatDbRow & { deleted_at: number }) | undefined;
+  return row ? { ...chatFromDbRow(row), deletedAt: row.deleted_at } : null;
 }
 
 export function insertPlannerChat(db: Db, chat: PlannerChat): void {
@@ -2750,6 +2775,22 @@ export function updatePlannerChat(
   }
   if (assignments.length === 0) return;
   db.prepare(`UPDATE planner_chats SET ${assignments.join(', ')} WHERE id = @id`).run(params);
+}
+
+export function softDeletePlannerChat(db: Db, id: string, deletedAt = Date.now()): boolean {
+  return (
+    db
+      .prepare('UPDATE planner_chats SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL')
+      .run(deletedAt, id).changes > 0
+  );
+}
+
+export function restorePlannerChat(db: Db, id: string): boolean {
+  return (
+    db
+      .prepare('UPDATE planner_chats SET deleted_at = NULL WHERE id = ? AND deleted_at IS NOT NULL')
+      .run(id).changes > 0
+  );
 }
 
 export function deletePlannerChat(db: Db, id: string): boolean {
