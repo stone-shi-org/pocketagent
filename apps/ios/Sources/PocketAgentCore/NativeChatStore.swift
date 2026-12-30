@@ -551,6 +551,30 @@ public final class NativeChatStore: ObservableObject {
     }
     @Published public private(set) var stagedAttachments: [NativeChatComposerAttachment] = []
 
+    /// Strictly memory-only header & status strip metadata (PA-431).
+    /// Wiped immediately on App Lock, logout, server switch, server deletion, or target change.
+    @Published public private(set) var sessionMetadata: NativeChatSessionMetadata?
+    @Published public private(set) var plannerMetadata: NativeChatPlannerMetadata?
+    @Published public private(set) var sharedBrowser: NativeChatSharedBrowserScope?
+    @Published public private(set) var availableModes: [NativeAgentModeInfo] = []
+    @Published public private(set) var activeModeID: String?
+    @Published public private(set) var availableModels: [NativeChatModelInfo] = []
+    @Published public private(set) var activeModelID: String?
+    @Published public private(set) var contextUsage: NativeContextUsage?
+    @Published public private(set) var rateLimit: NativeRateLimitInfo?
+    @Published public private(set) var touchedFiles: [String] = []
+    @Published public private(set) var artifactsSupported: Bool = false
+    @Published public private(set) var artifactsTotalCount: Int = 0
+    @Published public private(set) var primaryArtifactCount: Int = 0
+    @Published public private(set) var plannerSubagentTasks: [NativeChatBackgroundTaskItem] = []
+    @Published public private(set) var docWorkspaces: [NativeChatAttachedDocWorkspace] = []
+    @Published public private(set) var attachedDocWorkspaceFileCount: Int = 0
+    @Published public private(set) var geminiLiveStatus: NativeChatGeminiLiveStatus = .default
+    @Published public private(set) var isStoppingSession: Bool = false
+    @Published public private(set) var isSchedulingRateLimitContinue: Bool = false
+    @Published public private(set) var isUpdatingDocWorkspace: Bool = false
+    @Published public private(set) var isCancellingWakeTimer: Bool = false
+
     /// Monotonic revision counter bumped whenever tokens stream so scroll-to-bottom stays silky at 120 Hz.
     @Published public private(set) var streamTick: UInt64 = 0
     /// Currently highlighted timeline item ID when jumping from Global Search (`PA-399`).
@@ -580,6 +604,7 @@ public final class NativeChatStore: ObservableObject {
     private var observerTask: Task<Void, Never>?
     private var activeTurnTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    private var metadataRefreshTask: Task<Void, Never>?
     private var structuredSocket: NativeStructuredSessionSocket?
     private var lastStructuredSeq: Int = 0
     private var lastStructuredEpoch: String?
@@ -669,8 +694,118 @@ public final class NativeChatStore: ObservableObject {
         reconnectTask?.cancel()
         observerTask?.cancel()
         activeTurnTask?.cancel()
+        metadataRefreshTask?.cancel()
         structuredSocket?.close()
         deferredCloseAfterLockRestoreSocket?.close()
+    }
+
+    // MARK: - Header & Status Strip Derived State (PA-431)
+
+    public var connectionBadgeState: NativeChatConnectionBadgeState {
+        if isConnectedStream { return .connected }
+        if isReconnecting { return .reconnecting }
+        if isLoadingHistory { return .connecting }
+        guard let target else { return .disconnected }
+        switch target {
+        case .codingSession where sessionIsLive && !isStreamClosedForSessionEnd:
+            return .connecting
+        case .plannerChat where !isStreamClosedForSessionEnd && !requiresWebLogin:
+            return .connecting
+        default:
+            return .disconnected
+        }
+    }
+
+    public var sessionStatusBadge: NativeChatSessionStatusBadge {
+        guard let target else { return .idle }
+        switch target {
+        case .codingSession(_, _, _, _, _, let initialLive, _):
+            if sessionMetadata?.resuming == true {
+                return .resuming
+            }
+            let rawStatus = sessionMetadata?.status ?? (sessionIsLive ? "running" : (initialLive ? "exited" : "exited"))
+            switch rawStatus {
+            case "starting":
+                return .starting
+            case "running":
+                return (isStreaming || sessionMetadata?.busy == true) ? .running : .idle
+            case "exited":
+                return .exited
+            case "killed":
+                return .killed
+            case "error":
+                return .error
+            case "interrupted":
+                return .interrupted
+            default:
+                return sessionIsLive ? (isStreaming ? .running : .idle) : .exited
+            }
+        case .plannerChat:
+            return (isStreaming || plannerMetadata?.busy == true) ? .running : .idle
+        case .conversation:
+            return .exited
+        case .notesVault, .docWorkspace, .terminalSession:
+            return .idle
+        }
+    }
+
+    public var resolvedModelLabel: String? {
+        let rawModelID = activeModelID ?? sessionMetadata?.model ?? plannerMetadata?.lastModelId
+        return NativeChatHeaderFormatter.modelDisplayName(models: availableModels, modelID: rawModelID)
+    }
+
+    public var effectiveModeID: String? {
+        activeModeID ?? sessionMetadata?.agentMode
+    }
+
+    public var currentModeInfo: NativeAgentModeInfo? {
+        NativeChatHeaderFormatter.resolveCurrentMode(modes: availableModes, modeID: effectiveModeID)
+    }
+
+    public var effectiveRateLimit: NativeRateLimitInfo? {
+        rateLimit ?? sessionMetadata?.rateLimit
+    }
+
+    public var attachedDocWorkspace: NativeChatAttachedDocWorkspace? {
+        guard let wsID = plannerMetadata?.docWorkspaceId, !wsID.isEmpty else { return nil }
+        if let match = docWorkspaces.first(where: { $0.id == wsID }) {
+            return match
+        }
+        if let name = plannerMetadata?.docWorkspaceName, !name.isEmpty {
+            return NativeChatAttachedDocWorkspace(
+                id: wsID,
+                name: name,
+                autoApproveEdits: plannerMetadata?.docWorkspaceAutoApproveEdits ?? false,
+                versionStoreAvailable: true
+            )
+        }
+        return nil
+    }
+
+    public var backgroundTasks: [NativeChatBackgroundTaskItem] {
+        guard !isLocked, let target else { return [] }
+        switch target {
+        case .codingSession:
+            guard sessionIsLive, let commands = sessionMetadata?.backgroundCommands, !commands.isEmpty else {
+                return []
+            }
+            return commands.enumerated().map { idx, cmd in
+                .command(id: "bg-cmd-\(idx)-\(String(cmd.prefix(24)))", command: cmd)
+            }
+        case .plannerChat:
+            var items: [NativeChatBackgroundTaskItem] = []
+            if let timer = plannerMetadata?.pendingWakeTimer {
+                items.append(.wakeTimer(
+                    id: "timer-\(timer.dueAtMs)",
+                    dueAtMs: timer.dueAtMs,
+                    delaySeconds: timer.delaySeconds
+                ))
+            }
+            items.append(contentsOf: plannerSubagentTasks)
+            return items
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
+            return []
+        }
     }
 
     public var canSendCurrentDraft: Bool {
@@ -926,6 +1061,33 @@ public final class NativeChatStore: ObservableObject {
         isNetworkOnline = networkOnlineProvider?() ?? true
         isStreamClosedForSessionEnd = false
         isFlushingLocalFollowUp = false
+        clearHeaderMetadataState()
+    }
+
+    private func clearHeaderMetadataState() {
+        metadataRefreshTask?.cancel()
+        metadataRefreshTask = nil
+        sessionMetadata = nil
+        plannerMetadata = nil
+        sharedBrowser = nil
+        availableModes = []
+        activeModeID = nil
+        availableModels = []
+        activeModelID = nil
+        contextUsage = nil
+        rateLimit = nil
+        touchedFiles = []
+        artifactsSupported = false
+        artifactsTotalCount = 0
+        primaryArtifactCount = 0
+        plannerSubagentTasks = []
+        docWorkspaces = []
+        attachedDocWorkspaceFileCount = 0
+        geminiLiveStatus = .default
+        isStoppingSession = false
+        isSchedulingRateLimitContinue = false
+        isUpdatingDocWorkspace = false
+        isCancellingWakeTimer = false
     }
 
     public func setLocked(_ locked: Bool) {
@@ -989,6 +1151,8 @@ public final class NativeChatStore: ObservableObject {
         activeConnectionID &+= 1
         attachedStructuredConnectionID = nil
         pendingIdleFlushConnectionID = nil
+        metadataRefreshTask?.cancel()
+        metadataRefreshTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         observerTask?.cancel()
@@ -1145,6 +1309,7 @@ public final class NativeChatStore: ObservableObject {
         didEnterBackground = false
         isStreamClosedForSessionEnd = false
         isFlushingLocalFollowUp = false
+        clearHeaderMetadataState()
         syncPublishedQueueFromStore()
         switch newTarget {
         case .plannerChat:
@@ -1177,6 +1342,7 @@ public final class NativeChatStore: ObservableObject {
             Task { [service] in
                 await service.markRead(profile: profile, target: newTarget)
             }
+            scheduleHeaderMetadataRefresh(profile: profile, target: newTarget, generation: capturedGen)
         } catch let err as NativeChatError where err == .unauthorized {
             guard !isLocked, stateGeneration == capturedGen else { return }
             clearAll()
@@ -2010,6 +2176,462 @@ public final class NativeChatStore: ObservableObject {
         }
     }
 
+    // MARK: - Header & Status Strip Actions (PA-431)
+
+    /// Refreshes strictly memory-only session/chat metadata, shared browser scope,
+    /// artifacts counts, subagents, doc workspaces, and Gemini Live status.
+    public func refreshHeaderMetadata(profile: ServerProfile?) async {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile,
+              let currentTarget = target else {
+            return
+        }
+        let capturedGen = stateGeneration
+        await performHeaderMetadataRefresh(profile: profile, target: currentTarget, generation: capturedGen)
+    }
+
+    private func scheduleHeaderMetadataRefresh(
+        profile: ServerProfile,
+        target currentTarget: FastPathTargetSelection,
+        generation: UInt64
+    ) {
+        metadataRefreshTask?.cancel()
+        metadataRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performHeaderMetadataRefresh(
+                profile: profile,
+                target: currentTarget,
+                generation: generation
+            )
+        }
+    }
+
+    private func performHeaderMetadataRefresh(
+        profile: ServerProfile,
+        target currentTarget: FastPathTargetSelection,
+        generation: UInt64
+    ) async {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              stateGeneration == generation else {
+            return
+        }
+        let svc = self.service
+        switch currentTarget {
+        case .codingSession(let sessionID, let hostID, _, _, _, _, _):
+            async let detailTask = try? svc.fetchSessionDetail(profile: profile, sessionID: sessionID, hostID: hostID)
+            async let browserTask = try? svc.fetchSharedBrowserScope(profile: profile, hostID: hostID, sessionID: sessionID, plannerChatID: nil)
+            async let artifactsTask = try? svc.fetchSessionArtifactsSummary(profile: profile, sessionID: sessionID, hostID: hostID)
+
+            let detail = (await detailTask) ?? nil
+            let browser = (await browserTask) ?? nil
+            let artifactsSummary = await artifactsTask
+            guard !Task.isCancelled, !isLocked, stateGeneration == generation else { return }
+
+            if let detail {
+                sessionMetadata = detail.mergingGitMetadata(from: sessionMetadata)
+                if activeModeID == nil, let mode = detail.agentMode, !mode.isEmpty {
+                    activeModeID = mode
+                }
+                if activeModelID == nil, let model = detail.model, !model.isEmpty {
+                    activeModelID = model
+                }
+                if rateLimit == nil, let limit = detail.rateLimit {
+                    rateLimit = limit
+                }
+                sessionIsLive = detail.isLive
+            }
+            sharedBrowser = browser
+            if let artifactsSummary {
+                artifactsSupported = artifactsSummary.supported
+                artifactsTotalCount = artifactsSummary.totalCount
+                primaryArtifactCount = artifactsSummary.primaryCount
+            }
+
+        case .plannerChat(let chatID, let hostID, _, _, _):
+            async let detailTask = try? svc.fetchPlannerChatDetail(profile: profile, chatID: chatID, hostID: hostID)
+            async let browserTask = try? svc.fetchSharedBrowserScope(profile: profile, hostID: hostID, sessionID: nil, plannerChatID: chatID)
+            async let artifactsTask = try? svc.fetchPlannerArtifactsCount(profile: profile, chatID: chatID, hostID: hostID)
+            async let subagentsTask = try? svc.fetchPlannerSubagents(profile: profile, chatID: chatID, hostID: hostID)
+            async let docWorkspacesTask = try? svc.fetchDocWorkspaces(profile: profile, hostID: hostID)
+
+            let detail = (await detailTask) ?? nil
+            let browser = (await browserTask) ?? nil
+            let artifactsCount = await artifactsTask
+            let subagents = await subagentsTask
+            let workspaces = await docWorkspacesTask
+            guard !Task.isCancelled, !isLocked, stateGeneration == generation else { return }
+
+            if let detail {
+                plannerMetadata = detail
+                if activeModelID == nil, let model = detail.lastModelId, !model.isEmpty {
+                    activeModelID = model
+                }
+            }
+            sharedBrowser = browser
+            if let artifactsCount {
+                artifactsTotalCount = artifactsCount
+                primaryArtifactCount = artifactsCount
+            }
+            if let subagents {
+                plannerSubagentTasks = subagents
+            }
+            if let workspaces {
+                docWorkspaces = workspaces
+            }
+
+            let workspaceID = detail?.workspaceId ?? plannerMetadata?.workspaceId
+            let docWorkspaceID = detail?.docWorkspaceId ?? plannerMetadata?.docWorkspaceId
+            async let geminiTask = try? svc.fetchGeminiLiveStatus(profile: profile, hostID: hostID, workspaceID: workspaceID)
+            async let filesTask: (workspace: NativeChatAttachedDocWorkspace?, fileCount: Int)? = {
+                guard let docWorkspaceID, !docWorkspaceID.isEmpty else { return nil }
+                return try? await svc.fetchDocWorkspaceFileCount(profile: profile, workspaceID: docWorkspaceID, hostID: hostID)
+            }()
+
+            let gemini = await geminiTask
+            let filesInfo = await filesTask
+            guard !Task.isCancelled, !isLocked, stateGeneration == generation else { return }
+
+            if let gemini {
+                geminiLiveStatus = gemini
+            }
+            if let filesInfo {
+                attachedDocWorkspaceFileCount = filesInfo.fileCount
+                if let updatedWs = filesInfo.workspace {
+                    if let idx = docWorkspaces.firstIndex(where: { $0.id == updatedWs.id }) {
+                        docWorkspaces[idx] = updatedWs
+                    } else {
+                        docWorkspaces.append(updatedWs)
+                    }
+                }
+            } else if docWorkspaceID == nil {
+                attachedDocWorkspaceFileCount = 0
+            }
+
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
+            break
+        }
+    }
+
+    /// Explicit human-triggered operating mode switch over the live structured WS connection.
+    public func setAgentMode(_ modeID: String, profile: ServerProfile?) async {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              connectionBadgeState == .connected,
+              sessionIsLive,
+              let socket = structuredSocket else {
+            return
+        }
+        let trimmed = modeID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let previousMode = activeModeID
+        activeModeID = trimmed
+        do {
+            try await socket.sendMode(trimmed)
+        } catch {
+            activeModeID = previousMode
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Explicit human-confirmed stop of the active coding session (`DELETE /api/sessions/:id`).
+    @discardableResult
+    public func stopActiveCodingSession(profile: ServerProfile?) async -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile,
+              case .codingSession(let sessionID, let hostID, _, _, _, _, _) = target,
+              !isStoppingSession else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        isStoppingSession = true
+        defer {
+            if stateGeneration == capturedGen {
+                isStoppingSession = false
+            }
+        }
+        do {
+            try await service.stopSession(profile: profile, sessionID: sessionID, hostID: hostID)
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            sessionIsLive = false
+            isStreaming = false
+            isStreamClosedForSessionEnd = true
+            cancelPendingReconnect()
+            finishAnyOpenStreamingMessage()
+            if let existing = sessionMetadata {
+                sessionMetadata = NativeChatSessionMetadata(
+                    id: existing.id,
+                    title: existing.title,
+                    agent: existing.agent,
+                    agentDisplayName: existing.agentDisplayName,
+                    cwd: existing.cwd,
+                    workspaceLabel: existing.workspaceLabel,
+                    status: "killed",
+                    backend: existing.backend,
+                    transport: existing.transport,
+                    agentSessionId: existing.agentSessionId,
+                    durable: existing.durable,
+                    skipPermissionsEnabled: existing.skipPermissionsEnabled,
+                    providerDisclosure: existing.providerDisclosure,
+                    approvalDisclosure: existing.approvalDisclosure,
+                    backgroundCommands: [],
+                    fleetMcpAttached: existing.fleetMcpAttached,
+                    notesMcpAttached: existing.notesMcpAttached,
+                    browserMcpAttached: existing.browserMcpAttached,
+                    desktopMcpAttached: existing.desktopMcpAttached,
+                    holderProcessId: existing.holderProcessId,
+                    holderMode: existing.holderMode,
+                    holderDirectReason: existing.holderDirectReason,
+                    busy: false,
+                    rateLimit: existing.rateLimit,
+                    agentMode: existing.agentMode,
+                    additionalDirectories: existing.additionalDirectories,
+                    model: existing.model,
+                    resuming: false,
+                    resumingReason: nil,
+                    gitBranch: existing.gitBranch,
+                    gitStatus: existing.gitStatus,
+                    gitCommit: existing.gitCommit,
+                    worktreeName: existing.worktreeName
+                )
+            }
+            return true
+        } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+            return false
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Schedules automatic continuation after a provider rate limit resets.
+    @discardableResult
+    public func scheduleContinueAfterLimit(profile: ServerProfile?) async -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile,
+              case .codingSession(let sessionID, let hostID, _, _, _, _, _) = target,
+              !isSchedulingRateLimitContinue else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        isSchedulingRateLimitContinue = true
+        defer {
+            if stateGeneration == capturedGen {
+                isSchedulingRateLimitContinue = false
+            }
+        }
+        do {
+            try await service.scheduleContinueAfterLimit(
+                profile: profile,
+                sessionID: sessionID,
+                hostID: hostID
+            )
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            return true
+        } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+            return false
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Refreshes available document workspaces for the Pocket Agent header picker.
+    public func refreshDocWorkspaces(profile: ServerProfile?) async {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile,
+              case .plannerChat(_, let hostID, _, _, _) = target else {
+            return
+        }
+        let capturedGen = stateGeneration
+        if let list = try? await service.fetchDocWorkspaces(profile: profile, hostID: hostID) {
+            guard !isLocked, stateGeneration == capturedGen else { return }
+            docWorkspaces = list
+        }
+    }
+
+    /// Attaches, switches, or detaches (`docWorkspaceID == nil`) a document workspace on the active Pocket Agent chat.
+    @discardableResult
+    public func attachDocWorkspace(_ docWorkspaceID: String?, profile: ServerProfile?) async -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile,
+              case .plannerChat(let chatID, let hostID, _, _, _) = target,
+              !isUpdatingDocWorkspace else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        isUpdatingDocWorkspace = true
+        defer {
+            if stateGeneration == capturedGen {
+                isUpdatingDocWorkspace = false
+            }
+        }
+        do {
+            let updated = try await service.updatePlannerChatDocWorkspace(
+                profile: profile,
+                chatID: chatID,
+                hostID: hostID,
+                docWorkspaceID: docWorkspaceID
+            )
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            if let updated {
+                plannerMetadata = updated
+            }
+            if let wsID = docWorkspaceID, !wsID.isEmpty {
+                if let filesInfo = try? await service.fetchDocWorkspaceFileCount(
+                    profile: profile,
+                    workspaceID: wsID,
+                    hostID: hostID
+                ) {
+                    guard !isLocked, stateGeneration == capturedGen else { return true }
+                    attachedDocWorkspaceFileCount = filesInfo.fileCount
+                    if let ws = filesInfo.workspace {
+                        if let idx = docWorkspaces.firstIndex(where: { $0.id == ws.id }) {
+                            docWorkspaces[idx] = ws
+                        } else {
+                            docWorkspaces.append(ws)
+                        }
+                    }
+                }
+            } else {
+                attachedDocWorkspaceFileCount = 0
+            }
+            return true
+        } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+            return false
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Creates a new document workspace folder on the host and attaches it to the active Pocket Agent chat.
+    @discardableResult
+    public func createAndAttachDocWorkspace(
+        path: String,
+        createPath: Bool,
+        profile: ServerProfile?
+    ) async -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile,
+              case .plannerChat(_, let hostID, _, _, _) = target,
+              !isUpdatingDocWorkspace else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        isUpdatingDocWorkspace = true
+        do {
+            let created = try await service.createDocWorkspace(
+                profile: profile,
+                hostID: hostID,
+                path: path,
+                createPath: createPath
+            )
+            guard !isLocked, stateGeneration == capturedGen else {
+                isUpdatingDocWorkspace = false
+                return false
+            }
+            if !docWorkspaces.contains(where: { $0.id == created.id }) {
+                docWorkspaces.append(created)
+            }
+            isUpdatingDocWorkspace = false
+            return await attachDocWorkspace(created.id, profile: profile)
+        } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+            return false
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            isUpdatingDocWorkspace = false
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    public func browseHostDirectory(
+        path: String?,
+        profile: ServerProfile?
+    ) async throws -> NativeBrowseDirectoryResponse {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile else {
+            throw NativeChatError.appLocked
+        }
+        return try await service.browseHostDirectory(
+            profile: profile,
+            hostID: target?.hostID,
+            path: path
+        )
+    }
+
+    /// Cancels a pending Pocket Agent `check_back_in` wake timer (mirrors `PlannerChatPane.tsx`).
+    public func cancelPlannerWakeTimer(profile: ServerProfile?) async {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile,
+              case .plannerChat(let chatID, let hostID, _, _, _) = target,
+              !isCancellingWakeTimer else {
+            return
+        }
+        let capturedGen = stateGeneration
+        isCancellingWakeTimer = true
+        defer {
+            if stateGeneration == capturedGen {
+                isCancellingWakeTimer = false
+            }
+        }
+        do {
+            try await service.interruptPlannerChat(profile: profile, chatID: chatID, hostID: hostID)
+            guard !isLocked, stateGeneration == capturedGen else { return }
+            if let refreshed = (try? await service.fetchPlannerChatDetail(profile: profile, chatID: chatID, hostID: hostID)) ?? nil {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                plannerMetadata = refreshed
+            } else if let existing = plannerMetadata {
+                plannerMetadata = NativeChatPlannerMetadata(
+                    id: existing.id,
+                    workspaceId: existing.workspaceId,
+                    workspaceName: existing.workspaceName,
+                    title: existing.title,
+                    lastModelId: existing.lastModelId,
+                    skipToolApprovalsEnabled: existing.skipToolApprovalsEnabled,
+                    parentChatId: existing.parentChatId,
+                    docWorkspaceId: existing.docWorkspaceId,
+                    docWorkspaceName: existing.docWorkspaceName,
+                    docWorkspaceAutoApproveEdits: existing.docWorkspaceAutoApproveEdits,
+                    pendingWakeTimer: nil,
+                    pendingSubagentsCount: existing.pendingSubagentsCount,
+                    busy: existing.busy
+                )
+            }
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
     // MARK: - Inline Approval Card Resolution (NEVER Auto-Approves)
 
     /// Resolves an inline pending approval strictly on explicit human button press.
@@ -2165,8 +2787,20 @@ public final class NativeChatStore: ObservableObject {
         let isReplayOrHistory = (source == .history || source == .structuredReplay)
 
         switch event {
+        case .sessionStarted(_, let model, _, _):
+            if let model, !model.isEmpty {
+                let currentMatchesWire = activeModelID != nil && (
+                    activeModelID == model
+                        || availableModels.contains(where: { $0.value == activeModelID && $0.resolvedModel == model })
+                )
+                if !currentMatchesWire {
+                    activeModelID = model
+                }
+            }
+
         case .userPrompt(let id, let text, let attachmentNames, let hasImage):
             finishAnyOpenStreamingMessage()
+            rateLimit = nil
             if hasImage {
                 promptHasImageIDs.insert("msg:\(id)")
             }
@@ -2272,6 +2906,9 @@ public final class NativeChatStore: ObservableObject {
 
         case .toolUse(let id, let name, let summary, let filePath, let inputPreview):
             finishAnyOpenStreamingMessage()
+            if let filePath, !filePath.isEmpty, !touchedFiles.contains(filePath) {
+                touchedFiles.append(filePath)
+            }
             timeline.append(.toolCall(NativeChatToolCallItem(
                 id: id,
                 name: name,
@@ -2338,6 +2975,13 @@ public final class NativeChatStore: ObservableObject {
                 if !isError {
                     flushNextLocalFollowUpIfReady()
                 }
+                if let profile = activeProfile, let currentTarget = target {
+                    scheduleHeaderMetadataRefresh(
+                        profile: profile,
+                        target: currentTarget,
+                        generation: stateGeneration
+                    )
+                }
             }
             streamTick &+= 1
 
@@ -2399,6 +3043,39 @@ public final class NativeChatStore: ObservableObject {
                 queuedPromptCount = prompts.count
             }
 
+        case .modelsAvailable(let models):
+            availableModels = models
+
+        case .modelChanged(let model):
+            activeModelID = model
+
+        case .modesAvailable(let modes):
+            availableModes = modes
+
+        case .modeChanged(let mode):
+            activeModeID = mode
+
+        case .contextUsage(let usedTokens, let contextWindow):
+            contextUsage = NativeContextUsage(usedTokens: usedTokens, contextWindow: contextWindow)
+
+        case .rateLimit(let limit):
+            rateLimit = limit
+
+        case .conversationReset(let newConversationID):
+            timeline = [
+                .notice(
+                    id: "reset_\(newConversationID)",
+                    level: "info",
+                    text: "Conversation cleared."
+                )
+            ]
+            promptHasImageIDs.removeAll()
+            pendingApprovals = []
+            seenEventKeys = []
+            touchedFiles = []
+            contextUsage = nil
+            streamTick &+= 1
+
         case .unknown:
             break
         }
@@ -2435,6 +3112,8 @@ public final class NativeChatStore: ObservableObject {
                 promptHasImageIDs.removeAll()
                 pendingApprovals = []
                 seenEventKeys = []
+                touchedFiles = []
+                contextUsage = nil
             }
             if let epoch {
                 lastStructuredEpoch = epoch
@@ -2541,6 +3220,20 @@ public final class NativeChatStore: ObservableObject {
                 syncPublishedQueueFromStore()
             } else {
                 queuedPromptCount = max(0, queuedPromptCount - 1)
+            }
+
+        case .sessionMetadata(let meta):
+            sessionMetadata = meta.mergingGitMetadata(from: sessionMetadata)
+            if activeModeID == nil, let mode = meta.agentMode, !mode.isEmpty {
+                activeModeID = mode
+            }
+            if activeModelID == nil, let model = meta.model, !model.isEmpty {
+                activeModelID = model
+            }
+            if let limit = meta.rateLimit {
+                rateLimit = limit
+            } else if !meta.busy && meta.rateLimit == nil {
+                // Keep any client-observed rateLimit until a new prompt clears it.
             }
 
         case .pong, .unknown:
@@ -2702,6 +3395,7 @@ public final class NativeChatStore: ObservableObject {
             promptHasImageIDs.removeAll()
             pendingApprovals = []
             seenEventKeys = []
+            touchedFiles = []
             isStreaming = false
             for event in history {
                 applyEvent(event, source: .history)
@@ -2951,6 +3645,8 @@ public final class NativeChatStore: ObservableObject {
         observerTask = nil
         activeTurnTask?.cancel()
         activeTurnTask = nil
+        metadataRefreshTask?.cancel()
+        metadataRefreshTask = nil
         if deferSessionEditSocketClose,
            let currentSocket = structuredSocket,
            let editSocket = inFlightSessionServerEditSocket,

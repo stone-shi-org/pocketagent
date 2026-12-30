@@ -417,9 +417,25 @@ public struct MacMenuBarView: View {
 
     private var ciFailuresSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Label("Failing CI Builds", systemImage: "xmark.octagon.fill")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.red)
+            HStack {
+                Label("Failing CI Builds", systemImage: "xmark.octagon.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.red)
+                Spacer()
+                Button("Clear all") {
+                    guard !appState.isLocked else { return }
+                    Task { @MainActor in
+                        _ = await appState.attentionInboxStore.clearAllCIFailures(
+                            profile: appState.serverStore.activeProfile
+                        )
+                    }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .disabled(appState.isLocked || appState.attentionInboxStore.isClearingAllCIFailures)
+                .help("Mark all failed CI builds as seen")
+            }
 
             ForEach(appState.attentionInboxStore.ciFailures.prefix(5)) { item in
                 HStack(spacing: 8) {
@@ -457,6 +473,28 @@ public struct MacMenuBarView: View {
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
+
+                    Button {
+                        guard !appState.isLocked else { return }
+                        Task { @MainActor in
+                            _ = await appState.attentionInboxStore.dismissCIFailure(
+                                itemID: item.id,
+                                profile: appState.serverStore.activeProfile
+                            )
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(
+                        appState.isLocked
+                            || appState.attentionInboxStore.inFlightDismissCIIDs.contains(item.id)
+                            || appState.attentionInboxStore.isClearingAllCIFailures
+                    )
+                    .help("Mark this failed CI build as seen")
+                    .accessibilityLabel("Dismiss \(item.repoName)")
                 }
                 .padding(8)
                 .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))

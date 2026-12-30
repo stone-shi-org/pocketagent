@@ -43,6 +43,7 @@ public struct AttentionInboxWebEventPayload: Codable, Equatable, Hashable, Senda
     public enum Kind: String, Codable, Equatable, Hashable, Sendable {
         case approvalResolved = "approval-resolved"
         case ciFailureSent = "ci-failure-sent"
+        case ciFailuresSeen = "ci-failures-seen"
         case digestToggled = "digest-toggled"
     }
 
@@ -391,6 +392,14 @@ public enum AttentionCISendOutcome: Equatable, Sendable {
     case failed(String)
 }
 
+public enum AttentionCIMarkSeenOutcome: Equatable, Sendable {
+    case marked(markedCount: Int)
+    case deniedWhileLocked
+    case staleGeneration
+    case needsReauth
+    case failed(String)
+}
+
 public enum AttentionDigestToggleOutcome: Equatable, Sendable {
     case toggled(line: Int, checked: Bool, newVersion: String)
     case conflictReloaded
@@ -641,11 +650,25 @@ public protocol AttentionInboxService: Sendable {
         item: AttentionCIFailureItem
     ) async -> AttentionCISendOutcome
 
+    func markCIFailuresSeen(
+        profile: ServerProfile,
+        items: [AttentionCIFailureItem]?
+    ) async -> AttentionCIMarkSeenOutcome
+
     func toggleDigestCheckbox(
         profile: ServerProfile,
         digest: AttentionDigestDocument,
         line: Int
     ) async -> AttentionDigestToggleOutcome
+}
+
+public extension AttentionInboxService {
+    func markCIFailuresSeen(
+        profile: ServerProfile,
+        items: [AttentionCIFailureItem]?
+    ) async -> AttentionCIMarkSeenOutcome {
+        .marked(markedCount: items?.count ?? 0)
+    }
 }
 
 public enum AttentionInboxRequestBuilder {
@@ -693,6 +716,80 @@ public enum AttentionInboxRequestBuilder {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         req.httpBody = body
+        return req
+    }
+
+    /// Builds `POST /api/ci/agent-builds/seen` (standalone: `{ "ids": [...] }` or `{}`)
+    /// or `POST /api/hub/ci/agent-builds/seen` (Hub: `{ "items": [{ "hostId", "id" }] }` or `{}`).
+    public static func markCIFailuresSeenRequest(
+        baseURLString: String,
+        serverKind: ServerKind,
+        items: [AttentionCIFailureItem]?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard let normalized = try? ServerURLNormalizer.normalize(baseURLString) else {
+            return nil
+        }
+
+        let path = serverKind == .hub ? "/api/hub/ci/agent-builds/seen" : "/api/ci/agent-builds/seen"
+        guard let url = URL(string: "\(normalized)\(path)") else {
+            return nil
+        }
+
+        let bodyData: Data
+        if let items, !items.isEmpty {
+            if serverKind == .hub {
+                struct HubItem: Encodable {
+                    let hostId: String
+                    let id: String
+                }
+                struct HubBody: Encodable {
+                    let items: [HubItem]?
+                    let ids: [String]?
+                }
+                var hubItems: [HubItem] = []
+                var fallbackIDs: [String] = []
+                for item in items {
+                    guard NativeChromeValidator.isValidOpaqueID(item.watchID) else { return nil }
+                    if let hostID = item.hostID, !hostID.isEmpty {
+                        guard NativeChromeValidator.isValidOpaqueID(hostID) else { return nil }
+                        hubItems.append(HubItem(hostId: hostID, id: item.watchID))
+                    } else {
+                        fallbackIDs.append(item.watchID)
+                    }
+                }
+                guard let encoded = try? JSONEncoder().encode(HubBody(
+                    items: hubItems.isEmpty ? nil : hubItems,
+                    ids: fallbackIDs.isEmpty ? nil : fallbackIDs
+                )) else {
+                    return nil
+                }
+                bodyData = encoded
+            } else {
+                struct StandaloneBody: Encodable {
+                    let ids: [String]
+                }
+                var ids: [String] = []
+                for item in items {
+                    guard NativeChromeValidator.isValidOpaqueID(item.watchID) else { return nil }
+                    ids.append(item.watchID)
+                }
+                guard let encoded = try? JSONEncoder().encode(StandaloneBody(ids: ids)) else {
+                    return nil
+                }
+                bodyData = encoded
+            }
+        } else {
+            bodyData = Data("{}".utf8)
+        }
+
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.httpBody = bodyData
         return req
     }
 
@@ -822,12 +919,19 @@ private struct InboxCIBuildWatchDTO: Decodable {
     let chatId: String?
     let chatTitle: String
     let state: String
+    let unseen: Bool?
+    let seenAt: Int64?
     let primaryBuildKey: String?
     let finishedAt: Int64?
     let hostId: String?
     let hostLabel: String?
     let label: String?
     let chatUrl: String?
+}
+
+private struct InboxMarkCISeenResponseDTO: Decodable {
+    let ok: Bool
+    let marked: Int?
 }
 
 private struct InboxCIBuildsListDTO: Decodable {
@@ -1128,6 +1232,44 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
         }
     }
 
+    public func markCIFailuresSeen(
+        profile: ServerProfile,
+        items: [AttentionCIFailureItem]?
+    ) async -> AttentionCIMarkSeenOutcome {
+        guard let baseURL = profile.url,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString) else {
+            return .failed("Invalid server URL.")
+        }
+        guard let cookieHeader = await cookieProvider.cookieHeader(for: baseURL),
+              !cookieHeader.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .needsReauth
+        }
+        guard let request = AttentionInboxRequestBuilder.markCIFailuresSeenRequest(
+            baseURLString: profile.urlString,
+            serverKind: profile.kind,
+            items: items,
+            cookieHeader: cookieHeader
+        ) else {
+            return .failed("Could not build mark-seen request.")
+        }
+
+        do {
+            let (data, http) = try await transport.data(for: request, originGuard: originGuard)
+            if http.statusCode == 401 || http.statusCode == 403 {
+                return .needsReauth
+            }
+            guard (200...299).contains(http.statusCode) else {
+                return .failed(extractErrorMessage(from: data) ?? "Could not dismiss CI builds (HTTP \(http.statusCode)).")
+            }
+            let dto = try? JSONDecoder().decode(InboxMarkCISeenResponseDTO.self, from: data)
+            return .marked(markedCount: dto?.marked ?? (items?.count ?? 0))
+        } catch let error as HeadlessClientError {
+            return .failed(error.localizedDescription)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
     public func toggleDigestCheckbox(
         profile: ServerProfile,
         digest: AttentionDigestDocument,
@@ -1400,7 +1542,7 @@ public struct AttentionInboxClient: AttentionInboxService, Sendable {
                 return ([], "Could not decode failed CI builds.")
             }
             let failed = decoded.items
-                .filter { $0.state == "failed" }
+                .filter { $0.state == "failed" && ($0.unseen ?? ($0.seenAt == nil)) }
                 .prefix(25)
                 .map { watch -> AttentionCIFailureItem in
                     let route: String

@@ -555,9 +555,18 @@ public struct AttentionInboxView: View {
         Section {
             ForEach(inboxStore.ciFailures) { item in
                 ciFailureRow(item)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            handleDismissCIFailure(item)
+                        } label: {
+                            Label("Dismiss", systemImage: "checkmark.circle")
+                        }
+                        .tint(PocketTheme.textDim)
+                        .accessibilityIdentifier("inbox.ci.swipeDismiss.\(item.watchID)")
+                    }
             }
         } header: {
-            HStack {
+            HStack(spacing: 8) {
                 Label("Failed CI Builds", systemImage: "xmark.octagon.fill")
                     .foregroundStyle(PocketTheme.warn)
                 Spacer()
@@ -567,13 +576,29 @@ public struct AttentionInboxView: View {
                     .padding(.vertical, 2)
                     .background(PocketTheme.warn.opacity(0.14), in: Capsule())
                     .foregroundStyle(PocketTheme.warn)
+                Button {
+                    handleClearAllCIFailures()
+                } label: {
+                    if inboxStore.isClearingAllCIFailures {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Text("Clear all")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(PocketTheme.accent)
+                .disabled(appLock.isLocked || inboxStore.isClearingAllCIFailures || !inboxStore.inFlightDismissCIIDs.isEmpty)
+                .accessibilityIdentifier("inbox.ci.clearAll")
             }
         }
         .accessibilityIdentifier("inbox.ciSection")
     }
 
     private func ciFailureRow(_ item: AttentionCIFailureItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isDismissing = inboxStore.inFlightDismissCIIDs.contains(item.id) || inboxStore.isClearingAllCIFailures
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 16, weight: .semibold))
@@ -609,6 +634,27 @@ public struct AttentionInboxView: View {
                         .foregroundStyle(PocketTheme.textDim)
                         .lineLimit(1)
                 }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    handleDismissCIFailure(item)
+                } label: {
+                    if isDismissing {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.textDim)
+                            .padding(6)
+                            .background(PocketTheme.elevated, in: Circle())
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(appLock.isLocked || isDismissing)
+                .accessibilityLabel("Dismiss failed CI build \(item.repoName)")
+                .accessibilityIdentifier("inbox.ci.dismiss.\(item.watchID)")
             }
 
             HStack(spacing: 8) {
@@ -1017,6 +1063,54 @@ public struct AttentionInboxView: View {
             case .needsReauth:
                 HapticsManager.shared.trigger(.error, isLocked: appLock.isLocked)
                 showFeedback("Sign in required to send CI failure logs.", isError: true)
+            case .failed(let message):
+                HapticsManager.shared.trigger(.error, isLocked: appLock.isLocked)
+                showFeedback(message, isError: true)
+            case .deniedWhileLocked, .staleGeneration:
+                break
+            }
+        }
+    }
+
+    private func handleDismissCIFailure(_ item: AttentionCIFailureItem) {
+        guard !appLock.isLocked else { return }
+        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+        Task {
+            let outcome = await inboxStore.dismissCIFailure(itemID: item.id, profile: profile)
+            switch outcome {
+            case .marked:
+                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                showFeedback("Marked CI build as seen.", isError: false)
+                onInboxWebEvent(AttentionInboxWebEventPayload(
+                    kind: .ciFailuresSeen,
+                    watchId: item.watchID,
+                    hostId: item.hostID
+                ))
+            case .needsReauth:
+                HapticsManager.shared.trigger(.error, isLocked: appLock.isLocked)
+                showFeedback("Sign in required to dismiss CI builds.", isError: true)
+            case .failed(let message):
+                HapticsManager.shared.trigger(.error, isLocked: appLock.isLocked)
+                showFeedback(message, isError: true)
+            case .deniedWhileLocked, .staleGeneration:
+                break
+            }
+        }
+    }
+
+    private func handleClearAllCIFailures() {
+        guard !appLock.isLocked else { return }
+        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+        Task {
+            let outcome = await inboxStore.clearAllCIFailures(profile: profile)
+            switch outcome {
+            case .marked:
+                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                showFeedback("Cleared failed CI builds.", isError: false)
+                onInboxWebEvent(AttentionInboxWebEventPayload(kind: .ciFailuresSeen))
+            case .needsReauth:
+                HapticsManager.shared.trigger(.error, isLocked: appLock.isLocked)
+                showFeedback("Sign in required to dismiss CI builds.", isError: true)
             case .failed(let message):
                 HapticsManager.shared.trigger(.error, isLocked: appLock.isLocked)
                 showFeedback(message, isError: true)

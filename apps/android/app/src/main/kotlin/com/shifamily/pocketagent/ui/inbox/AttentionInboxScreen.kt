@@ -95,6 +95,7 @@ import com.shifamily.pocketagent.core.AttentionApprovalActionOutcome
 import com.shifamily.pocketagent.core.AttentionApprovalDecision
 import com.shifamily.pocketagent.core.AttentionApprovalItem
 import com.shifamily.pocketagent.core.AttentionCIFailureItem
+import com.shifamily.pocketagent.core.AttentionCIMarkSeenOutcome
 import com.shifamily.pocketagent.core.AttentionCISendOutcome
 import com.shifamily.pocketagent.core.AttentionCISendState
 import com.shifamily.pocketagent.core.AttentionDigestCheckboxItem
@@ -321,6 +322,72 @@ fun AttentionInboxScreen(
 
                 AttentionCISendOutcome.DeniedWhileLocked,
                 AttentionCISendOutcome.StaleGeneration,
+                -> Unit
+            }
+        }
+    }
+
+    fun handleDismissCIFailure(item: AttentionCIFailureItem) {
+        if (isLocked) return
+        onHaptic(NativeHapticStyle.LIGHT)
+        coroutineScope.launch {
+            when (val outcome = inboxStore.dismissCIFailure(itemId = item.id, profile = profile)) {
+                is AttentionCIMarkSeenOutcome.Marked -> {
+                    onHaptic(NativeHapticStyle.SUCCESS)
+                    showFeedback("Marked CI build as seen.", isError = false)
+                    onInboxWebEvent(
+                        AttentionInboxWebEventPayload(
+                            kind = AttentionInboxWebEventKind.CI_FAILURES_SEEN,
+                            watchId = item.watchId,
+                            hostId = item.hostId,
+                        ),
+                    )
+                }
+
+                AttentionCIMarkSeenOutcome.NeedsReauth -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback("Sign in required to dismiss CI builds.", isError = true)
+                }
+
+                is AttentionCIMarkSeenOutcome.Failed -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback(outcome.message, isError = true)
+                }
+
+                AttentionCIMarkSeenOutcome.DeniedWhileLocked,
+                AttentionCIMarkSeenOutcome.StaleGeneration,
+                -> Unit
+            }
+        }
+    }
+
+    fun handleClearAllCIFailures() {
+        if (isLocked) return
+        onHaptic(NativeHapticStyle.LIGHT)
+        coroutineScope.launch {
+            when (val outcome = inboxStore.clearAllCIFailures(profile = profile)) {
+                is AttentionCIMarkSeenOutcome.Marked -> {
+                    onHaptic(NativeHapticStyle.SUCCESS)
+                    showFeedback("Cleared failed CI builds.", isError = false)
+                    onInboxWebEvent(
+                        AttentionInboxWebEventPayload(
+                            kind = AttentionInboxWebEventKind.CI_FAILURES_SEEN,
+                        ),
+                    )
+                }
+
+                AttentionCIMarkSeenOutcome.NeedsReauth -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback("Sign in required to dismiss CI builds.", isError = true)
+                }
+
+                is AttentionCIMarkSeenOutcome.Failed -> {
+                    onHaptic(NativeHapticStyle.ERROR)
+                    showFeedback(outcome.message, isError = true)
+                }
+
+                AttentionCIMarkSeenOutcome.DeniedWhileLocked,
+                AttentionCIMarkSeenOutcome.StaleGeneration,
                 -> Unit
             }
         }
@@ -858,16 +925,44 @@ fun AttentionInboxScreen(
                                         accent = PocketColors.Warn,
                                         badgeText = "${uiState.ciFailures.size}",
                                         testTag = "inbox.ciSection",
+                                        trailingAction = {
+                                            TextButton(
+                                                onClick = { handleClearAllCIFailures() },
+                                                enabled = !isLocked && !uiState.isClearingAllCIFailures && uiState.inFlightDismissCIIds.isEmpty(),
+                                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                                modifier = Modifier
+                                                    .height(28.dp)
+                                                    .testTag("inbox.ci.clearAll"),
+                                            ) {
+                                                if (uiState.isClearingAllCIFailures) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(12.dp),
+                                                        strokeWidth = 2.dp,
+                                                        color = PocketColors.Accent,
+                                                    )
+                                                } else {
+                                                    Text(
+                                                        text = "Clear all",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = PocketColors.Accent,
+                                                    )
+                                                }
+                                            }
+                                        },
                                     )
                                 }
                                 items(
                                     items = uiState.ciFailures,
                                     key = { "ci.${it.id}" },
                                 ) { item ->
+                                    val isDismissing = item.id in uiState.inFlightDismissCIIds || uiState.isClearingAllCIFailures
                                     CIFailureCard(
                                         item = item,
                                         isLocked = isLocked,
+                                        isDismissing = isDismissing,
                                         onSendFailure = { handleSendCIFailure(item) },
+                                        onDismiss = { handleDismissCIFailure(item) },
                                         onViewLogs = onOpenCiLogViewer?.let { cb ->
                                             {
                                                 if (!isLocked) {
@@ -1175,6 +1270,7 @@ private fun InboxSectionHeader(
     accent: Color,
     badgeText: String,
     testTag: String,
+    trailingAction: (@Composable () -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -1201,17 +1297,23 @@ private fun InboxSectionHeader(
                 color = accent,
             )
         }
-        Box(
-            modifier = Modifier
-                .background(accent.copy(alpha = 0.14f), CircleShape)
-                .padding(horizontal = 8.dp, vertical = 2.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = badgeText,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.Bold,
-                color = accent,
-            )
+            Box(
+                modifier = Modifier
+                    .background(accent.copy(alpha = 0.14f), CircleShape)
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = accent,
+                )
+            }
+            trailingAction?.invoke()
         }
     }
 }
@@ -1550,90 +1652,171 @@ private fun ApprovalTriageCard(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CIFailureCard(
     item: AttentionCIFailureItem,
     isLocked: Boolean,
+    isDismissing: Boolean,
     onSendFailure: () -> Unit,
+    onDismiss: () -> Unit,
     onViewLogs: (() -> Unit)? = null,
     onOpenRoute: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+    val canSwipeDismiss = !isLocked && !isDismissing
+    val dismissState = rememberSwipeToDismissBoxState(
+        confirmValueChange = { target ->
+            if (target == SwipeToDismissBoxValue.EndToStart && canSwipeDismiss) {
+                onDismiss()
+                false
+            } else {
+                target == SwipeToDismissBoxValue.Settled
+            }
+        },
+        positionalThreshold = { totalDistance -> totalDistance * 0.42f },
+    )
+
+    SwipeToDismissBox(
+        state = dismissState,
+        enableDismissFromStartToEnd = false,
+        enableDismissFromEndToStart = canSwipeDismiss,
         modifier = modifier
             .fillMaxWidth()
-            .testTag("inbox.ciRow.${item.watchId}"),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .testTag("inbox.ciSwipe.${item.watchId}"),
+        backgroundContent = {
+            val isEndToStart = dismissState.dismissDirection == SwipeToDismissBoxValue.EndToStart
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        if (isEndToStart) PocketColors.TextDim else PocketColors.Elevated,
+                        RoundedCornerShape(14.dp),
+                    )
+                    .padding(horizontal = 20.dp),
+                contentAlignment = Alignment.CenterEnd,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Cancel,
-                    contentDescription = null,
-                    tint = PocketColors.Danger,
-                    modifier = Modifier
-                        .padding(top = 2.dp)
-                        .size(18.dp),
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
+                if (isEndToStart) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = item.repoName.ifEmpty { "CI Build" },
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = "Dismiss",
+                            color = Color.White,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.labelLarge,
                         )
-                        item.buildKey?.takeIf { it.isNotEmpty() }?.let { key ->
-                            Text(
-                                text = key,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Danger,
-                                modifier = Modifier
-                                    .background(PocketColors.Danger.copy(alpha = 0.12f), CircleShape)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                maxLines = 1,
-                            )
-                        }
-                        item.hostLabel?.takeIf { it.isNotEmpty() }?.let { host ->
-                            Text(
-                                text = host,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
-                                modifier = Modifier
-                                    .background(PocketColors.Elevated, CircleShape)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                maxLines = 1,
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Dismiss",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
-                    Text(
-                        text = "${item.branch} · ${item.chatTitle}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
             }
+        },
+        content = {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = PocketColors.Background,
+                border = BorderStroke(1.dp, PocketColors.Border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("inbox.ciRow.${item.watchId}"),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Cancel,
+                            contentDescription = null,
+                            tint = PocketColors.Danger,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .size(18.dp),
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = item.repoName.ifEmpty { "CI Build" },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PocketColors.Text,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                item.buildKey?.takeIf { it.isNotEmpty() }?.let { key ->
+                                    Text(
+                                        text = key,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = PocketColors.Danger,
+                                        modifier = Modifier
+                                            .background(PocketColors.Danger.copy(alpha = 0.12f), CircleShape)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        maxLines = 1,
+                                    )
+                                }
+                                item.hostLabel?.takeIf { it.isNotEmpty() }?.let { host ->
+                                    Text(
+                                        text = host,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = PocketColors.TextDim,
+                                        modifier = Modifier
+                                            .background(PocketColors.Elevated, CircleShape)
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "${item.branch} · ${item.chatTitle}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PocketColors.TextDim,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            enabled = canSwipeDismiss,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .testTag("inbox.ci.dismiss.${item.watchId}")
+                                .semantics { contentDescription = "Dismiss failed CI build ${item.repoName}" },
+                        ) {
+                            if (isDismissing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = PocketColors.TextDim,
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Dismiss",
+                                    tint = PocketColors.TextDim,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1783,6 +1966,8 @@ private fun CIFailureCard(
             }
         }
     }
+        },
+    )
 }
 
 @Composable

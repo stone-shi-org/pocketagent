@@ -2265,6 +2265,7 @@ public struct MacNativeHomeView: View {
                     profile: profile,
                     target: target,
                     isInspectorOpen: isInspectorOpen,
+                    projects: homeStore.projects,
                     onOpenFullWebView: { hashRoute in
                         onOpenWebRoute(hashRoute, .fullWebView)
                     },
@@ -2279,6 +2280,33 @@ public struct MacNativeHomeView: View {
                             onOpenFileBrowser(fileReq)
                         } else {
                             onOpenFilesInspector()
+                        }
+                    },
+                    onOpenFilePath: { relativePath in
+                        if let baseReq = MacOpsPolicy.resolveFileBrowserRequest(for: target) {
+                            onOpenFileBrowser(FileBrowserOpenRequest(
+                                source: baseReq.source,
+                                initialPath: relativePath
+                            ))
+                        } else {
+                            onOpenFilesInspector()
+                        }
+                    },
+                    onSelectTarget: { nextTarget in
+                        router.selectNativeTarget(nextTarget)
+                    },
+                    onOpenDocWorkspace: { wsID, wsName in
+                        router.selectNativeTarget(.docWorkspace(
+                            workspaceID: wsID,
+                            hostID: target.hostID,
+                            name: wsName
+                        ))
+                    },
+                    onOpenVoiceMode: onOpenVoiceMode,
+                    onSessionStopped: {
+                        Task { @MainActor in
+                            await homeStore.refresh(for: profile)
+                            await appState.refreshAll()
                         }
                     },
                     onToggleInspector: onToggleInspector,

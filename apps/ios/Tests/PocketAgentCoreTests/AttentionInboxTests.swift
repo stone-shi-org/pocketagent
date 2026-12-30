@@ -73,12 +73,14 @@ private final class StubAttentionInboxService: AttentionInboxService, @unchecked
     var snapshotResult: Result<AttentionInboxSnapshot, Error> = .success(AttentionInboxSnapshot())
     var approvalOutcome: AttentionApprovalActionOutcome = .resolved(approvalID: "ap-1", decision: .allow)
     var ciOutcome: AttentionCISendOutcome = .sent(watchID: "w-1", delivery: "sent", targetRoute: "#/s/s-1")
+    var ciMarkSeenOutcome: AttentionCIMarkSeenOutcome = .marked(markedCount: 1)
     var toggleOutcome: AttentionDigestToggleOutcome = .toggled(line: 10, checked: true, newVersion: "ver-22222222")
     var fetchDelayNs: UInt64 = 0
     var approvalDelayNs: UInt64 = 0
 
     private var _approvalCalls: [(itemID: String, decision: AttentionApprovalDecision)] = []
     private var _ciCalls: [String] = []
+    private var _markSeenCalls: [[String]?] = []
     private var _toggleCalls: [(path: String, line: Int, baseVersion: String)] = []
     private var _fetchCount = 0
 
@@ -91,6 +93,11 @@ private final class StubAttentionInboxService: AttentionInboxService, @unchecked
         lock.lock()
         defer { lock.unlock() }
         return _ciCalls
+    }
+    var markSeenCalls: [[String]?] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _markSeenCalls
     }
     var toggleCalls: [(path: String, line: Int, baseVersion: String)] {
         lock.lock()
@@ -167,6 +174,16 @@ private final class StubAttentionInboxService: AttentionInboxService, @unchecked
         item: AttentionCIFailureItem
     ) async -> AttentionCISendOutcome {
         recordCIAndTakeOutcome(watchID: item.watchID)
+    }
+
+    func markCIFailuresSeen(
+        profile: ServerProfile,
+        items: [AttentionCIFailureItem]?
+    ) async -> AttentionCIMarkSeenOutcome {
+        lock.withLock {
+            _markSeenCalls.append(items?.map(\.watchID))
+            return ciMarkSeenOutcome
+        }
     }
 
     func toggleDigestCheckbox(
@@ -739,5 +756,216 @@ final class AttentionInboxTests: XCTestCase {
         ) { error in
             XCTAssertEqual(error as? BridgeMessageError, .invalidField("section"))
         }
+    }
+
+    // MARK: - PA-431 §5: CI Failure Unseen/SeenAt Filtering & Dismiss / Clear All
+
+    func testFetchCIFailuresFiltersByUnseenAndSeenAtWithLegacyFallback() async throws {
+        let profile = try Self.makeProfile(kind: .standalone)
+        let ciPayload = #"""
+        {
+          "items": [
+            {
+              "id": "w-unseen-true",
+              "repoName": "repo-a",
+              "branch": "main",
+              "chatKind": "session",
+              "sessionId": "s1",
+              "chatTitle": "Unseen true",
+              "state": "failed",
+              "unseen": true,
+              "seenAt": null
+            },
+            {
+              "id": "w-unseen-false",
+              "repoName": "repo-b",
+              "branch": "main",
+              "chatKind": "session",
+              "sessionId": "s2",
+              "chatTitle": "Already seen flag",
+              "state": "failed",
+              "unseen": false,
+              "seenAt": 1700000000000
+            },
+            {
+              "id": "w-seen-at-only",
+              "repoName": "repo-c",
+              "branch": "main",
+              "chatKind": "session",
+              "sessionId": "s3",
+              "chatTitle": "SeenAt populated without unseen field",
+              "state": "failed",
+              "seenAt": 1700000001234
+            },
+            {
+              "id": "w-legacy-absent",
+              "repoName": "repo-d",
+              "branch": "main",
+              "chatKind": "session",
+              "sessionId": "s4",
+              "chatTitle": "Legacy backend omits unseen and seenAt",
+              "state": "failed"
+            },
+            {
+              "id": "w-passed-unseen",
+              "repoName": "repo-e",
+              "branch": "main",
+              "chatKind": "session",
+              "sessionId": "s5",
+              "chatTitle": "Passed build",
+              "state": "passed",
+              "unseen": true,
+              "seenAt": null
+            }
+          ]
+        }
+        """#
+        let transport = MockInboxTransport { request in
+            switch request.url?.path ?? "" {
+            case "/api/sessions": return (Data(#"{"sessions":[]}"#.utf8), 200, [:])
+            case "/api/planner/chats": return (Data(#"{"chats":[]}"#.utf8), 200, [:])
+            case "/api/ci/agent-builds": return (Data(ciPayload.utf8), 200, [:])
+            case "/api/notes/vaults": return (Data(#"{"vaults":[]}"#.utf8), 200, [:])
+            default: return (Data("{}".utf8), 404, [:])
+            }
+        }
+        let client = AttentionInboxClient(
+            transport: transport,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=testcookie")
+        )
+
+        let snapshot = try await client.fetchSnapshot(profile: profile, activeHostID: nil, asOfDate: "2026-12-29")
+        XCTAssertEqual(snapshot.ciFailures.map(\.watchID), ["w-unseen-true", "w-legacy-absent"])
+    }
+
+    func testMarkCIFailuresSeenStandaloneAndHubRequestBodies() async throws {
+        let standalone = try Self.makeProfile(kind: .standalone)
+        let hub = try Self.makeProfile(kind: .hub)
+
+        let standaloneTransport = MockInboxTransport { _ in
+            (Data(#"{"ok":true,"marked":1}"#.utf8), 200, [:])
+        }
+        let standaloneClient = AttentionInboxClient(
+            transport: standaloneTransport,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=testcookie")
+        )
+        let singleItem = AttentionCIFailureItem(
+            watchID: "watch-101",
+            hostID: nil,
+            repoName: "pocketagent",
+            branch: "feature/ui",
+            chatTitle: "UI fixes",
+            chatRoute: "#/s/s1"
+        )
+
+        let standaloneSingle = await standaloneClient.markCIFailuresSeen(profile: standalone, items: [singleItem])
+        XCTAssertEqual(standaloneSingle, .marked(markedCount: 1))
+        let req1 = try XCTUnwrap(standaloneTransport.recordedRequests.last)
+        XCTAssertEqual(req1.method, "POST")
+        XCTAssertEqual(req1.path, "/api/ci/agent-builds/seen")
+        let json1 = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data((req1.bodyString ?? "").utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(json1["ids"] as? [String], ["watch-101"])
+
+        let standaloneAll = await standaloneClient.markCIFailuresSeen(profile: standalone, items: nil)
+        XCTAssertEqual(standaloneAll, .marked(markedCount: 1))
+        let req2 = try XCTUnwrap(standaloneTransport.recordedRequests.last)
+        XCTAssertEqual(req2.path, "/api/ci/agent-builds/seen")
+        XCTAssertEqual(req2.bodyString, "{}")
+
+        // Hub request uses `POST /api/hub/ci/agent-builds/seen` with `items: [{ hostId, id }]` (or `{}` for clear all).
+        let hubTransport = MockInboxTransport { _ in
+            (Data(#"{"ok":true,"marked":2,"results":[{"hostId":"dev01","ok":true,"marked":2}]}"#.utf8), 200, [:])
+        }
+        let hubClient = AttentionInboxClient(
+            transport: hubTransport,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_hub_sid=hubcookie")
+        )
+        let hubItem = AttentionCIFailureItem(
+            watchID: "watch-202",
+            hostID: "dev01",
+            hostLabel: "dev01",
+            repoName: "pocketagent",
+            branch: "master",
+            chatTitle: "Hub build",
+            chatRoute: "#/h/dev01/s/s2"
+        )
+
+        let hubSingle = await hubClient.markCIFailuresSeen(profile: hub, items: [hubItem])
+        XCTAssertEqual(hubSingle, .marked(markedCount: 2))
+        let req3 = try XCTUnwrap(hubTransport.recordedRequests.last)
+        XCTAssertEqual(req3.method, "POST")
+        XCTAssertEqual(req3.path, "/api/hub/ci/agent-builds/seen")
+        let json3 = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data((req3.bodyString ?? "").utf8)) as? [String: Any]
+        )
+        let itemsArr = try XCTUnwrap(json3["items"] as? [[String: String]])
+        XCTAssertEqual(itemsArr.count, 1)
+        XCTAssertEqual(itemsArr[0]["hostId"], "dev01")
+        XCTAssertEqual(itemsArr[0]["id"], "watch-202")
+
+        let hubAll = await hubClient.markCIFailuresSeen(profile: hub, items: nil)
+        XCTAssertEqual(hubAll, .marked(markedCount: 2))
+        let req4 = try XCTUnwrap(hubTransport.recordedRequests.last)
+        XCTAssertEqual(req4.path, "/api/hub/ci/agent-builds/seen")
+        XCTAssertEqual(req4.bodyString, "{}")
+
+        // 401/403 maps cleanly to `.needsReauth`.
+        let unauthTransport = MockInboxTransport { _ in (Data(), 401, [:]) }
+        let unauthClient = AttentionInboxClient(
+            transport: unauthTransport,
+            cookieProvider: StaticCookieProvider(cookie: "pocketagent_sid=expired")
+        )
+        let unauthOutcome = await unauthClient.markCIFailuresSeen(profile: standalone, items: [singleItem])
+        XCTAssertEqual(unauthOutcome, .needsReauth)
+    }
+
+    @MainActor
+    func testStoreDismissAndClearAllCIFailuresRespectLockAndReauth() async throws {
+        let profile = try Self.makeProfile(kind: .standalone)
+        let service = StubAttentionInboxService()
+        let ci1 = AttentionCIFailureItem(watchID: "w1", repoName: "repo1", branch: "main", chatTitle: "T1", chatRoute: "#/s/1")
+        let ci2 = AttentionCIFailureItem(watchID: "w2", repoName: "repo2", branch: "main", chatTitle: "T2", chatRoute: "#/s/2")
+        service.snapshotResult = .success(AttentionInboxSnapshot(ciFailures: [ci1, ci2]))
+
+        let store = AttentionInboxStore(service: service)
+        await store.refresh(for: profile)
+        XCTAssertEqual(store.ciFailures.count, 2)
+        XCTAssertEqual(store.totalBadgeCount, 2)
+
+        // Dismiss one row updates list & badge count.
+        let singleOutcome = await store.dismissCIFailure(itemID: ci1.id, profile: profile)
+        XCTAssertEqual(singleOutcome, .marked(markedCount: 1))
+        XCTAssertEqual(store.ciFailures.map(\.watchID), ["w2"])
+        XCTAssertEqual(store.totalBadgeCount, 1)
+        XCTAssertEqual(service.markSeenCalls.last ?? [], ["w1"])
+
+        // Locked refuses dismiss & clearAll with zero network calls.
+        store.setLocked(true)
+        let lockedDismiss = await store.dismissCIFailure(itemID: ci2.id, profile: profile)
+        XCTAssertEqual(lockedDismiss, .deniedWhileLocked)
+        let lockedClear = await store.clearAllCIFailures(profile: profile)
+        XCTAssertEqual(lockedClear, .deniedWhileLocked)
+
+        // Unlock -> refresh -> Clear all sends `items == nil` (`{}`) and empties list.
+        store.setLocked(false)
+        await store.refresh(for: profile)
+        XCTAssertEqual(store.ciFailures.count, 2)
+
+        let clearAllOutcome = await store.clearAllCIFailures(profile: profile)
+        XCTAssertEqual(clearAllOutcome, .marked(markedCount: 1))
+        XCTAssertTrue(store.ciFailures.isEmpty)
+        XCTAssertEqual(store.totalBadgeCount, 0)
+        XCTAssertEqual(service.markSeenCalls.count, 2)
+        XCTAssertNil(service.markSeenCalls[1])
+
+        // Reauth (401/403) clears state and marks store signed out.
+        await store.refresh(for: profile)
+        service.ciMarkSeenOutcome = .needsReauth
+        let reauthOutcome = await store.dismissCIFailure(itemID: ci1.id, profile: profile)
+        XCTAssertEqual(reauthOutcome, .needsReauth)
+        XCTAssertFalse(store.isAuthenticated)
+        XCTAssertTrue(store.ciFailures.isEmpty)
     }
 }

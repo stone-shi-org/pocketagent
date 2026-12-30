@@ -31,10 +31,16 @@ public struct MacNativeChatView: View {
     public let profile: ServerProfile
     public let target: FastPathTargetSelection
     public let isInspectorOpen: Bool
+    public let projects: [FleetProjectItem]
     public let onOpenFullWebView: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
     public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onOpenFilesInspector: () -> Void
+    public let onOpenFilePath: ((String) -> Void)?
+    public let onSelectTarget: ((FastPathTargetSelection) -> Void)?
+    public let onOpenDocWorkspace: ((String, String) -> Void)?
+    public let onOpenVoiceMode: (() -> Void)?
+    public let onSessionStopped: (() -> Void)?
     public let onToggleInspector: () -> Void
     public let onToast: (NativeToastPayload) -> Void
     public let onApprovalResolved: ((String) -> Void)?
@@ -53,6 +59,15 @@ public struct MacNativeChatView: View {
     @State private var expandedThinkingIDs: Set<String> = []
     @State private var expandedApprovalIDs: Set<String> = []
     @State private var expandedPromptIDs: Set<String> = []
+    @State private var headerWidth: CGFloat = 900
+    @State private var showDisclosures: Bool = false
+    @State private var showBackgroundTasks: Bool = false
+    @State private var showTouchedFiles: Bool = false
+    @State private var showingModePicker: Bool = false
+    @State private var showingGeminiInfoPopover: Bool = false
+    @State private var showingStopConfirmAlert: Bool = false
+    @State private var showingDocWorkspacePickerSheet: Bool = false
+    @State private var rateLimitScheduledSuccess: Bool = false
     @State private var windowHeight: Double = 0
     @State private var transcriptViewportHeight: Double = 0
     @State private var measuredContentWidth: CGFloat = 0
@@ -73,10 +88,16 @@ public struct MacNativeChatView: View {
         profile: ServerProfile,
         target: FastPathTargetSelection,
         isInspectorOpen: Bool,
+        projects: [FleetProjectItem] = [],
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
         onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onOpenFilesInspector: @escaping () -> Void,
+        onOpenFilePath: ((String) -> Void)? = nil,
+        onSelectTarget: ((FastPathTargetSelection) -> Void)? = nil,
+        onOpenDocWorkspace: ((String, String) -> Void)? = nil,
+        onOpenVoiceMode: (() -> Void)? = nil,
+        onSessionStopped: (() -> Void)? = nil,
         onToggleInspector: @escaping () -> Void,
         onToast: @escaping (NativeToastPayload) -> Void,
         onApprovalResolved: ((String) -> Void)? = nil,
@@ -87,10 +108,16 @@ public struct MacNativeChatView: View {
         self.profile = profile
         self.target = target
         self.isInspectorOpen = isInspectorOpen
+        self.projects = projects
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenBrowser = onOpenBrowser
         self.onOpenFilesInspector = onOpenFilesInspector
+        self.onOpenFilePath = onOpenFilePath
+        self.onSelectTarget = onSelectTarget
+        self.onOpenDocWorkspace = onOpenDocWorkspace
+        self.onOpenVoiceMode = onOpenVoiceMode
+        self.onSessionStopped = onSessionStopped
         self.onToggleInspector = onToggleInspector
         self.onToast = onToast
         self.onApprovalResolved = onApprovalResolved
@@ -101,12 +128,93 @@ public struct MacNativeChatView: View {
         HostColorTagResolver.resolveBadge(for: profile, hostID: target.hostID)
     }
 
-    private var showsSkipPermissionsBanner: Bool {
+    private var fallbackSkipPermissionsFlag: Bool {
         switch target {
         case .plannerChat(_, _, _, _, let skip): return skip
         case .codingSession(_, _, _, _, _, _, let skip): return skip
         case .conversation, .notesVault, .docWorkspace, .terminalSession: return false
         }
+    }
+
+    private var fallbackAgentDisplayName: String? {
+        switch target {
+        case .codingSession(_, _, _, let agentDisplayName, _, _, _),
+             .conversation(_, _, _, let agentDisplayName, _):
+            return agentDisplayName
+        case .plannerChat, .notesVault, .docWorkspace, .terminalSession:
+            return nil
+        }
+    }
+
+    private var targetCwd: String? {
+        switch target {
+        case .codingSession(_, _, _, _, let cwd, _, _),
+             .conversation(_, _, _, _, let cwd):
+            return cwd
+        default:
+            return nil
+        }
+    }
+
+    private var activeDisclosures: [NativeDisclosureItem] {
+        switch target {
+        case .codingSession:
+            return NativeDisclosureBuilder.buildCodingSessionDisclosures(
+                session: chatStore.sessionMetadata,
+                currentModeID: chatStore.effectiveModeID,
+                currentModeLabel: chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID,
+                fallbackSkipPermissions: fallbackSkipPermissionsFlag,
+                fallbackAgentDisplayName: fallbackAgentDisplayName
+            )
+        case .plannerChat:
+            return NativeDisclosureBuilder.buildPlannerChatDisclosures(
+                chat: chatStore.plannerMetadata,
+                attachedDocWorkspace: chatStore.attachedDocWorkspace,
+                fallbackSkipToolApprovals: fallbackSkipPermissionsFlag
+            )
+        case .conversation, .notesVault, .docWorkspace, .terminalSession:
+            return []
+        }
+    }
+
+    private var resolvedGitContext: NativeChatGitContext? {
+        guard target.isCodingSession else { return nil }
+        return NativeChatHeaderFormatter.resolveGitContext(
+            session: chatStore.sessionMetadata,
+            projects: projects
+        )
+    }
+
+    private var headerDisplayTitle: String {
+        if let title = chatStore.sessionMetadata?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
+            return title
+        }
+        if let title = chatStore.plannerMetadata?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
+            return title
+        }
+        return target.displayTitle
+    }
+
+    private var headerTitleTooltip: String {
+        NativeChatHeaderFormatter.formatTitleTooltip(
+            title: headerDisplayTitle,
+            workspaceLabel: chatStore.sessionMetadata?.workspaceLabel ?? chatStore.plannerMetadata?.workspaceName,
+            cwd: chatStore.sessionMetadata?.cwd ?? targetCwd
+        )
+    }
+
+    private var showsStopButton: Bool {
+        target.isCodingSession && (chatStore.sessionIsLive || chatStore.sessionMetadata?.resuming == true)
+    }
+
+    private var isCompactHeaderControls: Bool {
+        headerWidth > 0 && headerWidth < 740
+    }
+
+    private var isCompactDisclosurePill: Bool {
+        headerWidth > 0 && headerWidth < 620
     }
 
     private var supportsComposerInput: Bool {
@@ -187,6 +295,59 @@ public struct MacNativeChatView: View {
         .sheet(item: $editingQueuedItem) { item in
             editQueuedPromptSheet(item)
         }
+        .sheet(isPresented: $showingDocWorkspacePickerSheet) {
+            MacDocWorkspaceFolderPickerSheet(
+                isLocked: appState.isLocked,
+                onBrowse: { path in
+                    try await chatStore.browseHostDirectory(path: path, profile: profile)
+                },
+                onPick: { pickedPath, shouldCreate in
+                    showingDocWorkspacePickerSheet = false
+                    Task { @MainActor in
+                        let ok = await chatStore.createAndAttachDocWorkspace(
+                            path: pickedPath,
+                            createPath: shouldCreate,
+                            profile: profile
+                        )
+                        if ok {
+                            onToast(NativeToastPayload(kind: .success, message: "Workspace attached"))
+                        }
+                    }
+                },
+                onCancel: {
+                    showingDocWorkspacePickerSheet = false
+                }
+            )
+        }
+        .alert(
+            "Terminate this session?",
+            isPresented: $showingStopConfirmAlert
+        ) {
+            Button(chatStore.isStoppingSession ? "Stopping…" : "Terminate", role: .destructive) {
+                Task { @MainActor in
+                    let stopped = await chatStore.stopActiveCodingSession(profile: profile)
+                    if stopped {
+                        onToast(NativeToastPayload(kind: .info, message: "Session stopped"))
+                        onSessionStopped?()
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The agent will be stopped.")
+        }
+        .onChange(of: activeDisclosures.isEmpty) { _, isEmpty in
+            if isEmpty { showDisclosures = false }
+        }
+        .onChange(of: chatStore.backgroundTasks.isEmpty) { _, isEmpty in
+            if isEmpty { showBackgroundTasks = false }
+        }
+        .onChange(of: chatStore.touchedFiles.isEmpty) { _, isEmpty in
+            if isEmpty { showTouchedFiles = false }
+        }
+        .onChange(of: chatStore.effectiveRateLimit) { _, limit in
+            if limit == nil { rateLimitScheduledSuccess = false }
+        }
         .alert(
             "On-Device Dictation Unavailable",
             isPresented: Binding(
@@ -219,6 +380,14 @@ public struct MacNativeChatView: View {
         expandedThinkingIDs.removeAll()
         expandedApprovalIDs.removeAll()
         expandedPromptIDs.removeAll()
+        showDisclosures = false
+        showBackgroundTasks = false
+        showTouchedFiles = false
+        showingModePicker = false
+        showingGeminiInfoPopover = false
+        showingStopConfirmAlert = false
+        showingDocWorkspacePickerSheet = false
+        rateLimitScheduledSuccess = false
         headerHeights.removeAll()
         stickyOverlay = .empty
         lastScrollGeometry = .empty
@@ -233,19 +402,120 @@ public struct MacNativeChatView: View {
         VStack(spacing: 0) {
             chatHeaderBar
 
-            if showsSkipPermissionsBanner {
+            if showDisclosures && !activeDisclosures.isEmpty {
+                MacDisclosureDrawer(
+                    items: activeDisclosures,
+                    enableEscapeDismiss: true,
+                    onClose: { showDisclosures = false }
+                )
+            }
+
+            if showsAgentStrip {
+                agentStripBar
+            }
+
+            if showBackgroundTasks && !chatStore.backgroundTasks.isEmpty {
+                MacBackgroundTasksDrawer(
+                    items: chatStore.backgroundTasks,
+                    busyNote: target.isCodingSession ? "Session stays busy until finished" : nil,
+                    isLocked: appState.isLocked,
+                    isCancellingTimer: chatStore.isCancellingWakeTimer,
+                    enableEscapeDismiss: !(showDisclosures && !activeDisclosures.isEmpty),
+                    onInterrupt: target.isCodingSession ? {
+                        Task { @MainActor in
+                            await chatStore.interrupt(profile: profile)
+                        }
+                    } : nil,
+                    onCancelWakeTimer: target.isPlannerChat ? {
+                        Task { @MainActor in
+                            await chatStore.cancelPlannerWakeTimer(profile: profile)
+                        }
+                    } : nil,
+                    onOpenTarget: { subTarget in
+                        if let onSelectTarget {
+                            onSelectTarget(subTarget)
+                        } else {
+                            onOpenFullWebView(subTarget.fullWebHashRoute)
+                        }
+                    },
+                    onToast: onToast,
+                    onClose: { showBackgroundTasks = false }
+                )
+            }
+
+            if showTouchedFiles && !chatStore.touchedFiles.isEmpty {
+                MacTouchedFilesDrawer(
+                    files: chatStore.touchedFiles,
+                    sessionCwd: chatStore.sessionMetadata?.cwd ?? targetCwd,
+                    isDisabled: appState.isLocked,
+                    enableEscapeDismiss: !(showDisclosures && !activeDisclosures.isEmpty)
+                        && !(showBackgroundTasks && !chatStore.backgroundTasks.isEmpty),
+                    onOpenCodeReader: { relPath in
+                        if let onOpenFilePath {
+                            onOpenFilePath(relPath)
+                        } else {
+                            onOpenFilesInspector()
+                        }
+                    },
+                    onOpenDiff: { relPath in
+                        if let base = target.diffViewerRequest {
+                            onOpenDiffViewer(DiffViewerOpenRequest(
+                                sessionId: base.sessionId,
+                                hostId: base.hostId,
+                                initialPath: relPath,
+                                kind: base.kind,
+                                initialTab: .diff,
+                                transport: base.transport
+                            ))
+                        }
+                    },
+                    onClose: { showTouchedFiles = false }
+                )
+            }
+
+            if target.isCodingSession, let limit = chatStore.effectiveRateLimit {
+                MacRateLimitBanner(
+                    limit: limit,
+                    isScheduling: chatStore.isSchedulingRateLimitContinue,
+                    scheduledSuccess: rateLimitScheduledSuccess,
+                    isDisabled: appState.isLocked,
+                    onScheduleContinue: {
+                        Task { @MainActor in
+                            let ok = await chatStore.scheduleContinueAfterLimit(profile: profile)
+                            if ok {
+                                rateLimitScheduledSuccess = true
+                                onToast(NativeToastPayload(kind: .success, message: "Continuation scheduled"))
+                            }
+                        }
+                    }
+                )
+            }
+
+            if target.isPlannerChat,
+               let parentChatID = chatStore.plannerMetadata?.parentChatId,
+               !parentChatID.isEmpty {
+                subagentParentChatBanner(parentChatID: parentChatID)
+            }
+
+            if target.isCodingSession && chatStore.sessionMetadata?.resuming == true {
                 HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text(chatStore.sessionMetadata?.resumingReason ?? "Resuming after a server restart…")
                         .font(.system(size: 12))
-                    Text("Approvals are bypassed for this session.")
-                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
                     Spacer()
+                    Button("Stop") {
+                        showingStopConfirmAlert = true
+                    }
+                    .controlSize(.mini)
+                    .disabled(appState.isLocked)
                 }
-                .foregroundStyle(.orange)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
-                .background(Color.orange.opacity(0.12))
-                .accessibilityIdentifier("macNativeChat.skipPermissionsBanner")
+                .background(Color.orange.opacity(0.09))
+                .overlay(alignment: .bottom) { Divider() }
+                .accessibilityIdentifier("macNativeChat.resumingBanner")
             }
 
             if let err = chatStore.errorMessage ?? dictation.errorMessage {
@@ -292,65 +562,130 @@ public struct MacNativeChatView: View {
         .background(Color(nsColor: .textBackgroundColor))
     }
 
-    // MARK: - Header Bar
+    // MARK: - Header Bar (PA-431 Topbar Parity)
 
     private var chatHeaderBar: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(connectionDotColor)
-                .frame(width: 8, height: 8)
-
-            VStack(alignment: .leading, spacing: 1) {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(target.displayTitle)
-                        .font(.system(size: 14.5, weight: .semibold))
+                    Text(headerDisplayTitle)
+                        .font(.system(size: 14, weight: .semibold))
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(headerTitleTooltip)
                     if let badge = resolvedColorBadge {
                         MacHostColorBadgePill(badge: badge, compact: true)
                     }
                 }
-                HStack(spacing: 6) {
-                    Text(chatStore.isReconnecting ? "Reconnecting…" : target.subtitle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(chatStore.isReconnecting ? .orange : .secondary)
-                        .lineLimit(1)
-                    if let spendLabel = observedSpendLabel {
-                        Text("· \(spendLabel)")
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
+                MacSessionHeaderSubtitle(
+                    target: target,
+                    session: chatStore.sessionMetadata,
+                    planner: chatStore.plannerMetadata,
+                    git: resolvedGitContext,
+                    modelLabel: chatStore.resolvedModelLabel,
+                    isReconnecting: chatStore.isReconnecting
+                )
+            }
+            .frame(minWidth: 140, alignment: .leading)
+            .layoutPriority(1)
+
+            Spacer(minLength: 6)
+
+            if !activeDisclosures.isEmpty {
+                MacDisclosurePillButton(
+                    items: activeDisclosures,
+                    isOpen: showDisclosures,
+                    isCompact: isCompactDisclosurePill,
+                    isDisabled: appState.isLocked,
+                    onToggle: {
+                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                            showDisclosures.toggle()
+                        }
                     }
-                }
+                )
             }
 
-            Spacer(minLength: 8)
+            MacConnectionStatusBadges(
+                connection: chatStore.connectionBadgeState,
+                status: chatStore.sessionStatusBadge
+            )
+
+            if let browser = chatStore.sharedBrowser {
+                Button {
+                    guard !appState.isLocked else { return }
+                    let req = browser.openRequest(
+                        hostID: target.hostID,
+                        hostLabel: resolvedColorBadge?.label
+                    )
+                    if let onOpenBrowser {
+                        onOpenBrowser(req)
+                    } else {
+                        onOpenFullWebView(FastPathRouteBuilder.browserHash(
+                            browserID: browser.id,
+                            hostID: target.hostID
+                        ))
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 11, weight: .medium))
+                        if !isCompactHeaderControls {
+                            Text("Browser")
+                                .font(.caption.weight(.medium))
+                        }
+                        if browser.isRunning {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 6, height: 6)
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(appState.isLocked)
+                .help(browser.tooltip)
+                .accessibilityLabel(browser.isRunning ? "Shared Browser (running)" : "Open Shared Browser")
+                .accessibilityIdentifier("macNativeChat.sharedBrowserButton")
+            }
+
+            if showsStopButton {
+                Button(role: .destructive) {
+                    showingStopConfirmAlert = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        if !isCompactHeaderControls {
+                            Text("Stop")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                }
+                .buttonStyle(.bordered)
+                .tint(.red)
+                .controlSize(.small)
+                .disabled(appState.isLocked || chatStore.isStoppingSession)
+                .help("Terminate this coding session")
+                .accessibilityLabel("Stop session")
+                .accessibilityIdentifier("macNativeChat.stopSessionButton")
+            }
 
             if target.isCodingSession {
                 Button {
                     onOpenFilesInspector()
                 } label: {
-                    Label("Files", systemImage: "folder")
-                        .font(.caption.weight(.medium))
+                    if isCompactHeaderControls {
+                        Image(systemName: "folder")
+                            .font(.caption.weight(.medium))
+                    } else {
+                        Label("Files", systemImage: "folder")
+                            .font(.caption.weight(.medium))
+                    }
                 }
                 .controlSize(.small)
                 .disabled(appState.isLocked)
                 .help("Browse workspace files and Code Reader (⌘⇧O)")
+                .accessibilityLabel("Browse workspace files")
                 .accessibilityIdentifier("macNativeChat.filesButton")
-            }
-
-            if let diffReq = target.diffViewerRequest {
-                Button {
-                    onOpenDiffViewer(diffReq)
-                } label: {
-                    Label(
-                        target.isCodingSession ? "View Diff" : "Artifacts",
-                        systemImage: target.isCodingSession ? "doc.text.magnifyingglass" : "doc.richtext"
-                    )
-                    .font(.caption.weight(.medium))
-                }
-                .controlSize(.small)
-                .disabled(appState.isLocked)
-                .help(target.isCodingSession ? "Open full Git diff viewer (⌘⇧D)" : "Inspect planner artifacts")
-                .accessibilityIdentifier("macNativeChat.viewDiffButton")
             }
 
             Button {
@@ -368,27 +703,617 @@ public struct MacNativeChatView: View {
             Button {
                 onOpenFullWebView(target.fullWebHashRoute)
             } label: {
-                Label("Full Web", systemImage: "safari")
-                    .font(.caption.weight(.semibold))
+                if isCompactHeaderControls {
+                    Image(systemName: "safari")
+                        .font(.caption.weight(.semibold))
+                } else {
+                    Label("Full Web", systemImage: "safari")
+                        .font(.caption.weight(.semibold))
+                }
             }
             .controlSize(.small)
             .disabled(appState.isLocked)
             .help("Open this conversation in the full web view")
+            .accessibilityLabel("Open Full Web")
             .accessibilityIdentifier("macNativeChat.fullWebButton")
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.vertical, 8)
         .background(Color(nsColor: .controlBackgroundColor))
+        .background {
+            GeometryReader { geo in
+                Color.clear.onChange(of: geo.size.width, initial: true) { _, newWidth in
+                    if abs(newWidth - headerWidth) > 2 {
+                        headerWidth = newWidth
+                    }
+                }
+            }
+        }
         .overlay(alignment: .bottom) {
             Divider()
         }
     }
 
-    private var connectionDotColor: Color {
-        if chatStore.isStreaming { return .accentColor }
-        if chatStore.isReconnecting { return .orange }
-        if chatStore.isConnectedStream { return .green }
-        return .secondary.opacity(0.6)
+    // MARK: - Secondary .agent-strip Status & Chip Bar (PA-431)
+
+    private var showsAgentStrip: Bool {
+        switch target {
+        case .codingSession:
+            return true
+        case .plannerChat:
+            return true
+        case .conversation:
+            return !chatStore.touchedFiles.isEmpty || observedSpendLabel != nil
+        case .notesVault, .docWorkspace, .terminalSession:
+            return false
+        }
+    }
+
+    private var agentStripBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                if target.isCodingSession || target.id.hasPrefix("conv:") {
+                    codingSessionStripChips
+                } else if target.isPlannerChat {
+                    plannerChatStripChips
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+        }
+        .frame(minHeight: 36)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+        .accessibilityIdentifier("macNativeChat.agentStrip")
+    }
+
+    @ViewBuilder
+    private var codingSessionStripChips: some View {
+        if let session = chatStore.sessionMetadata,
+           let holder = NativeChatHeaderFormatter.describeHolderMode(session: session) {
+            let holderTint: Color = (holder.mode == .held || holder.mode == .tmux) ? .green : .secondary
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(holderTint)
+                    .frame(width: 6, height: 6)
+                Text(holder.label)
+                    .font(.system(size: 11, weight: holder.mode == .direct ? .medium : .semibold))
+            }
+            .foregroundStyle(holderTint)
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(
+                holder.mode == .direct
+                    ? Color.primary.opacity(0.04)
+                    : holderTint.opacity(0.11),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().stroke(
+                    holder.mode == .direct
+                        ? Color.primary.opacity(0.12)
+                        : holderTint.opacity(0.30),
+                    lineWidth: 1
+                )
+            )
+            .help(holder.tooltip)
+            .accessibilityLabel("Session durability: \(holder.label). \(holder.tooltip)")
+            .accessibilityIdentifier("macNativeChat.holderModeChip")
+        }
+
+        if chatStore.sessionMetadata?.desktopMcpAttached == true {
+            HStack(spacing: 4) {
+                Image(systemName: "laptopcomputer")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text("Desktop control")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+            .foregroundStyle(Color(nsColor: .systemRed))
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(Color.red.opacity(0.11), in: Capsule())
+            .overlay(Capsule().stroke(Color.red.opacity(0.30), lineWidth: 1))
+            .help("Desktop MCP is attached — this agent can capture the screen and send approval-gated input on this host.")
+            .accessibilityIdentifier("macNativeChat.desktopControlChip")
+        }
+
+        if !chatStore.backgroundTasks.isEmpty {
+            MacBackgroundTasksPill(
+                items: chatStore.backgroundTasks,
+                isOpen: showBackgroundTasks,
+                isDisabled: appState.isLocked,
+                onToggle: {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                        showBackgroundTasks.toggle()
+                    }
+                },
+                onTimerElapsed: nil
+            )
+        }
+
+        if chatStore.sessionIsLive && !chatStore.availableModes.isEmpty {
+            let currentMode = chatStore.currentModeInfo
+            let modeName = currentMode?.name ?? chatStore.effectiveModeID ?? "Default"
+            let autoApproves = NativeDisclosureBuilder.isAutoApprovingAgentMode(currentMode?.id ?? chatStore.effectiveModeID)
+            let isPlan = (currentMode?.id ?? chatStore.effectiveModeID)?.lowercased() == "plan"
+            let chipTint: Color = autoApproves ? Color(nsColor: .systemRed) : (isPlan ? Color.accentColor : .primary)
+            let isDisconnected = chatStore.connectionBadgeState != .connected
+
+            Button {
+                showingModePicker.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Mode: \(modeName)")
+                        .font(.system(size: 11, weight: (autoApproves || isPlan) ? .semibold : .medium))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .opacity(0.75)
+                }
+                .foregroundStyle(chipTint)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(
+                    autoApproves
+                        ? Color.red.opacity(0.11)
+                        : (isPlan ? Color.accentColor.opacity(0.11) : Color.primary.opacity(0.05)),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        autoApproves
+                            ? Color.red.opacity(0.32)
+                            : (isPlan ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.14)),
+                        lineWidth: 1
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(isDisconnected || appState.isLocked)
+            .opacity(isDisconnected ? 0.55 : 1.0)
+            .popover(isPresented: $showingModePicker, arrowEdge: .bottom) {
+                MacAgentModePopover(
+                    modes: chatStore.availableModes,
+                    currentModeID: currentMode?.id ?? chatStore.effectiveModeID,
+                    skipPermissionsEnabled: chatStore.sessionMetadata?.skipPermissionsEnabled ?? fallbackSkipPermissionsFlag,
+                    onPick: { pickedModeID in
+                        showingModePicker = false
+                        Task { @MainActor in
+                            await chatStore.setAgentMode(pickedModeID, profile: profile)
+                        }
+                    }
+                )
+            }
+            .help("Agent mode: \(modeName). Click to switch mode.")
+            .accessibilityLabel("Agent mode: \(modeName)")
+            .accessibilityIdentifier("macNativeChat.agentModeChip")
+        }
+
+        if let usage = chatStore.contextUsage {
+            let meter = NativeChatHeaderFormatter.formatContextUsage(usage)
+            let fillTint: Color = {
+                switch meter.level {
+                case .normal: return Color.accentColor
+                case .warn: return Color(nsColor: .systemOrange)
+                case .danger: return Color(nsColor: .systemRed)
+                }
+            }()
+            let textTint: Color = meter.level == .normal ? .secondary : fillTint
+
+            HStack(spacing: 6) {
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.12))
+                        .frame(width: 36, height: 5)
+                    Capsule()
+                        .fill(fillTint)
+                        .frame(width: max(2, 36 * CGFloat(meter.percent) / 100.0), height: 5)
+                }
+                Text(meter.label)
+                    .font(.system(size: 11, weight: meter.level == .danger ? .semibold : .medium).monospacedDigit())
+                    .foregroundStyle(textTint)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(Color.primary.opacity(0.045), in: Capsule())
+            .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+            .help(meter.detail)
+            .accessibilityLabel(meter.detail)
+            .accessibilityIdentifier("macNativeChat.contextMeterChip")
+        }
+
+        if !chatStore.touchedFiles.isEmpty {
+            let count = chatStore.touchedFiles.count
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                    showTouchedFiles.toggle()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10, weight: .medium))
+                    Text("\(count) file\(count == 1 ? "" : "s") touched")
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .rotationEffect(.degrees(showTouchedFiles ? 180 : 0))
+                        .opacity(0.75)
+                }
+                .foregroundStyle(showTouchedFiles ? Color.accentColor : .primary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(
+                    showTouchedFiles ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        showTouchedFiles ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.14),
+                        lineWidth: 1
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .help("Toggle touched files list")
+            .accessibilityIdentifier("macNativeChat.filesTouchedChip")
+        }
+
+        if let diffReq = target.diffViewerRequest, target.isCodingSession {
+            Button {
+                onOpenDiffViewer(diffReq)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text("Diff")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .help("Review working-tree Git Diff (⌘⇧D)")
+            .accessibilityIdentifier("macNativeChat.diffChip")
+        }
+
+        if target.isCodingSession,
+           (chatStore.artifactsSupported || chatStore.artifactsTotalCount > 0),
+           let baseDiff = target.diffViewerRequest {
+            Button {
+                onOpenDiffViewer(DiffViewerOpenRequest(
+                    sessionId: baseDiff.sessionId,
+                    hostId: baseDiff.hostId,
+                    kind: baseDiff.kind,
+                    initialTab: .artifacts,
+                    transport: baseDiff.transport
+                ))
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "doc.richtext")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text("Artifacts")
+                        .font(.system(size: 11, weight: .medium))
+                    if chatStore.primaryArtifactCount > 0 {
+                        Text("\(chatStore.primaryArtifactCount)")
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 0.5)
+                            .background(Color.accentColor, in: Capsule())
+                    }
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .help("View session artifacts")
+            .accessibilityIdentifier("macNativeChat.artifactsChip")
+        }
+
+        if let extraDirs = chatStore.sessionMetadata?.additionalDirectories, !extraDirs.isEmpty {
+            Text("+\(extraDirs.count) dir\(extraDirs.count == 1 ? "" : "s")")
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Color.primary.opacity(0.04), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                .help("Additional directories:\n\(extraDirs.joined(separator: "\n"))")
+                .accessibilityIdentifier("macNativeChat.additionalDirsChip")
+        }
+
+        if let spendLabel = observedSpendLabel {
+            Text(spendLabel)
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Color.primary.opacity(0.04), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                .help("Observed session usage and cost")
+                .accessibilityIdentifier("macNativeChat.spendChip")
+        }
+    }
+
+    @ViewBuilder
+    private var plannerChatStripChips: some View {
+        if !chatStore.backgroundTasks.isEmpty {
+            MacBackgroundTasksPill(
+                items: chatStore.backgroundTasks,
+                isOpen: showBackgroundTasks,
+                isDisabled: appState.isLocked,
+                onToggle: {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.14)) {
+                        showBackgroundTasks.toggle()
+                    }
+                },
+                onTimerElapsed: {
+                    Task { @MainActor in
+                        await chatStore.refreshHeaderMetadata(profile: profile)
+                    }
+                }
+            )
+        }
+
+        // Document Workspace attach / switch / detach controls (mirrors PlannerChatPane.tsx)
+        HStack(spacing: 4) {
+            if let attached = chatStore.attachedDocWorkspace {
+                Button {
+                    guard !appState.isLocked else { return }
+                    if let onOpenDocWorkspace {
+                        onOpenDocWorkspace(attached.id, attached.name)
+                    } else {
+                        onOpenFullWebView(target.fullWebHashRoute)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Color.accentColor)
+                        Text(attached.name)
+                            .font(.system(size: 11, weight: .semibold))
+                            .lineLimit(1)
+                        if chatStore.attachedDocWorkspaceFileCount > 0 {
+                            Text("\(chatStore.attachedDocWorkspaceFileCount)")
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 0.5)
+                                .background(Color.accentColor, in: Capsule())
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 8)
+                    .frame(height: 24)
+                    .background(Color.accentColor.opacity(0.10), in: Capsule())
+                    .overlay(Capsule().stroke(Color.accentColor.opacity(0.28), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.isLocked)
+                .help(attached.path.isEmpty ? "Workspace: \(attached.name)" : "Workspace: \(attached.name) (\(attached.path))")
+                .accessibilityIdentifier("macNativeChat.attachedDocWorkspaceButton")
+            }
+
+            Menu {
+                if chatStore.docWorkspaces.isEmpty {
+                    Text("No document workspaces yet")
+                } else {
+                    ForEach(chatStore.docWorkspaces) { ws in
+                        let isCurrent = ws.id == chatStore.plannerMetadata?.docWorkspaceId
+                        Button {
+                            Task { @MainActor in
+                                let ok = await chatStore.attachDocWorkspace(ws.id, profile: profile)
+                                if ok {
+                                    onToast(NativeToastPayload(kind: .success, message: "Attached \(ws.name)"))
+                                }
+                            }
+                        } label: {
+                            if isCurrent {
+                                Label("\(ws.name) — \(ws.path)", systemImage: "checkmark")
+                            } else {
+                                Text(ws.path.isEmpty ? ws.name : "\(ws.name) — \(ws.path)")
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    showingDocWorkspacePickerSheet = true
+                } label: {
+                    Label("+ New workspace folder…", systemImage: "folder.badge.plus")
+                }
+
+                if chatStore.plannerMetadata?.docWorkspaceId != nil {
+                    Button(role: .destructive) {
+                        Task { @MainActor in
+                            let ok = await chatStore.attachDocWorkspace(nil, profile: profile)
+                            if ok {
+                                onToast(NativeToastPayload(kind: .info, message: "Detached workspace"))
+                            }
+                        }
+                    } label: {
+                        Label("Detach workspace", systemImage: "folder.badge.minus")
+                    }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 10.5))
+                    if chatStore.attachedDocWorkspace == nil {
+                        Text("Workspace")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .opacity(0.75)
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 1))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(appState.isLocked || chatStore.isUpdatingDocWorkspace)
+            .help(chatStore.attachedDocWorkspace != nil ? "Switch or detach document workspace" : "Attach a document workspace folder")
+            .accessibilityIdentifier("macNativeChat.docWorkspaceMenu")
+        }
+
+        if let diffReq = target.diffViewerRequest {
+            Button {
+                onOpenDiffViewer(diffReq)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "doc.richtext")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Text("Artifacts")
+                        .font(.system(size: 11, weight: .medium))
+                    if chatStore.artifactsTotalCount > 0 {
+                        Text("\(chatStore.artifactsTotalCount)")
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 0.5)
+                            .background(Color.accentColor, in: Capsule())
+                    }
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Color.primary.opacity(0.05), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.14), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .help("Artifacts generated in this workspace")
+            .accessibilityIdentifier("macNativeChat.plannerArtifactsButton")
+        }
+
+        // Gemini Live toggle + standing ⓘ disclosure popover (mirrors PlannerChatPane.tsx)
+        HStack(spacing: 3) {
+            let gemini = chatStore.geminiLiveStatus
+            Button {
+                guard !appState.isLocked, gemini.isConfigured else { return }
+                if let onOpenVoiceMode {
+                    onOpenVoiceMode()
+                } else {
+                    onOpenFullWebView(target.fullWebHashRoute)
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "waveform.circle")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("Gemini Live")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(gemini.isConfigured ? Color.primary : Color.secondary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Color.primary.opacity(gemini.isConfigured ? 0.05 : 0.03), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(gemini.isConfigured ? 0.14 : 0.08), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked || !gemini.isConfigured)
+            .opacity(gemini.isConfigured ? 1.0 : 0.6)
+            .help(gemini.toggleTooltip(isActive: false))
+            .accessibilityIdentifier("macNativeChat.geminiLiveToggle")
+
+            if gemini.selectedForAgent {
+                Button {
+                    showingGeminiInfoPopover.toggle()
+                } label: {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(gemini.serverAvailable ? Color.secondary : Color.orange)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(appState.isLocked)
+                .popover(isPresented: $showingGeminiInfoPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(
+                            gemini.serverAvailable ? "Gemini Live Notice" : "Gemini Live Unavailable",
+                            systemImage: gemini.serverAvailable ? "info.circle.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(gemini.serverAvailable ? Color.accentColor : Color.orange)
+
+                        Text(gemini.disclosureText)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(12)
+                    .frame(width: 320)
+                }
+                .help("About Gemini Live in this chat")
+                .accessibilityLabel("About Gemini Live in this chat")
+                .accessibilityIdentifier("macNativeChat.geminiLiveInfoButton")
+            }
+        }
+
+        if let spendLabel = observedSpendLabel {
+            Text(spendLabel)
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(Color.primary.opacity(0.04), in: Capsule())
+                .overlay(Capsule().stroke(Color.primary.opacity(0.12), lineWidth: 1))
+                .help("Observed chat usage and cost")
+                .accessibilityIdentifier("macNativeChat.spendChip")
+        }
+    }
+
+    private func subagentParentChatBanner(parentChatID: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Text("Spawned as a subagent by")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+            Button("parent chat") {
+                guard !appState.isLocked else { return }
+                let parentTarget = FastPathTargetSelection.plannerChat(
+                    chatID: parentChatID,
+                    hostID: target.hostID,
+                    title: "Parent Chat",
+                    workspaceName: chatStore.plannerMetadata?.workspaceName
+                )
+                if let onSelectTarget {
+                    onSelectTarget(parentTarget)
+                } else {
+                    onOpenFullWebView(parentTarget.fullWebHashRoute)
+                }
+            }
+            .buttonStyle(.link)
+            .font(.system(size: 12, weight: .semibold))
+            .disabled(appState.isLocked)
+            .accessibilityIdentifier("macNativeChat.parentChatLink")
+            Spacer()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.06))
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+        .accessibilityIdentifier("macNativeChat.parentChatBanner")
     }
 
     // MARK: - Transcript

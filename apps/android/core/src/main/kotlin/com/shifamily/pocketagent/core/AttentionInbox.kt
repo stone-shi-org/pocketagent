@@ -68,6 +68,7 @@ object AttentionInboxRequestValidator {
 enum class AttentionInboxWebEventKind(val wireValue: String) {
     APPROVAL_RESOLVED("approval-resolved"),
     CI_FAILURE_SENT("ci-failure-sent"),
+    CI_FAILURES_SEEN("ci-failures-seen"),
     DIGEST_TOGGLED("digest-toggled"),
 }
 
@@ -283,6 +284,14 @@ sealed class AttentionCISendOutcome {
     data object StaleGeneration : AttentionCISendOutcome()
     data object NeedsReauth : AttentionCISendOutcome()
     data class Failed(val message: String) : AttentionCISendOutcome()
+}
+
+sealed class AttentionCIMarkSeenOutcome {
+    data class Marked(val markedCount: Int) : AttentionCIMarkSeenOutcome()
+    data object DeniedWhileLocked : AttentionCIMarkSeenOutcome()
+    data object StaleGeneration : AttentionCIMarkSeenOutcome()
+    data object NeedsReauth : AttentionCIMarkSeenOutcome()
+    data class Failed(val message: String) : AttentionCIMarkSeenOutcome()
 }
 
 sealed class AttentionDigestToggleOutcome {
@@ -519,6 +528,11 @@ interface AttentionInboxService {
         item: AttentionCIFailureItem,
     ): AttentionCISendOutcome
 
+    suspend fun markCIFailuresSeen(
+        profile: ServerProfile,
+        items: List<AttentionCIFailureItem>?,
+    ): AttentionCIMarkSeenOutcome = AttentionCIMarkSeenOutcome.Marked(items?.size ?: 0)
+
     suspend fun toggleDigestCheckbox(
         profile: ServerProfile,
         digest: AttentionDigestDocument,
@@ -532,6 +546,23 @@ object AttentionInboxRequestBuilder {
     @Serializable
     private data class SendFailureBody(
         val buildKey: String? = null,
+    )
+
+    @Serializable
+    private data class StandaloneMarkSeenBody(
+        val ids: List<String>,
+    )
+
+    @Serializable
+    private data class HubMarkSeenItem(
+        val hostId: String,
+        val id: String,
+    )
+
+    @Serializable
+    private data class HubMarkSeenBody(
+        val items: List<HubMarkSeenItem>? = null,
+        val ids: List<String>? = null,
     )
 
     @Serializable
@@ -583,6 +614,67 @@ object AttentionInboxRequestBuilder {
                 "Cookie" to cookieHeader,
             ),
             body = body.toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    /**
+     * Builds `POST /api/ci/agent-builds/seen` (standalone: `{"ids":[...]}` or `{}`)
+     * or `POST /api/hub/ci/agent-builds/seen` (Hub: `{"items":[{"hostId":...,"id":...}]}` or `{}`).
+     */
+    fun markCIFailuresSeenRequest(
+        baseUrlString: String,
+        serverKind: ServerKind,
+        items: List<AttentionCIFailureItem>?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val normalized = normalizeBase(baseUrlString) ?: return null
+        val origin = Origin.fromUrlString(normalized) ?: return null
+        val path = if (serverKind == ServerKind.HUB) {
+            "/api/hub/ci/agent-builds/seen"
+        } else {
+            "/api/ci/agent-builds/seen"
+        }
+        val bodyStr = if (!items.isNullOrEmpty()) {
+            if (serverKind == ServerKind.HUB) {
+                val hubItems = ArrayList<HubMarkSeenItem>()
+                val fallbackIds = ArrayList<String>()
+                for (item in items) {
+                    if (!NativeChromeValidator.isValidOpaqueId(item.watchId)) return null
+                    val hostId = item.hostId
+                    if (!hostId.isNullOrEmpty()) {
+                        if (!NativeChromeValidator.isValidOpaqueId(hostId)) return null
+                        hubItems.add(HubMarkSeenItem(hostId = hostId, id = item.watchId))
+                    } else {
+                        fallbackIds.add(item.watchId)
+                    }
+                }
+                json.encodeToString(
+                    HubMarkSeenBody(
+                        items = hubItems.takeIf { it.isNotEmpty() },
+                        ids = fallbackIds.takeIf { it.isNotEmpty() },
+                    ),
+                )
+            } else {
+                val ids = ArrayList<String>(items.size)
+                for (item in items) {
+                    if (!NativeChromeValidator.isValidOpaqueId(item.watchId)) return null
+                    ids.add(item.watchId)
+                }
+                json.encodeToString(StandaloneMarkSeenBody(ids = ids))
+            }
+        } else {
+            "{}"
+        }
+        return HttpRequest(
+            url = "$normalized$path",
+            method = "POST",
+            headers = mapOf(
+                "Content-Type" to "application/json",
+                "Accept" to "application/json",
+                "Origin" to origin.serialized,
+                "Cookie" to cookieHeader,
+            ),
+            body = bodyStr.toByteArray(Charsets.UTF_8),
         )
     }
 
@@ -705,12 +797,20 @@ private data class InboxCIBuildWatchDto(
     val chatId: String? = null,
     val chatTitle: String = "",
     val state: String = "",
+    val unseen: Boolean? = null,
+    val seenAt: Long? = null,
     val primaryBuildKey: String? = null,
     val finishedAt: Long? = null,
     val hostId: String? = null,
     val hostLabel: String? = null,
     val label: String? = null,
     val chatUrl: String? = null,
+)
+
+@Serializable
+private data class InboxMarkCISeenResponseDto(
+    val ok: Boolean = false,
+    val marked: Int? = null,
 )
 
 @Serializable
@@ -1048,6 +1148,47 @@ class AttentionInboxClient(
             AttentionCISendOutcome.Failed("Refused an unexpected cross-origin redirect.")
         } catch (err: Exception) {
             AttentionCISendOutcome.Failed(err.message?.ifBlank { null } ?: "Could not send CI failure.")
+        }
+    }
+
+    override suspend fun markCIFailuresSeen(
+        profile: ServerProfile,
+        items: List<AttentionCIFailureItem>?,
+    ): AttentionCIMarkSeenOutcome {
+        val origin = profile.origin ?: return AttentionCIMarkSeenOutcome.Failed("Invalid server URL.")
+        val cookieHeader = PushCookieFilter.extractSessionCookieHeader(cookieHeaderProvider(origin))
+            ?: return AttentionCIMarkSeenOutcome.NeedsReauth
+
+        val request = AttentionInboxRequestBuilder.markCIFailuresSeenRequest(
+            baseUrlString = profile.urlString,
+            serverKind = profile.kind,
+            items = items,
+            cookieHeader = cookieHeader,
+        ) ?: return AttentionCIMarkSeenOutcome.Failed("Could not build mark-seen request.")
+
+        return try {
+            val response = transport.execute(request)
+            if (response.statusCode == 401 || response.statusCode == 403) {
+                return AttentionCIMarkSeenOutcome.NeedsReauth
+            }
+            if (response.statusCode !in 200..299) {
+                return AttentionCIMarkSeenOutcome.Failed(
+                    extractErrorMessage(response.body)
+                        ?: "Could not dismiss CI builds (HTTP ${response.statusCode}).",
+                )
+            }
+            val dto = try {
+                json.decodeFromString<InboxMarkCISeenResponseDto>(response.body.toString(Charsets.UTF_8))
+            } catch (_: Exception) {
+                null
+            }
+            AttentionCIMarkSeenOutcome.Marked(markedCount = dto?.marked ?: (items?.size ?: 0))
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: SameOriginRedirectException) {
+            AttentionCIMarkSeenOutcome.Failed("Refused an unexpected cross-origin redirect.")
+        } catch (err: Exception) {
+            AttentionCIMarkSeenOutcome.Failed(err.message?.ifBlank { null } ?: "Could not dismiss CI builds.")
         }
     }
 
@@ -1404,7 +1545,7 @@ class AttentionInboxClient(
             }
             val failed = decoded.items
                 .asSequence()
-                .filter { it.state == "failed" }
+                .filter { it.state == "failed" && (it.unseen ?: (it.seenAt == null)) }
                 .take(25)
                 .map { watch ->
                     val route = when {

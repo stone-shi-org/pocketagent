@@ -23,6 +23,8 @@ data class AttentionInboxUiState(
     val isAuthenticated: Boolean = true,
     val inFlightApprovalIds: Set<String> = emptySet(),
     val inFlightDigestLines: Set<Int> = emptySet(),
+    val inFlightDismissCIIds: Set<String> = emptySet(),
+    val isClearingAllCIFailures: Boolean = false,
 ) {
     val totalBadgeCount: Int
         get() = if (isLocked) {
@@ -417,6 +419,164 @@ class AttentionInboxStore(
                 }
             }
             _state.value = cur.copy(ciFailures = updated)
+        }
+        return outcome
+    }
+
+    /**
+     * Marks a single failed CI build as seen via `POST /api[/hub]/ci/agent-builds/seen`
+     * and removes it from in-memory state once confirmed.
+     */
+    suspend fun dismissCIFailure(
+        itemId: String,
+        profile: ServerProfile?,
+    ): AttentionCIMarkSeenOutcome {
+        val activeProfile: ServerProfile
+        val item: AttentionCIFailureItem
+        val startGeneration: Long
+
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || !AppLockPolicy.allowsAttentionInboxPresentation(isLocked = cur.isLocked)) {
+                return AttentionCIMarkSeenOutcome.DeniedWhileLocked
+            }
+            if (profile == null) {
+                return AttentionCIMarkSeenOutcome.Failed("No active server configured.")
+            }
+            val found = cur.ciFailures.firstOrNull { it.id == itemId }
+                ?: return AttentionCIMarkSeenOutcome.Marked(0)
+            if (cur.isClearingAllCIFailures || itemId in cur.inFlightDismissCIIds) {
+                return AttentionCIMarkSeenOutcome.Failed("CI dismiss already in progress.")
+            }
+            activeProfile = profile
+            item = found
+            startGeneration = stateGeneration
+            _state.value = cur.copy(inFlightDismissCIIds = cur.inFlightDismissCIIds + itemId)
+        }
+
+        val outcome = try {
+            service.markCIFailuresSeen(profile = activeProfile, items = listOf(item))
+        } finally {
+            synchronized(lock) {
+                val cur = _state.value
+                if (itemId in cur.inFlightDismissCIIds) {
+                    _state.value = cur.copy(inFlightDismissCIIds = cur.inFlightDismissCIIds - itemId)
+                }
+            }
+        }
+
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || stateGeneration != startGeneration) {
+                return AttentionCIMarkSeenOutcome.StaleGeneration
+            }
+            when (outcome) {
+                is AttentionCIMarkSeenOutcome.Marked -> {
+                    mutationVersion += 1L
+                    _state.value = cur.copy(
+                        ciFailures = cur.ciFailures.filterNot { it.id == itemId },
+                    )
+                }
+
+                AttentionCIMarkSeenOutcome.NeedsReauth -> {
+                    stateGeneration += 1L
+                    activeRefreshToken += 1L
+                    mutationVersion += 1L
+                    _state.value = AttentionInboxUiState(
+                        isLocked = cur.isLocked,
+                        isAuthenticated = false,
+                        errorMessage = "Sign in required to dismiss CI builds.",
+                    )
+                }
+
+                is AttentionCIMarkSeenOutcome.Failed -> {
+                    _state.value = cur.copy(errorMessage = outcome.message)
+                }
+
+                AttentionCIMarkSeenOutcome.DeniedWhileLocked,
+                AttentionCIMarkSeenOutcome.StaleGeneration,
+                -> Unit
+            }
+        }
+        return outcome
+    }
+
+    /**
+     * Marks all failed CI builds as seen (`POST /api[/hub]/ci/agent-builds/seen` with `{}`)
+     * and clears the in-memory failed CI list once confirmed.
+     */
+    suspend fun clearAllCIFailures(
+        profile: ServerProfile?,
+    ): AttentionCIMarkSeenOutcome {
+        val activeProfile: ServerProfile
+        val startGeneration: Long
+
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || !AppLockPolicy.allowsAttentionInboxPresentation(isLocked = cur.isLocked)) {
+                return AttentionCIMarkSeenOutcome.DeniedWhileLocked
+            }
+            if (profile == null) {
+                return AttentionCIMarkSeenOutcome.Failed("No active server configured.")
+            }
+            if (cur.ciFailures.isEmpty()) {
+                return AttentionCIMarkSeenOutcome.Marked(0)
+            }
+            if (cur.isClearingAllCIFailures) {
+                return AttentionCIMarkSeenOutcome.Failed("Clearing CI builds is already in progress.")
+            }
+            activeProfile = profile
+            startGeneration = stateGeneration
+            _state.value = cur.copy(isClearingAllCIFailures = true)
+        }
+
+        val outcome = try {
+            service.markCIFailuresSeen(profile = activeProfile, items = null)
+        } finally {
+            synchronized(lock) {
+                val cur = _state.value
+                if (stateGeneration == startGeneration && cur.isClearingAllCIFailures) {
+                    _state.value = cur.copy(isClearingAllCIFailures = false)
+                }
+            }
+        }
+
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || stateGeneration != startGeneration) {
+                return AttentionCIMarkSeenOutcome.StaleGeneration
+            }
+            when (outcome) {
+                is AttentionCIMarkSeenOutcome.Marked -> {
+                    mutationVersion += 1L
+                    _state.value = cur.copy(
+                        ciFailures = emptyList(),
+                        isClearingAllCIFailures = false,
+                    )
+                }
+
+                AttentionCIMarkSeenOutcome.NeedsReauth -> {
+                    stateGeneration += 1L
+                    activeRefreshToken += 1L
+                    mutationVersion += 1L
+                    _state.value = AttentionInboxUiState(
+                        isLocked = cur.isLocked,
+                        isAuthenticated = false,
+                        errorMessage = "Sign in required to dismiss CI builds.",
+                    )
+                }
+
+                is AttentionCIMarkSeenOutcome.Failed -> {
+                    _state.value = cur.copy(
+                        isClearingAllCIFailures = false,
+                        errorMessage = outcome.message,
+                    )
+                }
+
+                AttentionCIMarkSeenOutcome.DeniedWhileLocked,
+                AttentionCIMarkSeenOutcome.StaleGeneration,
+                -> Unit
+            }
         }
         return outcome
     }

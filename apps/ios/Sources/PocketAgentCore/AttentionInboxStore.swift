@@ -28,6 +28,8 @@ public final class AttentionInboxStore: ObservableObject {
     @Published public private(set) var isAuthenticated = true
     @Published public private(set) var inFlightApprovalIDs: Set<String> = []
     @Published public private(set) var inFlightDigestLines: Set<Int> = []
+    @Published public private(set) var inFlightDismissCIIDs: Set<String> = []
+    @Published public private(set) var isClearingAllCIFailures = false
 
     private let service: AttentionInboxService
     private var stateGeneration: UInt64 = 0
@@ -64,6 +66,8 @@ public final class AttentionInboxStore: ObservableObject {
         lastRefreshedAt = nil
         inFlightApprovalIDs = []
         inFlightDigestLines = []
+        inFlightDismissCIIDs = []
+        isClearingAllCIFailures = false
     }
 
     public func setLocked(_ locked: Bool) {
@@ -262,6 +266,101 @@ public final class AttentionInboxStore: ObservableObject {
             ciFailures[currentIndex].sendState = .failed(message)
         case .deniedWhileLocked, .staleGeneration:
             ciFailures[currentIndex].sendState = .idle
+        }
+        return outcome
+    }
+
+    /// Marks one failed CI build as seen (`POST /api/ci/agent-builds/seen` or
+    /// `POST /api/hub/ci/agent-builds/seen`) and removes it from in-memory state once confirmed.
+    @discardableResult
+    public func dismissCIFailure(
+        itemID: String,
+        profile: ServerProfile?
+    ) async -> AttentionCIMarkSeenOutcome {
+        guard !isLocked, AppLockPolicy.allowsAttentionInboxPresentation(isLocked: isLocked) else {
+            return .deniedWhileLocked
+        }
+        guard let profile else {
+            return .failed("No active server configured.")
+        }
+        guard let item = ciFailures.first(where: { $0.id == itemID }) else {
+            return .marked(markedCount: 0)
+        }
+        guard !isClearingAllCIFailures, !inFlightDismissCIIDs.contains(itemID) else {
+            return .failed("CI dismiss already in progress.")
+        }
+
+        let startGeneration = stateGeneration
+        inFlightDismissCIIDs.insert(itemID)
+        defer { inFlightDismissCIIDs.remove(itemID) }
+
+        let outcome = await service.markCIFailuresSeen(profile: profile, items: [item])
+
+        guard !isLocked, stateGeneration == startGeneration else {
+            return .staleGeneration
+        }
+
+        switch outcome {
+        case .marked:
+            mutationVersion &+= 1
+            ciFailures.removeAll { $0.id == itemID }
+        case .needsReauth:
+            clearAll()
+            isAuthenticated = false
+            errorMessage = "Sign in required to dismiss CI builds."
+        case .failed(let message):
+            errorMessage = message
+        case .deniedWhileLocked, .staleGeneration:
+            break
+        }
+        return outcome
+    }
+
+    /// Marks all failed CI builds as seen (`POST /api[/hub]/ci/agent-builds/seen` with `{}`)
+    /// and clears the in-memory failed CI list once confirmed.
+    @discardableResult
+    public func clearAllCIFailures(
+        profile: ServerProfile?
+    ) async -> AttentionCIMarkSeenOutcome {
+        guard !isLocked, AppLockPolicy.allowsAttentionInboxPresentation(isLocked: isLocked) else {
+            return .deniedWhileLocked
+        }
+        guard let profile else {
+            return .failed("No active server configured.")
+        }
+        guard !ciFailures.isEmpty else {
+            return .marked(markedCount: 0)
+        }
+        guard !isClearingAllCIFailures else {
+            return .failed("Clearing CI builds is already in progress.")
+        }
+
+        let startGeneration = stateGeneration
+        isClearingAllCIFailures = true
+        defer {
+            if stateGeneration == startGeneration {
+                isClearingAllCIFailures = false
+            }
+        }
+
+        let outcome = await service.markCIFailuresSeen(profile: profile, items: nil)
+
+        guard !isLocked, stateGeneration == startGeneration else {
+            return .staleGeneration
+        }
+
+        switch outcome {
+        case .marked:
+            mutationVersion &+= 1
+            ciFailures = []
+        case .needsReauth:
+            clearAll()
+            isAuthenticated = false
+            errorMessage = "Sign in required to dismiss CI builds."
+        case .failed(let message):
+            errorMessage = message
+        case .deniedWhileLocked, .staleGeneration:
+            break
         }
         return outcome
     }

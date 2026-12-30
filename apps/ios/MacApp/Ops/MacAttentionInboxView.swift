@@ -603,20 +603,47 @@ public struct MacAttentionInboxView: View {
         Section {
             ForEach(inboxStore.ciFailures) { item in
                 ciFailureRow(item)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            handleDismissCIFailure(item)
+                        } label: {
+                            Label("Dismiss", systemImage: "checkmark.circle")
+                        }
+                        .tint(.secondary)
+                    }
             }
         } header: {
-            sectionHeader(
-                title: "Failed CI Builds",
-                systemImage: "xmark.octagon.fill",
-                count: inboxStore.ciFailures.count,
-                tint: .orange
-            )
+            HStack(spacing: 8) {
+                sectionHeader(
+                    title: "Failed CI Builds",
+                    systemImage: "xmark.octagon.fill",
+                    count: inboxStore.ciFailures.count,
+                    tint: .orange
+                )
+                Button {
+                    handleClearAllCIFailures()
+                } label: {
+                    if inboxStore.isClearingAllCIFailures {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Text("Clear all")
+                            .font(.caption2.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(appState.isLocked || inboxStore.isClearingAllCIFailures || !inboxStore.inFlightDismissCIIDs.isEmpty)
+                .help("Mark all failed CI builds as seen")
+                .accessibilityIdentifier("macInbox.ci.clearAll")
+            }
         }
         .accessibilityIdentifier("macInbox.ciSection")
     }
 
     private func ciFailureRow(_ item: AttentionCIFailureItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isDismissing = inboxStore.inFlightDismissCIIDs.contains(item.id) || inboxStore.isClearingAllCIFailures
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 14, weight: .semibold))
@@ -645,6 +672,24 @@ public struct MacAttentionInboxView: View {
                 }
 
                 Spacer()
+
+                Button {
+                    handleDismissCIFailure(item)
+                } label: {
+                    if isDismissing {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Label("Dismiss", systemImage: "xmark")
+                            .font(.caption2.weight(.medium))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(appState.isLocked || isDismissing)
+                .help("Mark this failed CI build as seen")
+                .accessibilityLabel("Dismiss failed CI build \(item.repoName)")
+                .accessibilityIdentifier("macInbox.ci.dismiss.\(item.watchID)")
             }
 
             HStack(spacing: 8) {
@@ -1057,6 +1102,46 @@ public struct MacAttentionInboxView: View {
                 showFeedback("CI build watch is no longer active.", isError: true)
             case .needsReauth:
                 showFeedback("Sign in required to send CI failure logs.", isError: true)
+            case .failed(let message):
+                showFeedback(message, isError: true)
+            case .deniedWhileLocked, .staleGeneration:
+                break
+            }
+        }
+    }
+
+    private func handleDismissCIFailure(_ item: AttentionCIFailureItem) {
+        guard !appState.isLocked else { return }
+        Task { @MainActor in
+            let outcome = await inboxStore.dismissCIFailure(itemID: item.id, profile: profile)
+            switch outcome {
+            case .marked:
+                showFeedback("Marked CI build as seen.", isError: false)
+                onInboxWebEvent(AttentionInboxWebEventPayload(
+                    kind: .ciFailuresSeen,
+                    watchId: item.watchID,
+                    hostId: item.hostID
+                ))
+            case .needsReauth:
+                showFeedback("Sign in required to dismiss CI builds.", isError: true)
+            case .failed(let message):
+                showFeedback(message, isError: true)
+            case .deniedWhileLocked, .staleGeneration:
+                break
+            }
+        }
+    }
+
+    private func handleClearAllCIFailures() {
+        guard !appState.isLocked else { return }
+        Task { @MainActor in
+            let outcome = await inboxStore.clearAllCIFailures(profile: profile)
+            switch outcome {
+            case .marked:
+                showFeedback("Cleared failed CI builds.", isError: false)
+                onInboxWebEvent(AttentionInboxWebEventPayload(kind: .ciFailuresSeen))
+            case .needsReauth:
+                showFeedback("Sign in required to dismiss CI builds.", isError: true)
             case .failed(let message):
                 showFeedback(message, isError: true)
             case .deniedWhileLocked, .staleGeneration:

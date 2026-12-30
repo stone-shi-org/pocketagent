@@ -512,6 +512,144 @@ class AttentionInboxTest {
         assertFalse(urls.any { it.endsWith("/h/h1/api/planner/chats") }) // skipped since pocket.needYou == 0
     }
 
+    // ---- 6. PA-431 §5: CI Failure Unseen/SeenAt Filtering & Dismiss / Clear All ----
+
+    @Test
+    fun clientFiltersFailedCiBuildsByUnseenAndSeenAtWithLegacyFallback() = runTest {
+        val ciJson = """
+            {
+              "items": [
+                {"id":"w-unseen-true","repoName":"repo-a","branch":"main","chatKind":"session","sessionId":"s1","chatTitle":"Unseen","state":"failed","unseen":true,"seenAt":null},
+                {"id":"w-unseen-false","repoName":"repo-b","branch":"main","chatKind":"session","sessionId":"s2","chatTitle":"Seen flag","state":"failed","unseen":false,"seenAt":1700000000000},
+                {"id":"w-seen-at-only","repoName":"repo-c","branch":"main","chatKind":"session","sessionId":"s3","chatTitle":"SeenAt only","state":"failed","seenAt":1700000001234},
+                {"id":"w-legacy-absent","repoName":"repo-d","branch":"main","chatKind":"session","sessionId":"s4","chatTitle":"Legacy backend","state":"failed"},
+                {"id":"w-passed","repoName":"repo-e","branch":"main","chatKind":"session","sessionId":"s5","chatTitle":"Passed","state":"passed","unseen":true,"seenAt":null}
+              ]
+            }
+        """.trimIndent()
+        val transport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequest): HttpResponse = when {
+                request.url.endsWith("/api/agents/summary") -> jsonResponse(
+                    """{"needYou":0,"running":0,"unread":0,"idle":0,"queued":0,"byKind":{"coding":{"needYou":0,"running":0,"unread":0,"idle":0},"pocket":{"needYou":0,"running":0,"unread":0}}}""",
+                )
+                request.url.endsWith("/api/ci/agent-builds") -> jsonResponse(ciJson)
+                request.url.endsWith("/api/notes/vaults") -> jsonResponse("""{"vaults":[]}""")
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+        val client = AttentionInboxClient(
+            transport = transport,
+            cookieHeaderProvider = { "pocketagent_sid=cookie" },
+        )
+        val snap = client.fetchSnapshot(profile = standaloneProfile, activeHostId = null, asOfDate = "2026-12-29")
+        assertEquals(listOf("w-unseen-true", "w-legacy-absent"), snap.ciFailures.map { it.watchId })
+    }
+
+    @Test
+    fun clientMarkCiFailuresSeenSendsStandaloneIdsAndHubItemsBodies() = runTest {
+        val recorded = CopyOnWriteArrayList<HttpRequest>()
+        val transport = object : HttpTransport {
+            override suspend fun execute(request: HttpRequest): HttpResponse {
+                recorded.add(request)
+                return jsonResponse("""{"ok":true,"marked":1}""")
+            }
+        }
+        val client = AttentionInboxClient(
+            transport = transport,
+            cookieHeaderProvider = { "pocketagent_sid=cookie" },
+        )
+
+        val standaloneItem = sampleCI("watch-101")
+        val r1 = client.markCIFailuresSeen(profile = standaloneProfile, items = listOf(standaloneItem))
+        assertEquals(AttentionCIMarkSeenOutcome.Marked(1), r1)
+        val req1 = recorded.last()
+        assertEquals("POST", req1.method)
+        assertTrue(req1.url.endsWith("/api/ci/agent-builds/seen"))
+        assertEquals("""{"ids":["watch-101"]}""", req1.body?.toString(Charsets.UTF_8))
+
+        val r2 = client.markCIFailuresSeen(profile = standaloneProfile, items = null)
+        assertEquals(AttentionCIMarkSeenOutcome.Marked(1), r2)
+        assertEquals("{}", recorded.last().body?.toString(Charsets.UTF_8))
+
+        val hubItem = AttentionCIFailureItem(
+            watchId = "watch-202",
+            hostId = "dev01",
+            hostLabel = "dev01",
+            repoName = "pocketagent",
+            branch = "master",
+            chatTitle = "Hub build",
+            chatRoute = "#/h/dev01/s/s2",
+        )
+        val r3 = client.markCIFailuresSeen(profile = hubProfile, items = listOf(hubItem))
+        assertEquals(AttentionCIMarkSeenOutcome.Marked(1), r3)
+        val req3 = recorded.last()
+        assertEquals("POST", req3.method)
+        assertTrue(req3.url.endsWith("/api/hub/ci/agent-builds/seen"))
+        assertEquals("""{"items":[{"hostId":"dev01","id":"watch-202"}]}""", req3.body?.toString(Charsets.UTF_8))
+
+        val r4 = client.markCIFailuresSeen(profile = hubProfile, items = null)
+        assertEquals(AttentionCIMarkSeenOutcome.Marked(1), r4)
+        assertTrue(recorded.last().url.endsWith("/api/hub/ci/agent-builds/seen"))
+        assertEquals("{}", recorded.last().body?.toString(Charsets.UTF_8))
+
+        // HTTP 401 -> NeedsReauth
+        val unauthClient = AttentionInboxClient(
+            transport = object : HttpTransport {
+                override suspend fun execute(request: HttpRequest) = HttpResponse(401, ByteArray(0))
+            },
+            cookieHeaderProvider = { "pocketagent_sid=expired" },
+        )
+        assertEquals(
+            AttentionCIMarkSeenOutcome.NeedsReauth,
+            unauthClient.markCIFailuresSeen(profile = standaloneProfile, items = listOf(standaloneItem)),
+        )
+    }
+
+    @Test
+    fun storeDismissAndClearAllCiFailuresRespectLockBadgeCountAndReauth() = runTest {
+        val seenCalls = CopyOnWriteArrayList<List<String>?>()
+        var nextOutcome: AttentionCIMarkSeenOutcome = AttentionCIMarkSeenOutcome.Marked(1)
+        val ci1 = sampleCI("w1")
+        val ci2 = sampleCI("w2")
+        val service = FakeInboxService(
+            onFetch = { AttentionInboxSnapshot(ciFailures = listOf(ci1, ci2)) },
+            onMarkSeen = { _, items ->
+                seenCalls.add(items?.map { it.watchId })
+                nextOutcome
+            },
+        )
+        val store = AttentionInboxStore(service)
+        store.refresh(profile = standaloneProfile)
+        assertEquals(2, store.current.ciFailures.size)
+        assertEquals(2, store.current.totalBadgeCount)
+
+        // Single dismiss removes item and decrements badge count
+        assertEquals(AttentionCIMarkSeenOutcome.Marked(1), store.dismissCIFailure(ci1.id, standaloneProfile))
+        assertEquals(listOf("w2"), store.current.ciFailures.map { it.watchId })
+        assertEquals(1, store.current.totalBadgeCount)
+        assertEquals(listOf("w1"), seenCalls.last())
+
+        // Locked refuses without calling service
+        store.setLocked(true)
+        assertEquals(AttentionCIMarkSeenOutcome.DeniedWhileLocked, store.dismissCIFailure(ci2.id, standaloneProfile))
+        assertEquals(AttentionCIMarkSeenOutcome.DeniedWhileLocked, store.clearAllCIFailures(standaloneProfile))
+
+        // Clear all sends null items (`{}`) and empties list
+        store.setLocked(false)
+        store.refresh(profile = standaloneProfile)
+        assertEquals(AttentionCIMarkSeenOutcome.Marked(1), store.clearAllCIFailures(standaloneProfile))
+        assertTrue(store.current.ciFailures.isEmpty())
+        assertEquals(0, store.current.totalBadgeCount)
+        assertNull(seenCalls.last())
+
+        // 401/403 wipes state and flips isAuthenticated = false
+        store.refresh(profile = standaloneProfile)
+        nextOutcome = AttentionCIMarkSeenOutcome.NeedsReauth
+        assertEquals(AttentionCIMarkSeenOutcome.NeedsReauth, store.dismissCIFailure(ci1.id, standaloneProfile))
+        assertFalse(store.current.isAuthenticated)
+        assertTrue(store.current.ciFailures.isEmpty())
+    }
+
     private fun jsonResponse(body: String, code: Int = 200): HttpResponse = HttpResponse(
         statusCode = code,
         body = body.toByteArray(Charsets.UTF_8),
@@ -552,6 +690,9 @@ class AttentionInboxTest {
         private val onSendCI: suspend (ServerProfile, AttentionCIFailureItem) -> AttentionCISendOutcome = { _, item ->
             AttentionCISendOutcome.Sent(item.watchId, "sent", item.chatRoute)
         },
+        private val onMarkSeen: suspend (ServerProfile, List<AttentionCIFailureItem>?) -> AttentionCIMarkSeenOutcome = { _, items ->
+            AttentionCIMarkSeenOutcome.Marked(items?.size ?: 0)
+        },
         private val onToggle: suspend (ServerProfile, AttentionDigestDocument, Int) -> AttentionDigestToggleOutcome = { _, _, line ->
             AttentionDigestToggleOutcome.Toggled(line, true, "v99999999")
         },
@@ -572,6 +713,11 @@ class AttentionInboxTest {
             profile: ServerProfile,
             item: AttentionCIFailureItem,
         ): AttentionCISendOutcome = onSendCI(profile, item)
+
+        override suspend fun markCIFailuresSeen(
+            profile: ServerProfile,
+            items: List<AttentionCIFailureItem>?,
+        ): AttentionCIMarkSeenOutcome = onMarkSeen(profile, items)
 
         override suspend fun toggleDigestCheckbox(
             profile: ServerProfile,
