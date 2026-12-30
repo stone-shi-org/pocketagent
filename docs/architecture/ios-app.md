@@ -572,8 +572,8 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     or drafts are written to disk). Each `MacShellWindowView` owns a per-window `FastPathRouter` synced with
     `MacAppState.fastPathRouter.isFastPathEnabled` (using `MacFastPathPolicy.shouldStartInWebView` so `⌘N` root windows
     start in Native Home while breakout/deep-route windows start in `WKWebView`), mounts `MacNativeHomeView`
-    (`NavigationSplitView` persistent sidebar covering Pending Approvals, Hosts, Coding Agents & Sessions, Pocket
-    Agents, Notes Vaults, and Projects with `.searchable`, pull/button/`⌘R` refresh, swipe & context menus for Pin,
+    (`NavigationSplitView` persistent sidebar, structured like the web `DesktopShell`; see **Sidebar structure**
+    below; with `.searchable`, pull/button/`⌘R` refresh, swipe & context menus for Pin,
     Stop with confirmation dialog, Open Native Chat, Open Full Web, Open in New Window, and View Diff, plus a
     persistent `Full Web` footer/toolbar toggle and non-overlapping `< Native Home` return bar above `WKWebView`), and
     silently pre-warms `WKWebView` off-screen after frame 1 (suppressing web load-error banners, drops, `⌘R`/`⌘[`, and
@@ -591,6 +591,22 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     Keychain cookie sync (`MacAppState.authLoginSequence` / `lastAuthenticatedProfileID`). All home lists, transcripts,
     queues, and drafts remain strictly memory-only and wipe immediately on App Lock, logout, server switch, or
     deletion.
+  - **Sidebar structure (macOS follows the web, not iOS):** the first native Mac sidebar was a port of the iPhone/iPad
+    `NativeHomeView`, so the same person had to learn two desktop layouts. `MacNativeHomeView` now uses the categories
+    and order from [home-screen.md](home-screen.md): Pocket Agents (with scheduled chats and document workspaces),
+    Shell, Notes, Projects. iPhone and iPad keep their own layout. Rules, in `MacSidebarModel.swift` (pure, tested):
+    - Coding chats appear only inside their project or worktree; there is no flat "Coding Agents" list. Placement comes
+      from `/api/projects`; the matching `/api/sessions` row supplies pin, stop and the auto-approve shield.
+    - `NativeFleetClient` files every PTY under `shells`. Only adopted panes and `agent == "shell"` are Shell rows (the
+      server's `isShellSession`); a coding agent in a terminal goes under its project.
+    - A live or waiting session that no project claims goes to its directory's project, else to **Other Sessions**.
+      Finished ones stay out, because the server omits chats the user removed. If the project request failed,
+      every session is listed.
+    - Five chats per project and five projects before "Show more", like the web. Active rows never count as hidden.
+    - Pending approvals sit first, and only when there are any. The Hub host switcher is in the header.
+    - The former "Overview" list is an icon strip plus a "More tools" menu. Voice Mode and Meeting Recorder move into the
+      strip while the microphone is in use, so an open mic is never hidden in a menu.
+    - The list setting its selection to nil (selected row collapsed or filtered out) must not close the open chat.
   - **M1C Mission Control, New Session Launcher, Attention Inbox & Usage Rings (PA-419):** Mirrors iOS Batch 7A
     (PA-393) and Batch 5B (PA-357) with zero new backend endpoints by reusing Foundation-only `AttentionInboxStore`,
     `NativeMissionControlStore`, `NativeSessionLauncherStore` / `NativeSessionLauncherClient`, and
