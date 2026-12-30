@@ -101,6 +101,7 @@ public final class MacSessionTabStore: ObservableObject {
         chat.supportsInPlaceResume = true
         chat.preservesStagedAttachmentsInMemory = true
         chat.validatesSlashCommandsOnQueuedEdit = true
+        chat.tracksTurnChangedFiles = true
         chat.setLocked(isLocked)
         chat.configureNetworkOnlineProvider(networkOnlineProvider)
         self.fallbackChatStore = chat
@@ -899,6 +900,7 @@ public final class MacSessionTabStore: ObservableObject {
         store.supportsInPlaceResume = true
         store.preservesStagedAttachmentsInMemory = true
         store.validatesSlashCommandsOnQueuedEdit = true
+        store.tracksTurnChangedFiles = true
         store.setLocked(state.isLocked)
         store.setAuthenticated(isAuthenticated)
         store.configureNetworkOnlineProvider(networkOnlineProvider)

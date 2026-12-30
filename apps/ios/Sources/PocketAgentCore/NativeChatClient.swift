@@ -175,7 +175,14 @@ public enum NativeChatEvent: Equatable, Sendable {
     case textDelta(id: String, text: String)
     case thinking(id: String, text: String)
     case thinkingDelta(id: String, text: String)
-    case toolUse(id: String, name: String, summary: String, filePath: String?, inputPreview: String?)
+    case toolUse(
+        id: String,
+        name: String,
+        summary: String,
+        filePath: String?,
+        inputPreview: String?,
+        fileMutations: [NativeToolFileMutation] = []
+    )
     case toolResult(
         id: String,
         toolUseID: String,
@@ -194,7 +201,9 @@ public enum NativeChatEvent: Equatable, Sendable {
         costUsd: Double?,
         completedAtMs: Int64?,
         turnID: String? = nil,
-        suggestions: [String] = []
+        suggestions: [String] = [],
+        changedFiles: [NativeDocTurnChangedFile] = [],
+        undone: Bool = false
     )
     case turnSuggestions(turnID: String, suggestions: [String])
     case promptSuggestion(suggestion: String)
@@ -228,7 +237,7 @@ public enum NativeChatEvent: Equatable, Sendable {
         case .userPrompt(let id, _, _, _, _): return "user_prompt:\(id)"
         case .text(let id, _, _): return "text:\(id)"
         case .thinking(let id, _): return "thinking:\(id)"
-        case .toolUse(let id, _, _, _, _): return "tool_use:\(id)"
+        case .toolUse(let id, _, _, _, _, _): return "tool_use:\(id)"
         case .toolResult(let id, _, _, _, _, _): return "tool_result:\(id)"
         case .permissionRequest(let req): return "permission_request:\(req.id)"
         case .permissionResolved(let id, _, _): return "permission_resolved:\(id)"
@@ -358,8 +367,21 @@ public enum NativeChatEventParser {
             let name = (raw["name"] as? String) ?? "tool"
             let summary = (raw["summary"] as? String) ?? name
             let filePath = raw["filePath"] as? String
+            let rawInputDict = raw["input"] as? [String: Any]
             let inputPreview = formatCompactJSON(raw["input"], maxChars: NativeChatProtocolConstants.maxInputPreviewChars)
-            return .toolUse(id: id, name: name, summary: summary, filePath: filePath, inputPreview: inputPreview)
+            let fileMutations = NativeTurnChangedFilesExtractor.extractToolMutations(
+                toolName: name,
+                filePath: filePath,
+                rawInput: rawInputDict
+            )
+            return .toolUse(
+                id: id,
+                name: name,
+                summary: summary,
+                filePath: filePath,
+                inputPreview: inputPreview,
+                fileMutations: fileMutations
+            )
 
         case "tool_result":
             let id = (raw["id"] as? String) ?? UUID().uuidString
@@ -450,6 +472,9 @@ public enum NativeChatEventParser {
                 let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
                 return trimmed.isEmpty ? nil : trimmed
             }
+            let rawChangedFiles = raw["changedFiles"] as? [[String: Any]] ?? []
+            let changedFiles = rawChangedFiles.compactMap(NativeDocTurnChangedFile.parse(dictionary:))
+            let undone = (raw["undone"] as? Bool) ?? false
             return .turnComplete(
                 isError: isError,
                 durationMs: durationMs,
@@ -458,7 +483,9 @@ public enum NativeChatEventParser {
                 costUsd: costUsd,
                 completedAtMs: completedAtMs,
                 turnID: turnID,
-                suggestions: suggestions
+                suggestions: suggestions,
+                changedFiles: changedFiles,
+                undone: undone
             )
 
         case "turn_suggestions":
@@ -1707,6 +1734,38 @@ public enum NativeChatRequestBuilder {
         ])
     }
 
+    /// `POST [/h/<hostId>]/api/planner/chats/:id/turns/:turnId/undo` (PA-441 Part 1).
+    public static func plannerUndoTurnRequest(
+        baseURLString: String,
+        hostID: String?,
+        chatID: String,
+        turnID: String,
+        confirm: Bool = false,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let trimmedTurn = turnID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard NativeChromeValidator.isValidOpaqueID(chatID),
+              !trimmedTurn.isEmpty,
+              !trimmedTurn.contains("/"),
+              !trimmedTurn.contains("..") else {
+            return nil
+        }
+        struct Body: Encodable {
+            let confirm: Bool?
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encChat = AttentionInboxRequestBuilder.encodeSegment(chatID)
+        let encTurn = AttentionInboxRequestBuilder.encodeSegment(trimmedTurn)
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/chats/\(encChat)/turns/\(encTurn)/undo",
+            body: Body(confirm: confirm ? true : nil),
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 30
+        )
+    }
+
     private static func makeDelete(
         baseURLString: String,
         path: String,
@@ -2077,6 +2136,14 @@ public protocol NativeChatService: Sendable {
         profile: ServerProfile,
         hostID: String?
     ) async throws -> String
+
+    func undoPlannerTurn(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        turnID: String,
+        confirm: Bool
+    ) async throws -> NativeTurnUndoResponse
 }
 
 public extension NativeChatService {
@@ -2268,6 +2335,16 @@ public extension NativeChatService {
         hostID: String?
     ) async throws -> String {
         "No MCP registries are currently configured."
+    }
+
+    func undoPlannerTurn(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        turnID: String,
+        confirm: Bool
+    ) async throws -> NativeTurnUndoResponse {
+        throw NativeChatError.notConfigured
     }
     func fetchPlannerQueuedPrompts(
         profile: ServerProfile,
@@ -3314,6 +3391,28 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
             return "No MCP registries are currently configured. Add one in Settings → MCP Registries."
         }
         return "Available MCP Registries:\n\n" + lines.joined(separator: "\n")
+    }
+
+    public func undoPlannerTurn(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        turnID: String,
+        confirm: Bool
+    ) async throws -> NativeTurnUndoResponse {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.plannerUndoTurnRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            chatID: chatID,
+            turnID: turnID,
+            confirm: confirm,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        return try NativeTurnUndoResponse.parse(data: data)
     }
 
     // MARK: - Internal Networking

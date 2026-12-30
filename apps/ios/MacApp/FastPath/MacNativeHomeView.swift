@@ -54,6 +54,7 @@ public struct MacNativeHomeView: View {
     public let onOpenOpsConsole: (MacOpsConsoleTab, String?) -> Void
     public let onOpenMissionInspector: (MissionControlCard, WorkspaceInspectorTab) -> Void
     public let onOpenInspectorInfo: (() -> Void)?
+    public let onOpenChangedFileInInspector: ((NativeTurnChangedFileEntry) -> Void)?
     public let onOpenArtifacts: (() -> Void)?
     public let onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)?
     public let onRequestStopSession: () -> Void
@@ -116,6 +117,7 @@ public struct MacNativeHomeView: View {
         onOpenOpsConsole: @escaping (MacOpsConsoleTab, String?) -> Void,
         onOpenMissionInspector: @escaping (MissionControlCard, WorkspaceInspectorTab) -> Void,
         onOpenInspectorInfo: (() -> Void)? = nil,
+        onOpenChangedFileInInspector: ((NativeTurnChangedFileEntry) -> Void)? = nil,
         onOpenArtifacts: (() -> Void)? = nil,
         onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)? = nil,
         onRequestStopSession: @escaping () -> Void,
@@ -160,6 +162,7 @@ public struct MacNativeHomeView: View {
         self.onOpenOpsConsole = onOpenOpsConsole
         self.onOpenMissionInspector = onOpenMissionInspector
         self.onOpenInspectorInfo = onOpenInspectorInfo
+        self.onOpenChangedFileInInspector = onOpenChangedFileInInspector
         self.onOpenArtifacts = onOpenArtifacts
         self.onSessionResumed = onSessionResumed
         self.onRequestStopSession = onRequestStopSession
@@ -2060,6 +2063,7 @@ public struct MacNativeHomeView: View {
                 },
                 onRequestStopSession: onRequestStopSession,
                 onOpenInspectorInfo: onOpenInspectorInfo,
+                onOpenChangedFileInInspector: onOpenChangedFileInInspector,
                 onOpenArtifacts: onOpenArtifacts,
                 onRequestNewSession: { hostID, cwd in
                     onOpenNewSession(.codingSession, hostID ?? homeStore.selectedHostID, cwd)

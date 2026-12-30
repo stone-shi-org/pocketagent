@@ -51,6 +51,7 @@ public struct MacNativeChatView: View {
     public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onRequestStopSession: (() -> Void)?
     public let onOpenInspectorInfo: (() -> Void)?
+    public let onOpenChangedFileInInspector: ((NativeTurnChangedFileEntry) -> Void)?
     public let onOpenArtifacts: (() -> Void)?
     public let onRequestNewSession: ((String?, String?) -> Void)?
     public let onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)?
@@ -73,6 +74,8 @@ public struct MacNativeChatView: View {
     @State private var expandedToolGroupIDs: Set<String> = []
     @State private var expandedThinkingIDs: Set<String> = []
     @State private var expandedPromptIDs: Set<String> = []
+    @State private var expandedChangedFilesTurnIDs: Set<String> = []
+    @State private var pendingUndoConfirmation: PendingTurnUndoConfirmation?
     @State private var rateLimitScheduledSuccess: Bool = false
     @State private var windowHeight: Double = 0
     @State private var transcriptViewportHeight: Double = 0
@@ -112,6 +115,7 @@ public struct MacNativeChatView: View {
         onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onRequestStopSession: (() -> Void)? = nil,
         onOpenInspectorInfo: (() -> Void)? = nil,
+        onOpenChangedFileInInspector: ((NativeTurnChangedFileEntry) -> Void)? = nil,
         onOpenArtifacts: (() -> Void)? = nil,
         onRequestNewSession: ((String?, String?) -> Void)? = nil,
         onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)? = nil,
@@ -132,6 +136,7 @@ public struct MacNativeChatView: View {
         self.onOpenBrowser = onOpenBrowser
         self.onRequestStopSession = onRequestStopSession
         self.onOpenInspectorInfo = onOpenInspectorInfo
+        self.onOpenChangedFileInInspector = onOpenChangedFileInInspector
         self.onOpenArtifacts = onOpenArtifacts
         self.onRequestNewSession = onRequestNewSession
         self.onSessionResumed = onSessionResumed
@@ -323,6 +328,7 @@ public struct MacNativeChatView: View {
             chatStore.supportsInPlaceResume = true
             chatStore.preservesStagedAttachmentsInMemory = true
             chatStore.validatesSlashCommandsOnQueuedEdit = true
+            chatStore.tracksTurnChangedFiles = true
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }
@@ -385,6 +391,63 @@ public struct MacNativeChatView: View {
             if limit == nil { rateLimitScheduledSuccess = false }
         }
         .alert(
+            "Undo this turn?",
+            isPresented: Binding(
+                get: { pendingUndoConfirmation != nil && !appState.isLocked },
+                set: { if !$0 { pendingUndoConfirmation = nil } }
+            ),
+            presenting: pendingUndoConfirmation
+        ) { pending in
+            Button("Undo Turn", role: .destructive) {
+                let targetTurnID = pending.turnID
+                pendingUndoConfirmation = nil
+                Task { @MainActor in
+                    let ok = await chatStore.undoPlannerTurn(
+                        turnID: targetTurnID,
+                        confirm: false,
+                        profile: profile
+                    )
+                    if ok {
+                        onTurnCompleted?()
+                        onToast(NativeToastPayload(kind: .info, message: "Turn changes undone"))
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingUndoConfirmation = nil
+            }
+        } message: { pending in
+            Text(pending.confirmationMessage)
+        }
+        .alert(
+            "Files changed since this turn",
+            isPresented: Binding(
+                get: { chatStore.pendingUndoConflict != nil && !appState.isLocked },
+                set: { if !$0 { chatStore.dismissPendingUndoConflict() } }
+            ),
+            presenting: chatStore.pendingUndoConflict
+        ) { conflict in
+            Button("Overwrite Anyway", role: .destructive) {
+                let targetTurnID = conflict.turnID
+                Task { @MainActor in
+                    let ok = await chatStore.undoPlannerTurn(
+                        turnID: targetTurnID,
+                        confirm: true,
+                        profile: profile
+                    )
+                    if ok {
+                        onTurnCompleted?()
+                        onToast(NativeToastPayload(kind: .info, message: "Turn changes undone"))
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                chatStore.dismissPendingUndoConflict()
+            }
+        } message: { conflict in
+            Text(conflict.dialogMessage)
+        }
+        .alert(
             "On-Device Dictation Unavailable",
             isPresented: Binding(
                 get: { dictation.cloudDisclosureMessage != nil && !appState.isLocked },
@@ -416,6 +479,8 @@ public struct MacNativeChatView: View {
         expandedToolGroupIDs.removeAll()
         expandedThinkingIDs.removeAll()
         expandedPromptIDs.removeAll()
+        expandedChangedFilesTurnIDs.removeAll()
+        pendingUndoConfirmation = nil
         rateLimitScheduledSuccess = false
         headerHeights.removeAll()
         stickyOverlay = .empty
@@ -467,11 +532,12 @@ public struct MacNativeChatView: View {
                         } else if chatStore.timeline.isEmpty && !chatStore.isStreaming {
                             emptyChatPlaceholder
                         } else {
-                            ForEach(turnGroups) { group in
+                            ForEach(Array(turnGroups.enumerated()), id: \.element.id) { turnIdx, group in
                                 turnGroupContent(
                                     group: group,
                                     promptIndex: promptIndexByID[group.id],
-                                    isDocked: dockedIDSet.contains(group.id)
+                                    isDocked: dockedIDSet.contains(group.id),
+                                    isLastTurn: turnIdx == turnGroups.count - 1
                                 )
                             }
                         }
@@ -978,15 +1044,34 @@ public struct MacNativeChatView: View {
             }
     }
 
+    private struct PendingTurnUndoConfirmation: Identifiable {
+        var id: String { turnID }
+        let turnID: String
+        let files: [NativeTurnChangedFileEntry]
+
+        var confirmationMessage: String {
+            let count = files.count
+            let preview = files.prefix(5).map { "• \($0.relPath)" }.joined(separator: "\n")
+            let more = count > 5 ? "\n• …and \(count - 5) more" : ""
+            return "Restore \(count) file\(count == 1 ? "" : "s") touched by this turn to their pre-turn state?\n\(preview)\(more)"
+        }
+    }
+
     @ViewBuilder
     private func turnGroupContent(
         group: NativeChatTurnGroup,
         promptIndex: Int?,
-        isDocked: Bool
+        isDocked: Bool,
+        isLastTurn: Bool
     ) -> some View {
         let isTurnJumped = jumpHighlightedTurnID == group.id && jumpHighlightIntensity > 0.01
         let turnIntensity = isTurnJumped ? jumpHighlightIntensity : 0
         let bodyRows = MacTranscriptActivityGrouper.groupBodyItems(group.bodyItems)
+        let isTurnFinished = !isLastTurn || !chatStore.isStreaming
+        let changedFilesSummary = chatStore.changedFilesSummary(
+            for: group,
+            isTurnFinished: isTurnFinished
+        )
 
         if let prompt = group.promptItem, let promptIndex {
             let display = promptDisplay(for: prompt)
@@ -1056,12 +1141,57 @@ public struct MacNativeChatView: View {
                 row,
                 turnHighlightIntensity: turnIntensity,
                 isFirstInTurnBody: isFirst,
-                isLastInTurnBody: isLast
+                isLastInTurnBody: isLast && changedFilesSummary == nil
             )
             .padding(.leading, Self.turnBodyLeadingInset)
             .padding(.trailing, Self.turnBodyTrailingInset)
             .padding(.top, (group.promptItem == nil && isFirst) ? NativeChatStickyPromptLayout.topInset : 0)
-            .padding(.bottom, isLast ? 8 : 0)
+            .padding(.bottom, (isLast && changedFilesSummary == nil) ? 8 : 0)
+            .background {
+                if let promptIndex {
+                    mountedTurnIndexTracker(promptIndex)
+                }
+            }
+        }
+
+        if let changedFilesSummary {
+            MacTurnChangedFilesRow(
+                turnGroupID: group.id,
+                summary: changedFilesSummary,
+                isPlannerChat: target.isPlannerChat,
+                isBusy: chatStore.isStreaming,
+                isLocked: appState.isLocked,
+                isExpanded: expandedChangedFilesTurnIDs.contains(group.id),
+                inFlightUndoTurnID: chatStore.undoingTurnID,
+                undoErrorMessage: changedFilesSummary.turnID.flatMap { chatStore.undoErrorByTurnID[$0] },
+                onToggleExpanded: {
+                    let update = {
+                        if expandedChangedFilesTurnIDs.contains(group.id) {
+                            expandedChangedFilesTurnIDs.remove(group.id)
+                        } else {
+                            expandedChangedFilesTurnIDs.insert(group.id)
+                        }
+                    }
+                    if reduceMotion {
+                        update()
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            update()
+                        }
+                    }
+                },
+                onOpenFileInInspector: { file in
+                    onOpenChangedFileInInspector?(file)
+                },
+                onRequestUndo: { turnID, files in
+                    guard !appState.isLocked else { return }
+                    pendingUndoConfirmation = PendingTurnUndoConfirmation(turnID: turnID, files: files)
+                }
+            )
+            .padding(.leading, Self.turnBodyLeadingInset)
+            .padding(.trailing, Self.turnBodyTrailingInset)
+            .padding(.top, 2)
+            .padding(.bottom, 8)
             .background {
                 if let promptIndex {
                     mountedTurnIndexTracker(promptIndex)

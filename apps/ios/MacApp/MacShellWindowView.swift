@@ -2418,6 +2418,10 @@ public struct MacShellWindowView: View {
                                         syncInspectorTargetURL(for: profile)
                                         inspectorStore.openInspector(tab: .info, isLocked: appState.isLocked)
                                     },
+                                    onOpenChangedFileInInspector: { file in
+                                        syncInspectorTargetURL(for: profile)
+                                        inspectorStore.openDiffFile(file.relPath, isLocked: appState.isLocked)
+                                    },
                                     onOpenArtifacts: {
                                         if let req = toolbarCapabilities.artifactsRequest {
                                             presentDiffViewer(req)

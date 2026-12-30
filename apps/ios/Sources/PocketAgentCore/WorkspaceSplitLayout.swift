@@ -516,6 +516,10 @@ public final class WorkspaceInspectorStore: ObservableObject {
     /// Incremented whenever the adjacent chat finishes a streaming turn so the embedded
     /// Git Diff inspector automatically refreshes without manual tapping.
     @Published public private(set) var diffAutoRefreshToken: Int = 0
+    /// Strictly memory-only requested relative file path to focus in the Changes (Diff) tab (PA-441).
+    @Published public private(set) var pendingDiffFilePath: String?
+    /// Monotonic token bumped on each `openDiffFile(_:isLocked:)` request.
+    @Published public private(set) var pendingDiffFileSelectionToken: UInt64 = 0
     /// Strictly memory-only paired shell attachment for the Terminal inspector tab.
     @Published public private(set) var pairedTerminal: WorkspacePairedTerminalBinding?
     @Published public private(set) var isStartingPairedTerminal: Bool = false
@@ -574,6 +578,28 @@ public final class WorkspaceInspectorStore: ObservableObject {
             selectTab(tab)
         }
         isInspectorOpen = true
+    }
+
+    /// Opens the inspector directly to the Changes (Diff) tab focused on `relativePath` (PA-441).
+    public func openDiffFile(_ relativePath: String, isLocked: Bool? = nil) {
+        let locked = isLocked ?? self.isLocked
+        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: locked) else {
+            clearTransientState()
+            return
+        }
+        let cleaned = relativePath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        guard !cleaned.isEmpty else {
+            openInspector(tab: .diff, isLocked: locked)
+            return
+        }
+        pendingActionQueue.wipe()
+        pendingDiffFilePath = cleaned
+        pendingDiffFileSelectionToken &+= 1
+        selectTab(.diff)
+        isInspectorOpen = true
+        diffAutoRefreshToken &+= 1
     }
 
     public func closeInspector() {
@@ -790,6 +816,8 @@ public final class WorkspaceInspectorStore: ObservableObject {
         isStartingPairedTerminal = false
         pairedTerminalError = nil
         diffAutoRefreshToken = 0
+        pendingDiffFilePath = nil
+        pendingDiffFileSelectionToken = 0
     }
 }
 

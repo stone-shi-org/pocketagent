@@ -281,6 +281,22 @@ public struct MacWorkspaceInspectorView: View {
                   inspectorStore.selectedTab == .diff || inspectorStore.selectedTab == .info else { return }
             Task { await refreshActiveTabContent() }
         }
+        .onChange(of: inspectorStore.pendingDiffFileSelectionToken, initial: true) { _, _ in
+            guard appState.isAuthenticated,
+                  !appState.isLocked,
+                  let requested = inspectorStore.pendingDiffFilePath,
+                  !requested.isEmpty else {
+                return
+            }
+            if let matched = NativeTurnChangedFilesExtractor.matchDiffFilePath(
+                requestedRelPath: requested,
+                in: sessionState.diffDocument.files
+            ) {
+                sessionState.selectedDiffFilePath = matched
+            } else {
+                sessionState.selectedDiffFilePath = requested
+            }
+        }
         .onChange(of: chatStore.effectiveRateLimit) { _, limit in
             if limit == nil {
                 rateLimitScheduledSuccess = false
@@ -755,6 +771,89 @@ public struct MacWorkspaceInspectorView: View {
 
     // MARK: - Tab 1: Live Git Diff
 
+    @ViewBuilder
+    private var plannerChangedFilesDiffTabView: some View {
+        let plannerFiles = isInspectingActiveChatStore ? chatStore.allPlannerChangedFiles : []
+        if plannerFiles.isEmpty {
+            emptyPlaceholder(
+                icon: "doc.richtext",
+                title: "No Workspace Changes",
+                detail: "Changed files from this Pocket Agent chat's turns will appear here."
+            )
+        } else {
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            Text("\(plannerFiles.count) changed file\(plannerFiles.count == 1 ? "" : "s")")
+                                .font(.caption.weight(.semibold))
+                            Spacer()
+                            if let ws = chatStore.attachedDocWorkspace, let onOpenDocWorkspace {
+                                Button("Open Workspace") {
+                                    onOpenDocWorkspace(ws.id, ws.name)
+                                }
+                                .controlSize(.mini)
+                                .disabled(appState.isLocked)
+                            }
+                        }
+
+                        ForEach(plannerFiles) { file in
+                            let isSelected = sessionState.selectedDiffFilePath == file.relPath
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text(file.relPath)
+                                        .font(.caption.monospaced().weight(.semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    if file.tombstone {
+                                        Text("(deleted)")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 4)
+                                    if let action = file.action, !action.isEmpty {
+                                        Text(action)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                if let summaryText = file.summary, !summaryText.isEmpty {
+                                    Text(summaryText)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(nsColor: .controlBackgroundColor))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(
+                                        isSelected ? Color.accentColor : Color(nsColor: .separatorColor),
+                                        lineWidth: isSelected ? 1.5 : 1
+                                    )
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .id(file.relPath)
+                        }
+                    }
+                    .padding(10)
+                }
+                .onAppear {
+                    if let targetPath = sessionState.selectedDiffFilePath {
+                        scrollProxy.scrollTo(targetPath, anchor: .top)
+                    }
+                }
+                .onChange(of: sessionState.selectedDiffFilePath) { _, targetPath in
+                    if let targetPath {
+                        scrollProxy.scrollTo(targetPath, anchor: .top)
+                    }
+                }
+            }
+        }
+    }
+
     private var diffTabView: some View {
         VStack(spacing: 0) {
             if let diffError = sessionState.diffError {
@@ -774,11 +873,7 @@ public struct MacWorkspaceInspectorView: View {
                     detail: "Open or pick a coding session to inspect its live working-tree diff."
                 )
             } else if sessionState.selectedSessionKind == .plannerChat {
-                emptyPlaceholder(
-                    icon: "doc.richtext",
-                    title: "Planner Chat Active",
-                    detail: "Git diffs apply to coding sessions. Switch to Artifacts to inspect planner files."
-                )
+                plannerChangedFilesDiffTabView
             } else if sessionState.diffDocument.files.isEmpty {
                 emptyPlaceholder(
                     icon: "checkmark.circle",
@@ -1290,6 +1385,13 @@ public struct MacWorkspaceInspectorView: View {
                         statusFiles: dto.files,
                         serverTruncated: dto.truncated
                     )
+                    if let requested = sessionState.selectedDiffFilePath ?? inspectorStore.pendingDiffFilePath,
+                       let matched = NativeTurnChangedFilesExtractor.matchDiffFilePath(
+                           requestedRelPath: requested,
+                           in: sessionState.diffDocument.files
+                       ) {
+                        sessionState.selectedDiffFilePath = matched
+                    }
                 } catch {
                     guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id) else {
                         return

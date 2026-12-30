@@ -599,6 +599,20 @@ public final class NativeChatStore: ObservableObject {
     /// Full-Web-only, terminal-only, and local commands are never queued as plain text
     /// (PA-440). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) behave as before.
     public var validatesSlashCommandsOnQueuedEdit: Bool = false
+    /// Opt-in flag enabling per-turn changed files tracking and Pocket Agent turn undo
+    /// (PA-441 Part 1). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) stay unchanged.
+    public var tracksTurnChangedFiles: Bool = false
+    /// Strictly memory-only per-turn changed-file records from `turn_complete.changedFiles`,
+    /// keyed by `turnFooter` raw ID (PA-441 Part 1).
+    @Published public private(set) var turnChangedFilesByFooterID: [String: NativeTurnChangedFileRecord] = [:]
+    /// Strictly memory-only per-tool file mutation summaries keyed by `tool_use.id` (PA-441 Part 1).
+    public private(set) var toolMutationsByToolID: [String: [NativeToolFileMutation]] = [:]
+    /// Non-nil while a Pocket Agent turn undo request is in flight (single-flight guard).
+    @Published public private(set) var undoingTurnID: String?
+    /// Pending conflict confirmation when server reports post-turn modifications during undo.
+    @Published public private(set) var pendingUndoConflict: NativePendingTurnUndoConflict?
+    /// Last server error message per `turnID` if undo failed (memory-only).
+    @Published public private(set) var undoErrorByTurnID: [String: String] = [:]
     @Published public private(set) var contextUsage: NativeContextUsage?
     @Published public private(set) var rateLimit: NativeRateLimitInfo?
     @Published public private(set) var touchedFiles: [String] = []
@@ -693,6 +707,7 @@ public final class NativeChatStore: ObservableObject {
     private var transcriptCwd: String?
     private var latestTurnID: String?
     private var resumeFlightGuard = NativeResumeSingleFlightGuard()
+    private var undoFlightGuard = NativeTurnUndoSingleFlightGuard()
     /// Strictly memory-only pending jump target from Global Search (`PA-399`).
     private var pendingJumpTarget: NativeChatJumpTarget?
     private var jumpNonceCounter: UInt64 = 0
@@ -1462,6 +1477,12 @@ public final class NativeChatStore: ObservableObject {
         promptImagesByTimelineID.removeAll()
         compactionDetailsByID.removeAll()
         commandOutputIDs.removeAll()
+        turnChangedFilesByFooterID.removeAll()
+        toolMutationsByToolID.removeAll()
+        undoingTurnID = nil
+        pendingUndoConflict = nil
+        undoErrorByTurnID.removeAll()
+        undoFlightGuard.finish()
         pendingApprovals = []
         pendingBrowserHelps = []
         seenEventKeys = []
@@ -1761,6 +1782,12 @@ public final class NativeChatStore: ObservableObject {
         promptImagesByTimelineID.removeAll()
         compactionDetailsByID.removeAll()
         commandOutputIDs.removeAll()
+        turnChangedFilesByFooterID.removeAll()
+        toolMutationsByToolID.removeAll()
+        undoingTurnID = nil
+        pendingUndoConflict = nil
+        undoErrorByTurnID.removeAll()
+        undoFlightGuard.finish()
         pendingApprovals = []
         pendingBrowserHelps = []
         seenEventKeys = []
@@ -3421,6 +3448,12 @@ public final class NativeChatStore: ObservableObject {
             promptImagesByTimelineID.removeAll()
             compactionDetailsByID.removeAll()
             commandOutputIDs.removeAll()
+            turnChangedFilesByFooterID.removeAll()
+            toolMutationsByToolID.removeAll()
+            undoingTurnID = nil
+            pendingUndoConflict = nil
+            undoErrorByTurnID.removeAll()
+            undoFlightGuard.finish()
             seenEventKeys.removeAll()
             latestTurnSuggestions = []
             promptSuggestion = nil
@@ -3625,6 +3658,218 @@ public final class NativeChatStore: ObservableObject {
         } catch {
             activeModeID = previousMode
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Builds the per-turn changed-files summary for one finished turn group (PA-441 Part 1).
+    /// Returns `nil` when tracking is disabled, the turn is still streaming/unfinished, or
+    /// the turn changed no files (so turns without changes render identically to before).
+    public func changedFilesSummary(
+        for group: NativeChatTurnGroup,
+        isTurnFinished: Bool
+    ) -> NativeTurnChangedFilesSummary? {
+        guard tracksTurnChangedFiles, isTurnFinished, !isLocked else { return nil }
+
+        var footerRecord: NativeTurnChangedFileRecord?
+        var tools: [NativeChatToolCallItem] = []
+        for item in group.bodyItems {
+            switch item {
+            case .toolCall(let tool):
+                tools.append(tool)
+            case .turnFooter(let footerID, _):
+                if let rec = turnChangedFilesByFooterID[footerID] {
+                    footerRecord = rec
+                }
+            default:
+                break
+            }
+        }
+
+        // Never surface a changed-files box while any tool call in the turn is still running.
+        if tools.contains(where: { $0.status == .running }) {
+            return nil
+        }
+
+        var roots: [String] = []
+        if let metaCwd = sessionMetadata?.cwd, !metaCwd.isEmpty {
+            roots.append(metaCwd)
+        }
+        if let convCwd = conversationMetadata?.cwd, !convCwd.isEmpty, !roots.contains(convCwd) {
+            roots.append(convCwd)
+        }
+        if let tCwd = transcriptCwd, !tCwd.isEmpty, !roots.contains(tCwd) {
+            roots.append(tCwd)
+        }
+        if let targetCwd = cwdFromTarget(target), !targetCwd.isEmpty, !roots.contains(targetCwd) {
+            roots.append(targetCwd)
+        }
+
+        return NativeTurnChangedFilesExtractor.buildTurnSummary(
+            docFiles: footerRecord?.docFiles ?? [],
+            turnID: footerRecord?.turnID,
+            undone: footerRecord?.undone ?? false,
+            tools: tools,
+            toolMutationsByToolID: toolMutationsByToolID,
+            rootPaths: roots
+        )
+    }
+
+    /// Flattened list of server-reported changed files across all finished turns in the
+    /// active Pocket Agent chat (used by the Inspector Changes tab when inspecting a Pocket Agent chat).
+    public var allPlannerChangedFiles: [NativeTurnChangedFileEntry] {
+        guard tracksTurnChangedFiles, !isLocked, target?.isPlannerChat == true else { return [] }
+        var seen: Set<String> = []
+        var result: [NativeTurnChangedFileEntry] = []
+        for item in timeline {
+            guard case .turnFooter(let footerID, _) = item,
+                  let record = turnChangedFilesByFooterID[footerID],
+                  !record.undone else {
+                continue
+            }
+            for f in record.docFiles where !seen.contains(f.id) {
+                seen.insert(f.id)
+                result.append(NativeTurnChangedFileEntry(
+                    id: f.id,
+                    relPath: f.relPath,
+                    summary: f.summary.isEmpty ? nil : f.summary,
+                    workspaceID: f.workspaceId,
+                    versionID: f.versionId,
+                    tombstone: f.tombstone,
+                    action: f.action,
+                    isFromDocWorkspace: true
+                ))
+            }
+        }
+        return result
+    }
+
+    /// Executes `POST [/h/<hostId>]/api/planner/chats/:id/turns/:turnId/undo` for a
+    /// Pocket Agent turn after explicit human confirmation (PA-441 Part 1).
+    ///
+    /// Enforces a synchronous single-flight guard so rapid double-clicks can only ever
+    /// dispatch one undo request. Surfaces server conflict dialogs (`skippedConflicts`)
+    /// and exact server failure reasons without marking the turn undone on failure.
+    @discardableResult
+    public func undoPlannerTurn(
+        turnID: String,
+        confirm: Bool = false,
+        profile: ServerProfile?
+    ) async -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile,
+              case .plannerChat(let chatID, let hostID, _, _, _) = target,
+              !isStreaming else {
+            return false
+        }
+
+        let trimmedTurn = turnID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTurn.isEmpty else { return false }
+        guard undoFlightGuard.tryBegin(turnID: trimmedTurn) else { return false }
+
+        let capturedGen = stateGeneration
+        undoingTurnID = trimmedTurn
+        undoErrorByTurnID.removeValue(forKey: trimmedTurn)
+        if confirm {
+            pendingUndoConflict = nil
+        }
+
+        defer {
+            if stateGeneration == capturedGen {
+                undoFlightGuard.finish()
+                undoingTurnID = nil
+            }
+        }
+
+        do {
+            let response = try await service.undoPlannerTurn(
+                profile: profile,
+                chatID: chatID,
+                hostID: hostID,
+                turnID: trimmedTurn,
+                confirm: confirm
+            )
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+
+            if !response.ok && !response.skippedConflicts.isEmpty && !confirm {
+                pendingUndoConflict = NativePendingTurnUndoConflict(
+                    turnID: trimmedTurn,
+                    conflicts: response.skippedConflicts
+                )
+                return false
+            }
+
+            guard response.ok else {
+                let reason = response.skippedConflicts.first?.reason
+                    ?? "Server could not undo this turn."
+                undoErrorByTurnID[trimmedTurn] = reason
+                errorMessage = reason
+                return false
+            }
+
+            pendingUndoConflict = nil
+            undoErrorByTurnID.removeValue(forKey: trimmedTurn)
+            markTurnUndone(turnID: trimmedTurn)
+            if let currentTarget = target {
+                scheduleHeaderMetadataRefresh(
+                    profile: activeProfile ?? profile,
+                    target: currentTarget,
+                    generation: stateGeneration
+                )
+            }
+            return true
+        } catch let err as NativeChatError {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            if err == .unauthorized {
+                requiresWebLogin = true
+                onUnauthorized?()
+            }
+            let message = err.errorDescription ?? "Could not undo turn."
+            undoErrorByTurnID[trimmedTurn] = message
+            errorMessage = message
+            return false
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            let message = error.localizedDescription.isEmpty
+                ? "Could not undo turn."
+                : error.localizedDescription
+            undoErrorByTurnID[trimmedTurn] = message
+            errorMessage = message
+            return false
+        }
+    }
+
+    public func dismissPendingUndoConflict() {
+        pendingUndoConflict = nil
+    }
+
+    public func clearUndoError(for turnID: String) {
+        undoErrorByTurnID.removeValue(forKey: turnID)
+    }
+
+    private func cwdFromTarget(_ selection: FastPathTargetSelection?) -> String? {
+        guard let selection else { return nil }
+        switch selection {
+        case .codingSession(_, _, _, _, let cwd, _, _),
+             .terminalSession(_, _, _, _, let cwd, _, _, _),
+             .conversation(_, _, _, _, let cwd):
+            return cwd
+        case .plannerChat, .notesVault, .docWorkspace:
+            return nil
+        }
+    }
+
+    private func markTurnUndone(turnID: String) {
+        var updated = turnChangedFilesByFooterID
+        var changed = false
+        for (footerID, var record) in updated where record.turnID == turnID {
+            record.undone = true
+            updated[footerID] = record
+            changed = true
+        }
+        if changed {
+            turnChangedFilesByFooterID = updated
+            streamTick &+= 1
         }
     }
 
@@ -4208,10 +4453,13 @@ public final class NativeChatStore: ObservableObject {
             }
             streamTick &+= 1
 
-        case .toolUse(let id, let name, let summary, let filePath, let inputPreview):
+        case .toolUse(let id, let name, let summary, let filePath, let inputPreview, let fileMutations):
             finishAnyOpenStreamingMessage()
             if let filePath, !filePath.isEmpty, !touchedFiles.contains(filePath) {
                 touchedFiles.append(filePath)
+            }
+            if tracksTurnChangedFiles && !fileMutations.isEmpty {
+                toolMutationsByToolID[id] = fileMutations
             }
             timeline.append(.toolCall(NativeChatToolCallItem(
                 id: id,
@@ -4262,7 +4510,7 @@ public final class NativeChatStore: ObservableObject {
             }
             streamTick &+= 1
 
-        case .turnComplete(let isError, let durationMs, let inputTokens, let outputTokens, let costUsd, _, let turnID, let suggestions):
+        case .turnComplete(let isError, let durationMs, let inputTokens, let outputTokens, let costUsd, _, let turnID, let suggestions, let changedFiles, let undone):
             finishAnyOpenStreamingMessage()
             if !isReplayOrHistory {
                 isStreaming = false
@@ -4280,8 +4528,17 @@ public final class NativeChatStore: ObservableObject {
                 costUsd: costUsd,
                 isError: isError
             )
-            if stats.compactLabel != nil || isError {
-                timeline.append(.turnFooter(id: UUID().uuidString, stats: stats))
+            let hasTrackedDocFiles = tracksTurnChangedFiles && !changedFiles.isEmpty
+            if stats.compactLabel != nil || isError || hasTrackedDocFiles {
+                let footerID = UUID().uuidString
+                if hasTrackedDocFiles {
+                    turnChangedFilesByFooterID[footerID] = NativeTurnChangedFileRecord(
+                        turnID: turnID,
+                        docFiles: changedFiles,
+                        undone: undone
+                    )
+                }
+                timeline.append(.turnFooter(id: footerID, stats: stats))
             }
             if !isReplayOrHistory {
                 onApprovalHaptic?(isError ? .error : .success)
@@ -4418,6 +4675,12 @@ public final class NativeChatStore: ObservableObject {
             promptImagesByTimelineID.removeAll()
             compactionDetailsByID.removeAll()
             commandOutputIDs.removeAll()
+            turnChangedFilesByFooterID.removeAll()
+            toolMutationsByToolID.removeAll()
+            undoingTurnID = nil
+            pendingUndoConflict = nil
+            undoErrorByTurnID.removeAll()
+            undoFlightGuard.finish()
             pendingApprovals = []
             seenEventKeys = []
             touchedFiles = []
@@ -4751,6 +5014,12 @@ public final class NativeChatStore: ObservableObject {
             promptImagesByTimelineID.removeAll()
             compactionDetailsByID.removeAll()
             commandOutputIDs.removeAll()
+            turnChangedFilesByFooterID.removeAll()
+            toolMutationsByToolID.removeAll()
+            undoingTurnID = nil
+            pendingUndoConflict = nil
+            undoErrorByTurnID.removeAll()
+            undoFlightGuard.finish()
             pendingApprovals = []
             seenEventKeys = []
             touchedFiles = []
