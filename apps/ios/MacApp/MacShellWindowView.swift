@@ -2224,6 +2224,20 @@ public struct MacShellWindowView: View {
                                         syncInspectorTargetURL(for: profile)
                                         inspectorStore.openInspector(tab: .info, isLocked: appState.isLocked)
                                     },
+                                    onOpenArtifacts: {
+                                        if let req = toolbarCapabilities.artifactsRequest {
+                                            presentDiffViewer(req)
+                                        }
+                                    },
+                                    onSessionResumed: { oldTabID, newTarget, prompt, attachmentIDs in
+                                        handleSessionResumed(
+                                            oldTabID: oldTabID,
+                                            newTarget: newTarget,
+                                            pendingPrompt: prompt,
+                                            pendingAttachmentIDs: attachmentIDs,
+                                            profile: profile
+                                        )
+                                    },
                                     onRequestStopSession: {
                                         requestStopActiveSession()
                                     },
@@ -3928,11 +3942,14 @@ public struct MacShellWindowView: View {
         let hasModeSubmenu = surface == .codingSession
             && nativeChatStore.sessionIsLive
             && !nativeChatStore.availableModes.isEmpty
+        let hasChatExportItems = (surface == .codingSession || surface == .plannerChat || surface == .conversation)
+            && !nativeChatStore.timeline.isEmpty
         let hasViewSpecificItems = caps.canBrowseFiles
             || caps.canShowArtifacts
             || caps.sharedBrowser != nil
             || caps.parentChatID != nil
             || hasModeSubmenu
+            || hasChatExportItems
             || surface == .terminal
             || surface == .notes
             || (surface == .docWorkspace && bridgeController.docWorkspaceRefreshHandler != nil)
@@ -4008,6 +4025,19 @@ public struct MacShellWindowView: View {
                     }
                 } label: {
                     Label("Agent Mode", systemImage: "slider.horizontal.3")
+                }
+            }
+
+            if hasChatExportItems {
+                Button {
+                    copyActiveConversationAsMarkdown()
+                } label: {
+                    Label("Copy Conversation as Markdown", systemImage: "doc.on.doc")
+                }
+                Button {
+                    exportActiveConversationAsMarkdown()
+                } label: {
+                    Label("Export Conversation as Markdown…", systemImage: "square.and.arrow.up")
                 }
             }
 
@@ -5325,6 +5355,84 @@ public struct MacShellWindowView: View {
         guard !appState.isLocked else { return }
         _ = tabStore.pinPreviewTab(id: id)
         syncTabMenuCapabilities()
+    }
+
+    private func handleSessionResumed(
+        oldTabID: String,
+        newTarget: FastPathTargetSelection,
+        pendingPrompt: String,
+        pendingAttachmentIDs: [String],
+        profile: ServerProfile
+    ) {
+        guard !appState.isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        _ = tabStore.replaceTabWithResumedSession(
+            oldTabID: oldTabID,
+            newTarget: newTarget,
+            initialPrompt: pendingPrompt,
+            initialAttachmentIDs: pendingAttachmentIDs,
+            profileID: profile.id
+        )
+        fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+        syncFastPathBridgeAndTitle()
+        syncTabMenuCapabilities()
+        Task { @MainActor in
+            await nativeHomeStore.refresh(for: profile)
+        }
+    }
+
+    private func copyActiveConversationAsMarkdown() {
+        guard !appState.isLocked, let target = fastPathRouter.selectedTarget else { return }
+        let markdown = NativeChatTranscriptExporter.toMarkdown(
+            title: target.displayTitle,
+            timeline: nativeChatStore.timeline,
+            compactionSummaries: nativeChatStore.compactionDetailsByID,
+            commandOutputIDs: nativeChatStore.commandOutputIDs
+        )
+        guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        if pb.setString(markdown, forType: .string) {
+            showToast(NativeToastPayload(kind: .clipboard, message: "Copied conversation as Markdown"))
+        }
+    }
+
+    private func exportActiveConversationAsMarkdown() {
+        guard !appState.isLocked, let target = fastPathRouter.selectedTarget else { return }
+        let markdown = NativeChatTranscriptExporter.toMarkdown(
+            title: target.displayTitle,
+            timeline: nativeChatStore.timeline,
+            compactionSummaries: nativeChatStore.compactionDetailsByID,
+            commandOutputIDs: nativeChatStore.commandOutputIDs
+        )
+        guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let suggested = FilenameSanitizer.sanitize(
+            NativeChatTranscriptExporter.suggestedFilename(title: target.displayTitle)
+        )
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = suggested
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        let saveToURL: @MainActor (URL?) -> Void = { url in
+            guard let url, !appState.isLocked else { return }
+            do {
+                try Data(markdown.utf8).write(to: url, options: [.atomic])
+                showToast(NativeToastPayload(kind: .success, message: "Exported \(url.lastPathComponent)"))
+            } catch {
+                showToast(NativeToastPayload(kind: .info, message: "Export failed: \(error.localizedDescription)"))
+            }
+        }
+        if let window = bridgeController.attachedWindow ?? NSApp.keyWindow {
+            panel.beginSheetModal(for: window) { response in
+                saveToURL(response == .OK ? panel.url : nil)
+            }
+        } else {
+            panel.begin { response in
+                saveToURL(response == .OK ? panel.url : nil)
+            }
+        }
     }
 
     private func moveSessionTab(id: String, toIndex destinationIndex: Int) {

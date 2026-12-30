@@ -644,16 +644,18 @@ final class NativeChatPolishTests: XCTestCase {
             "text": "",
             "image": ["mediaType": "image/png", "data": "iVBORw0KGgo="],
         ])
-        guard case .userPrompt("u-img", "", [], true)? = withImage else {
+        guard case .userPrompt("u-img", "", [], true, let parsedImg)? = withImage else {
             return XCTFail("Expected userPrompt with hasImage == true, got \(String(describing: withImage))")
         }
+        XCTAssertEqual(parsedImg?.mediaType, "image/png")
+        XCTAssertEqual(parsedImg?.base64Data, "iVBORw0KGgo=")
 
         let withoutImage = NativeChatEventParser.parse(dictionary: [
             "kind": "user_prompt",
             "id": "u-txt",
             "text": "hi",
         ])
-        guard case .userPrompt("u-txt", "hi", [], false)? = withoutImage else {
+        guard case .userPrompt("u-txt", "hi", [], false, nil)? = withoutImage else {
             return XCTFail("Expected userPrompt with hasImage == false, got \(String(describing: withoutImage))")
         }
     }

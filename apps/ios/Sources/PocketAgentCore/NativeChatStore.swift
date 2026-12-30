@@ -25,6 +25,8 @@ public struct NativeChatToolCallItem: Identifiable, Equatable, Hashable, Sendabl
     public let inputPreview: String?
     public var outputPreview: String?
     public var truncated: Bool
+    /// Inline image returned by `tool_result.image` (strictly memory-only, PA-439).
+    public var resultImage: NativeInlineImageData?
 
     public init(
         id: String,
@@ -34,7 +36,8 @@ public struct NativeChatToolCallItem: Identifiable, Equatable, Hashable, Sendabl
         status: NativeChatToolStatus = .running,
         inputPreview: String? = nil,
         outputPreview: String? = nil,
-        truncated: Bool = false
+        truncated: Bool = false,
+        resultImage: NativeInlineImageData? = nil
     ) {
         self.id = id
         self.name = name
@@ -44,6 +47,7 @@ public struct NativeChatToolCallItem: Identifiable, Equatable, Hashable, Sendabl
         self.inputPreview = inputPreview
         self.outputPreview = outputPreview
         self.truncated = truncated
+        self.resultImage = resultImage
     }
 }
 
@@ -560,6 +564,20 @@ public final class NativeChatStore: ObservableObject {
     @Published public private(set) var activeModeID: String?
     @Published public private(set) var availableModels: [NativeChatModelInfo] = []
     @Published public private(set) var activeModelID: String?
+    @Published public private(set) var activeEffort: String?
+    @Published public private(set) var thinkingEnabled: Bool = true
+    @Published public private(set) var resumeModelOverride: String?
+    @Published public private(set) var resumeEffortOverride: NativeNullablePatchValue<String> = .unchanged
+    @Published public private(set) var agentsCatalog: [NativeResumeAgentInfo] = []
+    @Published public private(set) var conversationMetadata: NativeChatConversationMetadata?
+    @Published public private(set) var hasLoadedSessionOrConvMetadata: Bool = false
+    @Published public private(set) var isResumingSession: Bool = false
+    @Published public private(set) var liveSlashCommands: [NativeSlashCommandInfo] = []
+    @Published public private(set) var commandsLive: Bool = false
+    @Published public private(set) var cachedAgentCommands: NativeCachedAgentCommands = .empty
+    @Published public private(set) var latestTurnSuggestions: [String] = []
+    @Published public private(set) var promptSuggestion: String?
+    @Published public private(set) var sentPromptHistory: [String] = []
     @Published public private(set) var contextUsage: NativeContextUsage?
     @Published public private(set) var rateLimit: NativeRateLimitInfo?
     @Published public private(set) var touchedFiles: [String] = []
@@ -581,6 +599,12 @@ public final class NativeChatStore: ObservableObject {
     /// Strictly memory-only; cleared on dismiss, App Lock, logout, server switch, or deletion.
     /// Timeline item IDs (`"msg:<id>"`) whose `user_prompt` event carried an inline image payload (memory-only).
     public private(set) var promptHasImageIDs: Set<String> = []
+    /// Inline base64 images attached to `user_prompt` events, keyed by `"msg:<id>"` (strictly memory-only, PA-439).
+    public private(set) var promptImagesByTimelineID: [String: NativeInlineImageData] = [:]
+    /// Full compaction summaries keyed by `context_compaction` notice ID (strictly memory-only, PA-439).
+    public private(set) var compactionDetailsByID: [String: NativeChatCompactionDetail] = [:]
+    /// Notice IDs representing `command_output` blocks rather than generic info notices (strictly memory-only, PA-439).
+    public private(set) var commandOutputIDs: Set<String> = []
     @Published public private(set) var highlightedTimelineItemID: String?
     /// Monotonic tick bumped whenever `highlightedTimelineItemID` should scroll into view.
     @Published public private(set) var jumpScrollTick: UInt64 = 0
@@ -591,6 +615,13 @@ public final class NativeChatStore: ObservableObject {
     public var onUnauthorized: (@MainActor () -> Void)?
     public var onRequiresFullView: (@MainActor (String) -> Void)?
     public var onApprovalHaptic: (@MainActor (NativeHapticStyle) -> Void)?
+    /// Called when continuing a finished coding session or `.conversation` creates a fresh live session (PA-439).
+    public var onSessionResumed: (@MainActor (
+        _ oldTargetID: String,
+        _ newTarget: FastPathTargetSelection,
+        _ pendingPrompt: String,
+        _ pendingAttachmentIDs: [String]
+    ) -> Void)?
 
     private let service: NativeChatService
     private let reconnectBackoff: NativeChatReconnectBackoffPolicy
@@ -624,9 +655,13 @@ public final class NativeChatStore: ObservableObject {
     /// Prevents concurrent local follow-up flushes while a WS `sendPrompt` is in flight.
     private var isFlushingLocalFollowUp: Bool = false
     /// Strictly memory-only, single-use initial prompt handed off from `NativeNewSessionSheet`
-    /// (PA-393) when the user explicitly enters an opening prompt during session creation.
-    /// Wiped immediately on App Lock, logout, server switch, or deletion.
-    private var pendingLaunchInitialPrompt: (profileID: UUID, targetID: String, text: String)?
+    /// (PA-393) or finished-session resume (PA-439). Wiped immediately on App Lock, logout,
+    /// server switch, or deletion.
+    private var pendingLaunchInitialPrompt: (profileID: UUID, targetID: String, text: String, attachmentIDs: [String])?
+    private var transcriptAgentSessionID: String?
+    private var transcriptCwd: String?
+    private var latestTurnID: String?
+    private var resumeFlightGuard = NativeResumeSingleFlightGuard()
     /// Strictly memory-only pending jump target from Global Search (`PA-399`).
     private var pendingJumpTarget: NativeChatJumpTarget?
     private var jumpNonceCounter: UInt64 = 0
@@ -750,8 +785,180 @@ public final class NativeChatStore: ObservableObject {
     }
 
     public var resolvedModelLabel: String? {
-        let rawModelID = activeModelID ?? sessionMetadata?.model ?? plannerMetadata?.lastModelId
-        return NativeChatHeaderFormatter.modelDisplayName(models: availableModels, modelID: rawModelID)
+        let rawModelID = effectiveModelID
+        return NativeChatHeaderFormatter.modelDisplayName(models: effectiveModels, modelID: rawModelID)
+    }
+
+    public var resumeState: NativeChatResumeState {
+        NativeChatResumePolicy.resolveState(
+            target: target,
+            sessionIsLive: sessionIsLive,
+            sessionMetadata: sessionMetadata,
+            conversationMetadata: conversationMetadata,
+            transcriptAgentSessionID: transcriptAgentSessionID,
+            transcriptCwd: transcriptCwd,
+            isLoadingHistory: isLoadingHistory,
+            hasLoadedMetadata: hasLoadedSessionOrConvMetadata
+        )
+    }
+
+    public var canResumeInComposer: Bool {
+        resumeState.isResumable
+    }
+
+    public var isBootResuming: Bool {
+        if case .bootResuming = resumeState { return true }
+        return false
+    }
+
+    public var effectiveAgentID: String? {
+        guard let target else { return nil }
+        switch target {
+        case .codingSession:
+            if let agent = sessionMetadata?.agent, !agent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return agent
+            }
+            return nil
+        case .conversation:
+            return "claude"
+        case .plannerChat, .notesVault, .docWorkspace, .terminalSession:
+            return nil
+        }
+    }
+
+    public var effectiveResumeModelState: NativeEffectiveResumeModelState {
+        NativeResumeModelResolver.resolve(
+            alive: sessionIsLive && target?.isCodingSession == true,
+            canResume: resumeState.isResumable,
+            sessionAgent: effectiveAgentID,
+            resumeModelOverride: resumeModelOverride,
+            resumeEffortOverride: resumeEffortOverride,
+            agents: agentsCatalog,
+            transcriptModels: availableModels,
+            transcriptModel: activeModelID ?? sessionMetadata?.model,
+            transcriptEffort: activeEffort
+        )
+    }
+
+    public var effectiveModels: [NativeChatModelInfo] {
+        guard let target else { return availableModels }
+        switch target {
+        case .plannerChat:
+            return availableModels
+        case .codingSession, .conversation:
+            return effectiveResumeModelState.models
+        case .notesVault, .docWorkspace, .terminalSession:
+            return []
+        }
+    }
+
+    public var effectiveModelID: String? {
+        guard let target else { return activeModelID }
+        switch target {
+        case .plannerChat:
+            return activeModelID ?? plannerMetadata?.lastModelId
+        case .codingSession, .conversation:
+            return effectiveResumeModelState.model ?? activeModelID ?? sessionMetadata?.model
+        case .notesVault, .docWorkspace, .terminalSession:
+            return nil
+        }
+    }
+
+    public var currentModelInfo: NativeChatModelInfo? {
+        NativeChatHeaderFormatter.resolveCurrentModel(models: effectiveModels, modelID: effectiveModelID)
+    }
+
+    public var effectiveEffort: String? {
+        guard let target else { return activeEffort }
+        switch target {
+        case .plannerChat:
+            return activeEffort ?? plannerMetadata?.lastEffort
+        case .codingSession, .conversation:
+            return effectiveResumeModelState.effort
+        case .notesVault, .docWorkspace, .terminalSession:
+            return nil
+        }
+    }
+
+    public var effectiveThinkingEnabled: Bool {
+        guard let target else { return thinkingEnabled }
+        switch target {
+        case .plannerChat:
+            return plannerMetadata?.thinkingEnabled ?? thinkingEnabled
+        case .codingSession, .conversation:
+            return effectiveEffort?.lowercased() != "off"
+        case .notesVault, .docWorkspace, .terminalSession:
+            return true
+        }
+    }
+
+    public var supportsEffortControl: Bool {
+        currentModelInfo?.supportsEffort == true
+    }
+
+    public var effectiveSlashCommandsResolution: NativeSlashCommandResolution {
+        guard !isLocked, let target else {
+            return NativeSlashCommandResolution(commands: [], isStale: false, staleNotice: nil)
+        }
+        switch target {
+        case .plannerChat:
+            return NativeSlashCommandResolution(
+                commands: NativeSlashCommandCatalog.plannerSlashCommands,
+                isStale: false,
+                staleNotice: nil
+            )
+        case .codingSession:
+            let base = NativeSlashCommandEngine.resolveEffectiveCommands(
+                liveCommands: liveSlashCommands,
+                commandsLive: commandsLive,
+                sessionAlive: sessionIsLive || isBootResuming,
+                switchingResumeAgent: false,
+                cached: cachedAgentCommands
+            )
+            let merged = NativeSlashCommandEngine.mergeCommandsForAgent(
+                base.commands,
+                agentID: effectiveAgentID,
+                artifactsSupported: artifactsSupported,
+                hasArtifacts: artifactsTotalCount > 0
+            )
+            return NativeSlashCommandResolution(
+                commands: merged,
+                isStale: base.isStale,
+                staleNotice: base.staleNotice
+            )
+        case .conversation:
+            let base = NativeSlashCommandEngine.resolveEffectiveCommands(
+                liveCommands: [],
+                commandsLive: false,
+                sessionAlive: false,
+                switchingResumeAgent: false,
+                cached: cachedAgentCommands
+            )
+            let merged = NativeSlashCommandEngine.mergeCommandsForAgent(
+                base.commands,
+                agentID: "claude",
+                artifactsSupported: false,
+                hasArtifacts: false
+            )
+            return NativeSlashCommandResolution(
+                commands: merged,
+                isStale: base.isStale,
+                staleNotice: base.staleNotice
+            )
+        case .notesVault, .docWorkspace, .terminalSession:
+            return NativeSlashCommandResolution(commands: [], isStale: false, staleNotice: nil)
+        }
+    }
+
+    public var lastAssistantReplyText: String? {
+        guard !isLocked else { return nil }
+        for item in timeline.reversed() {
+            if case .message(_, .assistant, let text, _, _, _) = item {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return text }
+            }
+        }
+        return nil
     }
 
     public var effectiveModeID: String? {
@@ -816,13 +1023,18 @@ public final class NativeChatStore: ObservableObject {
         }
         let hasContent = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !stagedAttachments.isEmpty
-        guard hasContent, !isSending else { return false }
+        guard hasContent, !isSending, !isResumingSession else { return false }
         switch target {
         case .plannerChat:
             return true
         case .codingSession:
-            return sessionIsLive && structuredSocket != nil
-        case .conversation, .notesVault, .docWorkspace, .terminalSession:
+            if sessionIsLive {
+                return structuredSocket != nil
+            }
+            return resumeState.isResumable
+        case .conversation:
+            return resumeState.isResumable
+        case .notesVault, .docWorkspace, .terminalSession:
             return false
         }
     }
@@ -863,22 +1075,28 @@ public final class NativeChatStore: ObservableObject {
     }
 
     /// Queues a strictly in-memory, single-use initial prompt from `NativeNewSessionSheet`
-    /// that will be sent once `open(target:profile:)` attaches to `targetID`.
+    /// or finished-session resume that will be sent once `open(target:profile:)` attaches to `targetID`.
     public func queueInitialPromptForLaunch(
         _ text: String,
         profileID: UUID,
-        targetID: String
+        targetID: String,
+        attachmentIDs: [String] = []
     ) {
         guard !isLocked, AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked) else {
             pendingLaunchInitialPrompt = nil
             return
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
+        guard !trimmed.isEmpty || !attachmentIDs.isEmpty else {
             pendingLaunchInitialPrompt = nil
             return
         }
-        pendingLaunchInitialPrompt = (profileID: profileID, targetID: targetID, text: trimmed)
+        pendingLaunchInitialPrompt = (
+            profileID: profileID,
+            targetID: targetID,
+            text: trimmed,
+            attachmentIDs: attachmentIDs
+        )
     }
 
     /// Requests scrolling to and highlighting a matched session/chat turn when jumping
@@ -1105,6 +1323,9 @@ public final class NativeChatStore: ObservableObject {
         target = nil
         timeline = []
         promptHasImageIDs.removeAll()
+        promptImagesByTimelineID.removeAll()
+        compactionDetailsByID.removeAll()
+        commandOutputIDs.removeAll()
         pendingApprovals = []
         pendingBrowserHelps = []
         seenEventKeys = []
@@ -1112,6 +1333,8 @@ public final class NativeChatStore: ObservableObject {
         isLoadingHistory = false
         isStreaming = false
         isSending = false
+        isResumingSession = false
+        resumeFlightGuard.finish()
         isConnectedStream = false
         isReconnecting = false
         reconnectAttempt = 0
@@ -1135,6 +1358,12 @@ public final class NativeChatStore: ObservableObject {
         isNetworkOnline = networkOnlineProvider?() ?? true
         isStreamClosedForSessionEnd = false
         isFlushingLocalFollowUp = false
+        sentPromptHistory = []
+        latestTurnSuggestions = []
+        promptSuggestion = nil
+        transcriptAgentSessionID = nil
+        transcriptCwd = nil
+        latestTurnID = nil
         clearHeaderMetadataState()
     }
 
@@ -1143,11 +1372,21 @@ public final class NativeChatStore: ObservableObject {
         metadataRefreshTask = nil
         sessionMetadata = nil
         plannerMetadata = nil
+        conversationMetadata = nil
+        hasLoadedSessionOrConvMetadata = false
         sharedBrowser = nil
         availableModes = []
         activeModeID = nil
         availableModels = []
         activeModelID = nil
+        activeEffort = nil
+        thinkingEnabled = true
+        resumeModelOverride = nil
+        resumeEffortOverride = .unchanged
+        agentsCatalog = []
+        liveSlashCommands = []
+        commandsLive = false
+        cachedAgentCommands = .empty
         contextUsage = nil
         rateLimit = nil
         touchedFiles = []
@@ -1362,6 +1601,9 @@ public final class NativeChatStore: ObservableObject {
         lastSubmittedCodingPromptText = nil
         timeline = []
         promptHasImageIDs.removeAll()
+        promptImagesByTimelineID.removeAll()
+        compactionDetailsByID.removeAll()
+        commandOutputIDs.removeAll()
         pendingApprovals = []
         pendingBrowserHelps = []
         seenEventKeys = []
@@ -1369,6 +1611,8 @@ public final class NativeChatStore: ObservableObject {
         isLoadingHistory = true
         isStreaming = false
         isSending = false
+        isResumingSession = false
+        resumeFlightGuard.finish()
         isConnectedStream = false
         isReconnecting = false
         reconnectAttempt = 0
@@ -1383,6 +1627,11 @@ public final class NativeChatStore: ObservableObject {
         didEnterBackground = false
         isStreamClosedForSessionEnd = false
         isFlushingLocalFollowUp = false
+        latestTurnSuggestions = []
+        promptSuggestion = nil
+        transcriptAgentSessionID = nil
+        transcriptCwd = nil
+        latestTurnID = nil
         clearHeaderMetadataState()
         syncPublishedQueueFromStore()
         switch newTarget {
@@ -1395,8 +1644,21 @@ public final class NativeChatStore: ObservableObject {
         }
 
         do {
-            let history = try await service.fetchHistory(profile: profile, target: newTarget)
-            guard !isLocked, stateGeneration == capturedGen else { return }
+            let history: [NativeChatEvent]
+            if case .conversation(let convID, let hostID, _, _, _) = newTarget {
+                let fetched = try await service.fetchConversationHistoryWithMetadata(
+                    profile: profile,
+                    conversationID: convID,
+                    hostID: hostID
+                )
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                conversationMetadata = fetched.conversation
+                hasLoadedSessionOrConvMetadata = true
+                history = fetched.events
+            } else {
+                history = try await service.fetchHistory(profile: profile, target: newTarget)
+                guard !isLocked, stateGeneration == capturedGen else { return }
+            }
             for event in history {
                 applyEvent(event, source: .history)
             }
@@ -1518,13 +1780,14 @@ public final class NativeChatStore: ObservableObject {
     }
 
     private func clearPendingLaunchPromptIfMatching(
-        _ launchPrompt: (profileID: UUID, targetID: String, text: String)?
+        _ launchPrompt: (profileID: UUID, targetID: String, text: String, attachmentIDs: [String])?
     ) {
         guard let launchPrompt,
               let current = pendingLaunchInitialPrompt,
               current.profileID == launchPrompt.profileID,
               current.targetID == launchPrompt.targetID,
-              current.text == launchPrompt.text else {
+              current.text == launchPrompt.text,
+              current.attachmentIDs == launchPrompt.attachmentIDs else {
             return
         }
         pendingLaunchInitialPrompt = nil
@@ -1623,7 +1886,29 @@ public final class NativeChatStore: ObservableObject {
         promptQueueStore.saveDraft(merged, for: key)
     }
 
-    // MARK: - Send Message / Prompt
+    private func recordSentPromptHistory(_ text: String) {
+        guard !isLocked else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        sentPromptHistory.removeAll { $0 == trimmed }
+        sentPromptHistory.insert(trimmed, at: 0)
+        if sentPromptHistory.count > 50 {
+            sentPromptHistory.removeLast(sentPromptHistory.count - 50)
+        }
+    }
+
+    public func setLocalCommandNotice(_ message: String) {
+        guard !isLocked else { return }
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        errorMessage = trimmed
+    }
+
+    public func clearErrorMessage() {
+        errorMessage = nil
+    }
+
+    // MARK: - Send Message / Prompt (Including Finished-Chat Resume & Double-Send Guard)
 
     public func sendDraft(profile: ServerProfile?) async {
         await sendDraftInternal(profile: profile, launchPrompt: nil)
@@ -1631,7 +1916,7 @@ public final class NativeChatStore: ObservableObject {
 
     private func sendDraftInternal(
         profile: ServerProfile?,
-        launchPrompt: (profileID: UUID, targetID: String, text: String)?
+        launchPrompt: (profileID: UUID, targetID: String, text: String, attachmentIDs: [String])?
     ) async {
         guard !isLocked,
               AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
@@ -1639,9 +1924,47 @@ public final class NativeChatStore: ObservableObject {
               let target else {
             return
         }
+        // Double-send guard for resumed sessions or concurrent sends.
+        if launchPrompt == nil && (isSending || isResumingSession) {
+            return
+        }
         let text = launchPrompt?.text ?? draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachmentsToSend = launchPrompt == nil ? stagedAttachments : []
-        guard !text.isEmpty || !attachmentsToSend.isEmpty else { return }
+        let preUploadedIDs = launchPrompt?.attachmentIDs ?? []
+        guard !text.isEmpty || !attachmentsToSend.isEmpty || !preUploadedIDs.isEmpty else { return }
+
+        // If this is an ended coding session or saved conversation, verify resume eligibility
+        // BEFORE uploading attachments so boot-resuming or unresumable chats fail fast cleanly.
+        let needsResume: Bool
+        switch target {
+        case .codingSession where !sessionIsLive:
+            needsResume = true
+        case .conversation:
+            needsResume = true
+        default:
+            needsResume = false
+        }
+
+        var resumeDescriptorToUse: NativeChatResumeDescriptor?
+        if needsResume {
+            switch resumeState {
+            case .bootResuming(let reason):
+                errorMessage = reason ?? "Session is resuming after a server restart — please wait."
+                return
+            case .loadingMetadata:
+                errorMessage = "Loading session details — please wait a moment."
+                return
+            case .cannotResume(let reason):
+                errorMessage = reason
+                return
+            case .canResume(let descriptor):
+                guard resumeFlightGuard.tryBegin() else { return }
+                resumeDescriptorToUse = descriptor
+                isResumingSession = true
+            case .live:
+                break
+            }
+        }
 
         let capturedGen = stateGeneration
         let sessionKey = activeSessionKey
@@ -1650,8 +1973,17 @@ public final class NativeChatStore: ObservableObject {
             errorMessage = nil
         }
 
+        func finishResumeGuardOnFailure() {
+            if resumeDescriptorToUse != nil {
+                resumeFlightGuard.finish()
+                if stateGeneration == capturedGen {
+                    isResumingSession = false
+                }
+            }
+        }
+
         // Upload staged attachments first via `POST [/h/<hostId>]/api/attachments`.
-        var uploadedIDs: [String] = []
+        var uploadedIDs: [String] = preUploadedIDs
         for attachment in attachmentsToSend {
             do {
                 let attID = try await service.uploadAttachment(
@@ -1661,20 +1993,103 @@ public final class NativeChatStore: ObservableObject {
                     mimeType: attachment.mimeType,
                     data: attachment.data
                 )
-                guard !isLocked, stateGeneration == capturedGen else { return }
+                guard !isLocked, stateGeneration == capturedGen else {
+                    finishResumeGuardOnFailure()
+                    return
+                }
                 uploadedIDs.append(attID)
             } catch let err as NativeChatError where err == .unauthorized {
+                finishResumeGuardOnFailure()
                 guard !isLocked, stateGeneration == capturedGen else { return }
                 clearAll()
                 requiresWebLogin = true
                 onUnauthorized?()
                 return
             } catch {
+                finishResumeGuardOnFailure()
                 guard !isLocked, stateGeneration == capturedGen else { return }
                 isSending = false
                 errorMessage = "Attachment upload failed: \(error.localizedDescription)"
                 return
             }
+        }
+
+        // Continue finished coding session or past conversation via `POST [/h/<hostId>]/api/sessions`.
+        if let descriptor = resumeDescriptorToUse {
+            let oldTargetID = target.id
+            let modelState = effectiveResumeModelState
+            let payload = NativeChatResumePolicy.buildRequestPayload(
+                descriptor: descriptor,
+                model: modelState.resumeModelForRequest,
+                effort: modelState.resumeEffortForRequest
+            )
+            do {
+                let created = try await service.resumeSession(
+                    profile: profile,
+                    hostID: descriptor.hostID,
+                    payload: payload
+                )
+                guard !isLocked, stateGeneration == capturedGen else {
+                    resumeFlightGuard.finish()
+                    return
+                }
+                resumeFlightGuard.finish()
+                isResumingSession = false
+                isSending = false
+                recordSentPromptHistory(text)
+                clearPendingLaunchPromptIfMatching(launchPrompt)
+                clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+
+                let resolvedTitle = created.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? (descriptor.title ?? descriptor.agentDisplayName)
+                    : created.title
+                let resolvedAgentName = created.agentDisplayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? descriptor.agentDisplayName
+                    : created.agentDisplayName
+                let resolvedCwd = created.cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? descriptor.cwd
+                    : created.cwd
+                let newTarget = FastPathTargetSelection.codingSession(
+                    sessionID: created.id,
+                    hostID: descriptor.hostID,
+                    title: resolvedTitle,
+                    agentDisplayName: resolvedAgentName,
+                    cwd: resolvedCwd,
+                    isLive: true,
+                    skipPermissionsEnabled: created.skipPermissionsEnabled
+                )
+                if let onSessionResumed {
+                    onSessionResumed(oldTargetID, newTarget, text, uploadedIDs)
+                } else {
+                    queueInitialPromptForLaunch(
+                        text,
+                        profileID: profile.id,
+                        targetID: newTarget.id,
+                        attachmentIDs: uploadedIDs
+                    )
+                    await open(target: newTarget, profile: profile)
+                }
+            } catch let err as NativeChatError where err == .unauthorized {
+                resumeFlightGuard.finish()
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                clearAll()
+                requiresWebLogin = true
+                onUnauthorized?()
+            } catch {
+                resumeFlightGuard.finish()
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                isResumingSession = false
+                isSending = false
+                restoreFailedDraftInMemory(
+                    text: text,
+                    attachments: attachmentsToSend,
+                    sessionKey: sessionKey,
+                    generation: capturedGen
+                )
+                clearPendingLaunchPromptIfMatching(launchPrompt)
+                errorMessage = error.localizedDescription
+            }
+            return
         }
 
         switch target {
@@ -1690,6 +2105,7 @@ public final class NativeChatStore: ObservableObject {
                         attachmentIDs: uploadedIDs
                     )
                     guard !isLocked, stateGeneration == capturedGen else { return }
+                    recordSentPromptHistory(text)
                     clearPendingLaunchPromptIfMatching(launchPrompt)
                     clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
                     if let sessionKey {
@@ -1739,6 +2155,7 @@ public final class NativeChatStore: ObservableObject {
                             guard let self, !self.isLocked, self.stateGeneration == capturedGen else { break }
                             if !receivedAny {
                                 receivedAny = true
+                                self.recordSentPromptHistory(text)
                                 self.clearPendingLaunchPromptIfMatching(launchPrompt)
                                 self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
                                 self.isSending = false
@@ -1768,6 +2185,7 @@ public final class NativeChatStore: ObservableObject {
                     guard !self.isLocked, self.stateGeneration == capturedGen else { return }
                     if !didConfirmDelivery {
                         didConfirmDelivery = true
+                        self.recordSentPromptHistory(text)
                         self.clearPendingLaunchPromptIfMatching(launchPrompt)
                         self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
                     }
@@ -1791,6 +2209,7 @@ public final class NativeChatStore: ObservableObject {
                         attachmentIDs: uploadedIDs
                     ) {
                         guard !self.isLocked, self.stateGeneration == capturedGen else { return }
+                        self.recordSentPromptHistory(text)
                         self.clearPendingLaunchPromptIfMatching(launchPrompt)
                         self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
                         if let sessionKey = self.activeSessionKey {
@@ -1849,6 +2268,7 @@ public final class NativeChatStore: ObservableObject {
                let sessionKey {
                 do {
                     _ = try promptQueueStore.enqueueSessionLocalFollowUp(text, for: sessionKey)
+                    recordSentPromptHistory(text)
                     clearPendingLaunchPromptIfMatching(launchPrompt)
                     clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
                     syncPublishedQueueFromStore()
@@ -1862,6 +2282,7 @@ public final class NativeChatStore: ObservableObject {
                 lastSubmittedCodingPromptText = text
                 try await socket.sendPrompt(text: text, attachmentIDs: uploadedIDs)
                 guard !isLocked, stateGeneration == capturedGen else { return }
+                recordSentPromptHistory(text)
                 clearPendingLaunchPromptIfMatching(launchPrompt)
                 clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
                 isStreaming = true
@@ -1889,7 +2310,7 @@ public final class NativeChatStore: ObservableObject {
                 generation: capturedGen
             )
             clearPendingLaunchPromptIfMatching(launchPrompt)
-            errorMessage = "Finished transcript — tap Full View to resume."
+            errorMessage = "Cannot send messages in this view."
         }
     }
 
@@ -2293,16 +2714,19 @@ public final class NativeChatStore: ObservableObject {
         }
         let svc = self.service
         switch currentTarget {
-        case .codingSession(let sessionID, let hostID, _, _, _, _, _):
+        case .codingSession(let sessionID, let hostID, _, _, let targetCwd, _, _):
             async let detailTask = try? svc.fetchSessionDetail(profile: profile, sessionID: sessionID, hostID: hostID)
             async let browserTask = try? svc.fetchSharedBrowserScope(profile: profile, hostID: hostID, sessionID: sessionID, plannerChatID: nil)
             async let artifactsTask = try? svc.fetchSessionArtifactsSummary(profile: profile, sessionID: sessionID, hostID: hostID)
+            async let agentsTask = try? svc.fetchAgentsCatalog(profile: profile, hostID: hostID)
 
             let detail = (await detailTask) ?? nil
             let browser = (await browserTask) ?? nil
             let artifactsSummary = await artifactsTask
+            let agents = await agentsTask
             guard !Task.isCancelled, !isLocked, stateGeneration == generation else { return }
 
+            hasLoadedSessionOrConvMetadata = true
             if let detail {
                 sessionMetadata = detail.mergingGitMetadata(from: sessionMetadata)
                 if activeModeID == nil, let mode = detail.agentMode, !mode.isEmpty {
@@ -2316,6 +2740,9 @@ public final class NativeChatStore: ObservableObject {
                 }
                 sessionIsLive = detail.isLive
             }
+            if let agents, !agents.isEmpty {
+                agentsCatalog = agents
+            }
             sharedBrowser = browser
             if let artifactsSummary {
                 artifactsSupported = artifactsSummary.supported
@@ -2323,25 +2750,52 @@ public final class NativeChatStore: ObservableObject {
                 primaryArtifactCount = artifactsSummary.primaryCount
             }
 
+            // PA-439 / PA-231: fetch cached slash commands while live session has not yet
+            // emitted `commands_available` or when viewing a finished session.
+            if (!commandsLive || !sessionIsLive),
+               let agentID = detail?.agent ?? sessionMetadata?.agent,
+               !agentID.isEmpty {
+                let cwd = (detail?.cwd.isEmpty == false ? detail?.cwd : nil)
+                    ?? (transcriptCwd?.isEmpty == false ? transcriptCwd : nil)
+                    ?? targetCwd
+                if let cached = try? await svc.fetchAgentCommands(
+                    profile: profile,
+                    agentID: agentID,
+                    cwd: cwd,
+                    hostID: hostID
+                ) {
+                    guard !Task.isCancelled, !isLocked, stateGeneration == generation else { return }
+                    cachedAgentCommands = cached
+                }
+            }
+
         case .plannerChat(let chatID, let hostID, _, _, _):
             async let detailTask = try? svc.fetchPlannerChatDetail(profile: profile, chatID: chatID, hostID: hostID)
+            async let modelsTask = try? svc.fetchPlannerModelsCatalog(profile: profile, hostID: hostID)
             async let browserTask = try? svc.fetchSharedBrowserScope(profile: profile, hostID: hostID, sessionID: nil, plannerChatID: chatID)
             async let artifactsTask = try? svc.fetchPlannerArtifactsCount(profile: profile, chatID: chatID, hostID: hostID)
             async let subagentsTask = try? svc.fetchPlannerSubagents(profile: profile, chatID: chatID, hostID: hostID)
             async let docWorkspacesTask = try? svc.fetchDocWorkspaces(profile: profile, hostID: hostID)
 
             let detail = (await detailTask) ?? nil
+            let plannerModels = await modelsTask
             let browser = (await browserTask) ?? nil
             let artifactsCount = await artifactsTask
             let subagents = await subagentsTask
             let workspaces = await docWorkspacesTask
             guard !Task.isCancelled, !isLocked, stateGeneration == generation else { return }
 
+            hasLoadedSessionOrConvMetadata = true
+            if let plannerModels, !plannerModels.isEmpty {
+                availableModels = plannerModels
+            }
             if let detail {
                 plannerMetadata = detail
-                if activeModelID == nil, let model = detail.lastModelId, !model.isEmpty {
+                if let model = detail.lastModelId, !model.isEmpty {
                     activeModelID = model
                 }
+                activeEffort = detail.lastEffort
+                thinkingEnabled = detail.thinkingEnabled
             }
             sharedBrowser = browser
             if let artifactsCount {
@@ -2383,8 +2837,462 @@ public final class NativeChatStore: ObservableObject {
                 attachedDocWorkspaceFileCount = 0
             }
 
-        case .conversation, .notesVault, .docWorkspace, .terminalSession:
+        case .conversation(_, let hostID, _, _, let targetCwd):
+            let cwd = conversationMetadata?.cwd ?? transcriptCwd ?? targetCwd
+            async let agentsTask = try? svc.fetchAgentsCatalog(profile: profile, hostID: hostID)
+            async let commandsTask = try? svc.fetchAgentCommands(
+                profile: profile,
+                agentID: "claude",
+                cwd: cwd,
+                hostID: hostID
+            )
+            let agents = await agentsTask
+            let cached = await commandsTask
+            guard !Task.isCancelled, !isLocked, stateGeneration == generation else { return }
+            hasLoadedSessionOrConvMetadata = true
+            if let agents, !agents.isEmpty {
+                agentsCatalog = agents
+            }
+            if let cached {
+                cachedAgentCommands = cached
+            }
+
+        case .notesVault, .docWorkspace, .terminalSession:
             break
+        }
+    }
+
+    // MARK: - Model, Effort, Thinking & Local Slash Command Actions (PA-439)
+
+    /// Switches model on a live coding session (WS `model`), stopped resumable session/conversation
+    /// (in-memory override applied on resume), or Pocket Agent chat (`PATCH /api/planner/chats/:id`).
+    public func setModel(_ modelValue: String, profile: ServerProfile?) async {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let target else {
+            return
+        }
+        let trimmed = modelValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let capturedGen = stateGeneration
+
+        switch target {
+        case .plannerChat(let chatID, let hostID, _, _, _):
+            guard let effectiveProfile = profile ?? activeProfile else { return }
+            let previousModel = activeModelID
+            activeModelID = trimmed
+            do {
+                let updated = try await service.updatePlannerChatSettings(
+                    profile: effectiveProfile,
+                    chatID: chatID,
+                    hostID: hostID,
+                    patch: NativePlannerChatSettingsPatch(modelID: trimmed)
+                )
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                if let updated {
+                    plannerMetadata = updated
+                    activeModelID = updated.lastModelId ?? trimmed
+                    activeEffort = updated.lastEffort
+                    thinkingEnabled = updated.thinkingEnabled
+                }
+            } catch let err as NativeChatError where err == .unauthorized {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                clearAll()
+                requiresWebLogin = true
+                onUnauthorized?()
+            } catch {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                activeModelID = previousModel
+                errorMessage = error.localizedDescription
+            }
+
+        case .codingSession:
+            if sessionIsLive, let socket = structuredSocket {
+                let previousModel = activeModelID
+                activeModelID = trimmed
+                do {
+                    try await socket.sendModel(trimmed)
+                } catch {
+                    guard !isLocked, stateGeneration == capturedGen else { return }
+                    activeModelID = previousModel
+                    errorMessage = error.localizedDescription
+                }
+            } else if resumeState.isResumable {
+                resumeModelOverride = trimmed
+            }
+
+        case .conversation:
+            if resumeState.isResumable {
+                resumeModelOverride = trimmed
+            }
+
+        case .notesVault, .docWorkspace, .terminalSession:
+            break
+        }
+    }
+
+    /// Switches effort level (`nil` = Default) on a live coding session (WS `effort`),
+    /// stopped resumable session/conversation (applied on resume), or Pocket Agent chat (`PATCH`).
+    public func setEffort(_ effort: String?, profile: ServerProfile?) async {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let target else {
+            return
+        }
+        let cleanEffort: String? = effort.flatMap { raw in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : t
+        }
+        let capturedGen = stateGeneration
+
+        switch target {
+        case .plannerChat(let chatID, let hostID, _, _, _):
+            guard let effectiveProfile = profile ?? activeProfile else { return }
+            let previousEffort = activeEffort
+            let previousThinking = thinkingEnabled
+            let enableThinking: Bool? = (cleanEffort != nil && cleanEffort?.lowercased() != "off") ? true : nil
+            activeEffort = cleanEffort
+            if let enableThinking { thinkingEnabled = enableThinking }
+            let patch = NativePlannerChatSettingsPatch(
+                effort: cleanEffort.map { .value($0) } ?? .null,
+                thinking: enableThinking
+            )
+            do {
+                let updated = try await service.updatePlannerChatSettings(
+                    profile: effectiveProfile,
+                    chatID: chatID,
+                    hostID: hostID,
+                    patch: patch
+                )
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                if let updated {
+                    plannerMetadata = updated
+                    activeEffort = updated.lastEffort
+                    thinkingEnabled = updated.thinkingEnabled
+                }
+            } catch let err as NativeChatError where err == .unauthorized {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                clearAll()
+                requiresWebLogin = true
+                onUnauthorized?()
+            } catch {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                activeEffort = previousEffort
+                thinkingEnabled = previousThinking
+                errorMessage = error.localizedDescription
+            }
+
+        case .codingSession:
+            if sessionIsLive, let socket = structuredSocket {
+                let previousEffort = activeEffort
+                activeEffort = cleanEffort
+                do {
+                    try await socket.sendEffort(cleanEffort)
+                } catch {
+                    guard !isLocked, stateGeneration == capturedGen else { return }
+                    activeEffort = previousEffort
+                    errorMessage = error.localizedDescription
+                }
+            } else if resumeState.isResumable {
+                resumeEffortOverride = cleanEffort.map { .value($0) } ?? .null
+            }
+
+        case .conversation:
+            if resumeState.isResumable {
+                resumeEffortOverride = cleanEffort.map { .value($0) } ?? .null
+            }
+
+        case .notesVault, .docWorkspace, .terminalSession:
+            break
+        }
+    }
+
+    /// Toggles reasoning/thinking on or off where supported (matches `AgentPane.tsx` & `PlannerChatPane.tsx`).
+    public func toggleThinking(profile: ServerProfile?) async {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let target else {
+            return
+        }
+        let capturedGen = stateGeneration
+
+        switch target {
+        case .plannerChat(let chatID, let hostID, _, _, _):
+            guard let effectiveProfile = profile ?? activeProfile else { return }
+            let nextThinking = !effectiveThinkingEnabled
+            let previousThinking = thinkingEnabled
+            thinkingEnabled = nextThinking
+            do {
+                let updated = try await service.updatePlannerChatSettings(
+                    profile: effectiveProfile,
+                    chatID: chatID,
+                    hostID: hostID,
+                    patch: NativePlannerChatSettingsPatch(thinking: nextThinking)
+                )
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                if let updated {
+                    plannerMetadata = updated
+                    thinkingEnabled = updated.thinkingEnabled
+                    activeEffort = updated.lastEffort
+                }
+            } catch let err as NativeChatError where err == .unauthorized {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                clearAll()
+                requiresWebLogin = true
+                onUnauthorized?()
+            } catch {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                thinkingEnabled = previousThinking
+                errorMessage = error.localizedDescription
+            }
+
+        case .codingSession, .conversation:
+            guard supportsEffortControl else { return }
+            let nextEffort: String? = (effectiveEffort?.lowercased() == "off") ? nil : "off"
+            await setEffort(nextEffort, profile: profile)
+
+        case .notesVault, .docWorkspace, .terminalSession:
+            break
+        }
+    }
+
+    /// Dispatches a server-side local slash command over WS `local_command` without
+    /// queueing or sending a `user_prompt` to the model.
+    @discardableResult
+    public func sendLocalCommand(name: String, args: String) async -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              case .codingSession = target,
+              sessionIsLive,
+              let socket = structuredSocket else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        do {
+            try await socket.sendLocalCommand(name: name, args: args)
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            if let key = activeSessionKey {
+                promptQueueStore.clearDraft(for: key)
+            }
+            setDraftTextWithoutPersisting("")
+            draftRecoveredBanner = false
+            return true
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func executePlannerClear(profile: ServerProfile?) async -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let effectiveProfile = profile ?? activeProfile,
+              case .plannerChat(let chatID, let hostID, _, _, _) = target else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        do {
+            try await service.clearPlannerChatHistory(
+                profile: effectiveProfile,
+                chatID: chatID,
+                hostID: hostID
+            )
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            if let key = activeSessionKey {
+                promptQueueStore.clearDraft(for: key)
+            }
+            setDraftTextWithoutPersisting("")
+            draftRecoveredBanner = false
+            timeline = [.notice(id: "reset_\(UUID().uuidString)", level: "info", text: "Conversation cleared.")]
+            promptHasImageIDs.removeAll()
+            promptImagesByTimelineID.removeAll()
+            compactionDetailsByID.removeAll()
+            commandOutputIDs.removeAll()
+            seenEventKeys.removeAll()
+            latestTurnSuggestions = []
+            promptSuggestion = nil
+            streamTick &+= 1
+            return true
+        } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+            return false
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func executePlannerCompact(focus: String?, profile: ServerProfile?) async -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let effectiveProfile = profile ?? activeProfile,
+              case .plannerChat(let chatID, let hostID, _, _, _) = target else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        if let key = activeSessionKey {
+            promptQueueStore.clearDraft(for: key)
+        }
+        setDraftTextWithoutPersisting("")
+        draftRecoveredBanner = false
+        timeline.append(.notice(id: "compact_\(UUID().uuidString)", level: "info", text: "Summarizing the conversation…"))
+        streamTick &+= 1
+
+        do {
+            let result = try await service.compactPlannerChat(
+                profile: effectiveProfile,
+                chatID: chatID,
+                hostID: hostID,
+                focus: focus
+            )
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            if let currentTarget = target,
+               let refreshed = try? await service.fetchHistory(profile: effectiveProfile, target: currentTarget) {
+                guard !isLocked, stateGeneration == capturedGen else { return false }
+                applyRefetchedPlannerHistory(refreshed)
+            }
+            if !result.compacted {
+                timeline.append(.notice(id: "compact_warn_\(UUID().uuidString)", level: "warn", text: result.message))
+                streamTick &+= 1
+            }
+            return true
+        } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+            return false
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    public func executePlannerMcp(profile: ServerProfile?) async -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let effectiveProfile = profile ?? activeProfile,
+              case .plannerChat(_, let hostID, _, _, _) = target else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        do {
+            let summary = try await service.fetchMcpRegistriesSummary(
+                profile: effectiveProfile,
+                hostID: hostID
+            )
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            if let key = activeSessionKey {
+                promptQueueStore.clearDraft(for: key)
+            }
+            setDraftTextWithoutPersisting("")
+            draftRecoveredBanner = false
+            let outID = "mcp_\(UUID().uuidString)"
+            commandOutputIDs.insert(outID)
+            timeline.append(.notice(id: outID, level: "info", text: summary))
+            streamTick &+= 1
+            return true
+        } catch let err as NativeChatError where err == .unauthorized {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+            return false
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Submits an explicit human answer to a pending `AskUserQuestion` permission request
+    /// over the live structured WebSocket (`type: "permission"` with `answer`).
+    /// Never auto-answers and strictly requires `explicitUserAction == true` and unlocked state.
+    @discardableResult
+    public func submitQuestionAnswer(
+        approvalID: String,
+        answer: NativeChatQuestionAnswer,
+        explicitUserAction: Bool,
+        profile: ServerProfile?
+    ) async -> Bool {
+        guard explicitUserAction else { return false }
+        guard !isLocked, AppLockPolicy.allowsFastPathApprovalDecision(isLocked: isLocked) else {
+            return false
+        }
+        guard case .codingSession = target,
+              let socket = structuredSocket,
+              pendingApprovals.contains(where: { $0.id == approvalID }),
+              !inFlightApprovalIDs.contains(approvalID) else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        inFlightApprovalIDs.insert(approvalID)
+        defer { inFlightApprovalIDs.remove(approvalID) }
+
+        do {
+            try await socket.sendPermission(
+                requestID: approvalID,
+                choice: .allowOnce,
+                message: nil,
+                answer: answer
+            )
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            pendingApprovals.removeAll { $0.id == approvalID }
+            onApprovalHaptic?(.success)
+            return true
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            errorMessage = error.localizedDescription
+            return false
+        }
+    }
+
+    /// Declines a pending `AskUserQuestion` prompt with an optional human-provided reason.
+    @discardableResult
+    public func declineQuestion(
+        approvalID: String,
+        reason: String?,
+        explicitUserAction: Bool,
+        profile: ServerProfile?
+    ) async -> Bool {
+        guard explicitUserAction else { return false }
+        guard !isLocked, AppLockPolicy.allowsFastPathApprovalDecision(isLocked: isLocked) else {
+            return false
+        }
+        guard case .codingSession = target,
+              let socket = structuredSocket,
+              pendingApprovals.contains(where: { $0.id == approvalID }),
+              !inFlightApprovalIDs.contains(approvalID) else {
+            return false
+        }
+        let capturedGen = stateGeneration
+        inFlightApprovalIDs.insert(approvalID)
+        defer { inFlightApprovalIDs.remove(approvalID) }
+
+        do {
+            try await socket.sendPermission(
+                requestID: approvalID,
+                choice: .deny,
+                message: reason,
+                answer: nil
+            )
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            pendingApprovals.removeAll { $0.id == approvalID }
+            onApprovalHaptic?(.warning)
+            return true
+        } catch {
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            errorMessage = error.localizedDescription
+            return false
         }
     }
 
@@ -2861,7 +3769,13 @@ public final class NativeChatStore: ObservableObject {
         let isReplayOrHistory = (source == .history || source == .structuredReplay)
 
         switch event {
-        case .sessionStarted(_, let model, _, _):
+        case .sessionStarted(let agentSessionID, let model, let cwd, _):
+            if let agentSessionID, !agentSessionID.isEmpty {
+                transcriptAgentSessionID = agentSessionID
+            }
+            if let cwd, !cwd.isEmpty {
+                transcriptCwd = cwd
+            }
             if let model, !model.isEmpty {
                 let currentMatchesWire = activeModelID != nil && (
                     activeModelID == model
@@ -2872,11 +3786,16 @@ public final class NativeChatStore: ObservableObject {
                 }
             }
 
-        case .userPrompt(let id, let text, let attachmentNames, let hasImage):
+        case .userPrompt(let id, let text, let attachmentNames, let hasImage, let image):
             finishAnyOpenStreamingMessage()
             rateLimit = nil
+            latestTurnSuggestions = []
+            promptSuggestion = nil
             if hasImage {
                 promptHasImageIDs.insert("msg:\(id)")
+            }
+            if let image {
+                promptImagesByTimelineID["msg:\(id)"] = image
             }
             timeline.append(.message(
                 id: id,
@@ -2993,7 +3912,7 @@ public final class NativeChatStore: ObservableObject {
             )))
             streamTick &+= 1
 
-        case .toolResult(_, let toolUseID, let content, let truncated, let isError):
+        case .toolResult(_, let toolUseID, let content, let truncated, let isError, let image):
             if let idx = timeline.lastIndex(where: {
                 if case .toolCall(let tool) = $0 { return tool.id == toolUseID }
                 return false
@@ -3001,6 +3920,9 @@ public final class NativeChatStore: ObservableObject {
                 tool.status = isError ? .error : .ok
                 tool.outputPreview = content
                 tool.truncated = truncated
+                if let image {
+                    tool.resultImage = image
+                }
                 timeline[idx] = .toolCall(tool)
             }
             streamTick &+= 1
@@ -3029,10 +3951,16 @@ public final class NativeChatStore: ObservableObject {
             }
             streamTick &+= 1
 
-        case .turnComplete(let isError, let durationMs, let inputTokens, let outputTokens, let costUsd, _):
+        case .turnComplete(let isError, let durationMs, let inputTokens, let outputTokens, let costUsd, _, let turnID, let suggestions):
             finishAnyOpenStreamingMessage()
             if !isReplayOrHistory {
                 isStreaming = false
+            }
+            if let turnID, !turnID.isEmpty {
+                latestTurnID = turnID
+            }
+            if !suggestions.isEmpty {
+                latestTurnSuggestions = suggestions
             }
             let stats = NativeChatTurnStats(
                 durationMs: durationMs,
@@ -3059,20 +3987,41 @@ public final class NativeChatStore: ObservableObject {
             }
             streamTick &+= 1
 
+        case .turnSuggestions(let turnID, let suggestions):
+            if latestTurnID == nil || turnID.isEmpty || latestTurnID == turnID {
+                latestTurnSuggestions = suggestions
+                streamTick &+= 1
+            }
+
+        case .promptSuggestion(let suggestion):
+            let trimmed = suggestion.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                promptSuggestion = trimmed
+                streamTick &+= 1
+            }
+
         case .notice(let level, let text):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             timeline.append(.notice(id: UUID().uuidString, level: level, text: text))
             streamTick &+= 1
 
         case .commandOutput(let id, let text):
+            commandOutputIDs.insert(id)
             timeline.append(.notice(id: id, level: "info", text: text))
             streamTick &+= 1
 
-        case .contextCompaction(let id, _, let before, let after):
+        case .contextCompaction(let id, let summary, let before, let after, let reason):
+            let detail = NativeChatCompactionDetail(
+                summary: summary,
+                tokensBefore: before,
+                tokensAfter: after,
+                reason: reason
+            )
+            compactionDetailsByID[id] = detail
             timeline.append(.notice(
                 id: id,
                 level: "info",
-                text: "Context compacted (\(before) → \(after) tokens)."
+                text: detail.headlineText
             ))
             streamTick &+= 1
 
@@ -3117,11 +4066,19 @@ public final class NativeChatStore: ObservableObject {
                 queuedPromptCount = prompts.count
             }
 
+        case .commandsAvailable(let commands):
+            // REPLACE semantics, not a merge (`packages/protocol/src/agent-events.ts`).
+            liveSlashCommands = commands
+            commandsLive = true
+
         case .modelsAvailable(let models):
             availableModels = models
 
         case .modelChanged(let model):
             activeModelID = model
+
+        case .effortChanged(let effort):
+            activeEffort = effort
 
         case .modesAvailable(let modes):
             availableModes = modes
@@ -3136,6 +4093,9 @@ public final class NativeChatStore: ObservableObject {
             rateLimit = limit
 
         case .conversationReset(let newConversationID):
+            if !newConversationID.isEmpty {
+                transcriptAgentSessionID = newConversationID
+            }
             timeline = [
                 .notice(
                     id: "reset_\(newConversationID)",
@@ -3144,9 +4104,14 @@ public final class NativeChatStore: ObservableObject {
                 )
             ]
             promptHasImageIDs.removeAll()
+            promptImagesByTimelineID.removeAll()
+            compactionDetailsByID.removeAll()
+            commandOutputIDs.removeAll()
             pendingApprovals = []
             seenEventKeys = []
             touchedFiles = []
+            latestTurnSuggestions = []
+            promptSuggestion = nil
             contextUsage = nil
             streamTick &+= 1
 
@@ -3184,9 +4149,14 @@ public final class NativeChatStore: ObservableObject {
                 lastStructuredSeq = 0
                 timeline = []
                 promptHasImageIDs.removeAll()
+                promptImagesByTimelineID.removeAll()
+                compactionDetailsByID.removeAll()
+                commandOutputIDs.removeAll()
                 pendingApprovals = []
                 seenEventKeys = []
                 touchedFiles = []
+                latestTurnSuggestions = []
+                promptSuggestion = nil
                 contextUsage = nil
             }
             if let epoch {
@@ -3467,9 +4437,14 @@ public final class NativeChatStore: ObservableObject {
         if activePlannerPostStreams == 0 {
             timeline = []
             promptHasImageIDs.removeAll()
+            promptImagesByTimelineID.removeAll()
+            compactionDetailsByID.removeAll()
+            commandOutputIDs.removeAll()
             pendingApprovals = []
             seenEventKeys = []
             touchedFiles = []
+            latestTurnSuggestions = []
+            promptSuggestion = nil
             isStreaming = false
             for event in history {
                 applyEvent(event, source: .history)

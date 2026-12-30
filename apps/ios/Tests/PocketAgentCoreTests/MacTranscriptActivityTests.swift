@@ -603,7 +603,7 @@ final class MacTranscriptActivityTests: XCTestCase {
         XCTAssertEqual(plannerEdits?.isWarning, true)
         XCTAssertEqual(plannerEdits?.supportsModeSelection, false)
 
-        // 5. Locked & read-only conversation return nil
+        // 5. Locked & terminal targets return nil; resumable conversation shows Ask first (never auto-approve)
         XCTAssertNil(MacToolbarModel.resolveComposerApprovalMode(
             isLocked: true,
             target: autoFallbackTarget,
@@ -612,6 +612,17 @@ final class MacTranscriptActivityTests: XCTestCase {
         ))
         XCTAssertNil(MacToolbarModel.resolveComposerApprovalMode(
             isLocked: false,
+            target: .terminalSession(
+                sessionID: "term-1",
+                hostID: nil,
+                title: "Shell",
+                agentDisplayName: "Terminal",
+                cwd: "/src",
+                isLive: true
+            )
+        ))
+        let convMode = MacToolbarModel.resolveComposerApprovalMode(
+            isLocked: false,
             target: .conversation(
                 conversationID: "c-1",
                 hostID: nil,
@@ -619,7 +630,10 @@ final class MacTranscriptActivityTests: XCTestCase {
                 agentDisplayName: "Claude",
                 cwd: "/src"
             )
-        ))
+        )
+        XCTAssertEqual(convMode?.kind, .askFirst)
+        XCTAssertEqual(convMode?.isWarning, false)
+        XCTAssertEqual(convMode?.skipPermissionsEnabled, false)
     }
 
     // MARK: - Approval Unloaded & Truncated Fail-Closed Guard

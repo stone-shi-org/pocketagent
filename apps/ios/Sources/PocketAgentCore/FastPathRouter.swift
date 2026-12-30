@@ -245,6 +245,11 @@ public enum FastPathTargetSelection: Identifiable, Equatable, Hashable, Sendable
         if case .terminalSession = self { return true }
         return false
     }
+
+    public var isConversation: Bool {
+        if case .conversation = self { return true }
+        return false
+    }
 }
 
 /// Pure hash-route builders matching `apps/web/src/hooks/useHashRoute.ts`.

@@ -381,6 +381,50 @@ public struct MacSessionTabState: Equatable, Sendable {
         return true
     }
 
+    /// Replaces an existing tab in place with a new target (used when continuing a
+    /// finished coding session or saved `.conversation` creates a fresh live session,
+    /// PA-439). Preserves tab index, promotes the tab to permanent, focuses the new
+    /// target, and lists the replaced tab ID in `closedTabIDs` so its old store tears down.
+    @discardableResult
+    public mutating func replaceTab(
+        id oldID: String,
+        with newTarget: FastPathTargetSelection
+    ) -> MacSessionTabMutationResult {
+        guard !isLocked else { return .empty }
+        guard oldID != newTarget.id else {
+            return openPermanent(newTarget)
+        }
+        guard let oldIndex = tabs.firstIndex(where: { $0.id == oldID }) else {
+            return openPermanent(newTarget)
+        }
+
+        // If `newTarget.id` is already open in another tab, focus it and remove `oldID`.
+        if let existingNewIndex = tabs.firstIndex(where: { $0.id == newTarget.id }) {
+            mergeTargetUpdate(newTarget, at: existingNewIndex)
+            tabs[existingNewIndex].isPreview = false
+            tabs.remove(at: oldIndex)
+            connectedTabIDs.removeAll { $0 == oldID }
+            let adjustedIndex = tabs.firstIndex(where: { $0.id == newTarget.id }) ?? 0
+            let evicted = activateAndTouchLRU(id: newTarget.id, at: adjustedIndex)
+            return MacSessionTabMutationResult(
+                activeTabID: activeTabID,
+                connectedTabIDs: connectedTabIDs,
+                evictedTabIDs: evicted,
+                closedTabIDs: [oldID]
+            )
+        }
+
+        connectedTabIDs.removeAll { $0 == oldID }
+        tabs[oldIndex] = MacSessionTab(target: newTarget, isPreview: false)
+        let evicted = activateAndTouchLRU(id: newTarget.id, at: oldIndex)
+        return MacSessionTabMutationResult(
+            activeTabID: activeTabID,
+            connectedTabIDs: connectedTabIDs,
+            evictedTabIDs: evicted,
+            closedTabIDs: [oldID]
+        )
+    }
+
     // MARK: - Selection & Cycling
 
     @discardableResult

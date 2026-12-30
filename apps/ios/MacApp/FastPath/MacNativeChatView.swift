@@ -48,6 +48,9 @@ public struct MacNativeChatView: View {
     public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onRequestStopSession: (() -> Void)?
     public let onOpenInspectorInfo: (() -> Void)?
+    public let onOpenArtifacts: (() -> Void)?
+    public let onRequestNewSession: ((String?, String?) -> Void)?
+    public let onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)?
     public let onToast: (NativeToastPayload) -> Void
     public let onApprovalResolved: ((String) -> Void)?
     public let onTurnCompleted: (() -> Void)?
@@ -83,6 +86,14 @@ public struct MacNativeChatView: View {
     @State private var editingQueuedItem: NativeQueuedPromptItem?
     @State private var editingQueuedDraftText: String = ""
     @State private var attachmentLoadTask: Task<Void, Never>?
+    @State private var scrollToBottomTrigger: UInt64 = 0
+    @State private var modelPopoverOpenTrigger: UInt64 = 0
+    @State private var approvalModePopoverOpenTrigger: UInt64 = 0
+    @State private var slashPickerSelectedIndex: Int = 0
+    @State private var slashPickerDismissedFragment: String?
+    @State private var historyIndex: Int?
+    @State private var historySavedDraft: String = ""
+    @State private var isApplyingHistoryDraft: Bool = false
 
     public init(
         appState: MacAppState,
@@ -98,6 +109,9 @@ public struct MacNativeChatView: View {
         onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onRequestStopSession: (() -> Void)? = nil,
         onOpenInspectorInfo: (() -> Void)? = nil,
+        onOpenArtifacts: (() -> Void)? = nil,
+        onRequestNewSession: ((String?, String?) -> Void)? = nil,
+        onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)? = nil,
         onToast: @escaping (NativeToastPayload) -> Void,
         onApprovalResolved: ((String) -> Void)? = nil,
         onTurnCompleted: (() -> Void)? = nil
@@ -115,6 +129,9 @@ public struct MacNativeChatView: View {
         self.onOpenBrowser = onOpenBrowser
         self.onRequestStopSession = onRequestStopSession
         self.onOpenInspectorInfo = onOpenInspectorInfo
+        self.onOpenArtifacts = onOpenArtifacts
+        self.onRequestNewSession = onRequestNewSession
+        self.onSessionResumed = onSessionResumed
         self.onToast = onToast
         self.onApprovalResolved = onApprovalResolved
         self.onTurnCompleted = onTurnCompleted
@@ -174,14 +191,21 @@ public struct MacNativeChatView: View {
     }
 
     private var composerStatusLine: MacComposerStatusLine? {
-        MacToolbarModel.buildComposerStatusLine(
+        let cannotResumeReason: String? = {
+            if case .cannotResume(let reason) = chatStore.resumeState,
+               target.isCodingSession || target.isConversation {
+                return reason
+            }
+            return nil
+        }()
+        return MacToolbarModel.buildComposerStatusLine(
             isLocked: appState.isLocked,
             isCodingSession: target.isCodingSession,
             isPlannerChat: target.isPlannerChat,
             sessionIsLive: chatStore.sessionIsLive,
             connectionState: chatStore.connectionBadgeState,
             isReconnecting: chatStore.isReconnecting,
-            isResuming: chatStore.sessionMetadata?.resuming == true,
+            isResuming: chatStore.sessionMetadata?.resuming == true || chatStore.isBootResuming,
             resumingReason: chatStore.sessionMetadata?.resumingReason,
             rateLimit: chatStore.effectiveRateLimit,
             rateLimitScheduledSuccess: rateLimitScheduledSuccess,
@@ -195,7 +219,8 @@ public struct MacNativeChatView: View {
             activeModelID: activeModelIDForUsage,
             hasRecoveredDraft: chatStore.draftRecoveredBanner
                 && !chatStore.draftText.isEmpty
-                && supportsComposerInput
+                && supportsComposerInput,
+            cannotResumeReason: cannotResumeReason
         )
     }
 
@@ -204,14 +229,74 @@ public struct MacNativeChatView: View {
         case .plannerChat:
             return true
         case .codingSession:
-            return chatStore.sessionIsLive
-        case .conversation, .notesVault, .docWorkspace, .terminalSession:
+            return chatStore.sessionIsLive || chatStore.canResumeInComposer
+        case .conversation:
+            return chatStore.canResumeInComposer
+        case .notesVault, .docWorkspace, .terminalSession:
             return false
         }
     }
 
     private var canAcceptComposerMedia: Bool {
-        !appState.isLocked && supportsComposerInput
+        !appState.isLocked && supportsComposerInput && !chatStore.isResumingSession
+    }
+
+    private var activeSlashFragment: String? {
+        guard canAcceptComposerMedia else { return nil }
+        return NativeSlashCommandEngine.slashFragment(in: chatStore.draftText)
+    }
+
+    private var slashCommandResolution: NativeSlashCommandResolution {
+        chatStore.effectiveSlashCommandsResolution
+    }
+
+    private var filteredSlashCommands: [NativeSlashCommandInfo] {
+        guard let fragment = activeSlashFragment else { return [] }
+        return NativeSlashCommandEngine.filterCommands(
+            slashCommandResolution.commands,
+            fragment: fragment
+        )
+    }
+
+    private var isSlashPickerVisible: Bool {
+        guard let fragment = activeSlashFragment,
+              fragment != slashPickerDismissedFragment else {
+            return false
+        }
+        return !filteredSlashCommands.isEmpty
+    }
+
+    private var shouldShowModelPicker: Bool {
+        guard !appState.isLocked else { return false }
+        guard target.isPlannerChat || target.isCodingSession || target.isConversation else {
+            return false
+        }
+        return !chatStore.effectiveModels.isEmpty
+            || chatStore.supportsEffortControl
+            || chatStore.effectiveModelID != nil
+    }
+
+    private var isModelPickerDisabled: Bool {
+        if appState.isLocked || chatStore.isResumingSession || chatStore.isBootResuming || !supportsComposerInput {
+            return true
+        }
+        if target.isCodingSession && chatStore.sessionIsLive && chatStore.connectionBadgeState != .connected {
+            return true
+        }
+        return false
+    }
+
+    private var activeTurnSuggestions: [String] {
+        guard !appState.isLocked, !chatStore.isStreaming, canAcceptComposerMedia else {
+            return []
+        }
+        if !chatStore.latestTurnSuggestions.isEmpty {
+            return chatStore.latestTurnSuggestions
+        }
+        if let single = chatStore.promptSuggestion, !single.isEmpty {
+            return [single]
+        }
+        return []
     }
 
     public var body: some View {
@@ -235,6 +320,9 @@ public struct MacNativeChatView: View {
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }
+            chatStore.onSessionResumed = { oldTargetID, newTarget, prompt, attachmentIDs in
+                onSessionResumed?(oldTargetID, newTarget, prompt, attachmentIDs)
+            }
             resetTransientUIState()
             if isManagedByTabPool {
                 await chatStore.resumeOrOpen(target: target, profile: profile)
@@ -246,6 +334,17 @@ public struct MacNativeChatView: View {
             if !newDraft.isEmpty && !appState.isLocked {
                 onDraftDidBecomeNonEmpty?()
             }
+            if !isApplyingHistoryDraft {
+                historyIndex = nil
+            }
+            let currentFragment = NativeSlashCommandEngine.slashFragment(in: newDraft)
+            if currentFragment != slashPickerDismissedFragment {
+                slashPickerDismissedFragment = nil
+            }
+            let commands = currentFragment.map {
+                NativeSlashCommandEngine.filterCommands(slashCommandResolution.commands, fragment: $0)
+            } ?? []
+            slashPickerSelectedIndex = commands.firstIndex(where: { !$0.isTerminalOnly }) ?? 0
         }
         .onChange(of: chatStore.isStreaming) { wasStreaming, isNowStreaming in
             if wasStreaming && !isNowStreaming && !appState.isLocked {
@@ -321,6 +420,11 @@ public struct MacNativeChatView: View {
         editingQueuedItem = nil
         editingQueuedDraftText = ""
         dictationBaseText = ""
+        slashPickerSelectedIndex = 0
+        slashPickerDismissedFragment = nil
+        historyIndex = nil
+        historySavedDraft = ""
+        isApplyingHistoryDraft = false
     }
 
     // MARK: - Main Canvas Layout
@@ -381,6 +485,18 @@ public struct MacNativeChatView: View {
                             .padding(.top, 8)
                         }
 
+                        if !activeTurnSuggestions.isEmpty {
+                            MacTurnSuggestionsRow(
+                                suggestions: activeTurnSuggestions,
+                                isDisabled: appState.isLocked,
+                                onPick: { picked in
+                                    chatStore.draftText = picked
+                                }
+                            )
+                            .padding(.leading, Self.turnBodyLeadingInset)
+                            .padding(.trailing, Self.turnBodyTrailingInset)
+                        }
+
                         Color.clear
                             .frame(height: 16)
                             .id("macNativeChat.bottomAnchor")
@@ -400,23 +516,34 @@ public struct MacNativeChatView: View {
                                     )
                                 )
                             }
-                            if onScrollStateChanged != nil || initialScrollState != nil {
-                                MacScrollViewPositionTracker(
-                                    tabID: target.id,
-                                    initialScrollState: initialScrollState,
-                                    isContentReady: !chatStore.isLoadingHistory && !chatStore.timeline.isEmpty,
-                                    hasActiveJumpTarget: chatStore.highlightedTimelineItemID != nil || jumpHighlightedTurnID != nil,
-                                    onScrollStateChanged: { next in
-                                        isTranscriptPinnedToBottom = next.isPinnedToBottom
-                                        onScrollStateChanged?(next)
-                                    }
-                                )
-                                .allowsHitTesting(false)
-                            }
+                            MacScrollViewPositionTracker(
+                                tabID: target.id,
+                                initialScrollState: initialScrollState,
+                                isContentReady: !chatStore.isLoadingHistory && !chatStore.timeline.isEmpty,
+                                hasActiveJumpTarget: chatStore.highlightedTimelineItemID != nil || jumpHighlightedTurnID != nil,
+                                scrollToBottomTrigger: scrollToBottomTrigger,
+                                reduceMotion: reduceMotion,
+                                onScrollStateChanged: { next in
+                                    isTranscriptPinnedToBottom = next.isPinnedToBottom
+                                    onScrollStateChanged?(next)
+                                }
+                            )
+                            .allowsHitTesting(false)
                         }
                     }
                 }
                 .coordinateSpace(name: Self.transcriptCoordSpace)
+                .overlay(alignment: .bottom) {
+                    if NativeChatLatestScrollPolicy.shouldShowLatestButton(
+                        isPinnedToBottom: isTranscriptPinnedToBottom,
+                        hasTimelineContent: !chatStore.timeline.isEmpty,
+                        isLocked: appState.isLocked
+                    ) {
+                        latestJumpButton(proxy: proxy)
+                            .padding(.bottom, 10)
+                            .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
+                    }
+                }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     floatingBottomDock
                 }
@@ -558,6 +685,22 @@ public struct MacNativeChatView: View {
                     },
                     onDismissRecoveredDraft: {
                         chatStore.dismissRecoveredDraftBanner()
+                    }
+                )
+            }
+
+            if isSlashPickerVisible {
+                MacSlashCommandPickerView(
+                    commands: filteredSlashCommands,
+                    selectedIndex: slashPickerSelectedIndex,
+                    staleNotice: slashCommandResolution.isStale ? slashCommandResolution.staleNotice : nil,
+                    agentID: chatStore.effectiveAgentID,
+                    isPlannerChat: target.isPlannerChat,
+                    onSelectIndex: { idx in
+                        slashPickerSelectedIndex = idx
+                    },
+                    onPickCommand: { cmd in
+                        pickSlashCommand(cmd)
                     }
                 )
             }
@@ -832,11 +975,27 @@ public struct MacNativeChatView: View {
             .allowsHitTesting(!isDocked)
             .accessibilityHidden(isDocked)
             .padding(.top, NativeChatStickyPromptLayout.topInset)
-            .padding(.bottom, display.hasSiblingChips ? 6 : 10)
+            .padding(.bottom, (display.hasSiblingChips || chatStore.promptImagesByTimelineID[prompt.id] != nil) ? 6 : 10)
             .id(prompt.id)
 
+            if let inlinePromptImage = chatStore.promptImagesByTimelineID[prompt.id] {
+                MacChatInlineBase64ImageView(
+                    inlineImage: inlinePromptImage,
+                    cacheKey: "prompt:\(target.id):\(prompt.id)",
+                    altText: "Attached image",
+                    filename: inlinePromptImage.preferredFilename(prefix: "prompt-image"),
+                    maxHeight: 280,
+                    isLocked: appState.isLocked
+                )
+                .padding(.bottom, display.hasSiblingChips ? 6 : 10)
+                .background(mountedTurnIndexTracker(promptIndex))
+            }
+
             if display.hasSiblingChips {
-                promptAttachmentChipsRow(display: display)
+                promptAttachmentChipsRow(
+                    display: display,
+                    suppressImageChip: chatStore.promptImagesByTimelineID[prompt.id] != nil
+                )
                     .padding(.bottom, 10)
                     .background(mountedTurnIndexTracker(promptIndex))
             }
@@ -912,19 +1071,29 @@ public struct MacNativeChatView: View {
         }
     }
 
-    private func promptAttachmentChipsRow(display: NativeChatPromptDisplay) -> some View {
-        MacFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-            if display.hasImage {
-                neutralPromptChip(label: "Image", systemImage: "photo")
+    @ViewBuilder
+    private func promptAttachmentChipsRow(
+        display: NativeChatPromptDisplay,
+        suppressImageChip: Bool = false
+    ) -> some View {
+        let showImageChip = display.hasImage && !suppressImageChip
+        let hasAnyChip = showImageChip
+            || !display.attachmentNames.isEmpty
+            || (display.notePath?.isEmpty == false)
+        if hasAnyChip {
+            MacFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                if showImageChip {
+                    neutralPromptChip(label: "Image", systemImage: "photo")
+                }
+                ForEach(Array(display.attachmentNames.enumerated()), id: \.offset) { _, name in
+                    neutralPromptChip(label: name, systemImage: Self.attachmentSymbolName(for: name))
+                }
+                if let notePath = display.notePath, !notePath.isEmpty {
+                    neutralPromptChip(label: "About \(notePath)", systemImage: "doc.text")
+                }
             }
-            ForEach(Array(display.attachmentNames.enumerated()), id: \.offset) { _, name in
-                neutralPromptChip(label: name, systemImage: Self.attachmentSymbolName(for: name))
-            }
-            if let notePath = display.notePath, !notePath.isEmpty {
-                neutralPromptChip(label: "About \(notePath)", systemImage: "doc.text")
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func neutralPromptChip(label: String, systemImage: String) -> some View {
@@ -1031,6 +1200,9 @@ public struct MacNativeChatView: View {
                     isStreaming: isStreaming,
                     isInterim: isInterim,
                     isLocked: appState.isLocked,
+                    profile: profile,
+                    target: target,
+                    cookieProvider: appState.cookieProvider,
                     onCopyRaw: { value, toast in
                         copyToPasteboard(value, toastMessage: toast)
                     },
@@ -1065,8 +1237,26 @@ public struct MacNativeChatView: View {
         case .browserHelp(let help):
             browserHelpCard(help, isInlineTimeline: true)
 
-        case .notice(_, let level, let text):
-            noticeRow(level: level, text: text)
+        case .notice(let id, let level, let text):
+            if let compaction = chatStore.compactionDetailsByID[id] {
+                MacCompactionSummaryRow(
+                    detail: compaction,
+                    isLocked: appState.isLocked,
+                    onCopy: { value, toast in
+                        copyToPasteboard(value, toastMessage: toast)
+                    }
+                )
+            } else if chatStore.commandOutputIDs.contains(id) {
+                MacCommandOutputRow(
+                    text: text,
+                    isLocked: appState.isLocked,
+                    onCopy: { value, toast in
+                        copyToPasteboard(value, toastMessage: toast)
+                    }
+                )
+            } else {
+                noticeRow(level: level, text: text)
+            }
 
         case .turnFooter(_, let stats):
             HStack(spacing: 6) {
@@ -1336,10 +1526,17 @@ public struct MacNativeChatView: View {
                     colorBadge: resolvedColorBadge,
                     isPlannerChat: target.isPlannerChat,
                     isCodingSession: target.isCodingSession,
+                    isConnectedStream: chatStore.isConnectedStream,
                     isBusy: chatStore.inFlightApprovalIDs.contains(approval.id),
                     isLocked: appState.isLocked,
                     onResolve: { choice in
                         submitApproval(approvalID: approval.id, choice: choice)
+                    },
+                    onSubmitQuestionAnswer: { answer in
+                        submitQuestionAnswer(approvalID: approval.id, answer: answer)
+                    },
+                    onDeclineQuestion: { reason in
+                        declineQuestion(approvalID: approval.id, reason: reason)
                     },
                     onOpenFullWeb: {
                         onOpenFullWebView(target.fullWebHashRoute)
@@ -1356,6 +1553,36 @@ public struct MacNativeChatView: View {
             let ok = await chatStore.resolveApproval(
                 approvalID: approvalID,
                 choice: choice,
+                explicitUserAction: true,
+                profile: profile
+            )
+            if ok {
+                onApprovalResolved?(approvalID)
+            }
+        }
+    }
+
+    private func submitQuestionAnswer(approvalID: String, answer: NativeChatQuestionAnswer) {
+        guard !appState.isLocked else { return }
+        Task { @MainActor in
+            let ok = await chatStore.submitQuestionAnswer(
+                approvalID: approvalID,
+                answer: answer,
+                explicitUserAction: true,
+                profile: profile
+            )
+            if ok {
+                onApprovalResolved?(approvalID)
+            }
+        }
+    }
+
+    private func declineQuestion(approvalID: String, reason: String?) {
+        guard !appState.isLocked else { return }
+        Task { @MainActor in
+            let ok = await chatStore.declineQuestion(
+                approvalID: approvalID,
+                reason: reason,
                 explicitUserAction: true,
                 profile: profile
             )
@@ -1635,12 +1862,13 @@ public struct MacNativeChatView: View {
                 .accessibilityLabel("Attach files")
                 .accessibilityIdentifier("macNativeChat.attachButton")
 
-                // 2. Approval mode (always visible for coding sessions and Pocket Agent chats)
+                // 2. Approval mode (always visible for coding sessions, conversations, and Pocket Agent chats)
                 if let approvalMode = composerApprovalMode {
                     MacComposerApprovalModeButton(
                         presentation: approvalMode,
                         availableModes: chatStore.availableModes,
                         isDisabled: appState.isLocked,
+                        externalOpenTrigger: approvalModePopoverOpenTrigger,
                         onPickAgentMode: approvalMode.supportsModeSelection ? { modeID in
                             Task { @MainActor in
                                 await chatStore.setAgentMode(modeID, profile: profile)
@@ -1650,9 +1878,40 @@ public struct MacNativeChatView: View {
                     )
                 }
 
+                // 3. Model & effort picker (one quiet control, same composer row, PA-439 Part 2)
+                if shouldShowModelPicker {
+                    MacComposerModelButton(
+                        models: chatStore.effectiveModels,
+                        currentModel: chatStore.currentModelInfo,
+                        currentModelID: chatStore.effectiveModelID,
+                        supportsEffort: chatStore.supportsEffortControl,
+                        currentEffort: chatStore.effectiveEffort,
+                        thinkingEnabled: chatStore.effectiveThinkingEnabled,
+                        isPlannerChat: target.isPlannerChat,
+                        isCodingSessionOrConversation: target.isCodingSession || target.isConversation,
+                        isDisabled: isModelPickerDisabled,
+                        externalOpenTrigger: modelPopoverOpenTrigger,
+                        onSelectModel: { modelValue in
+                            Task { @MainActor in
+                                await chatStore.setModel(modelValue, profile: profile)
+                            }
+                        },
+                        onSelectEffort: { effort in
+                            Task { @MainActor in
+                                await chatStore.setEffort(effort, profile: profile)
+                            }
+                        },
+                        onToggleThinking: {
+                            Task { @MainActor in
+                                await chatStore.toggleThinking(profile: profile)
+                            }
+                        }
+                    )
+                }
+
                 Spacer(minLength: 8)
 
-                // 3. Dictate
+                // 4. Dictate
                 Button {
                     toggleDictation()
                 } label: {
@@ -1672,8 +1931,14 @@ public struct MacNativeChatView: View {
                 .accessibilityLabel(dictation.isListening ? "Stop dictation" : "Dictate")
                 .accessibilityIdentifier("macNativeChat.dictateButton")
 
-                // 4. Send / Stop (Stop while turn runs and draft is empty; Queue when draft exists)
-                if chatStore.isStreaming && !chatStore.canSendCurrentDraft {
+                // 5. Send / Stop / Resuming
+                if chatStore.isResumingSession {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 24, height: 24)
+                        .help("Resuming session…")
+                        .accessibilityLabel("Resuming session")
+                } else if chatStore.isStreaming && !chatStore.canSendCurrentDraft {
                     Button {
                         Task { @MainActor in
                             await chatStore.interrupt(profile: profile)
@@ -1701,8 +1966,16 @@ public struct MacNativeChatView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!chatStore.canSendCurrentDraft)
-                    .help(chatStore.isStreaming ? "Queue follow-up prompt" : "Send message")
-                    .accessibilityLabel(chatStore.isStreaming ? "Queue follow-up" : "Send message")
+                    .help(
+                        chatStore.canResumeInComposer
+                            ? "Continue chat"
+                            : (chatStore.isStreaming ? "Queue follow-up prompt" : "Send message")
+                    )
+                    .accessibilityLabel(
+                        chatStore.canResumeInComposer
+                            ? "Continue chat"
+                            : (chatStore.isStreaming ? "Queue follow-up" : "Send message")
+                    )
                     .accessibilityIdentifier("macNativeChat.sendButton")
                 }
             }
@@ -1711,7 +1984,20 @@ public struct MacNativeChatView: View {
         .padding(.top, 12)
         .padding(.bottom, 10)
         .background {
-            floatingComposerSurface(shape: shape)
+            ZStack {
+                floatingComposerSurface(shape: shape)
+                MacComposerKeyEventMonitor(
+                    isLocked: appState.isLocked || !supportsComposerInput,
+                    isSlashPickerOpen: isSlashPickerVisible,
+                    onSlashKey: { action in
+                        handleSlashPickerKey(action)
+                    },
+                    onHistoryKey: { action in
+                        handlePromptHistoryKey(action)
+                    }
+                )
+                .allowsHitTesting(false)
+            }
         }
         .overlay {
             shape.stroke(
@@ -1754,12 +2040,87 @@ public struct MacNativeChatView: View {
         }
     }
 
-    private var composerPlaceholder: String {
-        if case .conversation = target {
-            return "Read-only transcript — open Full Web to resume"
+    /// Floating "Latest" jump-to-bottom capsule button rendered over the transcript
+    /// strictly when scrolled away from the end (PA-439 Part 1).
+    private func latestJumpButton(proxy: ScrollViewProxy) -> some View {
+        Button {
+            isTranscriptPinnedToBottom = true
+            scrollToBottomTrigger &+= 1
+            if reduceMotion {
+                proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
+            } else {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.down")
+                    .font(.caption.weight(.semibold))
+                Text("Latest")
+                    .font(.callout.weight(.medium))
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background {
+                floatingCapsuleSurface
+            }
+            .overlay(
+                Capsule().stroke(
+                    Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.55),
+                    lineWidth: isIncreaseContrast ? 1.25 : 0.75
+                )
+            )
+            .shadow(
+                color: .black.opacity(reduceTransparency ? 0.08 : (colorScheme == .dark ? 0.30 : 0.10)),
+                radius: 8,
+                x: 0,
+                y: 3
+            )
+            .contentShape(Capsule())
         }
-        if !chatStore.sessionIsLive {
-            return "Finished — open Full Web to resume"
+        .buttonStyle(.plain)
+        .help("Jump to the latest output")
+        .accessibilityLabel("Jump to latest")
+        .accessibilityIdentifier("macNativeChat.latestButton")
+    }
+
+    @ViewBuilder
+    private var floatingCapsuleSurface: some View {
+        if reduceTransparency {
+            Capsule().fill(Color(nsColor: .controlBackgroundColor))
+        } else {
+            #if compiler(>=6.2) && os(macOS)
+            if #available(macOS 26, *) {
+                Color.clear
+                    .glassEffect(.regular, in: Capsule())
+            } else {
+                Capsule().fill(.regularMaterial)
+            }
+            #else
+            Capsule().fill(.regularMaterial)
+            #endif
+        }
+    }
+
+    private var composerPlaceholder: String {
+        if chatStore.isResumingSession {
+            return "Resuming session…"
+        }
+        if target.isCodingSession || target.isConversation {
+            switch chatStore.resumeState {
+            case .bootResuming(let reason):
+                return reason ?? "Resuming session after server restart…"
+            case .loadingMetadata:
+                return "Loading session…"
+            case .cannotResume(let reason):
+                return reason
+            case .canResume:
+                return "Continue \(target.displayTitle)…"
+            case .live:
+                break
+            }
         }
         if dictation.isListening {
             return "Listening…"
@@ -1771,11 +2132,318 @@ public struct MacNativeChatView: View {
     }
 
     private func submitDraftIfPossible() {
-        guard chatStore.canSendCurrentDraft, !appState.isLocked else { return }
-        isTranscriptPinnedToBottom = true
+        guard !appState.isLocked else { return }
+        if isSlashPickerVisible {
+            let cmds = filteredSlashCommands
+            if slashPickerSelectedIndex >= 0 && slashPickerSelectedIndex < cmds.count {
+                let candidate = cmds[slashPickerSelectedIndex]
+                if !candidate.isTerminalOnly {
+                    pickSlashCommand(candidate)
+                    return
+                }
+            }
+        }
+        guard chatStore.canSendCurrentDraft else { return }
         dictation.stop()
+        if handleSlashCommandIfIntercepted() {
+            return
+        }
+        isTranscriptPinnedToBottom = true
+        scrollToBottomTrigger &+= 1
+        historyIndex = nil
         Task { @MainActor in
             await chatStore.sendDraft(profile: profile)
+        }
+    }
+
+    // MARK: - Slash Command Picking, Keyboard Navigation & Local Interception (PA-439 Part 4)
+
+    private func pickSlashCommand(_ cmd: NativeSlashCommandInfo) {
+        let family = NativeSlashCommandEngine.canonicalAgentFamily(chatStore.effectiveAgentID)
+        let skillPrefix = (family == "codex") ? "$" : "/"
+        guard let picked = NativeSlashCommandEngine.pickText(for: cmd, skillPrefix: skillPrefix) else {
+            return
+        }
+        slashPickerDismissedFragment = nil
+        chatStore.draftText = picked
+    }
+
+    private func handleSlashPickerKey(_ action: MacComposerKeyEventMonitor.SlashKeyAction) -> Bool {
+        let cmds = filteredSlashCommands
+        guard !cmds.isEmpty else { return false }
+        let selectableIndices = cmds.indices.filter { !cmds[$0].isTerminalOnly }
+
+        switch action {
+        case .dismiss:
+            slashPickerDismissedFragment = activeSlashFragment
+            return true
+        case .moveUp:
+            guard !selectableIndices.isEmpty else { return true }
+            if let pos = selectableIndices.firstIndex(of: slashPickerSelectedIndex) {
+                let prev = (pos - 1 + selectableIndices.count) % selectableIndices.count
+                slashPickerSelectedIndex = selectableIndices[prev]
+            } else {
+                slashPickerSelectedIndex = selectableIndices.last ?? 0
+            }
+            return true
+        case .moveDown:
+            guard !selectableIndices.isEmpty else { return true }
+            if let pos = selectableIndices.firstIndex(of: slashPickerSelectedIndex) {
+                let next = (pos + 1) % selectableIndices.count
+                slashPickerSelectedIndex = selectableIndices[next]
+            } else {
+                slashPickerSelectedIndex = selectableIndices.first ?? 0
+            }
+            return true
+        case .confirm:
+            guard slashPickerSelectedIndex >= 0 && slashPickerSelectedIndex < cmds.count else {
+                return false
+            }
+            let chosen = cmds[slashPickerSelectedIndex]
+            guard !chosen.isTerminalOnly else { return true }
+            pickSlashCommand(chosen)
+            return true
+        }
+    }
+
+    private func handlePromptHistoryKey(_ action: MacComposerKeyEventMonitor.HistoryKeyAction) -> Bool {
+        let history = chatStore.sentPromptHistory
+        guard !history.isEmpty else { return false }
+
+        switch action {
+        case .previous:
+            if let current = historyIndex {
+                let next = min(history.count - 1, current + 1)
+                guard next != current else { return true }
+                historyIndex = next
+                applyHistoryDraft(history[next])
+                return true
+            }
+            guard chatStore.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return false
+            }
+            historySavedDraft = chatStore.draftText
+            historyIndex = 0
+            applyHistoryDraft(history[0])
+            return true
+
+        case .next:
+            guard let current = historyIndex else { return false }
+            if current > 0 {
+                let prev = current - 1
+                historyIndex = prev
+                applyHistoryDraft(history[prev])
+            } else {
+                historyIndex = nil
+                applyHistoryDraft(historySavedDraft)
+            }
+            return true
+        }
+    }
+
+    private func applyHistoryDraft(_ value: String) {
+        isApplyingHistoryDraft = true
+        chatStore.draftText = value
+        isApplyingHistoryDraft = false
+    }
+
+    /// Intercepts local, Full-Web-only, and terminal-only slash commands BEFORE sending or
+    /// resuming so they are NEVER sent to the agent as plain text. Returns `true` if handled.
+    private func handleSlashCommandIfIntercepted() -> Bool {
+        let trimmed = chatStore.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return false }
+
+        let result: NativeSlashCommandInterceptResult
+        if target.isPlannerChat {
+            result = NativeSlashCommandEngine.interceptPlannerChatSend(
+                text: trimmed,
+                hasAttachments: !chatStore.stagedAttachments.isEmpty,
+                isBusy: chatStore.isStreaming
+            )
+        } else {
+            result = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: trimmed,
+                hasAttachments: !chatStore.stagedAttachments.isEmpty,
+                agentID: chatStore.effectiveAgentID,
+                sessionAlive: chatStore.sessionIsLive,
+                bootResuming: chatStore.isBootResuming,
+                artifactsSupported: chatStore.artifactsSupported,
+                hasArtifacts: chatStore.artifactsTotalCount > 0,
+                effectiveCommands: slashCommandResolution.commands
+            )
+        }
+
+        switch result {
+        case .passThrough:
+            return false
+
+        case .nativeArtifact:
+            chatStore.discardCurrentDraft()
+            if let onOpenArtifacts {
+                onOpenArtifacts()
+            } else {
+                chatStore.setLocalCommandNotice("Open View Artifacts from the toolbar More menu.")
+            }
+            return true
+
+        case .nativeModelPicker(let query):
+            chatStore.discardCurrentDraft()
+            let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanQuery.isEmpty {
+                modelPopoverOpenTrigger &+= 1
+            } else if let match = matchModel(query: cleanQuery, in: chatStore.effectiveModels) {
+                Task { @MainActor in
+                    await chatStore.setModel(match.value, profile: profile)
+                    onToast(NativeToastPayload(kind: .info, message: "Model: \(match.displayName)"))
+                }
+            } else {
+                chatStore.setLocalCommandNotice("No model matched \"\(cleanQuery)\". Choose a model from the picker.")
+                modelPopoverOpenTrigger &+= 1
+            }
+            return true
+
+        case .nativeModePicker(let query):
+            chatStore.discardCurrentDraft()
+            let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanQuery.isEmpty {
+                approvalModePopoverOpenTrigger &+= 1
+            } else if let match = chatStore.availableModes.first(where: {
+                $0.id.caseInsensitiveCompare(cleanQuery) == .orderedSame
+                    || $0.name.caseInsensitiveCompare(cleanQuery) == .orderedSame
+            }) {
+                Task { @MainActor in
+                    await chatStore.setAgentMode(match.id, profile: profile)
+                    onToast(NativeToastPayload(kind: .info, message: "Mode: \(match.name)"))
+                }
+            } else {
+                chatStore.setLocalCommandNotice("Unknown mode \"\(cleanQuery)\". Choose from the approval mode popover.")
+                approvalModePopoverOpenTrigger &+= 1
+            }
+            return true
+
+        case .nativeCopyLastReply:
+            chatStore.discardCurrentDraft()
+            if let reply = chatStore.lastAssistantReplyText {
+                copyToPasteboard(reply, toastMessage: "Copied last reply")
+            } else {
+                chatStore.setLocalCommandNotice("No assistant reply to copy yet.")
+            }
+            return true
+
+        case .nativeExportMarkdown(let filenameArg):
+            chatStore.discardCurrentDraft()
+            exportTranscriptMarkdown(customFilename: filenameArg)
+            return true
+
+        case .nativeNewSession:
+            chatStore.discardCurrentDraft()
+            let cwd = chatStore.sessionMetadata?.cwd ?? chatStore.conversationMetadata?.cwd
+            if let onRequestNewSession {
+                onRequestNewSession(target.hostID, cwd)
+            } else {
+                chatStore.setLocalCommandNotice("Use New Session in the toolbar to start a fresh session.")
+            }
+            return true
+
+        case .nativePlannerClear:
+            Task { @MainActor in
+                let ok = await chatStore.executePlannerClear(profile: profile)
+                if ok {
+                    onToast(NativeToastPayload(kind: .info, message: "Conversation cleared"))
+                }
+            }
+            return true
+
+        case .nativePlannerCompact(let focus):
+            Task { @MainActor in
+                _ = await chatStore.executePlannerCompact(focus: focus, profile: profile)
+            }
+            return true
+
+        case .nativePlannerMcp:
+            Task { @MainActor in
+                _ = await chatStore.executePlannerMcp(profile: profile)
+            }
+            return true
+
+        case .nativePlannerAttach:
+            chatStore.discardCurrentDraft()
+            presentAttachmentPanel()
+            return true
+
+        case .serverLocalCommand(let name, let args):
+            isTranscriptPinnedToBottom = true
+            scrollToBottomTrigger &+= 1
+            Task { @MainActor in
+                let ok = await chatStore.sendLocalCommand(name: name, args: args)
+                if !ok && chatStore.errorMessage == nil {
+                    chatStore.setLocalCommandNotice("Could not run /\(name) — session is not connected.")
+                }
+            }
+            return true
+
+        case .fullWebOnly(_, let reason), .terminalOnly(_, let reason), .blocked(_, let reason):
+            chatStore.setLocalCommandNotice(reason)
+            return true
+        }
+    }
+
+    private func matchModel(query: String, in models: [NativeChatModelInfo]) -> NativeChatModelInfo? {
+        let lower = query.lowercased()
+        if let exact = models.first(where: {
+            $0.value.lowercased() == lower
+                || $0.displayName.lowercased() == lower
+                || $0.resolvedModel?.lowercased() == lower
+        }) {
+            return exact
+        }
+        return models.first(where: {
+            $0.value.lowercased().contains(lower) || $0.displayName.lowercased().contains(lower)
+        })
+    }
+
+    private func exportTranscriptMarkdown(customFilename: String?) {
+        guard !appState.isLocked else { return }
+        let markdown = NativeChatTranscriptExporter.toMarkdown(
+            title: target.displayTitle,
+            timeline: chatStore.timeline,
+            compactionSummaries: chatStore.compactionDetailsByID,
+            commandOutputIDs: chatStore.commandOutputIDs
+        )
+        guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            chatStore.setLocalCommandNotice("Nothing to export yet.")
+            return
+        }
+        let suggested = FilenameSanitizer.sanitize(
+            NativeChatTranscriptExporter.suggestedFilename(
+                title: target.displayTitle,
+                customArg: customFilename
+            )
+        )
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = suggested
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.allowedContentTypes = [.plainText]
+
+        let writeMarkdown: @MainActor (URL?) -> Void = { url in
+            guard let url, !appState.isLocked else { return }
+            do {
+                try Data(markdown.utf8).write(to: url, options: [.atomic])
+                onToast(NativeToastPayload(kind: .success, message: "Exported \(url.lastPathComponent)"))
+            } catch {
+                onToast(NativeToastPayload(kind: .info, message: "Export failed: \(error.localizedDescription)"))
+            }
+        }
+
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window) { response in
+                writeMarkdown(response == .OK ? panel.url : nil)
+            }
+        } else {
+            panel.begin { response in
+                writeMarkdown(response == .OK ? panel.url : nil)
+            }
         }
     }
 
@@ -2201,6 +2869,16 @@ private struct MacSingleToolActivityRow: View {
                             }
                             .frame(maxHeight: 220)
                         }
+                        if let resultImage = tool.resultImage {
+                            MacChatInlineBase64ImageView(
+                                inlineImage: resultImage,
+                                cacheKey: "tool:\(tool.id)",
+                                altText: "Image returned by \(tool.name)",
+                                filename: resultImage.preferredFilename(prefix: tool.name),
+                                maxHeight: 280,
+                                isLocked: isLocked
+                            )
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -2221,6 +2899,9 @@ private struct MacAssistantMessageBlockView: View {
     let isStreaming: Bool
     let isInterim: Bool
     let isLocked: Bool
+    let profile: ServerProfile
+    let target: FastPathTargetSelection
+    let cookieProvider: SessionCookieProvider
     let onCopyRaw: (String, String) -> Void
     let onToast: (NativeToastPayload) -> Void
 
@@ -2349,15 +3030,12 @@ private struct MacAssistantMessageBlockView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .paragraph(let segments):
-            styledInlineMarkdown(
+            markdownTextAndImagesView(
                 plainMarkdownText(from: segments),
                 font: baseFont,
                 codeFont: baseCodeFont,
                 color: baseColor
             )
-            .lineSpacing(4.5)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .bulletItem(let segments, let indentLevel):
@@ -2366,15 +3044,12 @@ private struct MacAssistantMessageBlockView: View {
                     .font(baseFont)
                     .foregroundStyle(.secondary)
                     .frame(width: 10, alignment: .center)
-                styledInlineMarkdown(
+                markdownTextAndImagesView(
                     plainMarkdownText(from: segments),
                     font: baseFont,
                     codeFont: baseCodeFont,
                     color: baseColor
                 )
-                .lineSpacing(4.5)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.leading, 4 + CGFloat(indentLevel) * 16)
@@ -2385,15 +3060,12 @@ private struct MacAssistantMessageBlockView: View {
                     .font(baseFont.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 18, alignment: .trailing)
-                styledInlineMarkdown(
+                markdownTextAndImagesView(
                     plainMarkdownText(from: segments),
                     font: baseFont,
                     codeFont: baseCodeFont,
                     color: baseColor
                 )
-                .lineSpacing(4.5)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.leading, 2 + CGFloat(indentLevel) * 16)
@@ -2404,16 +3076,13 @@ private struct MacAssistantMessageBlockView: View {
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .padding(.top, 1)
-                styledInlineMarkdown(
+                markdownTextAndImagesView(
                     plainMarkdownText(from: segments),
                     font: baseFont,
                     codeFont: baseCodeFont,
                     color: checked ? .secondary : baseColor,
                     strikethrough: checked
                 )
-                .lineSpacing(4.5)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.leading, 2 + CGFloat(indentLevel) * 16)
@@ -2423,16 +3092,13 @@ private struct MacAssistantMessageBlockView: View {
                 RoundedRectangle(cornerRadius: 1.5)
                     .fill(Color.secondary.opacity(0.45))
                     .frame(width: 2.5)
-                styledInlineMarkdown(
+                markdownTextAndImagesView(
                     plainMarkdownText(from: segments),
                     font: baseFont,
                     codeFont: baseCodeFont,
                     color: .secondary,
                     italic: true
                 )
-                .lineSpacing(4.5)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.vertical, 2)
@@ -2561,6 +3227,66 @@ private struct MacAssistantMessageBlockView: View {
             .padding(.bottom, 2)
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder
+    private func markdownTextAndImagesView(
+        _ raw: String,
+        font: Font,
+        codeFont: Font,
+        color: Color,
+        italic: Bool = false,
+        strikethrough: Bool = false
+    ) -> some View {
+        let tokens = NativeChatImageRefParser.splitMarkdownProseAndImages(raw)
+        if tokens.count == 1, case .text(let onlyText) = tokens[0] {
+            styledInlineMarkdown(
+                onlyText,
+                font: font,
+                codeFont: codeFont,
+                color: color,
+                italic: italic,
+                strikethrough: strikethrough
+            )
+            .lineSpacing(4.5)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(tokens.enumerated()), id: \.offset) { _, token in
+                    switch token {
+                    case .text(let segment):
+                        let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            styledInlineMarkdown(
+                                trimmed,
+                                font: font,
+                                codeFont: codeFont,
+                                color: color,
+                                italic: italic,
+                                strikethrough: strikethrough
+                            )
+                            .lineSpacing(4.5)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    case .image(let alt, let href):
+                        MacChatServerImageView(
+                            resolution: NativeChatImageRefParser.resolveMarkdownImage(
+                                alt: alt,
+                                href: href,
+                                target: target,
+                                baseURLString: profile.urlString
+                            ),
+                            profile: profile,
+                            cookieProvider: cookieProvider,
+                            isLocked: isLocked
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private func styledInlineMarkdown(
@@ -2722,9 +3448,12 @@ private struct MacApprovalCardView: View {
     let colorBadge: HostColorBadgeInfo?
     let isPlannerChat: Bool
     let isCodingSession: Bool
+    let isConnectedStream: Bool
     let isBusy: Bool
     let isLocked: Bool
     let onResolve: (NativeChatApprovalChoice) -> Void
+    let onSubmitQuestionAnswer: (NativeChatQuestionAnswer) -> Void
+    let onDeclineQuestion: (String?) -> Void
     let onOpenFullWeb: () -> Void
     let onToast: (NativeToastPayload) -> Void
 
@@ -2734,6 +3463,10 @@ private struct MacApprovalCardView: View {
 
     private var isIncreaseContrast: Bool {
         colorSchemeContrast == .increased
+    }
+
+    private var canAnswerQuestionsNatively: Bool {
+        approval.hasQuestions && !approval.questions.isEmpty && isCodingSession && isConnectedStream
     }
 
     private var canAllow: Bool {
@@ -2791,7 +3524,7 @@ private struct MacApprovalCardView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let summary = approval.inputSummary, !summary.isEmpty {
+            if !canAnswerQuestionsNatively, let summary = approval.inputSummary, !summary.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
                         Text(approval.isInputTruncated ? "Command preview (truncated)" : "Command / input")
@@ -2866,65 +3599,75 @@ private struct MacApprovalCardView: View {
                 .accessibilityIdentifier("macNativeChat.approval.unloadedNotice.\(approval.id)")
             }
 
-            HStack(spacing: 8) {
-                if approval.hasQuestions {
-                    Button("Answer in Full Web", action: onOpenFullWeb)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
-                        .disabled(isLocked)
-                        .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
-                } else {
-                    Button("Allow") {
-                        onResolve(.allowOnce)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
-                    .disabled(!canAllow)
-                    .help(allowDisabledHelp)
-                    .accessibilityIdentifier("macNativeChat.approval.allow.\(approval.id)")
-
-                    Button("Deny") {
-                        onResolve(.deny)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .disabled(isBusy || isLocked)
-                    .accessibilityIdentifier("macNativeChat.approval.deny.\(approval.id)")
-
-                    if !approval.allowsInlineApproval {
-                        Button("Open Full Web", action: onOpenFullWeb)
-                            .buttonStyle(.bordered)
+            if canAnswerQuestionsNatively {
+                MacQuestionApprovalFormView(
+                    approval: approval,
+                    isBusy: isBusy,
+                    isLocked: isLocked,
+                    onSubmit: onSubmitQuestionAnswer,
+                    onDecline: onDeclineQuestion
+                )
+            } else {
+                HStack(spacing: 8) {
+                    if approval.hasQuestions {
+                        Button("Answer in Full Web", action: onOpenFullWeb)
+                            .buttonStyle(.borderedProminent)
                             .controlSize(.regular)
                             .disabled(isLocked)
                             .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
-                    } else if isPlannerChat && !approval.rememberScopes.isEmpty {
-                        Menu("More") {
-                            if approval.rememberScopes.contains("workspace") {
-                                Button("Allow for this Agent") {
-                                    onResolve(.allowWorkspace)
-                                }
-                            }
-                            if approval.rememberScopes.contains("global") {
-                                Button("Allow Globally") {
-                                    onResolve(.allowGlobal)
-                                }
-                            }
+                    } else {
+                        Button("Allow") {
+                            onResolve(.allowOnce)
                         }
+                        .buttonStyle(.borderedProminent)
                         .controlSize(.regular)
-                        .disabled(isBusy || isLocked)
-                        .accessibilityIdentifier("macNativeChat.approval.moreScopes.\(approval.id)")
-                    } else if isCodingSession && approval.canAllowForSession {
-                        Button("Always (Session)") {
-                            onResolve(.allowSession)
+                        .disabled(!canAllow)
+                        .help(allowDisabledHelp)
+                        .accessibilityIdentifier("macNativeChat.approval.allow.\(approval.id)")
+
+                        Button("Deny") {
+                            onResolve(.deny)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
                         .disabled(isBusy || isLocked)
-                        .accessibilityIdentifier("macNativeChat.approval.allowSession.\(approval.id)")
-                    }
-                }
+                        .accessibilityIdentifier("macNativeChat.approval.deny.\(approval.id)")
 
-                Spacer(minLength: 0)
+                        if !approval.allowsInlineApproval {
+                            Button("Open Full Web", action: onOpenFullWeb)
+                                .buttonStyle(.bordered)
+                                .controlSize(.regular)
+                                .disabled(isLocked)
+                                .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
+                        } else if isPlannerChat && !approval.rememberScopes.isEmpty {
+                            Menu("More") {
+                                if approval.rememberScopes.contains("workspace") {
+                                    Button("Allow for this Agent") {
+                                        onResolve(.allowWorkspace)
+                                    }
+                                }
+                                if approval.rememberScopes.contains("global") {
+                                    Button("Allow Globally") {
+                                        onResolve(.allowGlobal)
+                                    }
+                                }
+                            }
+                            .controlSize(.regular)
+                            .disabled(isBusy || isLocked)
+                            .accessibilityIdentifier("macNativeChat.approval.moreScopes.\(approval.id)")
+                        } else if isCodingSession && approval.canAllowForSession {
+                            Button("Always (Session)") {
+                                onResolve(.allowSession)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
+                            .disabled(isBusy || isLocked)
+                            .accessibilityIdentifier("macNativeChat.approval.allowSession.\(approval.id)")
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
             }
         }
         .padding(12)

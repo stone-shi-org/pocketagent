@@ -175,6 +175,68 @@ public final class MacQuickLookPresenter {
         }
     }
 
+    /// Presents already-fetched or inline base64 image bytes strictly in memory -> isolated
+    /// `0700`/`0600` `QuickLookTempStaging` directory -> `QLPreviewPanel` (PA-439).
+    /// Temp files are deleted immediately on panel close, replacement, App Lock, logout,
+    /// server switch, or termination via `finishActiveSession` / `cancelAndDismissAll`.
+    @discardableResult
+    public func presentInlineData(
+        data: Data,
+        filename: String,
+        mimeType: String,
+        isLockedProvider: @escaping @MainActor () -> Bool
+    ) -> Bool {
+        guard !isLockedProvider(),
+              !data.isEmpty,
+              let normalizedMime = QuickLookMimeAllowlist.normalize(mimeType),
+              QuickLookRequestValidator.isWithinDownloadCap(data.count) else {
+            return false
+        }
+
+        _ = staging.pruneStaleDirectories()
+        finishActiveSession(reason: .dismissed, hidePanel: false)
+
+        let safeFilename = (try? QuickLookRequestValidator.sanitizeFilename(filename, mimeType: normalizedMime))
+            ?? "image.\(QuickLookMimeAllowlist.preferredExtension(for: normalizedMime))"
+        let staged: (directoryURL: URL, fileURL: URL)
+        do {
+            staged = try staging.stage(
+                data: data,
+                filename: safeFilename,
+                mimeType: normalizedMime
+            )
+        } catch {
+            return false
+        }
+
+        guard !isLockedProvider() else {
+            staging.cleanup(directoryURL: staged.directoryURL)
+            return false
+        }
+
+        let sessionID = UUID()
+        let syntheticRequest = QuickLookRequest(
+            requestId: "inline-\(sessionID.uuidString)",
+            url: "",
+            filename: safeFilename,
+            mimeType: normalizedMime,
+            allowMarkup: false
+        )
+        activeSession = ActiveSession(
+            id: sessionID,
+            request: syntheticRequest,
+            fetchTask: nil,
+            stagedDirectoryURL: staged.directoryURL,
+            isPresented: true,
+            onComplete: nil
+        )
+
+        let previewItem = MacQuickLookPreviewItem(fileURL: staged.fileURL, title: safeFilename)
+        dataSource.setItem(previewItem)
+        showPanel()
+        return true
+    }
+
     /// Immediately cancels any in-flight fetch, hides `QLPreviewPanel` (if instantiated),
     /// and deletes every staged preview directory under `QuickLookTempStaging`.
     public func cancelAndDismissAll(reason: QuickLookCancelReason?) {

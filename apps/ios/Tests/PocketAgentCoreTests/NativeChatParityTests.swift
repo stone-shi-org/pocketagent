@@ -1,0 +1,1462 @@
+import Foundation
+import XCTest
+@testable import PocketAgentCore
+
+final class NativeChatParityTests: XCTestCase {
+
+    // MARK: - Helpers
+
+    private func makeProfile(
+        urlString: String = "https://pa.example.com",
+        kind: ServerKind = .standalone
+    ) -> ServerProfile {
+        ServerProfile(
+            id: UUID(),
+            name: "Test Server",
+            urlString: urlString,
+            kind: kind
+        )
+    }
+
+    // MARK: - Part 1: Latest Button Scroll Policy
+
+    func testLatestScrollPolicyPinnedUnpinnedAndLockGating() {
+        // Short transcript that fits without scrolling is always considered pinned.
+        XCTAssertTrue(NativeChatLatestScrollPolicy.isPinnedToBottom(
+            documentHeight: 300,
+            viewportHeight: 500,
+            distanceFromBottom: 120
+        ))
+        XCTAssertTrue(NativeChatLatestScrollPolicy.isPinnedToBottom(
+            documentHeight: 503,
+            viewportHeight: 500,
+            distanceFromBottom: 3
+        ))
+
+        // Scrollable transcript within 28 pt tolerance is pinned; beyond 28 pt shows Latest.
+        XCTAssertTrue(NativeChatLatestScrollPolicy.isPinnedToBottom(
+            documentHeight: 2000,
+            viewportHeight: 600,
+            distanceFromBottom: 28
+        ))
+        XCTAssertFalse(NativeChatLatestScrollPolicy.isPinnedToBottom(
+            documentHeight: 2000,
+            viewportHeight: 600,
+            distanceFromBottom: 29
+        ))
+
+        // Button visibility rules: hidden when locked, empty, or pinned; visible otherwise.
+        XCTAssertFalse(NativeChatLatestScrollPolicy.shouldShowLatestButton(
+            isPinnedToBottom: true,
+            hasTimelineContent: true,
+            isLocked: false
+        ))
+        XCTAssertFalse(NativeChatLatestScrollPolicy.shouldShowLatestButton(
+            isPinnedToBottom: false,
+            hasTimelineContent: false,
+            isLocked: false
+        ))
+        XCTAssertFalse(NativeChatLatestScrollPolicy.shouldShowLatestButton(
+            isPinnedToBottom: false,
+            hasTimelineContent: true,
+            isLocked: true
+        ))
+        XCTAssertTrue(NativeChatLatestScrollPolicy.shouldShowLatestButton(
+            isPinnedToBottom: false,
+            hasTimelineContent: true,
+            isLocked: false
+        ))
+    }
+
+    // MARK: - Part 2: Model, Effort & Thinking Parsing, Formatting & Wire Encoding
+
+    func testModelsAvailableAndEffortChangedEventParsingPreservesFreeFormLevels() throws {
+        let modelsPayload: [String: Any] = [
+            "type": "models_available",
+            "models": [
+                [
+                    "value": "claude-opus-4-6",
+                    "displayName": "Opus 4.6",
+                    "description": "Deep reasoning",
+                    "group": "Anthropic",
+                    "supportsEffort": true,
+                    "supportedEffortLevels": ["minimal", "medium", "ultra"],
+                ],
+                [
+                    "value": "gpt-fast",
+                    "displayName": "Fast",
+                    "supportsEffort": false,
+                ],
+            ],
+        ]
+
+        let parsedModels = NativeChatEventParser.parse(dictionary: modelsPayload)
+        guard case .modelsAvailable(let models)? = parsedModels else {
+            return XCTFail("Expected .modelsAvailable, got \(String(describing: parsedModels))")
+        }
+        XCTAssertEqual(models.count, 2)
+        XCTAssertEqual(models[0].value, "claude-opus-4-6")
+        XCTAssertEqual(models[0].displayName, "Opus 4.6")
+        XCTAssertEqual(models[0].description, "Deep reasoning")
+        XCTAssertEqual(models[0].group, "Anthropic")
+        XCTAssertTrue(models[0].supportsEffort)
+        XCTAssertEqual(models[0].supportedEffortLevels, ["minimal", "medium", "ultra"])
+        XCTAssertFalse(models[1].supportsEffort)
+        XCTAssertEqual(models[1].supportedEffortLevels, [])
+
+        // Free-form effort value and explicit null -> nil ("Default").
+        let setEffort = NativeChatEventParser.parse(dictionary: [
+            "type": "effort_changed",
+            "effort": "ultra",
+        ])
+        XCTAssertEqual(setEffort, .effortChanged(effort: "ultra"))
+
+        let clearEffort = NativeChatEventParser.parse(dictionary: [
+            "type": "effort_changed",
+            "effort": NSNull(),
+        ])
+        XCTAssertEqual(clearEffort, .effortChanged(effort: nil))
+    }
+
+    func testCompactModelAndEffortLabelHidesEffortWhenUnsupported() {
+        XCTAssertEqual(
+            NativeChatHeaderFormatter.compactModelAndEffortLabel(
+                modelLabel: "Sonnet",
+                supportsEffort: false,
+                effort: "high",
+                thinkingEnabled: false
+            ),
+            "Sonnet"
+        )
+        XCTAssertEqual(
+            NativeChatHeaderFormatter.compactModelAndEffortLabel(
+                modelLabel: "Opus 4.6",
+                supportsEffort: true,
+                effort: nil,
+                thinkingEnabled: true
+            ),
+            "Opus 4.6"
+        )
+        XCTAssertEqual(
+            NativeChatHeaderFormatter.compactModelAndEffortLabel(
+                modelLabel: "Opus 4.6",
+                supportsEffort: true,
+                effort: "xhigh",
+                thinkingEnabled: true
+            ),
+            "Opus 4.6 · Extra high"
+        )
+        XCTAssertEqual(
+            NativeChatHeaderFormatter.compactModelAndEffortLabel(
+                modelLabel: "Opus 4.6",
+                supportsEffort: true,
+                effort: "ultra",
+                thinkingEnabled: true
+            ),
+            "Opus 4.6 · Ultra"
+        )
+        XCTAssertEqual(
+            NativeChatHeaderFormatter.compactModelAndEffortLabel(
+                modelLabel: "Opus 4.6",
+                supportsEffort: true,
+                effort: "high",
+                thinkingEnabled: false
+            ),
+            "Opus 4.6 · Think off"
+        )
+    }
+
+    func testPlannerModelCatalogMappingAndSettingsPatchJSONEncoding() throws {
+        let providers = [
+            NativePlannerProviderCatalogItem(id: "p-anth", label: "Anthropic", sortOrder: 1),
+            NativePlannerProviderCatalogItem(id: "p-img", label: "Images", sortOrder: 2),
+        ]
+        let models = [
+            NativePlannerModelCatalogItem(
+                id: "m-1",
+                providerID: "p-anth",
+                modelID: "claude-opus-4-6",
+                label: "Opus 4.6",
+                supportsEffort: true,
+                capabilities: ["chat"],
+                sortOrder: 1
+            ),
+            NativePlannerModelCatalogItem(
+                id: "m-whisper",
+                providerID: "p-anth",
+                modelID: "whisper-1",
+                label: "Whisper",
+                supportsEffort: false,
+                capabilities: ["transcription"],
+                sortOrder: 2
+            ),
+            NativePlannerModelCatalogItem(
+                id: "m-img",
+                providerID: "p-img",
+                modelID: "imagen-4",
+                label: "Imagen 4",
+                supportsEffort: false,
+                capabilities: ["image"],
+                sortOrder: 1
+            ),
+        ]
+
+        let mapped = NativePlannerModelMapper.toModelInfos(models: models, providers: providers)
+        XCTAssertEqual(mapped.map(\.value), ["claude-opus-4-6", "imagen-4"])
+        XCTAssertEqual(mapped[0].group, "Anthropic")
+        XCTAssertTrue(mapped[0].supportsEffort)
+        XCTAssertEqual(mapped[0].supportedEffortLevels, NativePlannerModelMapper.defaultPlannerEffortLevels)
+        XCTAssertFalse(mapped[0].imageOnly)
+        XCTAssertTrue(mapped[1].imageOnly)
+        XCTAssertFalse(mapped[1].supportsEffort)
+
+        // Verify explicit JSON null for Default effort vs omitted .unchanged.
+        let resetPatch = NativePlannerChatSettingsPatch(effort: .null, thinking: true)
+        let resetData = try JSONEncoder().encode(resetPatch)
+        let resetObj = try XCTUnwrap(JSONSerialization.jsonObject(with: resetData) as? [String: Any])
+        XCTAssertTrue(resetObj["effort"] is NSNull)
+        XCTAssertEqual(resetObj["thinking"] as? Bool, true)
+        XCTAssertNil(resetObj["modelId"])
+
+        let modelOnlyPatch = NativePlannerChatSettingsPatch(modelID: "claude-opus-4-6")
+        let modelOnlyData = try JSONEncoder().encode(modelOnlyPatch)
+        let modelOnlyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: modelOnlyData) as? [String: Any])
+        XCTAssertEqual(modelOnlyObj["modelId"] as? String, "claude-opus-4-6")
+        XCTAssertNil(modelOnlyObj["effort"])
+        XCTAssertNil(modelOnlyObj["thinking"])
+    }
+
+    func testWSSetModelEffortAndLocalCommandFrameEncoding() throws {
+        let modelFrame = try NativeChatRequestBuilder.encodeWSSetModelFrame(model: "claude-sonnet-4-6")
+        let modelDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(modelFrame.utf8)) as? [String: Any])
+        XCTAssertEqual(modelDict["type"] as? String, "model")
+        XCTAssertEqual(modelDict["model"] as? String, "claude-sonnet-4-6")
+
+        let defaultEffortFrame = try NativeChatRequestBuilder.encodeWSSetEffortFrame(effort: nil)
+        let defaultEffortDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(defaultEffortFrame.utf8)) as? [String: Any])
+        XCTAssertEqual(defaultEffortDict["type"] as? String, "effort")
+        XCTAssertTrue(defaultEffortDict["effort"] is NSNull)
+
+        let customEffortFrame = try NativeChatRequestBuilder.encodeWSSetEffortFrame(effort: "ultra")
+        let customEffortDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(customEffortFrame.utf8)) as? [String: Any])
+        XCTAssertEqual(customEffortDict["type"] as? String, "effort")
+        XCTAssertEqual(customEffortDict["effort"] as? String, "ultra")
+
+        let localCmdFrame = try NativeChatRequestBuilder.encodeWSLocalCommandFrame(name: "compact", args: "keep tests")
+        let localCmdDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(localCmdFrame.utf8)) as? [String: Any])
+        XCTAssertEqual(localCmdDict["type"] as? String, "local_command")
+        XCTAssertEqual(localCmdDict["name"] as? String, "compact")
+        XCTAssertEqual(localCmdDict["args"] as? String, "keep tests")
+    }
+
+    // MARK: - Part 3: Resume Finished Chats, Model Override & Double-Send Guard
+
+    func testResumePolicyCodingSessionConversationAndApprovalCarryOver() throws {
+        let endedTarget = FastPathTargetSelection.codingSession(
+            sessionID: "sess-old",
+            hostID: "agent-02",
+            title: "Redesign macOS chat",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: false,
+            skipPermissionsEnabled: false
+        )
+
+        // 1. Boot-resuming waits rather than starting another session.
+        let bootResumingMeta = NativeChatSessionMetadata(
+            id: "sess-old",
+            agent: "claude",
+            cwd: "/src/repo",
+            agentSessionId: "ag-123",
+            resuming: true,
+            resumingReason: "Restoring after host restart"
+        )
+        let bootState = NativeChatResumePolicy.resolveState(
+            target: endedTarget,
+            sessionIsLive: false,
+            sessionMetadata: bootResumingMeta,
+            conversationMetadata: nil,
+            transcriptAgentSessionID: nil,
+            transcriptCwd: nil,
+            isLoadingHistory: false,
+            hasLoadedMetadata: true
+        )
+        XCTAssertEqual(bootState, .bootResuming(reason: "Restoring after host restart"))
+
+        // 2. Resumable ended coding session WITHOUT skipPermissions NEVER turns it on.
+        let safeEndedMeta = NativeChatSessionMetadata(
+            id: "sess-old",
+            title: "Redesign macOS chat",
+            agent: "claude",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            transport: "structured",
+            agentSessionId: "ag-123",
+            skipPermissionsEnabled: false
+        )
+        let safeState = NativeChatResumePolicy.resolveState(
+            target: endedTarget,
+            sessionIsLive: false,
+            sessionMetadata: safeEndedMeta,
+            conversationMetadata: nil,
+            transcriptAgentSessionID: nil,
+            transcriptCwd: nil,
+            isLoadingHistory: false,
+            hasLoadedMetadata: true
+        )
+        guard case .canResume(let safeDesc) = safeState else {
+            return XCTFail("Expected .canResume, got \(safeState)")
+        }
+        XCTAssertEqual(safeDesc.agent, "claude")
+        XCTAssertEqual(safeDesc.cwd, "/src/repo")
+        XCTAssertEqual(safeDesc.resumeAgentSessionID, "ag-123")
+        XCTAssertFalse(safeDesc.skipPermissions)
+
+        let payload = NativeChatResumePolicy.buildRequestPayload(
+            descriptor: safeDesc,
+            model: "claude-opus-4-6",
+            effort: .value("high")
+        )
+        XCTAssertEqual(payload.transport, "structured")
+        XCTAssertFalse(payload.forkSession)
+        XCTAssertFalse(payload.skipPermissions)
+        XCTAssertEqual(payload.resumeAgentSessionId, "ag-123")
+        XCTAssertEqual(payload.model, "claude-opus-4-6")
+        XCTAssertEqual(payload.effort, .value("high"))
+
+        let encoded = try JSONEncoder().encode(payload)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(json["forkSession"] as? Bool, false)
+        XCTAssertEqual(json["transport"] as? String, "structured")
+        XCTAssertEqual(json["skipPermissions"] as? Bool, false)
+        XCTAssertEqual(json["resumeAgentSessionId"] as? String, "ag-123")
+        XCTAssertEqual(json["model"] as? String, "claude-opus-4-6")
+        XCTAssertEqual(json["effort"] as? String, "high")
+
+        // 3. Resumable ended coding session WITH skipPermissions carries it over faithfully.
+        let autoMeta = NativeChatSessionMetadata(
+            id: "sess-old",
+            title: "Auto session",
+            agent: "claude",
+            cwd: "/src/repo",
+            transport: "structured",
+            agentSessionId: "ag-456",
+            skipPermissionsEnabled: true
+        )
+        let autoState = NativeChatResumePolicy.resolveState(
+            target: endedTarget,
+            sessionIsLive: false,
+            sessionMetadata: autoMeta,
+            conversationMetadata: nil,
+            transcriptAgentSessionID: nil,
+            transcriptCwd: nil,
+            isLoadingHistory: false,
+            hasLoadedMetadata: true
+        )
+        guard case .canResume(let autoDesc) = autoState else {
+            return XCTFail("Expected .canResume for skipPermissions session")
+        }
+        XCTAssertTrue(autoDesc.skipPermissions)
+
+        // 4. Ended coding session missing agentSessionId explains why it cannot resume.
+        let noIDMeta = NativeChatSessionMetadata(
+            id: "sess-old",
+            agent: "claude",
+            cwd: "/src/repo",
+            transport: "structured",
+            agentSessionId: nil
+        )
+        let cannotState = NativeChatResumePolicy.resolveState(
+            target: endedTarget,
+            sessionIsLive: false,
+            sessionMetadata: noIDMeta,
+            conversationMetadata: nil,
+            transcriptAgentSessionID: nil,
+            transcriptCwd: nil,
+            isLoadingHistory: false,
+            hasLoadedMetadata: true
+        )
+        guard case .cannotResume(let reason) = cannotState else {
+            return XCTFail("Expected .cannotResume when agentSessionId is missing")
+        }
+        XCTAssertFalse(reason.isEmpty)
+
+        // 5. Past `.conversation` resolves as Claude Code with skipPermissions strictly false.
+        let convTarget = FastPathTargetSelection.conversation(
+            conversationID: "conv-uuid-7",
+            hostID: "agent-02",
+            title: String(repeating: "x", count: 200),
+            agentDisplayName: "Claude Code",
+            cwd: "/src/conv"
+        )
+        let convState = NativeChatResumePolicy.resolveState(
+            target: convTarget,
+            sessionIsLive: false,
+            sessionMetadata: nil,
+            conversationMetadata: NativeChatConversationMetadata(
+                id: "conv-uuid-7",
+                title: String(repeating: "y", count: 160),
+                cwd: "/src/conv"
+            ),
+            transcriptAgentSessionID: nil,
+            transcriptCwd: nil,
+            isLoadingHistory: false,
+            hasLoadedMetadata: true
+        )
+        guard case .canResume(let convDesc) = convState else {
+            return XCTFail("Expected .canResume for conversation")
+        }
+        XCTAssertEqual(convDesc.agent, "claude")
+        XCTAssertEqual(convDesc.resumeAgentSessionID, "conv-uuid-7")
+        XCTAssertFalse(convDesc.skipPermissions)
+        XCTAssertEqual(convDesc.title?.count, NativeSessionLauncherLimits.maxTitleLength)
+    }
+
+    func testResumeSingleFlightGuardPreventsDoubleSend() {
+        var guardState = NativeResumeSingleFlightGuard()
+        XCTAssertFalse(guardState.isInFlight)
+        XCTAssertTrue(guardState.tryBegin())
+        XCTAssertTrue(guardState.isInFlight)
+        XCTAssertFalse(guardState.tryBegin(), "Second concurrent send must be rejected")
+        guardState.finish()
+        XCTAssertFalse(guardState.isInFlight)
+        XCTAssertTrue(guardState.tryBegin())
+    }
+
+    func testResumeModelResolverClampsUnsupportedEffortAndPreservesExplicitNull() {
+        let opus = NativeChatModelInfo(
+            value: "claude-opus-4-6",
+            displayName: "Opus 4.6",
+            supportsEffort: true,
+            supportedEffortLevels: ["low", "medium", "high"]
+        )
+        let haiku = NativeChatModelInfo(
+            value: "claude-haiku-4-5",
+            displayName: "Haiku 4.5",
+            supportsEffort: false,
+            supportedEffortLevels: []
+        )
+        let agent = NativeResumeAgentInfo(
+            id: "claude",
+            displayName: "Claude Code",
+            available: true,
+            staticModels: [opus, haiku],
+            defaultModel: "claude-opus-4-6",
+            defaultEffort: "medium"
+        )
+
+        // Switching to Haiku (no effort support) clamps stale transcript effort to nil.
+        let haikuState = NativeResumeModelResolver.resolve(
+            alive: false,
+            canResume: true,
+            sessionAgent: "claude",
+            resumeModelOverride: "claude-haiku-4-5",
+            resumeEffortOverride: .unchanged,
+            agents: [agent],
+            transcriptModels: [],
+            transcriptModel: "claude-opus-4-6",
+            transcriptEffort: "high"
+        )
+        XCTAssertEqual(haikuState.model, "claude-haiku-4-5")
+        XCTAssertNil(haikuState.effort)
+
+        // Explicitly choosing Default (.null) sends .null in the resume request.
+        let defaultEffortState = NativeResumeModelResolver.resolve(
+            alive: false,
+            canResume: true,
+            sessionAgent: "claude",
+            resumeModelOverride: "claude-opus-4-6",
+            resumeEffortOverride: .null,
+            agents: [agent],
+            transcriptModels: [],
+            transcriptModel: "claude-opus-4-6",
+            transcriptEffort: "high"
+        )
+        XCTAssertNil(defaultEffortState.effort)
+        XCTAssertEqual(defaultEffortState.resumeEffortForRequest, .null)
+    }
+
+    func testTabStateReplaceTabMovesInPlaceWithoutOrphaningOldTab() {
+        var state = MacSessionTabState()
+        let t1 = FastPathTargetSelection.plannerChat(chatID: "p-1", hostID: nil, title: "Planner", workspaceName: nil)
+        let oldEnded = FastPathTargetSelection.codingSession(
+            sessionID: "s-old",
+            hostID: "agent-02",
+            title: "Finished chat",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: false
+        )
+        let t3 = FastPathTargetSelection.plannerChat(chatID: "p-2", hostID: nil, title: "Second", workspaceName: nil)
+
+        _ = state.openPermanent(t1)
+        _ = state.openPermanent(oldEnded)
+        _ = state.openPermanent(t3)
+        _ = state.selectTab(id: oldEnded.id)
+
+        let resumedLive = FastPathTargetSelection.codingSession(
+            sessionID: "s-new",
+            hostID: "agent-02",
+            title: "Finished chat",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+        let res = state.replaceTab(id: oldEnded.id, with: resumedLive)
+        XCTAssertEqual(state.tabs.map(\.id), [t1.id, resumedLive.id, t3.id])
+        XCTAssertEqual(state.activeTabID, resumedLive.id)
+        XCTAssertEqual(res.closedTabIDs, [oldEnded.id])
+    }
+
+    // MARK: - Part 4: Slash Commands, Filtering & Local Interception
+
+    func testSlashFragmentAndFilterRankingMatchesWebOrder() {
+        XCTAssertEqual(NativeSlashCommandEngine.slashFragment(in: "/"), "")
+        XCTAssertEqual(NativeSlashCommandEngine.slashFragment(in: "/mod"), "mod")
+        XCTAssertNil(NativeSlashCommandEngine.slashFragment(in: "/model opus"))
+        XCTAssertNil(NativeSlashCommandEngine.slashFragment(in: "hello /model"))
+
+        let commands: [NativeSlashCommandInfo] = [
+            NativeSlashCommandInfo(name: "mymodel", description: "Contains mod", source: .custom),
+            NativeSlashCommandInfo(name: "model-term", description: "Terminal", source: .builtin, availability: .terminalOnly, availabilityReason: "TUI only"),
+            NativeSlashCommandInfo(name: "model-mcp", description: "MCP", source: .mcp),
+            NativeSlashCommandInfo(name: "model", description: "Switch model", source: .pocketagent),
+            NativeSlashCommandInfo(name: "mode", description: "Switch mode", source: .builtin),
+        ]
+
+        let filtered = NativeSlashCommandEngine.filterCommands(commands, fragment: "mod")
+        // Prefix runnable in source order (builtin -> pocketagent -> mcp), then prefix terminal-only, then substring.
+        XCTAssertEqual(filtered.map(\.name), ["mode", "model", "model-mcp", "model-term", "mymodel"])
+        XCTAssertNil(NativeSlashCommandEngine.pickText(for: commands[1]), "Terminal-only commands must not be pickable")
+        XCTAssertEqual(NativeSlashCommandEngine.pickText(for: commands[3]), "/model ")
+    }
+
+    func testCachedAgentCommandsFallbackAndStaleNotices() {
+        let cachedCmd = NativeSlashCommandInfo(name: "review", description: "Review diff", source: .builtin)
+        let exactCached = NativeCachedAgentCommands(commands: [cachedCmd], exactCwd: true, updatedAt: 1000)
+        let otherCached = NativeCachedAgentCommands(commands: [cachedCmd], exactCwd: false, updatedAt: 1000)
+
+        // Before live commands arrive -> uses cached commands with stale notice.
+        let beforeLive = NativeSlashCommandEngine.resolveEffectiveCommands(
+            liveCommands: [],
+            commandsLive: false,
+            sessionAlive: true,
+            cached: exactCached
+        )
+        XCTAssertTrue(beforeLive.isStale)
+        XCTAssertEqual(beforeLive.staleNotice, NativeSlashCommandEngine.staleCachedNotice)
+        XCTAssertEqual(beforeLive.commands, [cachedCmd])
+
+        let otherWorkspace = NativeSlashCommandEngine.resolveEffectiveCommands(
+            liveCommands: [],
+            commandsLive: false,
+            sessionAlive: false,
+            cached: otherCached
+        )
+        XCTAssertTrue(otherWorkspace.isStale)
+        XCTAssertEqual(otherWorkspace.staleNotice, NativeSlashCommandEngine.staleOtherWorkspaceNotice)
+
+        // Once live session reports commands_available -> fresh, not stale.
+        let liveCmd = NativeSlashCommandInfo(name: "compact", description: "Compact", source: .builtin)
+        let live = NativeSlashCommandEngine.resolveEffectiveCommands(
+            liveCommands: [liveCmd],
+            commandsLive: true,
+            sessionAlive: true,
+            cached: exactCached
+        )
+        XCTAssertFalse(live.isStale)
+        XCTAssertNil(live.staleNotice)
+        XCTAssertEqual(live.commands, [liveCmd])
+    }
+
+    func testWebLocalAndTerminalOnlyCommandsAreNeverSentAsPlainText() {
+        let claudeNativeCases: [(String, NativeSlashCommandInterceptResult)] = [
+            ("/model", .nativeModelPicker(query: "")),
+            ("/model opus", .nativeModelPicker(query: "opus")),
+            ("/mode plan", .nativeModePicker(query: "plan")),
+            ("/permissions", .nativeModePicker(query: "")),
+            ("/copy", .nativeCopyLastReply),
+            ("/export report.md", .nativeExportMarkdown(filenameArg: "report.md")),
+            ("/artifact", .nativeArtifact(query: "")),
+        ]
+        for (input, expected) in claudeNativeCases {
+            let result = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: input,
+                hasAttachments: false,
+                agentID: "claude",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: true,
+                hasArtifacts: false,
+                effectiveCommands: []
+            )
+            XCTAssertEqual(result, expected, "Failed for \(input)")
+        }
+
+        // Server-handled local commands route via WS `local_command` when live, blocked when stopped.
+        for serverInput in ["/compact focus on tests", "/cost", "/usage", "/status", "/permissions allow Bash", "/add-dir"] {
+            let liveResult = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: serverInput,
+                hasAttachments: false,
+                agentID: "claude",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            )
+            guard case .serverLocalCommand = liveResult else {
+                XCTFail("Expected .serverLocalCommand for \(serverInput), got \(liveResult)")
+                continue
+            }
+            let stoppedResult = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: serverInput,
+                hasAttachments: false,
+                agentID: "claude",
+                sessionAlive: false,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            )
+            XCTAssertNotEqual(stoppedResult, .passThrough, "\(serverInput) must never pass through as plain text when stopped")
+        }
+
+        // Full-Web-only commands NEVER pass through as plain text.
+        for webOnly in ["/resume", "/context", "/mcp", "/hooks", "/agents", "/config", "/memory", "/plugins", "/fork", "/rewind", "/rename new title", "/add-dir /tmp/extra"] {
+            let result = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: webOnly,
+                hasAttachments: false,
+                agentID: "claude",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            )
+            guard case .fullWebOnly = result else {
+                XCTFail("Expected .fullWebOnly for \(webOnly), got \(result)")
+                continue
+            }
+        }
+
+        // Terminal-only commands NEVER pass through as plain text.
+        for termCmd in ["/vim", "/theme", "/exit", "/quit", "/login"] {
+            let result = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: termCmd,
+                hasAttachments: false,
+                agentID: "claude",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            )
+            guard case .terminalOnly = result else {
+                XCTFail("Expected .terminalOnly for \(termCmd), got \(result)")
+                continue
+            }
+        }
+
+        // Other agent families: Codex /new, OpenCode /models + /undo, Pi /export (HTML -> Full Web only), Agy /resume.
+        XCTAssertEqual(
+            NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: "/new",
+                hasAttachments: false,
+                agentID: "codex",
+                sessionAlive: false,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            ),
+            .nativeNewSession(titleArg: "")
+        )
+        if case .fullWebOnly = NativeSlashCommandEngine.interceptCodingSessionSend(
+            text: "/export",
+            hasAttachments: false,
+            agentID: "pi",
+            sessionAlive: true,
+            bootResuming: false,
+            artifactsSupported: false,
+            hasArtifacts: false,
+            effectiveCommands: []
+        ) {} else {
+            XCTFail("Pi /export (HTML) must be Full Web only")
+        }
+
+        // Pocket Agent PLANNER_SLASH_COMMANDS.
+        XCTAssertEqual(
+            NativeSlashCommandEngine.interceptPlannerChatSend(text: "/clear", hasAttachments: false, isBusy: false),
+            .nativePlannerClear
+        )
+        XCTAssertEqual(
+            NativeSlashCommandEngine.interceptPlannerChatSend(text: "/reset", hasAttachments: false, isBusy: false),
+            .nativePlannerClear
+        )
+        XCTAssertEqual(
+            NativeSlashCommandEngine.interceptPlannerChatSend(text: "/compact keep budget", hasAttachments: false, isBusy: false),
+            .nativePlannerCompact(focus: "keep budget")
+        )
+        XCTAssertEqual(
+            NativeSlashCommandEngine.interceptPlannerChatSend(text: "/mcp", hasAttachments: false, isBusy: false),
+            .nativePlannerMcp
+        )
+        XCTAssertEqual(
+            NativeSlashCommandEngine.interceptPlannerChatSend(text: "/attach", hasAttachments: false, isBusy: false),
+            .nativePlannerAttach
+        )
+        if case .fullWebOnly = NativeSlashCommandEngine.interceptPlannerChatSend(
+            text: "/context",
+            hasAttachments: false,
+            isBusy: false
+        ) {} else {
+            XCTFail("Planner /context must be Full Web only")
+        }
+        // Busy planner blocks slash commands instead of sending plain text.
+        if case .blocked = NativeSlashCommandEngine.interceptPlannerChatSend(
+            text: "/clear",
+            hasAttachments: false,
+            isBusy: true
+        ) {} else {
+            XCTFail("Busy planner must block slash commands")
+        }
+    }
+
+    // MARK: - Part 5: Inline Images, Path Security Rules & Remote Link Policy
+
+    func testLocalImageRefParserAcceptsValidAndRefusesTraversalAndForeignFileURLs() {
+        XCTAssertEqual(
+            NativeChatImageRefParser.parseLocalImageRef(".pocketagent/mac-redesign/u1.png"),
+            .valid(path: ".pocketagent/mac-redesign/u1.png", fromFileURL: false)
+        )
+        XCTAssertEqual(
+            NativeChatImageRefParser.parseLocalImageRef("/home/u/shot.webp"),
+            .valid(path: "/home/u/shot.webp", fromFileURL: false)
+        )
+        XCTAssertEqual(
+            NativeChatImageRefParser.parseLocalImageRef("file:///home/u/my%20pic.png"),
+            .valid(path: "/home/u/my pic.png", fromFileURL: true)
+        )
+        XCTAssertEqual(
+            NativeChatImageRefParser.parseLocalImageRef("file://localhost/tmp/a.jpg"),
+            .valid(path: "/tmp/a.jpg", fromFileURL: true)
+        )
+
+        // Must refuse `..` traversal (raw or percent-encoded), backslashes, foreign file://, malformed %.
+        for bad in [
+            "../secret.png",
+            "dir/../../secret.png",
+            "%2e%2e/secret.png",
+            "dir\\shot.png",
+            "file://other-host/tmp/a.png",
+            "bad%ZZ.png",
+        ] {
+            guard case .invalid = NativeChatImageRefParser.parseLocalImageRef(bad) else {
+                XCTFail("Expected .invalid for \(bad)")
+                continue
+            }
+        }
+
+        // Non-image files and remote URLs are not local image refs.
+        XCTAssertEqual(NativeChatImageRefParser.parseLocalImageRef("README.md"), .notLocalImage)
+        XCTAssertEqual(NativeChatImageRefParser.parseLocalImageRef("https://example.com/a.png"), .notLocalImage)
+    }
+
+    func testArtifactImageRefParserAcceptsValidAndRefusesTraversal() {
+        XCTAssertEqual(
+            NativeChatImageRefParser.parseArtifactImageRef("artifact:mockup.png"),
+            .valid(name: "mockup.png", isInlineImage: true)
+        )
+        XCTAssertEqual(
+            NativeChatImageRefParser.parseArtifactImageRef("artifacts/dir/chart.webp"),
+            .valid(name: "dir/chart.webp", isInlineImage: true)
+        )
+        XCTAssertEqual(
+            NativeChatImageRefParser.parseArtifactImageRef("./artifacts/report.pdf"),
+            .valid(name: "report.pdf", isInlineImage: false)
+        )
+        guard case .invalid = NativeChatImageRefParser.parseArtifactImageRef("artifact:../escape.png") else {
+            return XCTFail("Artifact traversal must be rejected")
+        }
+    }
+
+    func testResolveMarkdownImageEnforcesSameOriginAndNeverAutoLoadsRemoteImages() {
+        let hubSession = FastPathTargetSelection.codingSession(
+            sessionID: "ayX04miGJb3c",
+            hostID: "agent-02",
+            title: "Mockups",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+        let sessionRes = NativeChatImageRefParser.resolveMarkdownImage(
+            alt: "Option A mockup",
+            href: ".pocketagent/mac-redesign/u1.png",
+            target: hubSession,
+            baseURLString: "https://hub.example.com"
+        )
+        guard case .sameOriginServer(let url, let filename, let mimeType, let alt) = sessionRes else {
+            return XCTFail("Expected same-origin server image, got \(sessionRes)")
+        }
+        XCTAssertEqual(
+            url.absoluteString,
+            "https://hub.example.com/h/agent-02/api/sessions/ayX04miGJb3c/file?path=.pocketagent%2Fmac-redesign%2Fu1.png"
+        )
+        XCTAssertEqual(filename, "u1.png")
+        XCTAssertEqual(mimeType, "image/png")
+        XCTAssertEqual(alt, "Option A mockup")
+
+        // Past conversation uses /api/conversations/:id/file?path=
+        let conv = FastPathTargetSelection.conversation(
+            conversationID: "conv-42",
+            hostID: nil,
+            title: "Past",
+            agentDisplayName: "Claude",
+            cwd: "/src"
+        )
+        let convRes = NativeChatImageRefParser.resolveMarkdownImage(
+            alt: "",
+            href: "shot.jpg",
+            target: conv,
+            baseURLString: "https://pa.example.com"
+        )
+        guard case .sameOriginServer(let convURL, _, _, _) = convRes else {
+            return XCTFail("Expected same-origin conversation image")
+        }
+        XCTAssertEqual(convURL.absoluteString, "https://pa.example.com/api/conversations/conv-42/file?path=shot.jpg")
+
+        // Pocket Agent artifact image uses /api/planner/chats/:id/artifacts/file?name=
+        let planner = FastPathTargetSelection.plannerChat(
+            chatID: "chat-9",
+            hostID: "agent-02",
+            title: "Design",
+            workspaceName: "PA"
+        )
+        let artRes = NativeChatImageRefParser.resolveMarkdownImage(
+            alt: "Diagram",
+            href: "artifact:diagram.png",
+            target: planner,
+            baseURLString: "https://hub.example.com"
+        )
+        guard case .sameOriginServer(let artURL, _, _, _) = artRes else {
+            return XCTFail("Expected same-origin planner artifact image")
+        }
+        XCTAssertEqual(
+            artURL.absoluteString,
+            "https://hub.example.com/h/agent-02/api/planner/chats/chat-9/artifacts/file?name=diagram.png"
+        )
+
+        // Remote image NEVER resolves to .sameOriginServer; resolves to .remoteLink.
+        let remoteRes = NativeChatImageRefParser.resolveMarkdownImage(
+            alt: "External chart",
+            href: "https://cdn.other-domain.test/chart.png",
+            target: hubSession,
+            baseURLString: "https://hub.example.com"
+        )
+        guard case .remoteLink(let remoteURL, let label) = remoteRes else {
+            return XCTFail("Remote image must resolve to .remoteLink, got \(remoteRes)")
+        }
+        XCTAssertEqual(remoteURL.absoluteString, "https://cdn.other-domain.test/chart.png")
+        XCTAssertEqual(label, "External chart")
+
+        // Traversal resolves to .unavailable displaying the basename, never empty space.
+        let badRes = NativeChatImageRefParser.resolveMarkdownImage(
+            alt: "Nope",
+            href: "../secrets/key.png",
+            target: hubSession,
+            baseURLString: "https://hub.example.com"
+        )
+        XCTAssertEqual(badRes, .unavailable(name: "key.png", altText: "Nope"))
+    }
+
+    func testSplitMarkdownProseAndImagesIgnoresInlineCode() {
+        let input = "Look at `![not-an-image](code.png)` and ![caption](.pocketagent/u1.png) next."
+        let tokens = NativeChatImageRefParser.splitMarkdownProseAndImages(input)
+        XCTAssertEqual(tokens, [
+            .text("Look at `![not-an-image](code.png)` and "),
+            .image(alt: "caption", href: ".pocketagent/u1.png"),
+            .text(" next."),
+        ])
+    }
+
+    func testInlineUserPromptAndToolResultImageParsingAndValidation() {
+        let tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+        let promptEv = NativeChatEventParser.parse(dictionary: [
+            "type": "user_prompt",
+            "id": "u-1",
+            "text": "Check this screenshot",
+            "image": ["mediaType": "image/png", "data": tinyPngBase64],
+        ])
+        guard case .userPrompt("u-1", "Check this screenshot", [], true, let pImg)? = promptEv else {
+            return XCTFail("Expected .userPrompt with inline image")
+        }
+        XCTAssertEqual(pImg.mediaType, "image/png")
+        XCTAssertNotNil(pImg.decodedData())
+
+        let toolResEv = NativeChatEventParser.parse(dictionary: [
+            "type": "tool_result",
+            "id": "tr-1",
+            "toolUseId": "tu-1",
+            "content": "Screenshot captured",
+            "image": ["mediaType": "image/jpeg", "data": tinyPngBase64],
+        ])
+        guard case .toolResult("tr-1", "tu-1", "Screenshot captured", false, false, let tImg)? = toolResEv else {
+            return XCTFail("Expected .toolResult with inline image")
+        }
+        XCTAssertEqual(tImg.mediaType, "image/jpeg")
+
+        // Disallowed mediaType (e.g., SVG) rejected for inline base64 prompt/tool images.
+        XCTAssertNil(NativeInlineImageData.parse(dictionary: [
+            "mediaType": "image/svg+xml",
+            "data": "PHN2Zz48L3N2Zz4=",
+        ]))
+    }
+
+    // MARK: - Part 6: AskUserQuestion, Compaction, Command Output, Suggestions & Markdown Export
+
+    func testAskUserQuestionParsingValidationAndWSPermissionFrame() throws {
+        let reqEvent = NativeChatEventParser.parse(dictionary: [
+            "type": "permission_request",
+            "id": "perm-q1",
+            "toolName": "AskUserQuestion",
+            "title": "Choose strategy",
+            "hasQuestions": true,
+            "questions": [
+                [
+                    "header": "Transport",
+                    "question": "Which transport should we use?",
+                    "multiSelect": false,
+                    "options": [
+                        ["label": "Structured", "description": "Native cards"],
+                        ["label": "Terminal", "description": "Raw PTY"],
+                    ],
+                ],
+                [
+                    "header": "Targets",
+                    "question": "Which platforms?",
+                    "multiSelect": true,
+                    "options": [
+                        ["label": "macOS", "description": "Desktop"],
+                        ["label": "iOS", "description": "Phone"],
+                    ],
+                ],
+            ],
+        ])
+
+        guard case .permissionRequest(let req)? = reqEvent else {
+            return XCTFail("Expected .permissionRequest")
+        }
+        XCTAssertTrue(req.hasQuestions)
+        XCTAssertEqual(req.questions.count, 2)
+        XCTAssertEqual(req.questions[0].options.count, 2)
+        XCTAssertTrue(req.questions[1].multiSelect)
+
+        // Incomplete answer returns nil.
+        XCTAssertNil(NativeChatQuestionAnswer.buildValidated(
+            questions: req.questions,
+            selectedByIndex: [0: ["Structured"]],
+            customTextByIndex: [:]
+        ))
+
+        // Valid multi-select + custom Other answer encodes cleanly into WS `permission` frame.
+        let answer = try XCTUnwrap(NativeChatQuestionAnswer.buildValidated(
+            questions: req.questions,
+            selectedByIndex: [1: ["macOS", "iOS"]],
+            customTextByIndex: [0: "Hybrid mode"]
+        ))
+        XCTAssertEqual(answer.answers["Which transport should we use?"], "Hybrid mode")
+        XCTAssertEqual(answer.answers["Which platforms?"], "macOS, iOS")
+
+        let frame = try NativeChatRequestBuilder.encodeWSPermissionFrame(
+            requestID: "perm-q1",
+            choice: .allowOnce,
+            answer: answer
+        )
+        let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [String: Any])
+        XCTAssertEqual(dict["type"] as? String, "permission")
+        XCTAssertEqual(dict["decision"] as? String, "allow")
+        let wireAnswer = try XCTUnwrap(dict["answer"] as? [String: Any])
+        let wireAnswers = try XCTUnwrap(wireAnswer["answers"] as? [String: String])
+        XCTAssertEqual(wireAnswers["Which transport should we use?"], "Hybrid mode")
+        XCTAssertEqual(wireAnswers["Which platforms?"], "macOS, iOS")
+    }
+
+    func testTranscriptMarkdownExporterIncludesCompactionAndCommandOutput() {
+        let compaction = NativeChatCompactionDetail(
+            summary: "Key decisions: kept quiet composer.",
+            tokensBefore: 12000,
+            tokensAfter: 3200,
+            reason: "manual"
+        )
+        let timeline: [NativeChatTimelineItem] = [
+            .message(id: "u1", role: .user, text: "Check git status", attachmentNames: [], isStreaming: false, isInterim: false),
+            .toolCall(NativeChatToolCallItem(id: "t1", name: "Bash", summary: "git status", status: .completed)),
+            .message(id: "a1", role: .assistant, text: "Working tree is clean.", attachmentNames: [], isStreaming: false, isInterim: false),
+            .notice(id: "cmd1", level: "info", text: "v1.2.3"),
+            .notice(id: "cmp1", level: "info", text: compaction.headlineText),
+        ]
+        let md = NativeChatTranscriptExporter.toMarkdown(
+            title: "PA-439 Review",
+            timeline: timeline,
+            compactionSummaries: ["cmp1": compaction],
+            commandOutputIDs: ["cmd1"]
+        )
+        XCTAssertTrue(md.contains("# PA-439 Review"))
+        XCTAssertTrue(md.contains("## User"))
+        XCTAssertTrue(md.contains("## Assistant"))
+        XCTAssertTrue(md.contains("Key decisions: kept quiet composer."))
+        XCTAssertTrue(md.contains("```\nv1.2.3\n```"))
+        XCTAssertEqual(NativeChatTranscriptExporter.suggestedFilename(title: "PA/439: Review"), "PA-439- Review.md")
+    }
+
+    // MARK: - Store End-to-End Tests (Replace Semantics, Resume, Failure Retention & Memory-Only Wipe)
+
+    @MainActor
+    func testStoreCommandsAvailableReplacesListAndWipesAllMemoryCachesOnLockAndLogout() async {
+        let service = ParityMockChatService()
+        let store = NativeChatStore(service: service)
+        let profile = makeProfile()
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "s-live",
+            hostID: nil,
+            title: "Live Session",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+
+        let tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        await store.open(target: target, profile: profile)
+
+        // 1. commands_available replaces entire list (never merges).
+        store.applyEvent(.commandsAvailable(commands: [
+            NativeSlashCommandInfo(name: "alpha", description: "First", source: .builtin),
+            NativeSlashCommandInfo(name: "beta", description: "Second", source: .custom),
+        ]), source: .structuredWS)
+        XCTAssertEqual(store.liveSlashCommands.map(\.name), ["alpha", "beta"])
+
+        store.applyEvent(.commandsAvailable(commands: [
+            NativeSlashCommandInfo(name: "gamma", description: "Third", source: .skill),
+        ]), source: .structuredWS)
+        XCTAssertEqual(store.liveSlashCommands.map(\.name), ["gamma"])
+
+        // 2. Inline prompt image, tool result image, compaction summary, command output, suggestions.
+        let inlineImg = NativeInlineImageData(mediaType: "image/png", base64Data: tinyPngBase64)
+        store.applyEvent(.userPrompt(id: "u-img", text: "See pic", attachmentNames: [], hasImage: true, image: inlineImg), source: .structuredWS)
+        store.applyEvent(.toolUse(id: "tu-1", name: "Screenshot", summary: "Capture", filePath: nil, inputPreview: nil), source: .structuredWS)
+        store.applyEvent(.toolResult(id: "tr-1", toolUseID: "tu-1", content: "ok", truncated: false, isError: false, image: inlineImg), source: .structuredWS)
+        store.applyEvent(.contextCompaction(id: "cmp-1", summary: "Preserved summary text", tokensBefore: 8000, tokensAfter: 2000, reason: "threshold"), source: .structuredWS)
+        store.applyEvent(.commandOutput(id: "co-1", text: "status output"), source: .structuredWS)
+        store.applyEvent(.turnComplete(isError: false, durationMs: 100, inputTokens: 10, outputTokens: 20, costUsd: nil, completedAtMs: nil, turnID: "turn-1", suggestions: ["Run tests next"]), source: .structuredWS)
+        store.applyEvent(.effortChanged(effort: "high"), source: .structuredWS)
+
+        XCTAssertEqual(store.promptImagesByTimelineID["msg:u-img"], inlineImg)
+        XCTAssertEqual(store.compactionDetailsByID["cmp:cmp-1"]?.summary, "Preserved summary text")
+        XCTAssertTrue(store.commandOutputIDs.contains("cmd:co-1"))
+        XCTAssertEqual(store.latestTurnSuggestions, ["Run tests next"])
+        XCTAssertEqual(store.activeEffort, "high")
+
+        // 3. App Lock immediately wipes all memory-only state (command lists, image caches, compaction, suggestions, effort).
+        store.setLocked(true)
+        XCTAssertTrue(store.liveSlashCommands.isEmpty)
+        XCTAssertTrue(store.cachedAgentCommands.commands.isEmpty)
+        XCTAssertTrue(store.promptImagesByTimelineID.isEmpty)
+        XCTAssertTrue(store.compactionDetailsByID.isEmpty)
+        XCTAssertTrue(store.commandOutputIDs.isEmpty)
+        XCTAssertTrue(store.latestTurnSuggestions.isEmpty)
+        XCTAssertNil(store.promptSuggestion)
+        XCTAssertNil(store.activeEffort)
+        XCTAssertTrue(store.sentPromptHistory.isEmpty)
+    }
+
+    @MainActor
+    func testStoreResumePreservesDraftAndAttachmentsOnFailureAndHandsOffOnSuccess() async {
+        let service = ParityMockChatService()
+        service.sessionDetail = NativeChatSessionMetadata(
+            id: "s-ended",
+            title: "Ended Chat",
+            agent: "claude",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            transport: "structured",
+            agentSessionId: "ag-resume-99",
+            skipPermissionsEnabled: false
+        )
+        let store = NativeChatStore(service: service)
+        let profile = makeProfile()
+        let endedTarget = FastPathTargetSelection.codingSession(
+            sessionID: "s-ended",
+            hostID: "agent-02",
+            title: "Ended Chat",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: false,
+            skipPermissionsEnabled: false
+        )
+
+        await store.open(target: endedTarget, profile: profile)
+        for _ in 0..<25 where store.sessionMetadata == nil {
+            await Task.yield()
+        }
+        XCTAssertTrue(store.canResumeInComposer)
+
+        // Pick model & effort before resuming.
+        await store.setModel("claude-opus-4-6", profile: profile)
+        await store.setEffort("high", profile: profile)
+
+        // 1. Resume failure keeps draft and staged attachments intact and shows reason.
+        service.resumeError = NativeChatError.serverError(statusCode: 500, message: "Agent host busy")
+        let attachment = NativeChatComposerAttachment(
+            fileName: "spec.txt",
+            mimeType: "text/plain",
+            data: Data("hello".utf8),
+            systemImage: "doc.text"
+        )
+        store.draftText = "Continue fixing the layout"
+        store.addAttachment(attachment)
+
+        await store.sendDraft(profile: profile)
+        XCTAssertEqual(store.draftText, "Continue fixing the layout")
+        XCTAssertEqual(store.stagedAttachments.count, 1)
+        XCTAssertEqual(store.errorMessage, "Agent host busy")
+        XCTAssertEqual(service.resumePayloads.count, 1)
+        XCTAssertEqual(service.resumePayloads[0].resumeAgentSessionId, "ag-resume-99")
+        XCTAssertEqual(service.resumePayloads[0].forkSession, false)
+        XCTAssertEqual(service.resumePayloads[0].transport, "structured")
+        XCTAssertEqual(service.resumePayloads[0].skipPermissions, false)
+        XCTAssertEqual(service.resumePayloads[0].model, "claude-opus-4-6")
+
+        // 2. Resume success hands off oldTargetID + new live target + prompt + attachmentIDs.
+        service.resumeError = nil
+        service.resumedSessionID = "s-new-live"
+        var handedOff: (String, FastPathTargetSelection, String, [String])?
+        store.onSessionResumed = { oldID, newTarget, prompt, attIDs in
+            handedOff = (oldID, newTarget, prompt, attIDs)
+        }
+
+        await store.sendDraft(profile: profile)
+        XCTAssertEqual(service.resumePayloads.count, 2)
+        let handoff = try? XCTUnwrap(handedOff)
+        XCTAssertEqual(handoff?.0, endedTarget.id)
+        XCTAssertEqual(handoff?.2, "Continue fixing the layout")
+        XCTAssertEqual(handoff?.3, ["att-1"])
+        if case .codingSession(let newSID, let newHost, _, _, _, let isLive, let skip) = handoff?.1 {
+            XCTAssertEqual(newSID, "s-new-live")
+            XCTAssertEqual(newHost, "agent-02")
+            XCTAssertTrue(isLive)
+            XCTAssertFalse(skip)
+        } else {
+            XCTFail("Expected resumed live .codingSession target")
+        }
+    }
+
+    @MainActor
+    func testStoreBootResumingWaitsAndDoesNotCreateDuplicateSession() async {
+        let service = ParityMockChatService()
+        service.sessionDetail = NativeChatSessionMetadata(
+            id: "s-boot",
+            title: "Boot Resuming",
+            agent: "claude",
+            cwd: "/src/repo",
+            transport: "structured",
+            agentSessionId: "ag-boot-1",
+            resuming: true,
+            resumingReason: "Restoring after server restart"
+        )
+        let store = NativeChatStore(service: service)
+        let profile = makeProfile()
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "s-boot",
+            hostID: nil,
+            title: "Boot Resuming",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: false
+        )
+
+        await store.open(target: target, profile: profile)
+        for _ in 0..<25 where store.sessionMetadata == nil {
+            await Task.yield()
+        }
+        XCTAssertTrue(store.isBootResuming)
+        XCTAssertFalse(store.canResumeInComposer)
+        store.draftText = "Hello?"
+        await store.sendDraft(profile: profile)
+        XCTAssertTrue(service.resumePayloads.isEmpty, "Must wait while boot-resuming instead of creating another session")
+    }
+
+    @MainActor
+    func testStoreModelEffortThinkingSwitchingAndQuestionSubmission() async {
+        let service = ParityMockChatService()
+        let store = NativeChatStore(service: service)
+        let profile = makeProfile()
+
+        // 1. Live coding session sends WS model/effort frames and question answers (never without explicitUserAction).
+        let codingTarget = FastPathTargetSelection.codingSession(
+            sessionID: "s-live-2",
+            hostID: nil,
+            title: "Live",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+        await store.open(target: codingTarget, profile: profile)
+        for _ in 0..<50 where !store.isConnectedStream {
+            await Task.yield()
+        }
+        await store.setModel("claude-sonnet-4-6", profile: profile)
+        await store.setEffort("high", profile: profile)
+        await store.setEffort(nil, profile: profile)
+        XCTAssertEqual(service.socket.sentModels, ["claude-sonnet-4-6"])
+        XCTAssertEqual(service.socket.sentEfforts, ["high", nil])
+
+        let questionReq = NativeChatApprovalRequest(
+            id: "perm-q2",
+            toolName: "AskUserQuestion",
+            title: "Pick option",
+            hasQuestions: true,
+            questions: [
+                NativeChatQuestionItem(
+                    question: "Proceed?",
+                    options: [NativeChatQuestionOption(label: "Yes")]
+                )
+            ]
+        )
+        store.applyEvent(.permissionRequest(questionReq), source: .structuredWS)
+        let validAnswer = NativeChatQuestionAnswer(answers: ["Proceed?": "Yes"])
+
+        let rejectedImplicit = await store.submitQuestionAnswer(
+            approvalID: "perm-q2",
+            answer: validAnswer,
+            explicitUserAction: false,
+            profile: profile
+        )
+        XCTAssertFalse(rejectedImplicit, "Must never answer questions without explicit human click")
+        XCTAssertEqual(service.socket.sentPermissionAnswers.count, 0)
+
+        let acceptedExplicit = await store.submitQuestionAnswer(
+            approvalID: "perm-q2",
+            answer: validAnswer,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertTrue(acceptedExplicit)
+        XCTAssertEqual(service.socket.sentPermissionAnswers.count, 1)
+        XCTAssertEqual(service.socket.sentPermissionAnswers[0].requestID, "perm-q2")
+        XCTAssertEqual(service.socket.sentPermissionAnswers[0].answer, validAnswer)
+
+        // 2. Pocket Agent chat PATCHes modelId, effort, thinking.
+        let plannerTarget = FastPathTargetSelection.plannerChat(
+            chatID: "chat-1",
+            hostID: nil,
+            title: "Planner",
+            workspaceName: "PA"
+        )
+        await store.open(target: plannerTarget, profile: profile)
+        await store.setModel("claude-opus-4-6", profile: profile)
+        await store.setEffort("xhigh", profile: profile)
+        await store.setEffort(nil, profile: profile)
+        await store.toggleThinking(profile: profile)
+
+        XCTAssertEqual(service.plannerPatches.count, 4)
+        XCTAssertEqual(service.plannerPatches[0].modelID, "claude-opus-4-6")
+        XCTAssertEqual(service.plannerPatches[1].effort, .value("xhigh"))
+        XCTAssertEqual(service.plannerPatches[1].thinking, true)
+        XCTAssertEqual(service.plannerPatches[2].effort, .null)
+        XCTAssertEqual(service.plannerPatches[3].thinking, false)
+    }
+}
+
+// MARK: - Deterministic Mock Service for PA-439 Store Tests
+
+private final class ParityMockChatService: NativeChatService, @unchecked Sendable {
+    var sessionDetail: NativeChatSessionMetadata?
+    var resumePayloads: [NativeResumeSessionRequestPayload] = []
+    var resumeError: Error?
+    var resumedSessionID: String = "s-resumed"
+    var plannerPatches: [NativePlannerChatSettingsPatch] = []
+    let socket = ParityRecordingSocket()
+
+    func fetchHistory(profile: ServerProfile, target: FastPathTargetSelection) async throws -> [NativeChatEvent] {
+        []
+    }
+
+    func fetchSessionDetail(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?
+    ) async throws -> NativeChatSessionMetadata? {
+        sessionDetail
+    }
+
+    func subscribePlannerEvents(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+    ) async throws {}
+
+    func sendPlannerMessage(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String],
+        onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+    ) async throws {}
+
+    func queuePlannerMessage(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String]
+    ) async throws -> Int {
+        1
+    }
+
+    func fetchPlannerQueuedPrompts(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?
+    ) async throws -> [NativeQueuedPromptSummary] {
+        []
+    }
+
+    func queuePlannerMessageWithSnapshot(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String]
+    ) async throws -> [NativeQueuedPromptSummary] {
+        []
+    }
+
+    func cancelPlannerQueuedPrompt(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        promptID: String
+    ) async throws {}
+
+    func cancelSessionQueuedPrompt(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        promptID: String
+    ) async throws {}
+
+    func resolvePlannerApproval(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        approvalID: String,
+        choice: NativeChatApprovalChoice,
+        onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+    ) async throws {}
+
+    func interruptPlannerChat(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?
+    ) async throws {}
+
+    func resolveSessionPermission(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        requestID: String,
+        choice: NativeChatApprovalChoice
+    ) async throws {}
+
+    func connectStructuredSession(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        afterSeq: Int?,
+        epoch: String?,
+        onFrame: @escaping @Sendable (NativeStructuredWSFrame) -> Void,
+        onClosed: @escaping @Sendable (NativeChatError?) -> Void
+    ) async throws -> NativeStructuredSessionSocket {
+        onFrame(.attached(
+            status: "idle",
+            busy: false,
+            epoch: "e-1",
+            replayEvents: [],
+            pendingPermissions: []
+        ))
+        return socket
+    }
+
+    func uploadAttachment(
+        profile: ServerProfile,
+        hostID: String?,
+        fileName: String,
+        mimeType: String,
+        data: Data
+    ) async throws -> String {
+        "att-1"
+    }
+
+    func markRead(profile: ServerProfile, target: FastPathTargetSelection) async {}
+
+    func resumeSession(
+        profile: ServerProfile,
+        hostID: String?,
+        payload: NativeResumeSessionRequestPayload
+    ) async throws -> NativeChatSessionMetadata {
+        resumePayloads.append(payload)
+        if let resumeError {
+            throw resumeError
+        }
+        return NativeChatSessionMetadata(
+            id: resumedSessionID,
+            title: payload.title ?? "Resumed",
+            agent: payload.agent,
+            agentDisplayName: "Claude Code",
+            cwd: payload.cwd,
+            transport: "structured",
+            skipPermissionsEnabled: payload.skipPermissions
+        )
+    }
+
+    func updatePlannerChatSettings(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        patch: NativePlannerChatSettingsPatch
+    ) async throws -> NativeChatPlannerMetadata? {
+        plannerPatches.append(patch)
+        return nil
+    }
+}
+
+private final class ParityRecordingSocket: NativeStructuredSessionSocket, @unchecked Sendable {
+    var sentModels: [String] = []
+    var sentEfforts: [String?] = []
+    var sentPermissionAnswers: [(requestID: String, choice: NativeChatApprovalChoice, message: String?, answer: NativeChatQuestionAnswer?)] = []
+
+    func sendPrompt(text: String, attachmentIDs: [String]) async throws {}
+    func sendInterrupt() async throws {}
+    func sendMode(_ modeID: String) async throws {}
+    func sendModel(_ model: String) async throws {
+        sentModels.append(model)
+    }
+    func sendEffort(_ effort: String?) async throws {
+        sentEfforts.append(effort)
+    }
+    func sendLocalCommand(name: String, args: String) async throws {}
+    func sendPermission(
+        requestID: String,
+        choice: NativeChatApprovalChoice,
+        message: String?,
+        answer: NativeChatQuestionAnswer?
+    ) async throws {
+        sentPermissionAnswers.append((requestID, choice, message, answer))
+    }
+    func sendQueuedPromptAction(promptID: String, action: String) async throws {}
+    func close() {}
+}

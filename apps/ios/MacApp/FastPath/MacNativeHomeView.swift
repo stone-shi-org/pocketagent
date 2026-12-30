@@ -54,6 +54,8 @@ public struct MacNativeHomeView: View {
     public let onOpenOpsConsole: (MacOpsConsoleTab, String?) -> Void
     public let onOpenMissionInspector: (MissionControlCard, WorkspaceInspectorTab) -> Void
     public let onOpenInspectorInfo: (() -> Void)?
+    public let onOpenArtifacts: (() -> Void)?
+    public let onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)?
     public let onRequestStopSession: () -> Void
     public let onOpenWorktreeManager: (String?) -> Void
     public let onOpenServerSwitcher: () -> Void
@@ -114,6 +116,8 @@ public struct MacNativeHomeView: View {
         onOpenOpsConsole: @escaping (MacOpsConsoleTab, String?) -> Void,
         onOpenMissionInspector: @escaping (MissionControlCard, WorkspaceInspectorTab) -> Void,
         onOpenInspectorInfo: (() -> Void)? = nil,
+        onOpenArtifacts: (() -> Void)? = nil,
+        onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)? = nil,
         onRequestStopSession: @escaping () -> Void,
         onOpenWorktreeManager: @escaping (String?) -> Void,
         onOpenServerSwitcher: @escaping () -> Void,
@@ -156,6 +160,8 @@ public struct MacNativeHomeView: View {
         self.onOpenOpsConsole = onOpenOpsConsole
         self.onOpenMissionInspector = onOpenMissionInspector
         self.onOpenInspectorInfo = onOpenInspectorInfo
+        self.onOpenArtifacts = onOpenArtifacts
+        self.onSessionResumed = onSessionResumed
         self.onRequestStopSession = onRequestStopSession
         self.onOpenWorktreeManager = onOpenWorktreeManager
         self.onOpenServerSwitcher = onOpenServerSwitcher
@@ -1999,6 +2005,11 @@ public struct MacNativeHomeView: View {
                 },
                 onRequestStopSession: onRequestStopSession,
                 onOpenInspectorInfo: onOpenInspectorInfo,
+                onOpenArtifacts: onOpenArtifacts,
+                onRequestNewSession: { hostID, cwd in
+                    onOpenNewSession(.codingSession, hostID ?? homeStore.selectedHostID, cwd)
+                },
+                onSessionResumed: onSessionResumed,
                 onToast: onToast,
                 onApprovalResolved: { approvalID in
                     notifyApprovalResolved(approvalID)

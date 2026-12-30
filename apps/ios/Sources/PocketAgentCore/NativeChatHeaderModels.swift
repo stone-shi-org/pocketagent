@@ -414,11 +414,59 @@ public struct NativeChatModelInfo: Identifiable, Codable, Equatable, Hashable, S
     public let value: String
     public let resolvedModel: String?
     public let displayName: String
+    public let description: String
+    public let group: String?
+    /// Whether this model accepts an explicit effort level (from `ModelInfo.supportsEffort`).
+    public let supportsEffort: Bool
+    /// Free-form effort levels reported by the backend (never hard-coded).
+    public let supportedEffortLevels: [String]
+    /// True for dedicated image-only models in Pocket Agent.
+    public let imageOnly: Bool
 
-    public init(value: String, resolvedModel: String? = nil, displayName: String) {
+    public init(
+        value: String,
+        resolvedModel: String? = nil,
+        displayName: String,
+        description: String = "",
+        group: String? = nil,
+        supportsEffort: Bool = false,
+        supportedEffortLevels: [String] = [],
+        imageOnly: Bool = false
+    ) {
         self.value = value
         self.resolvedModel = resolvedModel
         self.displayName = displayName
+        self.description = description
+        self.group = group
+        self.supportsEffort = supportsEffort
+        self.supportedEffortLevels = supportedEffortLevels
+        self.imageOnly = imageOnly
+    }
+
+    public static func parse(dictionary entry: [String: Any]) -> NativeChatModelInfo? {
+        guard let value = entry["value"] as? String, !value.isEmpty else { return nil }
+        let displayName = (entry["displayName"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? value
+        let resolvedModel = (entry["resolvedModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let description = (entry["description"] as? String) ?? ""
+        let group = (entry["group"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let supportsEffort = (entry["supportsEffort"] as? Bool) ?? false
+        let rawLevels = entry["supportedEffortLevels"] as? [Any] ?? []
+        let supportedEffortLevels: [String] = rawLevels.compactMap { item in
+            guard let level = item as? String else { return nil }
+            let trimmed = level.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let imageOnly = (entry["imageOnly"] as? Bool) ?? false
+        return NativeChatModelInfo(
+            value: value,
+            resolvedModel: resolvedModel,
+            displayName: displayName,
+            description: description,
+            group: group,
+            supportsEffort: supportsEffort,
+            supportedEffortLevels: supportedEffortLevels,
+            imageOnly: imageOnly
+        )
     }
 }
 
@@ -866,6 +914,8 @@ public struct NativeChatPlannerMetadata: Equatable, Hashable, Sendable {
     public let workspaceName: String
     public let title: String?
     public let lastModelId: String?
+    public let lastEffort: String?
+    public let thinkingEnabled: Bool
     public let skipToolApprovalsEnabled: Bool
     public let parentChatId: String?
     public let docWorkspaceId: String?
@@ -881,6 +931,8 @@ public struct NativeChatPlannerMetadata: Equatable, Hashable, Sendable {
         workspaceName: String = "Pocket Agent",
         title: String? = nil,
         lastModelId: String? = nil,
+        lastEffort: String? = nil,
+        thinkingEnabled: Bool = true,
         skipToolApprovalsEnabled: Bool = false,
         parentChatId: String? = nil,
         docWorkspaceId: String? = nil,
@@ -895,6 +947,8 @@ public struct NativeChatPlannerMetadata: Equatable, Hashable, Sendable {
         self.workspaceName = workspaceName
         self.title = title
         self.lastModelId = lastModelId
+        self.lastEffort = lastEffort
+        self.thinkingEnabled = thinkingEnabled
         self.skipToolApprovalsEnabled = skipToolApprovalsEnabled
         self.parentChatId = parentChatId
         self.docWorkspaceId = docWorkspaceId
@@ -919,12 +973,15 @@ public struct NativeChatPlannerMetadata: Equatable, Hashable, Sendable {
                 wakeTimer = NativePlannerWakeTimer(dueAtMs: dueAt, delaySeconds: delay)
             }
         }
+        let rawEffort = (raw["lastEffort"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return NativeChatPlannerMetadata(
             id: id,
             workspaceId: raw["workspaceId"] as? String,
             workspaceName: (raw["workspaceName"] as? String) ?? "Pocket Agent",
             title: raw["title"] as? String,
             lastModelId: raw["lastModelId"] as? String,
+            lastEffort: (rawEffort?.isEmpty == false) ? rawEffort : nil,
+            thinkingEnabled: (raw["thinkingEnabled"] as? Bool) ?? true,
             skipToolApprovalsEnabled: (raw["skipToolApprovalsEnabled"] as? Bool) ?? false,
             parentChatId: raw["parentChatId"] as? String,
             docWorkspaceId: raw["docWorkspaceId"] as? String,
@@ -1193,6 +1250,36 @@ public enum NativeChatHeaderFormatter {
         return NativeContextUsagePresentation(percent: percent, label: label, detail: detail, level: level)
     }
 
+    /// Matches a requested model string against a backend's catalog of `NativeChatModelInfo`
+    /// entries, mirroring `findMatchingModel` in `apps/web/src/agent/transcript.ts`.
+    public static func findMatchingModel(
+        models: [NativeChatModelInfo],
+        modelID: String?
+    ) -> NativeChatModelInfo? {
+        guard let raw = modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if let exact = models.first(where: { $0.value == raw }) {
+            return exact
+        }
+        if let nonDefault = models.first(where: { $0.value != "default" && $0.resolvedModel == raw }) {
+            return nonDefault
+        }
+        return models.first(where: { $0.resolvedModel == raw })
+    }
+
+    /// Resolves the active `NativeChatModelInfo` entry, falling back to `models.first`
+    /// when nothing is confirmed yet (mirrors `resolveCurrentModel` in `transcript.ts`).
+    public static func resolveCurrentModel(
+        models: [NativeChatModelInfo],
+        modelID: String?
+    ) -> NativeChatModelInfo? {
+        if let match = findMatchingModel(models: models, modelID: modelID) {
+            return match
+        }
+        return models.first
+    }
+
     /// Resolves human-friendly model label (matching `modelDisplayName` in `transcript.ts`).
     public static func modelDisplayName(
         models: [NativeChatModelInfo],
@@ -1201,14 +1288,8 @@ public enum NativeChatHeaderFormatter {
         guard let raw = modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return models.first?.displayName
         }
-        if let exact = models.first(where: { $0.value == raw }) {
-            return exact.displayName
-        }
-        if let nonDefault = models.first(where: { $0.value != "default" && $0.resolvedModel == raw }) {
-            return nonDefault.displayName
-        }
-        if let resolved = models.first(where: { $0.resolvedModel == raw }) {
-            return resolved.displayName
+        if let match = findMatchingModel(models: models, modelID: raw) {
+            return match.displayName
         }
         // Strip leading "claude-" / "claude " vendor prefix to avoid duplicating the agent label.
         if let range = raw.range(of: #"^claude[\s-]+"#, options: [.regularExpression, .caseInsensitive]) {
@@ -1216,6 +1297,46 @@ public enum NativeChatHeaderFormatter {
             return stripped.isEmpty ? raw : stripped
         }
         return raw
+    }
+
+    /// Human-friendly label for a free-form backend effort level string
+    /// (mirrors `effortLabel` in `apps/web/src/components/PromptBox.tsx`).
+    /// Never constrains or hard-codes the set of valid effort strings.
+    public static func effortLabel(_ level: String) -> String {
+        let trimmed = level.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Default" }
+        switch trimmed.lowercased() {
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh": return "Extra high"
+        case "max": return "Max"
+        case "off": return "Off"
+        default:
+            guard let first = trimmed.first else { return trimmed }
+            return first.uppercased() + trimmed.dropFirst()
+        }
+    }
+
+    /// Compact single-control label for the composer model + effort button (PA-439).
+    public static func compactModelAndEffortLabel(
+        modelLabel: String?,
+        supportsEffort: Bool,
+        effort: String?,
+        thinkingEnabled: Bool
+    ) -> String {
+        let base = modelLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelPart = (base?.isEmpty == false) ? base! : "Model"
+        guard supportsEffort else {
+            return modelPart
+        }
+        if !thinkingEnabled || effort?.lowercased() == "off" {
+            return "\(modelPart) · Think off"
+        }
+        if let effort, !effort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "\(modelPart) · \(effortLabel(effort))"
+        }
+        return modelPart
     }
 
     public static func resolveCurrentMode(

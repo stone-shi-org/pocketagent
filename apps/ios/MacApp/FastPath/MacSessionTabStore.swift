@@ -72,7 +72,7 @@ public final class MacSessionTabStore: ObservableObject {
 
     /// Strictly in-memory single-use pending launch prompts / search jumps staged
     /// before a tab's `NativeChatStore` is created or opened.
-    private var pendingLaunchPrompts: [String: (profileID: UUID, text: String)] = [:]
+    private var pendingLaunchPrompts: [String: (profileID: UUID, text: String, attachmentIDs: [String])] = [:]
     private var pendingJumpTargets: [String: (profileID: UUID, turnIndex: Int?, eventID: String?)] = [:]
     /// Non-`@Published` in-memory scroll state per tab so 60–120 Hz scroll updates
     /// never trigger `objectWillChange` re-renders across the window chrome.
@@ -256,6 +256,34 @@ public final class MacSessionTabStore: ObservableObject {
         state.pinPreviewTab(id: id)
     }
 
+    /// Replaces a finished coding session or `.conversation` tab in place with a newly
+    /// resumed live coding session, staging the user's prompt & uploaded attachment IDs
+    /// strictly in RAM so the new tab sends them immediately upon connecting (PA-439).
+    @discardableResult
+    public func replaceTabWithResumedSession(
+        oldTabID: String,
+        newTarget: FastPathTargetSelection,
+        initialPrompt: String,
+        initialAttachmentIDs: [String] = [],
+        profileID: UUID
+    ) -> MacSessionTabMutationResult {
+        guard !state.isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: state.isLocked) else {
+            return .empty
+        }
+        let trimmed = initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty || !initialAttachmentIDs.isEmpty {
+            pendingLaunchPrompts[newTarget.id] = (
+                profileID: profileID,
+                text: trimmed,
+                attachmentIDs: initialAttachmentIDs
+            )
+        }
+        let result = state.replaceTab(id: oldTabID, with: newTarget)
+        applyMutation(result, profileIDForDraftCleanup: profileID)
+        return result
+    }
+
     @discardableResult
     public func selectTab(id: String) -> MacSessionTabMutationResult {
         let result = state.selectTab(id: id)
@@ -391,15 +419,21 @@ public final class MacSessionTabStore: ObservableObject {
     public func queueInitialPromptForLaunch(
         _ text: String,
         profileID: UUID,
-        targetID: String
+        targetID: String,
+        attachmentIDs: [String] = []
     ) {
         guard !state.isLocked, AppLockPolicy.allowsFastPathNetworkActivity(isLocked: state.isLocked) else {
             return
         }
         if let existing = chatStores[targetID] {
-            existing.queueInitialPromptForLaunch(text, profileID: profileID, targetID: targetID)
+            existing.queueInitialPromptForLaunch(
+                text,
+                profileID: profileID,
+                targetID: targetID,
+                attachmentIDs: attachmentIDs
+            )
         } else {
-            pendingLaunchPrompts[targetID] = (profileID: profileID, text: text)
+            pendingLaunchPrompts[targetID] = (profileID: profileID, text: text, attachmentIDs: attachmentIDs)
         }
     }
 
@@ -739,7 +773,12 @@ public final class MacSessionTabStore: ObservableObject {
         store.configureNetworkOnlineProvider(networkOnlineProvider)
         store.onUnauthorized = onUnauthorized
         if let launch = pendingLaunchPrompts.removeValue(forKey: tabID) {
-            store.queueInitialPromptForLaunch(launch.text, profileID: launch.profileID, targetID: tabID)
+            store.queueInitialPromptForLaunch(
+                launch.text,
+                profileID: launch.profileID,
+                targetID: tabID,
+                attachmentIDs: launch.attachmentIDs
+            )
         }
         if let jump = pendingJumpTargets.removeValue(forKey: tabID) {
             store.requestJumpToTurn(
@@ -840,6 +879,8 @@ struct MacScrollViewPositionTracker: NSViewRepresentable {
     let initialScrollState: MacTabScrollState?
     let isContentReady: Bool
     let hasActiveJumpTarget: Bool
+    var scrollToBottomTrigger: UInt64 = 0
+    var reduceMotion: Bool = false
     let onScrollStateChanged: (MacTabScrollState) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -859,6 +900,7 @@ struct MacScrollViewPositionTracker: NSViewRepresentable {
     func updateNSView(_ nsView: ObserverNSView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.attachIfNeeded(to: nsView)
+        context.coordinator.handleScrollToBottomTriggerIfNeeded()
         context.coordinator.restoreIfReady()
     }
 
@@ -887,14 +929,17 @@ struct MacScrollViewPositionTracker: NSViewRepresentable {
         var parent: MacScrollViewPositionTracker
         private weak var scrollView: NSScrollView?
         private var lastTrackedTabID: String?
+        private var lastScrollToBottomTrigger: UInt64
         private var hasRestoredCurrentTab = false
         private var isApplyingProgrammaticScroll = false
+        private var suppressUnpinUntil: Date = .distantPast
         private var restoreAttempts = 0
         nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
 
         init(parent: MacScrollViewPositionTracker) {
             self.parent = parent
             self.lastTrackedTabID = parent.tabID
+            self.lastScrollToBottomTrigger = parent.scrollToBottomTrigger
         }
 
         deinit {
@@ -976,6 +1021,20 @@ struct MacScrollViewPositionTracker: NSViewRepresentable {
             }
         }
 
+        func handleScrollToBottomTriggerIfNeeded() {
+            guard parent.scrollToBottomTrigger != lastScrollToBottomTrigger else { return }
+            lastScrollToBottomTrigger = parent.scrollToBottomTrigger
+            suppressUnpinUntil = Date().addingTimeInterval(parent.reduceMotion ? 0.12 : 0.38)
+            guard let scrollView, let docView = scrollView.documentView else { return }
+            let viewportHeight = Double(scrollView.contentView.bounds.height)
+            let docHeight = Double(docView.frame.height)
+            let maxOffset = max(0, docHeight - viewportHeight)
+            parent.onScrollStateChanged(MacTabScrollState(
+                scrollOffsetY: maxOffset,
+                isPinnedToBottom: true
+            ))
+        }
+
         private func handleBoundsChanged() {
             guard !isApplyingProgrammaticScroll,
                   parent.isContentReady,
@@ -996,7 +1055,14 @@ struct MacScrollViewPositionTracker: NSViewRepresentable {
                 distanceFromTop = max(0, maxOffset - originY)
                 distanceFromBottom = max(0, originY)
             }
-            let pinnedToBottom = (maxOffset <= 4) || (distanceFromBottom <= 28)
+            let pinnedToBottom = NativeChatLatestScrollPolicy.isPinnedToBottom(
+                documentHeight: docHeight,
+                viewportHeight: viewportHeight,
+                distanceFromBottom: distanceFromBottom
+            )
+            if !pinnedToBottom && Date() < suppressUnpinUntil {
+                return
+            }
             parent.onScrollStateChanged(MacTabScrollState(
                 scrollOffsetY: distanceFromTop,
                 isPinnedToBottom: pinnedToBottom

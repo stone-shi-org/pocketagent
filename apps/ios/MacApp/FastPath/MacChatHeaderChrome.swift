@@ -330,6 +330,7 @@ struct MacComposerApprovalModeButton: View {
     let presentation: MacComposerApprovalModePresentation
     let availableModes: [NativeAgentModeInfo]
     let isDisabled: Bool
+    var externalOpenTrigger: UInt64 = 0
     let onPickAgentMode: ((String) -> Void)?
     let onOpenInspectorInfo: (() -> Void)?
 
@@ -408,6 +409,11 @@ struct MacComposerApprovalModeButton: View {
         }
         .onChange(of: isDisabled) { _, disabled in
             if disabled { showingPopover = false }
+        }
+        .onChange(of: externalOpenTrigger) { _, newValue in
+            if newValue > 0 && !isDisabled {
+                showingPopover = true
+            }
         }
         .help(presentation.explanation)
         .accessibilityLabel(presentation.accessibilityLabel)

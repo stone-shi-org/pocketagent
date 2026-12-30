@@ -79,6 +79,8 @@ public struct NativeChatApprovalRequest: Identifiable, Equatable, Hashable, Send
     public let inputTotalChars: Int?
     public let canAllowForSession: Bool
     public let hasQuestions: Bool
+    /// Parsed multiple-choice questions for `AskUserQuestion` permission prompts (PA-439).
+    public let questions: [NativeChatQuestionItem]
     /// Pocket Agent remember scopes (`["workspace", "global"]`, `["workspace"]`, or `[]`).
     public let rememberScopes: [String]
     /// False when the approval payload omitted or failed to load its command/tool input.
@@ -97,6 +99,7 @@ public struct NativeChatApprovalRequest: Identifiable, Equatable, Hashable, Send
         inputTotalChars: Int? = nil,
         canAllowForSession: Bool = false,
         hasQuestions: Bool = false,
+        questions: [NativeChatQuestionItem] = [],
         rememberScopes: [String] = [],
         isInputLoaded: Bool = true
     ) {
@@ -110,7 +113,8 @@ public struct NativeChatApprovalRequest: Identifiable, Equatable, Hashable, Send
         self.isInputTruncated = isInputTruncated
         self.inputTotalChars = inputTotalChars
         self.canAllowForSession = canAllowForSession
-        self.hasQuestions = hasQuestions
+        self.questions = questions
+        self.hasQuestions = hasQuestions || !questions.isEmpty
         self.rememberScopes = rememberScopes
         self.isInputLoaded = isInputLoaded
     }
@@ -160,13 +164,26 @@ public enum NativeChatApprovalChoice: String, Equatable, Hashable, Sendable {
 /// Unknown future event kinds decode cleanly as `.unknown` rather than throwing.
 public enum NativeChatEvent: Equatable, Sendable {
     case sessionStarted(agentSessionID: String?, model: String?, cwd: String?, permissionMode: String?)
-    case userPrompt(id: String, text: String, attachmentNames: [String], hasImage: Bool = false)
+    case userPrompt(
+        id: String,
+        text: String,
+        attachmentNames: [String],
+        hasImage: Bool = false,
+        image: NativeInlineImageData? = nil
+    )
     case text(id: String, text: String, interim: Bool)
     case textDelta(id: String, text: String)
     case thinking(id: String, text: String)
     case thinkingDelta(id: String, text: String)
     case toolUse(id: String, name: String, summary: String, filePath: String?, inputPreview: String?)
-    case toolResult(id: String, toolUseID: String, content: String, truncated: Bool, isError: Bool)
+    case toolResult(
+        id: String,
+        toolUseID: String,
+        content: String,
+        truncated: Bool,
+        isError: Bool,
+        image: NativeInlineImageData? = nil
+    )
     case permissionRequest(NativeChatApprovalRequest)
     case permissionResolved(id: String, decision: String, message: String?)
     case turnComplete(
@@ -175,16 +192,28 @@ public enum NativeChatEvent: Equatable, Sendable {
         inputTokens: Int?,
         outputTokens: Int?,
         costUsd: Double?,
-        completedAtMs: Int64?
+        completedAtMs: Int64?,
+        turnID: String? = nil,
+        suggestions: [String] = []
     )
+    case turnSuggestions(turnID: String, suggestions: [String])
+    case promptSuggestion(suggestion: String)
     case notice(level: String, text: String)
     case commandOutput(id: String, text: String)
-    case contextCompaction(id: String, summary: String, tokensBefore: Int, tokensAfter: Int)
+    case contextCompaction(
+        id: String,
+        summary: String,
+        tokensBefore: Int,
+        tokensAfter: Int,
+        reason: String = "threshold"
+    )
     case browserHelpRequest(id: String, browserID: String, reason: String)
     case browserHelpResolved(id: String, outcome: String)
     case promptQueue(prompts: [NativeQueuedPromptSummary])
+    case commandsAvailable(commands: [NativeSlashCommandInfo])
     case modelsAvailable(models: [NativeChatModelInfo])
     case modelChanged(model: String)
+    case effortChanged(effort: String?)
     case modesAvailable(modes: [NativeAgentModeInfo])
     case modeChanged(mode: String)
     case contextUsage(usedTokens: Int, contextWindow: Int)
@@ -196,19 +225,20 @@ public enum NativeChatEvent: Equatable, Sendable {
     /// active turn stream (mirrors `eventKey()` in `PlannerChatPane.tsx`).
     public var deduplicationKey: String? {
         switch self {
-        case .userPrompt(let id, _, _, _): return "user_prompt:\(id)"
+        case .userPrompt(let id, _, _, _, _): return "user_prompt:\(id)"
         case .text(let id, _, _): return "text:\(id)"
         case .thinking(let id, _): return "thinking:\(id)"
         case .toolUse(let id, _, _, _, _): return "tool_use:\(id)"
-        case .toolResult(let id, _, _, _, _): return "tool_result:\(id)"
+        case .toolResult(let id, _, _, _, _, _): return "tool_result:\(id)"
         case .permissionRequest(let req): return "permission_request:\(req.id)"
         case .permissionResolved(let id, _, _): return "permission_resolved:\(id)"
         case .commandOutput(let id, _): return "command_output:\(id)"
-        case .contextCompaction(let id, _, _, _): return "context_compaction:\(id)"
+        case .contextCompaction(let id, _, _, _, _): return "context_compaction:\(id)"
         case .browserHelpRequest(let id, _, _): return "browser_help_request:\(id)"
         case .browserHelpResolved(let id, _): return "browser_help_resolved:\(id)"
-        case .sessionStarted, .textDelta, .thinkingDelta, .turnComplete, .notice, .promptQueue,
-             .modelsAvailable, .modelChanged, .modesAvailable, .modeChanged,
+        case .sessionStarted, .textDelta, .thinkingDelta, .turnComplete, .turnSuggestions,
+             .promptSuggestion, .notice, .promptQueue, .commandsAvailable,
+             .modelsAvailable, .modelChanged, .effortChanged, .modesAvailable, .modeChanged,
              .contextUsage, .rateLimit, .conversationReset, .unknown:
             return nil
         }
@@ -241,6 +271,19 @@ public enum NativeChatEventParser {
             return []
         }
         return eventsArray.compactMap { parse(dictionary: $0) }
+    }
+
+    /// Parses `GET [/h/<hostId>]/api/conversations/:id/history`, preserving both the
+    /// `conversation` metadata (cwd/title for native resume) and the transcript `events`.
+    public static func parseConversationHistoryResponse(
+        data: Data
+    ) throws -> (conversation: NativeChatConversationMetadata?, events: [NativeChatEvent]) {
+        guard let raw = try JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            throw NativeChatError.serverError(statusCode: 200, message: "Invalid conversation history JSON payload.")
+        }
+        let conv = (raw["conversation"] as? [String: Any]).flatMap(NativeChatConversationMetadata.parse(dictionary:))
+        let eventsArray = raw["events"] as? [[String: Any]] ?? []
+        return (conv, eventsArray.compactMap { parse(dictionary: $0) })
     }
 
     /// Parses `GET [/h/<hostId>]/api/sessions/:id/permissions` (`SessionPendingPermissionsResponse`).
@@ -278,8 +321,16 @@ public enum NativeChatEventParser {
             let attachmentDicts = raw["attachments"] as? [[String: Any]] ?? []
             let names = attachmentDicts.compactMap { $0["name"] as? String }
             let imageDict = raw["image"] as? [String: Any]
-            let hasImage = (imageDict?["data"] as? String).map { !$0.isEmpty } ?? false
-            return .userPrompt(id: id, text: text, attachmentNames: names, hasImage: hasImage)
+            let parsedImage = NativeInlineImageData.parse(dictionary: imageDict)
+            let hasImage = parsedImage != nil
+                || ((imageDict?["data"] as? String).map { !$0.isEmpty } ?? false)
+            return .userPrompt(
+                id: id,
+                text: text,
+                attachmentNames: names,
+                hasImage: hasImage,
+                image: parsedImage
+            )
 
         case "text":
             let id = (raw["id"] as? String) ?? UUID().uuidString
@@ -319,7 +370,15 @@ public enum NativeChatEventParser {
             )
             let truncated = (raw["truncated"] as? Bool) ?? false
             let isError = (raw["isError"] as? Bool) ?? false
-            return .toolResult(id: id, toolUseID: toolUseID, content: content, truncated: truncated, isError: isError)
+            let image = NativeInlineImageData.parse(dictionary: raw["image"] as? [String: Any])
+            return .toolResult(
+                id: id,
+                toolUseID: toolUseID,
+                content: content,
+                truncated: truncated,
+                isError: isError,
+                image: image
+            )
 
         case "permission_request":
             guard let id = raw["id"] as? String else { return nil }
@@ -330,7 +389,8 @@ public enum NativeChatEventParser {
             let reason = raw["reason"] as? String
             let canAllowForSession = (raw["canAllowForSession"] as? Bool) ?? false
             let questionsArray = raw["questions"] as? [[String: Any]]
-            let hasQuestions = (questionsArray?.isEmpty == false)
+            let parsedQuestions = NativeChatQuestionItem.parseList(from: questionsArray)
+            let hasQuestions = (questionsArray?.isEmpty == false) || !parsedQuestions.isEmpty
             let rememberScopes: [String]
             if let scopes = raw["rememberScopes"] as? [String] {
                 rememberScopes = scopes
@@ -366,6 +426,7 @@ public enum NativeChatEventParser {
                 inputTotalChars: formattedInput.totalChars,
                 canAllowForSession: canAllowForSession,
                 hasQuestions: hasQuestions,
+                questions: parsedQuestions,
                 rememberScopes: rememberScopes,
                 isInputLoaded: inputLoaded
             ))
@@ -383,14 +444,37 @@ public enum NativeChatEventParser {
             let outputTokens = intValue(raw["outputTokens"])
             let costUsd = doubleValue(raw["costUsd"])
             let completedAtMs = int64Value(raw["completedAt"])
+            let turnID = (raw["turnId"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let suggestions = (raw["suggestions"] as? [Any] ?? []).compactMap { entry -> String? in
+                guard let s = entry as? String else { return nil }
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
             return .turnComplete(
                 isError: isError,
                 durationMs: durationMs,
                 inputTokens: inputTokens,
                 outputTokens: outputTokens,
                 costUsd: costUsd,
-                completedAtMs: completedAtMs
+                completedAtMs: completedAtMs,
+                turnID: turnID,
+                suggestions: suggestions
             )
+
+        case "turn_suggestions":
+            let turnID = (raw["turnId"] as? String) ?? ""
+            let suggestions = (raw["suggestions"] as? [Any] ?? []).compactMap { entry -> String? in
+                guard let s = entry as? String else { return nil }
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return .turnSuggestions(turnID: turnID, suggestions: suggestions)
+
+        case "prompt_suggestion":
+            let suggestion = ((raw["suggestion"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !suggestion.isEmpty else { return nil }
+            return .promptSuggestion(suggestion: suggestion)
 
         case "notice":
             let level = (raw["level"] as? String) ?? "info"
@@ -407,7 +491,14 @@ public enum NativeChatEventParser {
             let summary = (raw["summary"] as? String) ?? ""
             let tokensBefore = intValue(raw["tokensBefore"]) ?? 0
             let tokensAfter = intValue(raw["tokensAfter"]) ?? 0
-            return .contextCompaction(id: id, summary: summary, tokensBefore: tokensBefore, tokensAfter: tokensAfter)
+            let reason = (raw["reason"] as? String) ?? "threshold"
+            return .contextCompaction(
+                id: id,
+                summary: summary,
+                tokensBefore: tokensBefore,
+                tokensAfter: tokensAfter,
+                reason: reason
+            )
 
         case "browser_help_request":
             let id = (raw["id"] as? String) ?? UUID().uuidString
@@ -425,23 +516,26 @@ public enum NativeChatEventParser {
             let parsed = rawPrompts.compactMap { NativeQueuedPromptSummary.parse(dictionary: $0) }
             return .promptQueue(prompts: parsed)
 
+        case "commands_available":
+            let rawCommands = raw["commands"] as? [[String: Any]] ?? []
+            let commands = rawCommands.compactMap(NativeSlashCommandInfo.parse(dictionary:))
+            return .commandsAvailable(commands: commands)
+
         case "models_available":
             let rawModels = raw["models"] as? [[String: Any]] ?? []
-            let models = rawModels.compactMap { entry -> NativeChatModelInfo? in
-                guard let value = entry["value"] as? String, !value.isEmpty else { return nil }
-                let displayName = (entry["displayName"] as? String) ?? value
-                let resolvedModel = entry["resolvedModel"] as? String
-                return NativeChatModelInfo(
-                    value: value,
-                    resolvedModel: resolvedModel,
-                    displayName: displayName
-                )
-            }
+            let models = rawModels.compactMap(NativeChatModelInfo.parse(dictionary:))
             return .modelsAvailable(models: models)
 
         case "model_changed":
             guard let model = raw["model"] as? String, !model.isEmpty else { return nil }
             return .modelChanged(model: model)
+
+        case "effort_changed":
+            if let rawEffort = raw["effort"] as? String {
+                let trimmed = rawEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+                return .effortChanged(effort: trimmed.isEmpty ? nil : trimmed)
+            }
+            return .effortChanged(effort: nil)
 
         case "modes_available":
             let rawModes = raw["modes"] as? [[String: Any]] ?? []
@@ -1082,20 +1176,72 @@ public enum NativeChatRequestBuilder {
     public static func encodeWSPermissionFrame(
         sessionID: String,
         requestID: String,
-        choice: NativeChatApprovalChoice
+        choice: NativeChatApprovalChoice,
+        message: String? = nil,
+        answer: NativeChatQuestionAnswer? = nil
     ) -> String? {
-        encodeJSON([
+        var dict: [String: Any] = [
             "type": "permission",
             "sessionId": sessionID,
             "requestId": requestID,
             "decision": choice.sessionWireValue(),
-        ])
+        ]
+        if let message {
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                dict["message"] = String(trimmed.prefix(2000))
+            }
+        }
+        if let answer {
+            dict["answer"] = answer.wireDictionary()
+        }
+        return encodeJSON(dict)
     }
 
     public static func encodeWSInterruptFrame(sessionID: String) -> String? {
         encodeJSON([
             "type": "interrupt",
             "sessionId": sessionID,
+        ])
+    }
+
+    public static func encodeWSSetModelFrame(sessionID: String, model: String) -> String? {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 200 else { return nil }
+        return encodeJSON([
+            "type": "model",
+            "sessionId": sessionID,
+            "model": trimmed,
+        ])
+    }
+
+    public static func encodeWSSetEffortFrame(sessionID: String, effort: String?) -> String? {
+        let wireEffort: Any
+        if let effort {
+            let trimmed = effort.trimmingCharacters(in: .whitespacesAndNewlines)
+            wireEffort = trimmed.isEmpty ? NSNull() : trimmed
+        } else {
+            wireEffort = NSNull()
+        }
+        return encodeJSON([
+            "type": "effort",
+            "sessionId": sessionID,
+            "effort": wireEffort,
+        ])
+    }
+
+    public static func encodeWSLocalCommandFrame(
+        sessionID: String,
+        name: String,
+        args: String
+    ) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 128 else { return nil }
+        return encodeJSON([
+            "type": "local_command",
+            "sessionId": sessionID,
+            "name": trimmed,
+            "args": args,
         ])
     }
 
@@ -1370,6 +1516,182 @@ public enum NativeChatRequestBuilder {
         )
     }
 
+    public static func agentCommandsRequest(
+        baseURLString: String,
+        hostID: String?,
+        agentID: String,
+        cwd: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let trimmedAgent = agentID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedAgent.isEmpty,
+              !trimmedAgent.contains("/"),
+              !trimmedAgent.contains("..") else {
+            return nil
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encAgent = AttentionInboxRequestBuilder.encodeSegment(trimmedAgent)
+        let query: String
+        if let cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            query = "?cwd=\(AttentionInboxRequestBuilder.encodeQueryValue(cwd))"
+        } else {
+            query = ""
+        }
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/agents/\(encAgent)/commands\(query)",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    public static func agentsListRequest(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/agents",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    public static func plannerModelsRequest(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/models",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    public static func plannerProvidersRequest(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/providers",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    public static func plannerUpdateSettingsRequest(
+        baseURLString: String,
+        hostID: String?,
+        chatID: String,
+        patch: NativePlannerChatSettingsPatch,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(chatID) else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let enc = AttentionInboxRequestBuilder.encodeSegment(chatID)
+        return makeJSONPatch(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/chats/\(enc)",
+            body: patch,
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 20
+        )
+    }
+
+    public static func plannerClearHistoryRequest(
+        baseURLString: String,
+        hostID: String?,
+        chatID: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(chatID) else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let enc = AttentionInboxRequestBuilder.encodeSegment(chatID)
+        return makeDelete(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/chats/\(enc)/history",
+            cookieHeader: cookieHeader,
+            timeout: 20
+        )
+    }
+
+    public static func plannerCompactRequest(
+        baseURLString: String,
+        hostID: String?,
+        chatID: String,
+        focus: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard NativeChromeValidator.isValidOpaqueID(chatID) else { return nil }
+        struct CompactBody: Encodable {
+            let focus: String?
+            enum CodingKeys: String, CodingKey { case focus }
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                if let focus, !focus.isEmpty {
+                    try container.encode(focus, forKey: .focus)
+                } else {
+                    try container.encodeNil(forKey: .focus)
+                }
+            }
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let enc = AttentionInboxRequestBuilder.encodeSegment(chatID)
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/chats/\(enc)/compact",
+            body: CompactBody(focus: focus),
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 120
+        )
+    }
+
+    public static func mcpRegistriesRequest(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/mcp-registries",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    public static func resumeSessionRequest(
+        baseURLString: String,
+        hostID: String?,
+        payload: NativeResumeSessionRequestPayload,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/sessions",
+            body: payload,
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 30
+        )
+    }
+
     public static func encodeWSQueuedPromptActionFrame(
         sessionID: String,
         promptID: String,
@@ -1483,12 +1805,30 @@ public protocol NativeStructuredSessionSocket: AnyObject, Sendable {
     func sendPrompt(text: String, attachmentIDs: [String]) async throws
     func sendInterrupt() async throws
     func sendMode(_ modeID: String) async throws
+    func sendModel(_ model: String) async throws
+    func sendEffort(_ effort: String?) async throws
+    func sendLocalCommand(name: String, args: String) async throws
+    func sendPermission(
+        requestID: String,
+        choice: NativeChatApprovalChoice,
+        message: String?,
+        answer: NativeChatQuestionAnswer?
+    ) async throws
     func sendQueuedPromptAction(promptID: String, action: String) async throws
     func close()
 }
 
 public extension NativeStructuredSessionSocket {
     func sendMode(_ modeID: String) async throws {}
+    func sendModel(_ model: String) async throws {}
+    func sendEffort(_ effort: String?) async throws {}
+    func sendLocalCommand(name: String, args: String) async throws {}
+    func sendPermission(
+        requestID: String,
+        choice: NativeChatApprovalChoice,
+        message: String?,
+        answer: NativeChatQuestionAnswer?
+    ) async throws {}
     func sendQueuedPromptAction(promptID: String, action: String) async throws {}
 }
 
@@ -1683,6 +2023,60 @@ public protocol NativeChatService: Sendable {
         hostID: String?,
         workspaceID: String?
     ) async throws -> NativeChatGeminiLiveStatus
+
+    func fetchConversationHistoryWithMetadata(
+        profile: ServerProfile,
+        conversationID: String,
+        hostID: String?
+    ) async throws -> (conversation: NativeChatConversationMetadata?, events: [NativeChatEvent])
+
+    func fetchAgentCommands(
+        profile: ServerProfile,
+        agentID: String,
+        cwd: String?,
+        hostID: String?
+    ) async throws -> NativeCachedAgentCommands
+
+    func fetchAgentsCatalog(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> [NativeResumeAgentInfo]
+
+    func fetchPlannerModelsCatalog(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> [NativeChatModelInfo]
+
+    func updatePlannerChatSettings(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        patch: NativePlannerChatSettingsPatch
+    ) async throws -> NativeChatPlannerMetadata?
+
+    func resumeSession(
+        profile: ServerProfile,
+        hostID: String?,
+        payload: NativeResumeSessionRequestPayload
+    ) async throws -> NativeChatSessionMetadata
+
+    func clearPlannerChatHistory(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?
+    ) async throws
+
+    func compactPlannerChat(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        focus: String?
+    ) async throws -> (compacted: Bool, message: String)
+
+    func fetchMcpRegistriesSummary(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> String
 }
 
 public extension NativeChatService {
@@ -1794,6 +2188,86 @@ public extension NativeChatService {
         workspaceID: String?
     ) async throws -> NativeChatGeminiLiveStatus {
         .default
+    }
+
+    func fetchConversationHistoryWithMetadata(
+        profile: ServerProfile,
+        conversationID: String,
+        hostID: String?
+    ) async throws -> (conversation: NativeChatConversationMetadata?, events: [NativeChatEvent]) {
+        let events = try await fetchHistory(
+            profile: profile,
+            target: .conversation(
+                conversationID: conversationID,
+                hostID: hostID,
+                title: "",
+                agentDisplayName: "Claude Code",
+                cwd: nil
+            )
+        )
+        return (nil, events)
+    }
+
+    func fetchAgentCommands(
+        profile: ServerProfile,
+        agentID: String,
+        cwd: String?,
+        hostID: String?
+    ) async throws -> NativeCachedAgentCommands {
+        .empty
+    }
+
+    func fetchAgentsCatalog(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> [NativeResumeAgentInfo] {
+        []
+    }
+
+    func fetchPlannerModelsCatalog(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> [NativeChatModelInfo] {
+        []
+    }
+
+    func updatePlannerChatSettings(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        patch: NativePlannerChatSettingsPatch
+    ) async throws -> NativeChatPlannerMetadata? {
+        nil
+    }
+
+    func resumeSession(
+        profile: ServerProfile,
+        hostID: String?,
+        payload: NativeResumeSessionRequestPayload
+    ) async throws -> NativeChatSessionMetadata {
+        throw NativeChatError.notConfigured
+    }
+
+    func clearPlannerChatHistory(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?
+    ) async throws {}
+
+    func compactPlannerChat(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        focus: String?
+    ) async throws -> (compacted: Bool, message: String) {
+        (false, "Compaction is unavailable.")
+    }
+
+    func fetchMcpRegistriesSummary(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> String {
+        "No MCP registries are currently configured."
     }
     func fetchPlannerQueuedPrompts(
         profile: ServerProfile,
@@ -2617,6 +3091,231 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
         )
     }
 
+    public func fetchConversationHistoryWithMetadata(
+        profile: ServerProfile,
+        conversationID: String,
+        hostID: String?
+    ) async throws -> (conversation: NativeChatConversationMetadata?, events: [NativeChatEvent]) {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.conversationHistoryRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            conversationID: conversationID,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        return try NativeChatEventParser.parseConversationHistoryResponse(data: data)
+    }
+
+    public func fetchAgentCommands(
+        profile: ServerProfile,
+        agentID: String,
+        cwd: String?,
+        hostID: String?
+    ) async throws -> NativeCachedAgentCommands {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.agentCommandsRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            agentID: agentID,
+            cwd: cwd,
+            cookieHeader: cookieHeader
+        ) else {
+            return .empty
+        }
+        do {
+            let (data, _) = try await performData(req, originGuard: originGuard)
+            return NativeCachedAgentCommands.parse(data: data)
+        } catch NativeChatError.notFound {
+            return .empty
+        }
+    }
+
+    public func fetchAgentsCatalog(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> [NativeResumeAgentInfo] {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.agentsListRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ) else {
+            return []
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        return NativeResumeAgentInfo.parseList(data: data)
+    }
+
+    public func fetchPlannerModelsCatalog(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> [NativeChatModelInfo] {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let modelsReq = NativeChatRequestBuilder.plannerModelsRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ) else {
+            return []
+        }
+        let providersReq = NativeChatRequestBuilder.plannerProvidersRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        )
+
+        let (modelsData, _) = try await performData(modelsReq, originGuard: originGuard)
+        var providerItems: [NativePlannerProviderCatalogItem] = []
+        if let providersReq,
+           let (provData, _) = try? await performData(providersReq, originGuard: originGuard),
+           let provRaw = try? JSONSerialization.jsonObject(with: provData, options: []) as? [String: Any],
+           let provArr = provRaw["providers"] as? [[String: Any]] {
+            providerItems = provArr.compactMap(NativePlannerProviderCatalogItem.parse(dictionary:))
+        }
+        guard let raw = try? JSONSerialization.jsonObject(with: modelsData, options: []) as? [String: Any],
+              let modelsArr = raw["models"] as? [[String: Any]] else {
+            return []
+        }
+        let catalog = modelsArr.compactMap(NativePlannerModelCatalogItem.parse(dictionary:))
+        return NativePlannerModelMapper.toModelInfos(
+            models: catalog,
+            providers: providerItems,
+            includeImageModels: true
+        )
+    }
+
+    public func updatePlannerChatSettings(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        patch: NativePlannerChatSettingsPatch
+    ) async throws -> NativeChatPlannerMetadata? {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.plannerUpdateSettingsRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            chatID: chatID,
+            patch: patch,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return nil
+        }
+        return NativeChatPlannerMetadata.parse(dictionary: raw)
+    }
+
+    public func resumeSession(
+        profile: ServerProfile,
+        hostID: String?,
+        payload: NativeResumeSessionRequestPayload
+    ) async throws -> NativeChatSessionMetadata {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.resumeSessionRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            payload: payload,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            throw NativeChatError.serverError(statusCode: 200, message: "Invalid session creation response.")
+        }
+        let sessionDict = (raw["session"] as? [String: Any]) ?? raw
+        guard let parsed = NativeChatSessionMetadata.parse(dictionary: sessionDict) else {
+            throw NativeChatError.serverError(statusCode: 200, message: "Could not read resumed session metadata.")
+        }
+        return parsed
+    }
+
+    public func clearPlannerChatHistory(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?
+    ) async throws {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.plannerClearHistoryRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            chatID: chatID,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        _ = try await performData(req, originGuard: originGuard)
+    }
+
+    public func compactPlannerChat(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        focus: String?
+    ) async throws -> (compacted: Bool, message: String) {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.plannerCompactRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            chatID: chatID,
+            focus: focus,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return (true, "Compaction completed.")
+        }
+        let compacted = (raw["compacted"] as? Bool) ?? true
+        let message = (raw["message"] as? String) ?? (compacted ? "Conversation summarized." : "Nothing to compact yet.")
+        return (compacted, message)
+    }
+
+    public func fetchMcpRegistriesSummary(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> String {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.mcpRegistriesRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeChatError.notConfigured
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let registries = raw["registries"] as? [[String: Any]],
+              !registries.isEmpty else {
+            return "No MCP registries are currently configured. Add one in Settings → MCP Registries."
+        }
+        let lines: [String] = registries.compactMap { reg in
+            guard let name = reg["name"] as? String, !name.isEmpty else { return nil }
+            let url = (reg["url"] as? String) ?? ""
+            let enabled = (reg["enabled"] as? Bool) ?? true
+            let lastError = (reg["lastError"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let toolCount = (reg["toolCount"] as? Int) ?? (reg["toolCount"] as? NSNumber)?.intValue ?? 0
+            let status: String
+            if let lastError, !lastError.isEmpty {
+                status = "[Error: \(lastError)]"
+            } else {
+                status = enabled ? "[Enabled]" : "[Disabled]"
+            }
+            let plural = toolCount == 1 ? "" : "s"
+            return "• \(name) (\(url)) \(status) — \(toolCount) tool\(plural)"
+        }
+        if lines.isEmpty {
+            return "No MCP registries are currently configured. Add one in Settings → MCP Registries."
+        }
+        return "Available MCP Registries:\n\n" + lines.joined(separator: "\n")
+    }
+
     // MARK: - Internal Networking
 
     private func authenticatedContext(
@@ -2829,6 +3528,55 @@ private final class URLSessionStructuredSocket: NativeStructuredSessionSocket, @
             mode: modeID
         ) else {
             return
+        }
+        try await task.send(.string(frame))
+    }
+
+    func sendModel(_ model: String) async throws {
+        guard let frame = NativeChatRequestBuilder.encodeWSSetModelFrame(
+            sessionID: sessionID,
+            model: model
+        ) else {
+            return
+        }
+        try await task.send(.string(frame))
+    }
+
+    func sendEffort(_ effort: String?) async throws {
+        guard let frame = NativeChatRequestBuilder.encodeWSSetEffortFrame(
+            sessionID: sessionID,
+            effort: effort
+        ) else {
+            return
+        }
+        try await task.send(.string(frame))
+    }
+
+    func sendLocalCommand(name: String, args: String) async throws {
+        guard let frame = NativeChatRequestBuilder.encodeWSLocalCommandFrame(
+            sessionID: sessionID,
+            name: name,
+            args: args
+        ) else {
+            return
+        }
+        try await task.send(.string(frame))
+    }
+
+    func sendPermission(
+        requestID: String,
+        choice: NativeChatApprovalChoice,
+        message: String?,
+        answer: NativeChatQuestionAnswer?
+    ) async throws {
+        guard let frame = NativeChatRequestBuilder.encodeWSPermissionFrame(
+            sessionID: sessionID,
+            requestID: requestID,
+            choice: choice,
+            message: message,
+            answer: answer
+        ) else {
+            throw NativeChatError.networkError("Could not encode permission frame.")
         }
         try await task.send(.string(frame))
     }

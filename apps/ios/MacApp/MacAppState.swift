@@ -671,6 +671,7 @@ public final class MacAppState: ObservableObject {
             try? widgetSnapshotStore.save(lockedSnap)
             reloadWidgets()
             redactAllWindowTitles()
+            MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .locked)
             onDidLockDismissPanels?()
         } else {
@@ -967,6 +968,7 @@ public final class MacAppState: ObservableObject {
             pendingShellPresentation = nil
             stagedMovedTabPayloads.removeAll()
             keyWindowTabCapabilities = .empty
+            MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         }
         guard let profile else { return }
@@ -1049,6 +1051,7 @@ public final class MacAppState: ObservableObject {
             pendingShellPresentation = nil
             stagedMovedTabPayloads.removeAll()
             keyWindowTabCapabilities = .empty
+            MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             isAuthenticated = true
             spokenCues.handleServerSwitched()
@@ -1114,6 +1117,7 @@ public final class MacAppState: ObservableObject {
             pendingShellPresentation = nil
             stagedMovedTabPayloads.removeAll()
             keyWindowTabCapabilities = .empty
+            MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             let remaining = serverStore.profiles
             if plan.revokeMTLSIdentity {
@@ -1201,6 +1205,7 @@ public final class MacAppState: ObservableObject {
         pendingShellPresentation = nil
         stagedMovedTabPayloads.removeAll()
         keyWindowTabCapabilities = .empty
+        MacChatImageCache.shared.wipeAll()
         MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         let fallbackCookie = oldOrigin.flatMap { keychain.load(for: $0)?.cookieHeader }
         remotePushManager.unregister(from: profile, fallbackCookieHeader: fallbackCookie)
@@ -2303,6 +2308,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             memoryWipeSequence &+= 1
             authLogoutSequence &+= 1
             pendingShellPresentation = nil
+            MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerDeleted(remainingEmpty: remainingProfiles.isEmpty)
             hubHosts = []
@@ -2388,6 +2394,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             memoryWipeSequence &+= 1
             authLogoutSequence &+= 1
             pendingShellPresentation = nil
+            MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerSwitched()
             hubHosts = []

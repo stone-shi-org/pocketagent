@@ -604,7 +604,7 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       every session is listed.
     - Five chats per project and five projects before "Show more", like the web. Active rows never count as hidden.
     - The list setting its selection to nil (selected row collapsed or filtered out) must not close the open chat.
-  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-435, PA-436, PA-437):** Replaces stacked chat headers and chip strips with a single
+  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-435, PA-436, PA-437, PA-439):** Replaces stacked chat headers and chip strips with a single
     native macOS window toolbar (`.windowToolbarStyle(.unified(showsTitle: true))`, pure rules in
     `Sources/PocketAgentCore/MacToolbarModel.swift`) paired with a quiet HIG-aligned source-list sidebar + bottom usage
     line (`MacNativeHomeView.swift`, `MacUsageView.swift`, `MacSidebarModel.swift`), the Workspace Inspector **Info** tab
@@ -666,13 +666,70 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         line (e.g. `"Read 4 files, ran 2 searches"`), while failures (`.error` / `.denied`) remain visible in red with explicit
         `"Failed"` / `"Denied"` text labels and running calls stay live. VoiceOver reads each activity line's state and
         disclosure state (`MacTranscriptActivityFormatter`).
-    - **One floating composer & neutral approval cards (PA-436):**
+      - *One floating composer & neutral approval cards (PA-436, PA-439):*
       - One rounded floating field (`RoundedRectangle`, Liquid Glass on macOS 26 over scrollable transcript content,
         `.regularMaterial` on macOS 14/15, solid fill under Reduce Transparency) holding **Attach**, **Approval mode**,
-        **Dictate**, and **Send / Stop** (Send becomes Stop while a turn runs with no draft, and queues when a draft exists).
+        one quiet **Model & effort** control (`MacComposerModelButton`), **Dictate**, and **Send / Stop** (Send becomes Stop
+        while a turn runs with no draft, and queues when a draft exists) — zero extra composer rows.
       - Approval cards use a neutral card frame with one prominent **Allow** button and a plain **Deny** button; the full
         command stays visible without 3-line clipping, and **Allow** stays fail-closed disabled for truncated or unloaded
-        (`isInputLoaded == false`) inputs alongside **Open Full Web**.
+        (`isInputLoaded == false`) inputs alongside **Open Full Web**. Coding-session `AskUserQuestion` prompts render
+        natively via `MacQuestionApprovalFormView` (single/multi-select + `"Other"` text, explicit Submit/Decline over WS
+        `permission`, zero timers, never auto-answered; falls back to **Answer in Full Web** when disconnected).
+    - **Native chat parity with web (PA-439):** Shared Foundation-only parsers and policy rules live in `PocketAgentCore`
+      (`NativeChatSlashCommands.swift`, `NativeChatImageRefs.swift`, `NativeChatParityModels.swift`, extended
+      `NativeChatHeaderModels.swift`, `NativeChatClient.swift`, `NativeChatStore.swift`, `MacSessionTabModel.swift`,
+      `MacToolbarModel.swift`) so iPhone/iPad (`PocketAgentUI`) stay unchanged while keeping the core logic reusable:
+      - *Floating "Latest" button:* `MacScrollViewPositionTracker` tracks pin-to-bottom across every chat (including
+        programmatic scroll-to-bottom grace window); `MacNativeChatView` shows a floating glass capsule **Latest** button
+        above the composer strictly when scrolled away from the end (`NativeChatLatestScrollPolicy`), respecting Reduce
+        Motion and Reduce Transparency.
+      - *Model, effort & thinking picker:* Single quiet `MacComposerModelButton` next to approval mode in the composer.
+        `NativeChatModelInfo` parses `supportsEffort`, free-form `supportedEffortLevels` (never hard-coded), `description`,
+        `group`, and `imageOnly`; `NativeChatEventParser` handles `effort_changed` (including explicit `null` for Default).
+        Effort and Thinking controls hide automatically when `!supportsEffort`. Coding sessions switch via WS `model` and
+        `effort` (and explicitly state *"Changes apply to the next prompt."*), while ended/conversation targets store
+        pre-resume overrides (`NativeResumeModelResolver`). Pocket Agent chats load `GET [/h/<hostId>]/api/planner/models`
+        + `/providers` (`NativePlannerModelMapper`) and persist via `PATCH [/h/<hostId>]/api/planner/chats/:id`
+        (`modelId`, `effort`, `thinking`).
+      - *Resume finished chats & past conversations:* Ended coding sessions with an `agentSessionId` and `.conversation`
+        targets keep the composer enabled (`NativeChatResumePolicy`). Sending uploads any staged attachments, guards against
+        double sends via `NativeResumeSingleFlightGuard`, creates a session via `POST [/h/<hostId>]/api/sessions` with
+        `resumeAgentSessionId`, `forkSession: false`, `transport: "structured"`, the same agent, folder, clamped title,
+        optional chosen model/effort, and exact approval carry-over (`skipPermissions` strictly mirrors the ended session's
+        own setting and is always `false` for `.conversation`, with the orange `"Auto-approve"` notice visible beforehand).
+        On success, `MacSessionTabStore.replaceTabWithResumedSession` replaces the tab in place, updates sidebar selection,
+        and delivers the prompt + uploaded attachment IDs to the new live session; on failure, draft and staged attachments
+        stay intact with the error reason. While `resuming == true` after a server restart, the composer waits instead of
+        creating a duplicate session; non-resumable sessions explain why in the status line and placeholder.
+      - *Slash commands & local-command interception:* Typing `/` at the start opens `MacSlashCommandPickerView` with name,
+        argument hint, description, source, Full-Web-only cue, and dimmed non-selectable terminal-only entries with reasons.
+        Keyboard navigation (`↑`, `↓`, `Return`, `Tab`, `Escape`) and single-line prompt history (`↑`/`↓`) run through
+        `MacComposerKeyEventMonitor` (IME-safe `hasMarkedText()` check, Swift 6 `Sendable`-safe `Bool` return out of
+        `MainActor.assumeIsolated`). `commands_available` replaces the entire live list (not a merge), falling back to
+        `GET [/h/<hostId>]/api/agents/:id/commands` before live commands arrive and on ended sessions; Pocket Agent chats use
+        `PLANNER_SLASH_COMMANDS`. `NativeSlashCommandEngine.interceptCodingSessionSend` / `interceptPlannerChatSend`
+        guarantee web-local and terminal-only commands are never sent to the agent as plain text (supported natively, routed
+        via WS `local_command`, or surfaced as `"Full Web only"` / unavailable with an inline explanation).
+      - *Inline images & memory-only cache:* Assistant Markdown replies split prose around `![alt](href)` (ignoring inline
+        code backticks) via `NativeChatImageRefParser` (mirroring `session-image-refs.ts` and `artifact-refs.ts`), resolving
+        relative, absolute, and `file://` paths to `GET [/h/<hostId>]/api/sessions/:id/file?path=` or
+        `/api/conversations/:id/file?path=` and Pocket Agent `artifact:`/`artifacts/` refs to
+        `/api/planner/chats/:id/artifacts/file?name=`, refusing `..` traversal, backslashes, control chars, and foreign
+        `file://` URLs. Remote `http(s)://` images are never fetched automatically and render as quiet clickable links.
+        `user_prompt.image` renders below the prompt bubble and `tool_result.image` renders inside the expanded tool row.
+        `MacChatImageCache` enforces `OriginGuard` + `SameOriginRedirectDelegate` on an ephemeral `URLSession` (`urlCache = nil`),
+        caps downloads at 12 MiB, decodes/downsamples bitmaps off the main thread (`ImageIO`), opens any image in Quick Look
+        via `MacQuickLookPresenter.presentInlineData` (staging `0700`/`0600` temp files wiped on panel close/lock), uses alt
+        text for VoiceOver, displays filenames on missing images, and wipes completely from RAM on App Lock, logout, server
+        switch, origin edit, and server deletion (`MacAppState` all 7 wipe sites, alongside `NativeChatStore`'s command lists,
+        image maps, compaction summaries, prompt history, and suggestions).
+      - *Additional Part 6 parity shipped in PA-439:* Native `AskUserQuestion` form, collapsible compaction summaries
+        preserving `context_compaction.summary` (`MacCompactionSummaryRow`), monospaced `command_output` blocks
+        (`MacCommandOutputRow`), Copy / Export Conversation as Markdown (`/export` + window More menu via
+        `NativeChatTranscriptExporter`), follow-up suggestion chips (`turn_suggestions` / `prompt_suggestion`), and Up/Down
+        prompt history. Remaining web-only items (per-turn changed-files box with Undo this turn, Mermaid/LaTeX math, `@`
+        file mentions, and Page Watch `page_delta` notes) remain follow-ups.
     - **Always-visible rules (never hidden solely in the inspector or a menu):**
       - *Auto-approve / auto-approved edits:* always visible inside the chat composer as `"Ask first"` (neutral) or
         `"Auto-approve"` / `"Edits auto-approved"` in orange with its shield icon (`MacToolbarModel.resolveComposerApprovalMode`,

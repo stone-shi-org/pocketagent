@@ -127,6 +127,7 @@ public enum MacComposerStatusKind: String, Equatable, Hashable, Sendable {
     case resuming
     case rateLimit
     case usageWarning
+    case cannotResume
     case recoveredDraft
 }
 
@@ -927,7 +928,20 @@ public enum MacToolbarModel {
                 skipPermissionsEnabled: false
             )
 
-        case .conversation, .terminalSession, .notesVault, .docWorkspace:
+        case .conversation:
+            return MacComposerApprovalModePresentation(
+                kind: .askFirst,
+                label: "Ask first",
+                systemImage: "checkmark.shield",
+                isWarning: false,
+                headline: "Ask first",
+                explanation: "Continuing this conversation starts a new session that asks for your approval before running tools or making changes. PocketAgent never auto-approves requests on a timer.",
+                additionalDetails: [],
+                supportsModeSelection: false,
+                skipPermissionsEnabled: false
+            )
+
+        case .terminalSession, .notesVault, .docWorkspace:
             return nil
         }
     }
@@ -965,7 +979,8 @@ public enum MacToolbarModel {
         hasRecoveredDraft: Bool = false,
         now: Date = Date(),
         locale: Locale = .current,
-        timeZone: TimeZone = .current
+        timeZone: TimeZone = .current,
+        cannotResumeReason: String? = nil
     ) -> MacComposerStatusLine? {
         guard !isLocked else { return nil }
 
@@ -1059,6 +1074,17 @@ public enum MacToolbarModel {
                 systemImage: "gauge.with.dots.needle.67percent",
                 tone: .orange,
                 showsOpenInspectorInfoAction: true
+            )
+        }
+
+        if let cannotReason = nonEmpty(cannotResumeReason) {
+            return MacComposerStatusLine(
+                id: "session.cannotResume",
+                kind: .cannotResume,
+                text: cannotReason,
+                systemImage: "info.circle",
+                tone: .secondary,
+                showsOpenFullWebAction: true
             )
         }
 
