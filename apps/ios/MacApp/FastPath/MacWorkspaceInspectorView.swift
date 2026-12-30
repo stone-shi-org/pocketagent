@@ -4,37 +4,47 @@ import Foundation
 import PocketAgentCore
 import SwiftUI
 
-/// Native macOS 14+ Docked Side-by-Side Workspace Inspector pane (PA-401).
+/// Native macOS 14+ Docked Side-by-Side Workspace Inspector pane (PA-401, PA-434).
 ///
-/// Hosts all four inspector tabs inside `MacShellWindowView` using shared
-/// Foundation-only `PocketAgentCoreMac` clients & stores:
-/// - **Diff**: Live Git Diff (`SessionDiffAPIClient` + `GitDiffParser`) with
-///   line-level **Ask Agent** pre-filling the adjacent WebView composer via
+/// Hosts all five inspector tabs inside `MacShellWindowView` (docked or as a sheet
+/// in narrow windows) using shared Foundation-only `PocketAgentCoreMac` clients & stores:
+/// - **Info**: Quiet session details, usage meters, background tasks, changed files,
+///   standing notices, and Pocket Agent workspace / Gemini Live / parent-chat controls.
+/// - **Changes (Diff)**: Live Git Diff (`SessionDiffAPIClient` + `GitDiffParser`) with
+///   line-level **Ask Agent** pre-filling the adjacent composer via
 ///   `pocketagent:native-diff-ask-agent` (pre-fill only, NEVER auto-sends).
 /// - **Files**: Workspace File Browser & syntax-highlighted Code Reader
 ///   (`NativeFileBrowserStore` + `CodeReaderSyntaxHighlighter`) with line-tap
 ///   **Ask Agent** pre-fill (never auto-sends).
+/// - **Artifacts**: Session / Planner artifacts list (`SessionDiffAPIClient.fetchArtifacts`)
+///   opening same-origin previews into an ephemeral temp directory cleaned on dismiss/logout.
 /// - **Terminal**: Paired PTY Terminal (`NativeTerminalStore` + `NativeTerminalClient`
 ///   + `NativeSessionLauncherClient`) attaching to an existing shell in the same
 ///   project/worktree or starting a new shell (`skipPermissions: false`).
-/// - **Artifacts**: Session / Planner artifacts list (`SessionDiffAPIClient.fetchArtifacts`)
-///   opening same-origin previews into an ephemeral temp directory cleaned on dismiss/logout.
 ///
-/// Strictly memory-only: all diff, file, terminal, and artifact buffers wipe immediately
-/// on logout (`appState.authLogoutSequence` / `isAuthenticated == false`), server switch
-/// (`profile.id` change), server deletion, or inspector close. All host/session transitions
-/// route through `MacInspectorSessionState` with monotonic generation tokens so stale or
-/// cross-server responses are strictly discarded.
+/// Strictly memory-only: all session metadata, diff, file, terminal, and artifact buffers
+/// wipe immediately on App Lock, logout (`appState.authLogoutSequence` /
+/// `isAuthenticated == false`), server switch (`profile.id` change), server deletion,
+/// or inspector close. All host/session transitions route through `MacInspectorSessionState`
+/// with monotonic generation tokens so stale or cross-server responses are strictly discarded.
 public struct MacWorkspaceInspectorView: View {
     @ObservedObject var appState: MacAppState
     @ObservedObject var inspectorStore: WorkspaceInspectorStore
     @ObservedObject var bridgeController: MacShellWindowBridgeController
+    @ObservedObject var chatStore: NativeChatStore
+    @ObservedObject var usageStore: NativeUsageStore
+    @ObservedObject var homeStore: NativeHomeStore
 
     public let profile: ServerProfile
+    public let isSheet: Bool
     public let onOpenWorktreeManager: (String?) -> Void
     public let onOpenFullDiffViewer: (DiffViewerOpenRequest) -> Void
     public let onOpenFullFileBrowser: (FileBrowserOpenRequest) -> Void
     public let onOpenRouteInWindow: (String) -> Void
+    public let onSelectTarget: ((FastPathTargetSelection) -> Void)?
+    public let onOpenDocWorkspace: ((String, String, String?) -> Void)?
+    public let onOpenVoiceMode: (() -> Void)?
+    public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onToast: (NativeToastPayload) -> Void
 
     @StateObject private var fileBrowserStore: NativeFileBrowserStore
@@ -43,36 +53,57 @@ public struct MacWorkspaceInspectorView: View {
     private let diffClient: SessionDiffAPIClient
     private let fleetClient: NativeFleetClient
     private let launcherClient: NativeSessionLauncherClient
+    private let chatClient: NativeChatClient
 
-    // Strictly in-memory session, diff, artifact, and generation state
+    // Strictly in-memory session, diff, artifact, info, and generation state
     @State private var sessionState: MacInspectorSessionState
     @State private var activeQuickLookHandle: MacQuickLookPresentationHandle?
+    @State private var rateLimitScheduledSuccess: Bool = false
+    @State private var isSchedulingRateLimitContinue: Bool = false
+    @State private var isUpdatingDocWorkspace: Bool = false
 
     public init(
         appState: MacAppState,
         inspectorStore: WorkspaceInspectorStore,
         bridgeController: MacShellWindowBridgeController,
+        chatStore: NativeChatStore,
+        usageStore: NativeUsageStore,
+        homeStore: NativeHomeStore,
         profile: ServerProfile,
+        isSheet: Bool = false,
         onOpenWorktreeManager: @escaping (String?) -> Void,
         onOpenFullDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
         onOpenFullFileBrowser: @escaping (FileBrowserOpenRequest) -> Void,
         onOpenRouteInWindow: @escaping (String) -> Void,
+        onSelectTarget: ((FastPathTargetSelection) -> Void)? = nil,
+        onOpenDocWorkspace: ((String, String, String?) -> Void)? = nil,
+        onOpenVoiceMode: (() -> Void)? = nil,
+        onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onToast: @escaping (NativeToastPayload) -> Void
     ) {
         self.appState = appState
         self.inspectorStore = inspectorStore
         self.bridgeController = bridgeController
+        self.chatStore = chatStore
+        self.usageStore = usageStore
+        self.homeStore = homeStore
         self.profile = profile
+        self.isSheet = isSheet
         self.onOpenWorktreeManager = onOpenWorktreeManager
         self.onOpenFullDiffViewer = onOpenFullDiffViewer
         self.onOpenFullFileBrowser = onOpenFullFileBrowser
         self.onOpenRouteInWindow = onOpenRouteInWindow
+        self.onSelectTarget = onSelectTarget
+        self.onOpenDocWorkspace = onOpenDocWorkspace
+        self.onOpenVoiceMode = onOpenVoiceMode
+        self.onOpenBrowser = onOpenBrowser
         self.onToast = onToast
 
         let cookieProvider = appState.cookieProvider
         self.diffClient = SessionDiffAPIClient(cookieProvider: cookieProvider)
         self.fleetClient = NativeFleetClient(cookieProvider: cookieProvider)
         self.launcherClient = NativeSessionLauncherClient(cookieProvider: cookieProvider)
+        self.chatClient = NativeChatClient(cookieProvider: cookieProvider)
         _fileBrowserStore = StateObject(
             wrappedValue: NativeFileBrowserStore(
                 service: NativeFileBrowserClient(cookieProvider: cookieProvider)
@@ -146,6 +177,47 @@ public struct MacWorkspaceInspectorView: View {
         sessionState.matchingWorkspaceShells
     }
 
+    /// True when the inspector's active `(sessionID, kind, hostID)` matches the live
+    /// `chatStore.target` so Info reads streaming context/modes/tasks/spend directly
+    /// without opening duplicate streams.
+    private var isInspectingActiveChatStore: Bool {
+        guard let selectedID = sessionState.selectedSessionID,
+              let chatTarget = chatStore.target else {
+            return false
+        }
+        switch (sessionState.selectedSessionKind, chatTarget) {
+        case (.session, .codingSession(let sid, let hid, _, _, _, _, _)):
+            return sid == selectedID && (profile.kind != .hub || hid == effectiveHostID)
+        case (.plannerChat, .plannerChat(let cid, let hid, _, _, _)):
+            return cid == selectedID && (profile.kind != .hub || hid == effectiveHostID)
+        default:
+            return false
+        }
+    }
+
+    private var resolvedHostLabel: String? {
+        if profile.kind == .hub {
+            if let hid = effectiveHostID {
+                if let match = sessionState.hosts.first(where: { $0.id == hid })
+                    ?? homeStore.hosts.first(where: { $0.id == hid }) {
+                    return match.label
+                }
+                return hid
+            }
+            return homeStore.selectedHostLabel ?? profile.name
+        }
+        return profile.name
+    }
+
+    private var resolvedProjects: [FleetProjectItem] {
+        !homeStore.projects.isEmpty ? homeStore.projects : sessionState.projects
+    }
+
+    private var inspectorSelectionTag: String {
+        guard let sid = sessionState.selectedSessionID else { return "" }
+        return sessionState.selectedSessionKind == .plannerChat ? "p:\(sid)" : "s:\(sid)"
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             headerBar
@@ -155,9 +227,11 @@ public struct MacWorkspaceInspectorView: View {
                     Image(systemName: "lock.fill")
                         .font(.title2)
                         .foregroundStyle(.secondary)
-                    Text("Signed Out")
+                    Text(appState.isLocked ? "Locked" : "Signed Out")
                         .font(.headline)
-                    Text("Sign in to \(profile.name) to inspect live diffs, files, terminals, or artifacts.")
+                    Text(appState.isLocked
+                        ? "Unlock PocketAgent to inspect session details, diffs, files, terminals, or artifacts."
+                        : "Sign in to \(profile.name) to inspect session details, diffs, files, terminals, or artifacts.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -167,14 +241,16 @@ public struct MacWorkspaceInspectorView: View {
             } else {
                 Group {
                     switch inspectorStore.selectedTab {
+                    case .info:
+                        infoTabView
                     case .diff:
                         diffTabView
                     case .code:
                         filesTabView
-                    case .terminal:
-                        terminalTabView
                     case .artifacts:
                         artifactsTabView
+                    case .terminal:
+                        terminalTabView
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -200,8 +276,15 @@ public struct MacWorkspaceInspectorView: View {
             Task { await refreshActiveTabContent() }
         }
         .onChange(of: inspectorStore.diffAutoRefreshToken) { _, _ in
-            guard appState.isAuthenticated, !appState.isLocked, inspectorStore.selectedTab == .diff else { return }
+            guard appState.isAuthenticated,
+                  !appState.isLocked,
+                  inspectorStore.selectedTab == .diff || inspectorStore.selectedTab == .info else { return }
             Task { await refreshActiveTabContent() }
+        }
+        .onChange(of: chatStore.effectiveRateLimit) { _, limit in
+            if limit == nil {
+                rateLimitScheduledSuccess = false
+            }
         }
         .onChange(of: appState.authLogoutSequence) { _, _ in
             wipeAllMemory(nextProfileID: profile.id)
@@ -299,13 +382,25 @@ public struct MacWorkspaceInspectorView: View {
                 .disabled(!appState.isAuthenticated)
                 .help("Refresh Inspector")
 
-                Button {
-                    inspectorStore.closeInspector()
-                } label: {
-                    Image(systemName: "xmark")
+                if isSheet {
+                    Button("Done") {
+                        inspectorStore.closeInspector()
+                    }
+                    .controlSize(.small)
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .help("Close Inspector (Esc / ⌘⌥I)")
+                    .accessibilityIdentifier("macInspector.sheetDoneButton")
+                } else {
+                    Button {
+                        inspectorStore.closeInspector()
+                    } label: {
+                        Image(systemName: "xmark")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Close Inspector (⌘⌥I)")
+                    .accessibilityLabel("Close Inspector")
+                    .accessibilityIdentifier("macInspector.closeButton")
                 }
-                .buttonStyle(.borderless)
-                .help("Close Inspector (⌘⌥I)")
             }
 
             if appState.isAuthenticated {
@@ -333,21 +428,37 @@ public struct MacWorkspaceInspectorView: View {
                         .frame(maxWidth: 130)
                     }
 
-                    if !sessionState.sessions.isEmpty {
+                    if !sessionState.sessions.isEmpty || !sessionState.plannerChats.isEmpty {
                         Picker(
                             "Session",
                             selection: Binding(
-                                get: { sessionState.selectedSessionKind == .session ? (sessionState.selectedSessionID ?? "") : "" },
-                                set: { newID in
-                                    guard !newID.isEmpty else { return }
-                                    if selectSessionInInspector(sessionID: newID, kind: .session) {
+                                get: { inspectorSelectionTag },
+                                set: { newTag in
+                                    guard newTag.count > 2 else { return }
+                                    let kind: DiffViewerTargetKind = newTag.hasPrefix("p:") ? .plannerChat : .session
+                                    let id = String(newTag.dropFirst(2))
+                                    if selectSessionInInspector(sessionID: id, kind: kind) {
                                         Task { await refreshActiveTabContent() }
                                     }
                                 }
                             )
                         ) {
-                            ForEach(sessionState.sessions) { session in
-                                Text(session.title).tag(session.sessionID)
+                            if !sessionState.sessions.isEmpty {
+                                Section("Coding Sessions") {
+                                    ForEach(sessionState.sessions) { session in
+                                        Text(session.title).tag("s:\(session.sessionID)")
+                                    }
+                                }
+                            }
+                            if !sessionState.plannerChats.isEmpty {
+                                Section("Pocket Agent Chats") {
+                                    ForEach(sessionState.plannerChats) { chat in
+                                        let label = (chat.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                                            ? chat.title!
+                                            : chat.workspaceName
+                                        Text(label).tag("p:\(chat.chatID)")
+                                    }
+                                }
                             }
                         }
                         .labelsHidden()
@@ -363,18 +474,282 @@ public struct MacWorkspaceInspectorView: View {
                     set: { inspectorStore.selectTab($0) }
                 )
             ) {
-                ForEach(WorkspaceInspectorTab.allCases) { tab in
-                    Text(tab.title).tag(tab)
+                ForEach(WorkspaceInspectorTab.macTabs) { tab in
+                    Text(tab.macTitle).tag(tab)
                 }
             }
             .pickerStyle(.segmented)
+            .controlSize(.small)
             .labelsHidden()
+            .accessibilityIdentifier("macInspector.tabPicker")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(Color(nsColor: .controlBackgroundColor))
         .overlay(alignment: .bottom) {
             Divider()
+        }
+    }
+
+    // MARK: - Tab 0: Session Info (PA-434)
+
+    private var infoTabView: some View {
+        TimelineView(.periodic(from: .now, by: 30.0)) { context in
+            let snapshot = buildInfoSnapshot(now: context.date)
+            let canEditLiveChatMode = isInspectingActiveChatStore
+                && sessionState.selectedSessionKind == .session
+                && chatStore.sessionIsLive
+                && chatStore.connectionBadgeState == .connected
+                && !chatStore.availableModes.isEmpty
+            let effectiveModes = isInspectingActiveChatStore ? chatStore.availableModes : []
+            let effectiveModeID = isInspectingActiveChatStore
+                ? chatStore.effectiveModeID
+                : sessionState.fetchedSessionMetadata?.agentMode
+            let effectiveModeLabel = isInspectingActiveChatStore
+                ? (chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID)
+                : sessionState.fetchedSessionMetadata?.agentMode
+            let effectiveSkipPermissions: Bool = {
+                if isInspectingActiveChatStore {
+                    return chatStore.sessionMetadata?.skipPermissionsEnabled
+                        ?? activeSessionItem?.skipPermissionsEnabled
+                        ?? false
+                }
+                return sessionState.fetchedSessionMetadata?.skipPermissionsEnabled
+                    ?? activeSessionItem?.skipPermissionsEnabled
+                    ?? false
+            }()
+
+            MacWorkspaceInspectorInfoView(
+                snapshot: snapshot,
+                isLoading: sessionState.isLoadingInfo || (isInspectingActiveChatStore && chatStore.isLoadingHistory),
+                isLocked: appState.isLocked,
+                availableModes: effectiveModes,
+                currentModeID: effectiveModeID,
+                currentModeLabel: effectiveModeLabel,
+                canChangeMode: canEditLiveChatMode,
+                skipPermissionsEnabled: effectiveSkipPermissions,
+                isSchedulingRateLimitContinue: isInspectingActiveChatStore
+                    ? chatStore.isSchedulingRateLimitContinue
+                    : isSchedulingRateLimitContinue,
+                rateLimitScheduledSuccess: rateLimitScheduledSuccess,
+                isCancellingWakeTimer: isInspectingActiveChatStore ? chatStore.isCancellingWakeTimer : false,
+                isUpdatingDocWorkspace: isInspectingActiveChatStore
+                    ? chatStore.isUpdatingDocWorkspace
+                    : isUpdatingDocWorkspace,
+                onPickAgentMode: canEditLiveChatMode ? { pickedModeID in
+                    Task { @MainActor in
+                        await chatStore.setAgentMode(pickedModeID, profile: profile)
+                    }
+                } : nil,
+                onScheduleContinueAfterLimit: {
+                    Task { @MainActor in
+                        await handleScheduleContinueAfterLimit()
+                    }
+                },
+                onInterruptBackgroundTasks: snapshot.hasActiveBackgroundTasks ? {
+                    Task { @MainActor in
+                        await handleInterruptBackgroundTasks()
+                    }
+                } : nil,
+                onCancelWakeTimer: (isInspectingActiveChatStore && sessionState.selectedSessionKind == .plannerChat) ? {
+                    Task { @MainActor in
+                        await chatStore.cancelPlannerWakeTimer(profile: profile)
+                    }
+                } : nil,
+                onSelectTarget: { nextTarget in
+                    if let onSelectTarget {
+                        onSelectTarget(nextTarget)
+                    } else {
+                        onOpenRouteInWindow(nextTarget.fullWebHashRoute)
+                    }
+                },
+                onOpenParentChat: { parentID in
+                    let workspaceName = (isInspectingActiveChatStore
+                        ? chatStore.plannerMetadata?.workspaceName
+                        : sessionState.fetchedPlannerMetadata?.workspaceName)
+                        ?? sessionState.activePlannerChatItem?.workspaceName
+                    let parentTarget = FastPathTargetSelection.plannerChat(
+                        chatID: parentID,
+                        hostID: effectiveHostID,
+                        title: "Parent Chat",
+                        workspaceName: workspaceName
+                    )
+                    if let onSelectTarget {
+                        onSelectTarget(parentTarget)
+                    } else {
+                        onOpenRouteInWindow(parentTarget.fullWebHashRoute)
+                    }
+                },
+                onOpenFileInDiff: { relativePath in
+                    sessionState.selectedDiffFilePath = relativePath
+                    inspectorStore.selectTab(.diff)
+                },
+                onOpenFileInCodeReader: { relativePath in
+                    sessionState.selectedFilePath = relativePath
+                    sessionState.selectedCodeLine = nil
+                    inspectorStore.selectTab(.code)
+                },
+                onOpenArtifactsTab: {
+                    inspectorStore.selectTab(.artifacts)
+                },
+                onOpenDocWorkspace: { wsID, wsName in
+                    if let onOpenDocWorkspace {
+                        onOpenDocWorkspace(wsID, wsName, effectiveHostID)
+                    } else {
+                        let hash = FastPathRouteBuilder.homeHash(hostID: effectiveHostID)
+                        onOpenRouteInWindow(hash)
+                    }
+                },
+                onAttachDocWorkspace: sessionState.selectedSessionKind == .plannerChat ? { docWorkspaceID in
+                    Task { @MainActor in
+                        await handleAttachDocWorkspace(docWorkspaceID)
+                    }
+                } : nil,
+                onBrowseHostDirectory: sessionState.selectedSessionKind == .plannerChat ? { path in
+                    if isInspectingActiveChatStore {
+                        return try await chatStore.browseHostDirectory(path: path, profile: profile)
+                    }
+                    return try await chatClient.browseHostDirectory(
+                        profile: profile,
+                        hostID: effectiveHostID,
+                        path: path
+                    )
+                } : nil,
+                onCreateAndAttachDocWorkspace: sessionState.selectedSessionKind == .plannerChat ? { pickedPath, shouldCreate in
+                    Task { @MainActor in
+                        await handleCreateAndAttachDocWorkspace(path: pickedPath, createPath: shouldCreate)
+                    }
+                } : nil,
+                onOpenVoiceMode: onOpenVoiceMode,
+                onOpenSharedBrowser: { browser in
+                    let req = browser.openRequest(
+                        hostID: effectiveHostID,
+                        hostLabel: resolvedHostLabel
+                    )
+                    if let onOpenBrowser {
+                        onOpenBrowser(req)
+                    } else {
+                        onOpenRouteInWindow(FastPathRouteBuilder.browserHash(
+                            browserID: browser.id,
+                            hostID: effectiveHostID
+                        ))
+                    }
+                },
+                onToast: onToast
+            )
+        }
+    }
+
+    private func buildInfoSnapshot(now: Date) -> WorkspaceInspectorInfoSnapshot {
+        guard let selectedID = sessionState.selectedSessionID, !selectedID.isEmpty else {
+            return .empty
+        }
+
+        let live = isInspectingActiveChatStore
+        switch sessionState.selectedSessionKind {
+        case .session:
+            let sessionMeta = live ? chatStore.sessionMetadata : sessionState.fetchedSessionMetadata
+            let backgroundTasks: [NativeChatBackgroundTaskItem] = {
+                if live { return chatStore.backgroundTasks }
+                let cmds = sessionMeta?.backgroundCommands ?? []
+                return cmds.enumerated().map { idx, cmd in
+                    .command(id: "cmd-\(idx)-\(cmd.hashValue)", command: cmd)
+                }
+            }()
+            let artifactsTotal = live
+                ? max(chatStore.artifactsTotalCount, sessionState.artifacts.count)
+                : max(sessionState.fetchedArtifactsSummary.totalCount, sessionState.artifacts.count)
+            let primaryArtifacts = live
+                ? chatStore.primaryArtifactCount
+                : sessionState.fetchedArtifactsSummary.primaryCount
+            let artifactsSupported = live
+                ? (chatStore.artifactsSupported || !sessionState.artifacts.isEmpty)
+                : (sessionState.fetchedArtifactsSummary.supported || !sessionState.artifacts.isEmpty)
+            let statusLabel: String? = live
+                ? chatStore.sessionStatusBadge.label
+                : sessionMeta.map { meta in
+                    if meta.resuming { return "Resuming" }
+                    if meta.busy { return "Running" }
+                    return meta.isLive ? "Idle" : meta.status.capitalized
+                }
+
+            return WorkspaceInspectorInfoBuilder.buildCodingSessionSnapshot(
+                profile: profile,
+                hostLabel: resolvedHostLabel,
+                selectedHostID: effectiveHostID,
+                session: sessionMeta,
+                fallbackSessionItem: activeSessionItem,
+                projects: resolvedProjects,
+                availableModels: live ? chatStore.availableModels : [],
+                activeModelID: live ? chatStore.activeModelID : sessionMeta?.model,
+                currentModeID: live ? chatStore.effectiveModeID : sessionMeta?.agentMode,
+                currentModeLabel: live ? (chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID) : sessionMeta?.agentMode,
+                contextUsage: live ? chatStore.contextUsage : nil,
+                usageProviders: usageStore.providers,
+                rateLimit: live ? chatStore.effectiveRateLimit : sessionMeta?.rateLimit,
+                observedSpend: live ? chatStore.observedSpendSummary : nil,
+                backgroundTasks: backgroundTasks,
+                diffFiles: sessionState.diffDocument.files,
+                touchedFiles: live ? chatStore.touchedFiles : [],
+                artifactsCount: artifactsTotal,
+                primaryArtifactsCount: primaryArtifacts,
+                artifactsSupported: artifactsSupported,
+                sharedBrowser: live ? chatStore.sharedBrowser : sessionState.fetchedSharedBrowser,
+                sessionStatusLabel: statusLabel,
+                now: now
+            )
+
+        case .plannerChat:
+            let plannerMeta = live ? chatStore.plannerMetadata : sessionState.fetchedPlannerMetadata
+            let docWorkspaces = live ? chatStore.docWorkspaces : sessionState.fetchedDocWorkspaces
+            let attachedWorkspace: NativeChatAttachedDocWorkspace? = {
+                if live { return chatStore.attachedDocWorkspace }
+                guard let id = plannerMeta?.docWorkspaceId, !id.isEmpty else { return nil }
+                if let match = docWorkspaces.first(where: { $0.id == id }) {
+                    return match
+                }
+                return NativeChatAttachedDocWorkspace(
+                    id: id,
+                    name: plannerMeta?.docWorkspaceName ?? id,
+                    autoApproveEdits: plannerMeta?.docWorkspaceAutoApproveEdits ?? false
+                )
+            }()
+            let backgroundTasks: [NativeChatBackgroundTaskItem] = {
+                if live { return chatStore.backgroundTasks }
+                var items = sessionState.fetchedPlannerSubagents
+                if let timer = plannerMeta?.pendingWakeTimer {
+                    items.insert(.wakeTimer(id: "wake-\(timer.dueAtMs)", dueAtMs: timer.dueAtMs, delaySeconds: timer.delaySeconds), at: 0)
+                }
+                return items
+            }()
+            let artifactsTotal = live
+                ? max(chatStore.artifactsTotalCount, sessionState.artifacts.count)
+                : max(sessionState.fetchedArtifactsSummary.totalCount, sessionState.artifacts.count)
+            let statusLabel: String? = live
+                ? chatStore.sessionStatusBadge.label
+                : (plannerMeta?.busy == true ? "Running" : nil)
+
+            return WorkspaceInspectorInfoBuilder.buildPlannerChatSnapshot(
+                profile: profile,
+                hostLabel: resolvedHostLabel,
+                selectedHostID: effectiveHostID,
+                planner: plannerMeta,
+                fallbackPlannerItem: sessionState.activePlannerChatItem,
+                availableModels: live ? chatStore.availableModels : [],
+                activeModelID: live ? chatStore.activeModelID : plannerMeta?.lastModelId,
+                attachedDocWorkspace: attachedWorkspace,
+                attachedDocWorkspaceFileCount: live ? chatStore.attachedDocWorkspaceFileCount : sessionState.fetchedDocWorkspaceFileCount,
+                docWorkspaces: docWorkspaces,
+                artifactsCount: artifactsTotal,
+                geminiLiveStatus: live ? chatStore.geminiLiveStatus : sessionState.fetchedGeminiLiveStatus,
+                contextUsage: live ? chatStore.contextUsage : nil,
+                usageProviders: usageStore.providers,
+                observedSpend: live ? chatStore.observedSpendSummary : nil,
+                backgroundTasks: backgroundTasks,
+                sharedBrowser: live ? chatStore.sharedBrowser : sessionState.fetchedSharedBrowser,
+                sessionStatusLabel: statusLabel,
+                now: now
+            )
         }
     }
 
@@ -411,97 +786,115 @@ public struct MacWorkspaceInspectorView: View {
                     detail: "No uncommitted diff lines reported for this session."
                 )
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        HStack(spacing: 8) {
-                            Text("\(sessionState.diffDocument.files.count) file\(sessionState.diffDocument.files.count == 1 ? "" : "s")")
-                                .font(.caption.weight(.semibold))
-                            Text("+\(sessionState.diffDocument.totalAdditions)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.green)
-                            Text("-\(sessionState.diffDocument.totalDeletions)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.red)
-                            Spacer()
-                            Text("Click any line to Ask Agent (pre-fill only)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            if let diffReq = activeDiffRequest {
-                                Button {
-                                    guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
-                                    onOpenFullDiffViewer(DiffViewerOpenRequest(
-                                        sessionId: diffReq.sessionId,
-                                        hostId: diffReq.hostId,
-                                        kind: diffReq.kind,
-                                        initialTab: .diff,
-                                        transport: activeSessionItem?.isTerminal == true ? .terminal : .structured
-                                    ))
-                                } label: {
-                                    Label("Full Viewer", systemImage: "arrow.up.left.and.arrow.down.right")
-                                        .font(.caption2.weight(.medium))
-                                }
-                                .controlSize(.mini)
-                                .disabled(appState.isLocked)
-                            }
-                        }
-
-                        ForEach(sessionState.diffDocument.files) { file in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(file.newPath)
-                                        .font(.caption.monospaced().weight(.semibold))
-                                    Spacer()
-                                    Button("Open File") {
-                                        sessionState.selectedFilePath = file.newPath
-                                        sessionState.selectedCodeLine = nil
-                                        inspectorStore.selectTab(.code)
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 8) {
+                                Text("\(sessionState.diffDocument.files.count) file\(sessionState.diffDocument.files.count == 1 ? "" : "s")")
+                                    .font(.caption.weight(.semibold))
+                                Text("+\(sessionState.diffDocument.totalAdditions)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.green)
+                                Text("-\(sessionState.diffDocument.totalDeletions)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.red)
+                                Spacer()
+                                Text("Click any line to Ask Agent (pre-fill only)")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                if let diffReq = activeDiffRequest {
+                                    Button {
+                                        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                                        onOpenFullDiffViewer(DiffViewerOpenRequest(
+                                            sessionId: diffReq.sessionId,
+                                            hostId: diffReq.hostId,
+                                            kind: diffReq.kind,
+                                            initialTab: .diff,
+                                            transport: activeSessionItem?.isTerminal == true ? .terminal : .structured
+                                        ))
+                                    } label: {
+                                        Label("Full Viewer", systemImage: "arrow.up.left.and.arrow.down.right")
+                                            .font(.caption2.weight(.medium))
                                     }
                                     .controlSize(.mini)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Color(nsColor: .controlBackgroundColor))
-
-                                ForEach(file.hunks) { hunk in
-                                    Text(hunk.header)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 8)
-
-                                    ForEach(hunk.lines) { line in
-                                        Button {
-                                            askAgentAboutDiffLine(file: file, line: line)
-                                        } label: {
-                                            HStack(spacing: 6) {
-                                                Text(line.anchorLineNumber.map(String.init) ?? "")
-                                                    .font(.system(size: 11, design: .monospaced))
-                                                    .foregroundStyle(.secondary)
-                                                    .frame(width: 34, alignment: .trailing)
-                                                Text(linePrefix(line.kind))
-                                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                                    .foregroundStyle(lineColor(line.kind))
-                                                Text(line.text)
-                                                    .font(.system(size: 11, design: .monospaced))
-                                                    .foregroundStyle(.primary)
-                                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                            }
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 1)
-                                            .background(lineBackground(line.kind))
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Pre-fill PromptBox with \(file.newPath):\(line.anchorLineNumber ?? 1) (never auto-sends)")
-                                    }
+                                    .disabled(appState.isLocked)
                                 }
                             }
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                            ForEach(sessionState.diffDocument.files) { file in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(file.newPath)
+                                            .font(.caption.monospaced().weight(.semibold))
+                                        Spacer()
+                                        Button("Open File") {
+                                            sessionState.selectedFilePath = file.newPath
+                                            sessionState.selectedCodeLine = nil
+                                            inspectorStore.selectTab(.code)
+                                        }
+                                        .controlSize(.mini)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(Color(nsColor: .controlBackgroundColor))
+
+                                    ForEach(file.hunks) { hunk in
+                                        Text(hunk.header)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 8)
+
+                                        ForEach(hunk.lines) { line in
+                                            Button {
+                                                askAgentAboutDiffLine(file: file, line: line)
+                                            } label: {
+                                                HStack(spacing: 6) {
+                                                    Text(line.anchorLineNumber.map(String.init) ?? "")
+                                                        .font(.system(size: 11, design: .monospaced))
+                                                        .foregroundStyle(.secondary)
+                                                        .frame(width: 34, alignment: .trailing)
+                                                    Text(linePrefix(line.kind))
+                                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                                        .foregroundStyle(lineColor(line.kind))
+                                                    Text(line.text)
+                                                        .font(.system(size: 11, design: .monospaced))
+                                                        .foregroundStyle(.primary)
+                                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                                }
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(lineBackground(line.kind))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Pre-fill PromptBox with \(file.newPath):\(line.anchorLineNumber ?? 1) (never auto-sends)")
+                                        }
+                                    }
+                                }
+                                .id(file.newPath)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(
+                                            sessionState.selectedDiffFilePath == file.newPath
+                                                ? Color.accentColor
+                                                : Color(nsColor: .separatorColor),
+                                            lineWidth: sessionState.selectedDiffFilePath == file.newPath ? 1.5 : 1
+                                        )
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .onAppear {
+                        if let targetPath = sessionState.selectedDiffFilePath {
+                            scrollProxy.scrollTo(targetPath, anchor: .top)
                         }
                     }
-                    .padding(10)
+                    .onChange(of: sessionState.selectedDiffFilePath) { _, targetPath in
+                        if let targetPath {
+                            scrollProxy.scrollTo(targetPath, anchor: .top)
+                        }
+                    }
                 }
             }
         }
@@ -848,9 +1241,14 @@ public struct MacWorkspaceInspectorView: View {
             }
             sessionState.sessions = snapshot.sessions
             sessionState.shells = snapshot.shells
-            if sessionState.selectedSessionID == nil,
-               let first = sessionState.sessions.first(where: { !$0.isTerminal }) ?? sessionState.sessions.first {
-                selectSessionInInspector(sessionID: first.sessionID, kind: .session)
+            sessionState.plannerChats = snapshot.plannerChats
+            sessionState.projects = snapshot.projects
+            if sessionState.selectedSessionID == nil {
+                if let first = sessionState.sessions.first(where: { !$0.isTerminal }) ?? sessionState.sessions.first {
+                    selectSessionInInspector(sessionID: first.sessionID, kind: .session)
+                } else if let firstChat = sessionState.plannerChats.first {
+                    selectSessionInInspector(sessionID: firstChat.chatID, kind: .plannerChat)
+                }
             }
         } catch {
             guard sessionState.isFleetTokenCurrent(fleetToken, activeProfileID: profile.id) else { return }
@@ -861,9 +1259,12 @@ public struct MacWorkspaceInspectorView: View {
     }
 
     private func refreshActiveTabContent() async {
-        guard appState.isAuthenticated else { return }
+        guard appState.isAuthenticated, !appState.isLocked else { return }
         let contentToken = sessionState.beginContentFetchToken(for: profile.id)
         switch inspectorStore.selectedTab {
+        case .info:
+            await refreshInfoTabContent(contentToken: contentToken)
+
         case .diff, .artifacts:
             guard let req = activeDiffRequest else {
                 sessionState.diffDocument = .empty
@@ -947,6 +1348,244 @@ public struct MacWorkspaceInspectorView: View {
                 inspectorStore.bindPairedTerminal(binding)
                 attachPairedTerminal(binding)
             }
+        }
+    }
+
+    private func refreshInfoTabContent(contentToken: MacInspectorFetchToken) async {
+        // Ensure provider usage limits are loaded at least once for the Usage section.
+        if !usageStore.hasLoadedOnce && !usageStore.isLoading {
+            let hosts = !sessionState.hosts.isEmpty ? sessionState.hosts : homeStore.hosts
+            await usageStore.refresh(for: profile, knownHosts: hosts, silent: true)
+            guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id),
+                  appState.isAuthenticated, !appState.isLocked else {
+                return
+            }
+        }
+
+        guard let req = activeDiffRequest else {
+            sessionState.isLoadingInfo = false
+            return
+        }
+
+        sessionState.isLoadingInfo = true
+        defer {
+            if sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id) {
+                sessionState.isLoadingInfo = false
+            }
+        }
+
+        // Fetch live git diff for coding sessions so Changed Files displays +N -M counts.
+        if req.kind == .session {
+            if let dto = try? await diffClient.fetchDiff(profile: profile, request: req, maxChars: 120_000),
+               sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id),
+               appState.isAuthenticated, !appState.isLocked {
+                sessionState.diffCwd = dto.cwd
+                sessionState.diffDocument = GitDiffParser.parse(
+                    dto.diff,
+                    statusFiles: dto.files,
+                    serverTruncated: dto.truncated
+                )
+            }
+        }
+
+        // When inspecting the live active chatStore target, refresh its header metadata
+        // (and artifacts list) rather than duplicating REST calls.
+        if isInspectingActiveChatStore {
+            await chatStore.refreshHeaderMetadata(profile: profile)
+            if let res = try? await diffClient.fetchArtifacts(profile: profile, request: req),
+               sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id),
+               appState.isAuthenticated, !appState.isLocked {
+                sessionState.artifacts = res.items
+            }
+            return
+        }
+
+        // Fallback REST metadata fetch when inspecting in WebView mode or a different session.
+        let hostID = effectiveHostID
+        switch req.kind {
+        case .session:
+            async let detailTask = chatClient.fetchSessionDetail(profile: profile, sessionID: req.sessionId, hostID: hostID)
+            async let browserTask = chatClient.fetchSharedBrowserScope(profile: profile, hostID: hostID, sessionID: req.sessionId, plannerChatID: nil)
+            async let artifactsSummaryTask = chatClient.fetchSessionArtifactsSummary(profile: profile, sessionID: req.sessionId, hostID: hostID)
+            async let artifactsListTask = diffClient.fetchArtifacts(profile: profile, request: req)
+
+            let detail = (try? await detailTask) ?? nil
+            let browser = (try? await browserTask) ?? nil
+            let summary = try? await artifactsSummaryTask
+            let artifactsRes = try? await artifactsListTask
+            guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id),
+                  appState.isAuthenticated, !appState.isLocked else {
+                return
+            }
+            if let detail {
+                sessionState.fetchedSessionMetadata = detail
+            }
+            sessionState.fetchedSharedBrowser = browser
+            if let summary {
+                sessionState.fetchedArtifactsSummary = summary
+            }
+            if let artifactsRes {
+                sessionState.artifacts = artifactsRes.items
+            }
+
+        case .plannerChat:
+            async let detailTask = chatClient.fetchPlannerChatDetail(profile: profile, chatID: req.sessionId, hostID: hostID)
+            async let workspacesTask = chatClient.fetchDocWorkspaces(profile: profile, hostID: hostID)
+            async let subagentsTask = chatClient.fetchPlannerSubagents(profile: profile, chatID: req.sessionId, hostID: hostID)
+            async let browserTask = chatClient.fetchSharedBrowserScope(profile: profile, hostID: hostID, sessionID: nil, plannerChatID: req.sessionId)
+            async let artifactsListTask = diffClient.fetchArtifacts(profile: profile, request: req)
+
+            let detail = (try? await detailTask) ?? nil
+            let workspaces = try? await workspacesTask
+            let subagents = try? await subagentsTask
+            let browser = (try? await browserTask) ?? nil
+            let artifactsRes = try? await artifactsListTask
+            guard sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id),
+                  appState.isAuthenticated, !appState.isLocked else {
+                return
+            }
+            if let detail {
+                sessionState.fetchedPlannerMetadata = detail
+            }
+            if let workspaces {
+                sessionState.fetchedDocWorkspaces = workspaces
+            }
+            if let subagents {
+                sessionState.fetchedPlannerSubagents = subagents
+            }
+            sessionState.fetchedSharedBrowser = browser
+            if let artifactsRes {
+                sessionState.artifacts = artifactsRes.items
+                sessionState.fetchedArtifactsSummary = NativeChatSessionArtifactsSummary(
+                    supported: true,
+                    totalCount: artifactsRes.items.count,
+                    primaryCount: artifactsRes.items.count
+                )
+            }
+
+            let resolvedDetail = detail ?? sessionState.fetchedPlannerMetadata
+            if let wsID = resolvedDetail?.docWorkspaceId, !wsID.isEmpty,
+               let (_, count) = try? await chatClient.fetchDocWorkspaceFileCount(profile: profile, workspaceID: wsID, hostID: hostID),
+               sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id),
+               appState.isAuthenticated, !appState.isLocked {
+                sessionState.fetchedDocWorkspaceFileCount = count
+            }
+            if let gemini = try? await chatClient.fetchGeminiLiveStatus(profile: profile, hostID: hostID, workspaceID: resolvedDetail?.workspaceId),
+               sessionState.isContentTokenCurrent(contentToken, activeProfileID: profile.id),
+               appState.isAuthenticated, !appState.isLocked {
+                sessionState.fetchedGeminiLiveStatus = gemini
+            }
+        }
+    }
+
+    // MARK: - Info Tab Actions
+
+    private func handleScheduleContinueAfterLimit() async {
+        guard appState.isAuthenticated, !appState.isLocked else { return }
+        if isInspectingActiveChatStore {
+            let ok = await chatStore.scheduleContinueAfterLimit(profile: profile)
+            if ok {
+                rateLimitScheduledSuccess = true
+                onToast(NativeToastPayload(kind: .success, message: "Continuation scheduled"))
+            }
+            return
+        }
+        guard let sid = sessionState.selectedSessionID, sessionState.selectedSessionKind == .session else { return }
+        isSchedulingRateLimitContinue = true
+        defer { isSchedulingRateLimitContinue = false }
+        do {
+            try await chatClient.scheduleContinueAfterLimit(profile: profile, sessionID: sid, hostID: effectiveHostID)
+            rateLimitScheduledSuccess = true
+            onToast(NativeToastPayload(kind: .success, message: "Continuation scheduled"))
+        } catch {
+            onToast(NativeToastPayload(kind: .info, message: error.localizedDescription))
+        }
+    }
+
+    private func handleInterruptBackgroundTasks() async {
+        guard appState.isAuthenticated, !appState.isLocked else { return }
+        if isInspectingActiveChatStore {
+            await chatStore.interrupt(profile: profile)
+            return
+        }
+        guard let sid = sessionState.selectedSessionID else { return }
+        if sessionState.selectedSessionKind == .plannerChat {
+            try? await chatClient.interruptPlannerChat(profile: profile, chatID: sid, hostID: effectiveHostID)
+            await refreshActiveTabContent()
+        }
+    }
+
+    private func handleAttachDocWorkspace(_ docWorkspaceID: String?) async {
+        guard appState.isAuthenticated, !appState.isLocked else { return }
+        if isInspectingActiveChatStore {
+            let ok = await chatStore.attachDocWorkspace(docWorkspaceID, profile: profile)
+            if ok {
+                onToast(NativeToastPayload(
+                    kind: docWorkspaceID == nil ? .info : .success,
+                    message: docWorkspaceID == nil ? "Detached workspace" : "Workspace updated"
+                ))
+            }
+            return
+        }
+        guard let chatID = sessionState.selectedSessionID,
+              sessionState.selectedSessionKind == .plannerChat else { return }
+        isUpdatingDocWorkspace = true
+        defer { isUpdatingDocWorkspace = false }
+        do {
+            if let updated = try await chatClient.updatePlannerChatDocWorkspace(
+                profile: profile,
+                chatID: chatID,
+                hostID: effectiveHostID,
+                docWorkspaceID: docWorkspaceID
+            ) {
+                sessionState.fetchedPlannerMetadata = updated
+                sessionState.fetchedDocWorkspaceFileCount = 0
+                onToast(NativeToastPayload(
+                    kind: docWorkspaceID == nil ? .info : .success,
+                    message: docWorkspaceID == nil ? "Detached workspace" : "Workspace updated"
+                ))
+                await refreshActiveTabContent()
+            }
+        } catch {
+            onToast(NativeToastPayload(kind: .info, message: error.localizedDescription))
+        }
+    }
+
+    private func handleCreateAndAttachDocWorkspace(path: String, createPath: Bool) async {
+        guard appState.isAuthenticated, !appState.isLocked else { return }
+        if isInspectingActiveChatStore {
+            let ok = await chatStore.createAndAttachDocWorkspace(path: path, createPath: createPath, profile: profile)
+            if ok {
+                onToast(NativeToastPayload(kind: .success, message: "Workspace attached"))
+            }
+            return
+        }
+        guard let chatID = sessionState.selectedSessionID,
+              sessionState.selectedSessionKind == .plannerChat else { return }
+        isUpdatingDocWorkspace = true
+        defer { isUpdatingDocWorkspace = false }
+        do {
+            let created = try await chatClient.createDocWorkspace(
+                profile: profile,
+                hostID: effectiveHostID,
+                path: path,
+                createPath: createPath
+            )
+            if let updated = try await chatClient.updatePlannerChatDocWorkspace(
+                profile: profile,
+                chatID: chatID,
+                hostID: effectiveHostID,
+                docWorkspaceID: created.id
+            ) {
+                sessionState.fetchedPlannerMetadata = updated
+                if !sessionState.fetchedDocWorkspaces.contains(where: { $0.id == created.id }) {
+                    sessionState.fetchedDocWorkspaces.append(created)
+                }
+                onToast(NativeToastPayload(kind: .success, message: "Workspace attached"))
+                await refreshActiveTabContent()
+            }
+        } catch {
+            onToast(NativeToastPayload(kind: .info, message: error.localizedDescription))
         }
     }
 
@@ -1065,6 +1704,9 @@ public struct MacWorkspaceInspectorView: View {
         pairedTerminalStore.disconnectAndWipe()
         inspectorStore.clearPairedTerminal()
         cleanupPreviewTempDir()
+        rateLimitScheduledSuccess = false
+        isSchedulingRateLimitContinue = false
+        isUpdatingDocWorkspace = false
     }
 
     private func wipeAllMemory(nextProfileID: UUID? = nil) {

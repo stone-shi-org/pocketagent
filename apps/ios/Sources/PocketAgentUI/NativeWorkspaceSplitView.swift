@@ -326,7 +326,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
 
             Group {
                 switch effectiveTab {
-                case .diff:
+                case .info, .diff:
                     embeddedDiffTab
                 case .code:
                     embeddedCodeReaderTab

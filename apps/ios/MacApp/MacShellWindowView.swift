@@ -1563,6 +1563,7 @@ public struct MacShellWindowView: View {
     @State private var inspectedMissionCardURL: URL?
     @State private var routeHandoffItem: MacRouteHandoffSheetItem?
     @State private var loadError: String?
+    @State private var shellContainerWidth: Double = 1180
     @State private var activeToast: NativeToastPayload?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var dragStartRatio: Double?
@@ -1736,18 +1737,100 @@ public struct MacShellWindowView: View {
         )
     }
 
+    private var inspectorPresentationMode: WorkspaceSplitPresentationMode {
+        WorkspaceSplitLayoutCalculator.macWindowPresentationMode(
+            windowWidth: shellContainerWidth,
+            hasSidebarColumn: isShowingNativeFastPath
+        )
+    }
+
+    private var inspectorSheetPresentedBinding: Binding<Bool> {
+        Binding(
+            get: {
+                activeProfile != nil
+                    && !appState.isLocked
+                    && AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appState.isLocked)
+                    && inspectorStore.isInspectorOpen
+                    && inspectorPresentationMode == .sheet
+            },
+            set: { isPresented in
+                if !isPresented && inspectorPresentationMode == .sheet {
+                    inspectorStore.closeInspector()
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func makeWorkspaceInspectorView(for profile: ServerProfile, isSheet: Bool) -> some View {
+        MacWorkspaceInspectorView(
+            appState: appState,
+            inspectorStore: inspectorStore,
+            bridgeController: bridgeController,
+            chatStore: nativeChatStore,
+            usageStore: usageStore,
+            homeStore: nativeHomeStore,
+            profile: profile,
+            isSheet: isSheet,
+            onOpenWorktreeManager: { hostID in
+                worktreeManagerInitialHostID = hostID
+                showWorktreeManager = true
+            },
+            onOpenFullDiffViewer: { diffReq in
+                presentDiffViewer(diffReq)
+            },
+            onOpenFullFileBrowser: { fileReq in
+                presentFileBrowser(fileReq)
+            },
+            onOpenRouteInWindow: { hashRoute in
+                let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+                handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+            },
+            onSelectTarget: { nextTarget in
+                if isShowingNativeFastPath {
+                    fastPathRouter.selectNativeTarget(nextTarget)
+                    syncFastPathBridgeAndTitle()
+                } else {
+                    handoffToWebView(hashRoute: nextTarget.fullWebHashRoute, reason: .fullWebView, profile: profile)
+                }
+            },
+            onOpenDocWorkspace: { wsID, wsName, hostID in
+                presentDocWorkspaces(MacDocWorkspaceOpenRequest(
+                    workspaceID: wsID,
+                    workspaceName: wsName,
+                    hostID: hostID
+                ))
+            },
+            onOpenVoiceMode: {
+                presentVoiceMode(MacVoiceModeOpenPayload(
+                    mode: nil,
+                    hostLabel: nativeHomeStore.selectedHostLabel ?? profile.name,
+                    triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+                ))
+            },
+            onOpenBrowser: { browserReq in
+                presentSharedBrowser(browserReq)
+            },
+            onToast: { toast in
+                showToast(toast)
+            }
+        )
+        .id(profile.id)
+    }
+
     @ViewBuilder
     private var rootShellBody: some View {
         ZStack(alignment: .top) {
             ZStack(alignment: .top) {
                 if let profile = activeProfile, let url = targetURL {
                 GeometryReader { proxy in
+                    let presentationMode = WorkspaceSplitLayoutCalculator.macWindowPresentationMode(
+                        windowWidth: Double(proxy.size.width),
+                        hasSidebarColumn: isShowingNativeFastPath
+                    )
                     let showDocked = inspectorStore.isInspectorOpen
-                        && WorkspaceSplitLayoutCalculator.presentationMode(
-                            isRegularWidth: true,
-                            containerWidth: Double(proxy.size.width),
-                            isMac: true
-                        ) == .dockedSideBySide
+                        && !appState.isLocked
+                        && presentationMode == .dockedSideBySide
                     let widths = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
                         totalWidth: Double(proxy.size.width),
                         primaryRatio: inspectorStore.primaryRatio
@@ -1965,35 +2048,19 @@ public struct MacShellWindowView: View {
                                         }
                                 )
 
-                            MacWorkspaceInspectorView(
-                                appState: appState,
-                                inspectorStore: inspectorStore,
-                                bridgeController: bridgeController,
-                                profile: profile,
-                                onOpenWorktreeManager: { hostID in
-                                    worktreeManagerInitialHostID = hostID
-                                    showWorktreeManager = true
-                                },
-                                onOpenFullDiffViewer: { diffReq in
-                                    presentDiffViewer(diffReq)
-                                },
-                                onOpenFullFileBrowser: { fileReq in
-                                    presentFileBrowser(fileReq)
-                                },
-                                onOpenRouteInWindow: { hashRoute in
-                                    let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
-                                    handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
-                                },
-                                onToast: { toast in
-                                    showToast(toast)
-                                }
-                            )
-                            .id(profile.id)
-                            .frame(width: CGFloat(widths.inspectorWidth), height: proxy.size.height)
+                            makeWorkspaceInspectorView(for: profile, isSheet: false)
+                                .frame(width: CGFloat(widths.inspectorWidth), height: proxy.size.height)
                         }
                     }
                     .onAppear {
+                        shellContainerWidth = Double(proxy.size.width)
                         inspectorStore.updateDeviceClass(.mac)
+                    }
+                    .onChange(of: proxy.size.width) { _, newWidth in
+                        let updated = Double(newWidth)
+                        if abs(updated - shellContainerWidth) > 1 {
+                            shellContainerWidth = updated
+                        }
                     }
                 }
             } else {
@@ -2406,6 +2473,12 @@ public struct MacShellWindowView: View {
         }
         .sheet(isPresented: $showServerSwitcher) {
             MacServerSwitcherSheet(appState: appState, isPresented: $showServerSwitcher)
+        }
+        .sheet(isPresented: inspectorSheetPresentedBinding) {
+            if let profile = activeProfile {
+                makeWorkspaceInspectorView(for: profile, isSheet: true)
+                    .frame(minWidth: 380, idealWidth: 440, minHeight: 520, idealHeight: 620)
+            }
         }
         .sheet(isPresented: $showDiagnostics) {
             MacDiagnosticsView(appState: appState) {

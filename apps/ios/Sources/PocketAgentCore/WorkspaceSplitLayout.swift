@@ -6,28 +6,45 @@ import Foundation
 /// Tabs hosted inside the docked right-hand inspector pane (or compact sheet)
 /// alongside `NativeChatView` and `NativeTerminalView`.
 public enum WorkspaceInspectorTab: String, Codable, Equatable, Hashable, Sendable, CaseIterable, Identifiable {
+    case info
     case diff
     case code
-    case terminal
     case artifacts
+    case terminal
 
     public var id: String { rawValue }
 
+    /// Ordered tabs shown in the macOS workspace inspector (PA-434).
+    public static let macTabs: [WorkspaceInspectorTab] = [.info, .diff, .code, .artifacts, .terminal]
+
     public var title: String {
         switch self {
+        case .info: return "Info"
         case .diff: return "Diff"
         case .code: return "Files"
-        case .terminal: return "Terminal"
         case .artifacts: return "Artifacts"
+        case .terminal: return "Terminal"
+        }
+    }
+
+    /// Quiet, HIG-aligned tab label used in the macOS inspector segmented control.
+    public var macTitle: String {
+        switch self {
+        case .info: return "Info"
+        case .diff: return "Changes"
+        case .code: return "Files"
+        case .artifacts: return "Artifacts"
+        case .terminal: return "Terminal"
         }
     }
 
     public var systemImage: String {
         switch self {
+        case .info: return "info.circle"
         case .diff: return "doc.text.magnifyingglass"
         case .code: return "folder"
-        case .terminal: return "terminal"
         case .artifacts: return "doc.richtext"
+        case .terminal: return "terminal"
         }
     }
 }
@@ -97,6 +114,9 @@ public enum WorkspaceSplitLayoutCalculator {
     /// Minimum container width required to show a comfortable side-by-side split without
     /// chrome overlap (`minPrimaryPaneWidth + defaultDividerWidth + minInspectorPaneWidth + margin`).
     public static let minDockedContainerWidth: Double = 600
+    /// Minimum macOS window width required to dock the inspector side-by-side alongside
+    /// a primary pane that also hosts a visible sidebar column (PA-434).
+    public static let minMacSidebarDockedWindowWidth: Double = 880
 
     /// Clamps a primary-pane ratio into `[minPrimaryRatio, maxPrimaryRatio]`, falling back
     /// to `defaultPrimaryRatio` on `NaN` or non-finite inputs.
@@ -122,6 +142,17 @@ public enum WorkspaceSplitLayoutCalculator {
             return .dockedSideBySide
         }
         return .sheet
+    }
+
+    /// Resolves docked vs. sheet inspector presentation for macOS windows, accounting for
+    /// whether the primary pane already displays a sidebar column (Native Fast-Path).
+    public static func macWindowPresentationMode(
+        windowWidth: Double,
+        hasSidebarColumn: Bool
+    ) -> WorkspaceSplitPresentationMode {
+        guard windowWidth.isFinite else { return .sheet }
+        let threshold = hasSidebarColumn ? minMacSidebarDockedWindowWidth : minDockedContainerWidth
+        return windowWidth >= threshold ? .dockedSideBySide : .sheet
     }
 
     /// True when the user is on a regular-width iPad whose detail column is currently
@@ -244,6 +275,9 @@ public final class WorkspaceSplitPreferencesStore: @unchecked Sendable {
     public func loadTab(for deviceClass: WorkspaceDeviceClass) -> WorkspaceInspectorTab {
         guard let raw = defaults.string(forKey: tabKey(for: deviceClass)),
               let parsed = WorkspaceInspectorTab(rawValue: raw) else {
+            return deviceClass == .mac ? .info : .diff
+        }
+        if deviceClass != .mac && parsed == .info {
             return .diff
         }
         return parsed
@@ -639,18 +673,33 @@ public struct MacInspectorSessionState: Equatable, Sendable {
     public var selectedHostID: String?
     public var sessions: [FleetSessionItem] = []
     public var shells: [FleetSessionItem] = []
+    public var plannerChats: [FleetPlannerChatItem] = []
+    public var projects: [FleetProjectItem] = []
     public var selectedSessionID: String?
     public var selectedSessionKind: DiffViewerTargetKind = .session
     public var diffDocument: GitDiffDocument = .empty
     public var diffCwd: String = ""
     public var diffError: String?
     public var isLoadingDiff: Bool = false
+    public var selectedDiffFilePath: String?
     public var artifacts: [DiffViewerArtifactItem] = []
     public var artifactsError: String?
     public var isLoadingArtifacts: Bool = false
     public var selectedFilePath: String?
     public var selectedCodeLine: Int?
     public var terminalCommandDraft: String = ""
+
+    // Strictly in-memory Info tab metadata fetched on demand when inspecting outside
+    // the active NativeChatStore (e.g. WebView mode or a different session picked in Inspector).
+    public var fetchedSessionMetadata: NativeChatSessionMetadata?
+    public var fetchedPlannerMetadata: NativeChatPlannerMetadata?
+    public var fetchedDocWorkspaces: [NativeChatAttachedDocWorkspace] = []
+    public var fetchedDocWorkspaceFileCount: Int = 0
+    public var fetchedGeminiLiveStatus: NativeChatGeminiLiveStatus = .default
+    public var fetchedPlannerSubagents: [NativeChatBackgroundTaskItem] = []
+    public var fetchedSharedBrowser: NativeChatSharedBrowserScope?
+    public var fetchedArtifactsSummary: NativeChatSessionArtifactsSummary = .empty
+    public var isLoadingInfo: Bool = false
 
     /// Bumped on every server switch, host switch, session switch, wipe, or fleet refresh.
     public private(set) var fleetGeneration: UInt64 = 0
@@ -670,6 +719,11 @@ public struct MacInspectorSessionState: Equatable, Sendable {
         guard selectedSessionKind == .session, let sid = selectedSessionID else { return nil }
         return sessions.first(where: { $0.sessionID == sid })
             ?? shells.first(where: { $0.sessionID == sid })
+    }
+
+    public var activePlannerChatItem: FleetPlannerChatItem? {
+        guard selectedSessionKind == .plannerChat, let cid = selectedSessionID else { return nil }
+        return plannerChats.first(where: { $0.chatID == cid })
     }
 
     /// Active workspace directory for the currently selected coding session.
@@ -699,6 +753,8 @@ public struct MacInspectorSessionState: Equatable, Sendable {
         selectedHostID = nil
         sessions = []
         shells = []
+        plannerChats = []
+        projects = []
         resetPerSessionFields(sessionID: nil, kind: .session)
     }
 
@@ -712,6 +768,8 @@ public struct MacInspectorSessionState: Equatable, Sendable {
         selectedHostID = newHostID
         sessions = []
         shells = []
+        plannerChats = []
+        projects = []
         resetPerSessionFields(sessionID: nil, kind: .session)
         return true
     }
@@ -825,11 +883,21 @@ public struct MacInspectorSessionState: Equatable, Sendable {
         diffCwd = ""
         diffError = nil
         isLoadingDiff = false
+        selectedDiffFilePath = nil
         artifacts = []
         artifactsError = nil
         isLoadingArtifacts = false
         selectedFilePath = nil
         selectedCodeLine = nil
         terminalCommandDraft = ""
+        fetchedSessionMetadata = nil
+        fetchedPlannerMetadata = nil
+        fetchedDocWorkspaces = []
+        fetchedDocWorkspaceFileCount = 0
+        fetchedGeminiLiveStatus = .default
+        fetchedPlannerSubagents = []
+        fetchedSharedBrowser = nil
+        fetchedArtifactsSummary = .empty
+        isLoadingInfo = false
     }
 }
