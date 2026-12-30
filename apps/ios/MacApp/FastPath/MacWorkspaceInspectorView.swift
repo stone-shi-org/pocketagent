@@ -1641,6 +1641,9 @@ public struct MacWorkspaceInspectorView: View {
     /// falling back to clipboard copy if no composer can receive it.
     private func deliverAskAgentPrefillOnly(_ payload: DiffViewerAskAgentPayload) {
         if bridgeController.dispatchDiffAskAgent(payload) {
+            if isSheet {
+                inspectorStore.closeInspector()
+            }
             onToast(NativeToastPayload(kind: .success, message: "Pre-filled composer (not sent)"))
         } else {
             NSPasteboard.general.clearContents()

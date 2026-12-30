@@ -524,4 +524,248 @@ final class WorkspaceInspectorInfoTests: XCTestCase {
         XCTAssertGreaterThan(state.contentGeneration, prevContentGen)
         XCTAssertGreaterThan(state.fleetGeneration, prevFleetGen)
     }
+
+    // MARK: - Narrow-Window Inspector Sheet Action Sequencing & Security Wipes
+
+    func testPendingActionQueueHappyPathSingleConsumptionAndNextTurnValidation() {
+        let profileA = UUID()
+        var queue = WorkspaceInspectorPendingActionQueue<WorkspaceInspectorDeferredAction>()
+
+        XCTAssertFalse(queue.hasPendingAction)
+        XCTAssertTrue(queue.enqueue(
+            .openWorktreeManager(hostID: "homesrv"),
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        XCTAssertTrue(queue.hasPendingAction)
+
+        let ticket = queue.takeOnDismiss(
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileA
+        )
+        XCTAssertEqual(ticket?.action, .openWorktreeManager(hostID: "homesrv"))
+        XCTAssertEqual(ticket?.profileID, profileA)
+        XCTAssertFalse(queue.hasPendingAction)
+
+        // Single-shot: a second dismiss callback returns nil.
+        XCTAssertNil(queue.takeOnDismiss(
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileA
+        ))
+
+        if let ticket {
+            XCTAssertTrue(queue.shouldExecute(
+                ticket,
+                isLocked: false,
+                isAuthenticated: true,
+                activeProfileID: profileA
+            ))
+        } else {
+            XCTFail("Expected pending action ticket on sheet dismiss")
+        }
+    }
+
+    func testPendingActionQueueRefusesLockLogoutAndServerSwitchBeforeAndAfterDismiss() {
+        let profileA = UUID()
+        let profileB = UUID()
+        var queue = WorkspaceInspectorPendingActionQueue<WorkspaceInspectorDeferredAction>()
+
+        // Enqueue fails closed when locked or signed out.
+        XCTAssertFalse(queue.enqueue(
+            .openVoiceMode,
+            profileID: profileA,
+            isLocked: true,
+            isAuthenticated: true
+        ))
+        XCTAssertFalse(queue.hasPendingAction)
+        XCTAssertFalse(queue.enqueue(
+            .openVoiceMode,
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: false
+        ))
+        XCTAssertFalse(queue.hasPendingAction)
+
+        // Server switch before dismiss drops Server A's pending action.
+        XCTAssertTrue(queue.enqueue(
+            .openRouteInWindow(hashRoute: "#/s/sess-1"),
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        XCTAssertNil(queue.takeOnDismiss(
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileB
+        ))
+        XCTAssertFalse(queue.hasPendingAction)
+
+        // Lock before dismiss drops the pending action.
+        XCTAssertTrue(queue.enqueue(
+            .openDocWorkspace(workspaceID: "ws-1", workspaceName: "Docs", hostID: "h1"),
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        XCTAssertNil(queue.takeOnDismiss(
+            isLocked: true,
+            isAuthenticated: true,
+            activeProfileID: profileA
+        ))
+        XCTAssertFalse(queue.hasPendingAction)
+
+        // Even after takeOnDismiss hands off a ticket, an intervening wipe/lock/logout/server-switch invalidates execution.
+        XCTAssertTrue(queue.enqueue(
+            .openWorktreeManager(hostID: nil),
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        guard let ticket = queue.takeOnDismiss(
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileA
+        ) else {
+            XCTFail("Expected valid ticket")
+            return
+        }
+        XCTAssertFalse(queue.shouldExecute(ticket, isLocked: true, isAuthenticated: true, activeProfileID: profileA))
+        XCTAssertFalse(queue.shouldExecute(ticket, isLocked: false, isAuthenticated: false, activeProfileID: profileA))
+        XCTAssertFalse(queue.shouldExecute(ticket, isLocked: false, isAuthenticated: true, activeProfileID: profileB))
+        XCTAssertFalse(queue.shouldExecute(ticket, isLocked: false, isAuthenticated: true, activeProfileID: nil))
+
+        queue.wipe()
+        XCTAssertFalse(queue.shouldExecute(ticket, isLocked: false, isAuthenticated: true, activeProfileID: profileA))
+    }
+
+    @MainActor
+    func testWorkspaceInspectorStoreSheetDeferredActionLifecycleAndWipes() {
+        let suiteName = "com.shifamily.pocketagent.tests.sheetActions.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profileA = UUID()
+        let profileB = UUID()
+        let store = WorkspaceInspectorStore(
+            preferences: WorkspaceSplitPreferencesStore(defaults: defaults),
+            initialDeviceClass: .mac
+        )
+
+        // Cannot defer a sheet action while the inspector is closed.
+        XCTAssertFalse(store.requestDeferredActionFromSheet(
+            .openWorktreeManager(hostID: "h1"),
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        XCTAssertFalse(store.hasPendingSheetAction)
+
+        // Open inspector in sheet mode, then trigger an action: closes inspector and retains pending action.
+        store.openInspector(tab: .info, isLocked: false)
+        XCTAssertTrue(store.isInspectorOpen)
+        let parentTarget = FastPathTargetSelection.plannerChat(
+            chatID: "parent-1",
+            hostID: "h1",
+            title: "Parent Chat",
+            workspaceName: "Assistant"
+        )
+        XCTAssertTrue(store.requestDeferredActionFromSheet(
+            .selectTarget(parentTarget),
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        XCTAssertFalse(store.isInspectorOpen)
+        XCTAssertTrue(store.hasPendingSheetAction)
+
+        // Binding setter / duplicate closeInspector() while already closing must NOT wipe the pending action.
+        store.closeInspector()
+        XCTAssertTrue(store.hasPendingSheetAction)
+
+        // Rapid second action while already closing is ignored and preserves the original action.
+        XCTAssertFalse(store.requestDeferredActionFromSheet(
+            .openVoiceMode,
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+
+        let ticket = store.takePendingActionOnSheetDismiss(
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileA
+        )
+        XCTAssertEqual(ticket?.action, .selectTarget(parentTarget))
+        XCTAssertFalse(store.hasPendingSheetAction)
+        if let ticket {
+            XCTAssertTrue(store.shouldExecuteDeferredAction(
+                ticket,
+                isLocked: false,
+                isAuthenticated: true,
+                activeProfileID: profileA
+            ))
+
+            // Reopening the inspector before next-turn execution invalidates the in-flight ticket.
+            store.openInspector(tab: .info, isLocked: false)
+            XCTAssertFalse(store.shouldExecuteDeferredAction(
+                ticket,
+                isLocked: false,
+                isAuthenticated: true,
+                activeProfileID: profileA
+            ))
+        } else {
+            XCTFail("Expected deferred ticket on dismiss")
+        }
+
+        // App Lock wipes pending sheet actions immediately.
+        XCTAssertTrue(store.requestDeferredActionFromSheet(
+            .openBrowser(NativeBrowserOpenRequest(browserID: "proj-1", hostID: "h1", hostLabel: "homesrv", label: "Browser")),
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        XCTAssertTrue(store.hasPendingSheetAction)
+        store.setLocked(true)
+        XCTAssertFalse(store.hasPendingSheetAction)
+        XCTAssertNil(store.takePendingActionOnSheetDismiss(
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileA
+        ))
+
+        // Unlock, queue a Diff Viewer action, then simulate logout / server switch via clearTransientState().
+        store.setLocked(false)
+        store.openInspector(tab: .diff, isLocked: false)
+        let diffReq = DiffViewerOpenRequest(sessionId: "sess-1", hostId: "h1", kind: .session, initialTab: .diff)
+        XCTAssertTrue(store.requestDeferredActionFromSheet(
+            .openFullDiffViewer(diffReq),
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        guard let takenTicket = store.takePendingActionOnSheetDismiss(
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileA
+        ) else {
+            XCTFail("Expected diff viewer ticket")
+            return
+        }
+        store.clearTransientState()
+        XCTAssertFalse(store.shouldExecuteDeferredAction(
+            takenTicket,
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileA
+        ))
+        XCTAssertFalse(store.shouldExecuteDeferredAction(
+            takenTicket,
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileB
+        ))
+    }
 }

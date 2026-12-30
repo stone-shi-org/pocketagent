@@ -386,6 +386,120 @@ public struct WorkspacePairedTerminalBinding: Equatable, Hashable, Sendable {
     }
 }
 
+// MARK: - Deferred Inspector Sheet Actions (PA-434, Strictly Memory-Only)
+
+/// Actions triggered from inside the macOS workspace inspector that present a sibling
+/// sheet on the parent window or navigate the underlying window surface.
+///
+/// In narrow windows where the inspector itself is presented as a window sheet, SwiftUI
+/// cannot present a second sheet from the same parent while the inspector sheet is still
+/// up, and navigation would occur hidden behind it. These actions are sequenced through
+/// `WorkspaceInspectorPendingActionQueue`: the inspector sheet dismisses first and the
+/// action runs only after dismissal completes, while staying strictly in memory and
+/// wiping immediately on App Lock, logout, memory wipe, server switch, or close.
+public enum WorkspaceInspectorDeferredAction: Equatable, Hashable, Sendable {
+    case openWorktreeManager(hostID: String?)
+    case openFullDiffViewer(DiffViewerOpenRequest)
+    case openFullFileBrowser(FileBrowserOpenRequest)
+    case openRouteInWindow(hashRoute: String)
+    case selectTarget(FastPathTargetSelection)
+    case openDocWorkspace(workspaceID: String, workspaceName: String, hostID: String?)
+    case openVoiceMode
+    case openBrowser(NativeBrowserOpenRequest)
+}
+
+/// Ticket issued when an inspector sheet finishes dismissing and hands off a previously
+/// queued action for next-runloop execution. Bound to a monotonic `generation` counter
+/// and `profileID` so any intervening App Lock, logout, server switch, or inspector
+/// reopen invalidates execution before it runs.
+public struct WorkspaceInspectorPendingActionTicket<Action: Equatable & Sendable>: Equatable, Sendable {
+    public let action: Action
+    public let profileID: UUID
+    public let generation: UInt64
+
+    public init(action: Action, profileID: UUID, generation: UInt64) {
+        self.action = action
+        self.profileID = profileID
+        self.generation = generation
+    }
+}
+
+/// Pure Foundation-only single-slot sequencing state machine for inspector actions that
+/// must wait for narrow-window sheet dismissal before executing.
+public struct WorkspaceInspectorPendingActionQueue<Action: Equatable & Sendable>: Equatable, Sendable {
+    public private(set) var pending: WorkspaceInspectorPendingActionTicket<Action>?
+    public private(set) var generation: UInt64 = 0
+
+    public init() {}
+
+    public var hasPendingAction: Bool {
+        pending != nil
+    }
+
+    @discardableResult
+    public mutating func enqueue(
+        _ action: Action,
+        profileID: UUID,
+        isLocked: Bool,
+        isAuthenticated: Bool
+    ) -> Bool {
+        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: isLocked),
+              isAuthenticated else {
+            wipe()
+            return false
+        }
+        generation &+= 1
+        pending = WorkspaceInspectorPendingActionTicket(
+            action: action,
+            profileID: profileID,
+            generation: generation
+        )
+        return true
+    }
+
+    /// Atomically consumes the pending action when the inspector sheet finishes dismissing.
+    public mutating func takeOnDismiss(
+        isLocked: Bool,
+        isAuthenticated: Bool,
+        activeProfileID: UUID?
+    ) -> WorkspaceInspectorPendingActionTicket<Action>? {
+        guard let candidate = pending else { return nil }
+        pending = nil
+        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: isLocked),
+              isAuthenticated,
+              let activeProfileID,
+              activeProfileID == candidate.profileID,
+              candidate.generation == generation else {
+            generation &+= 1
+            return nil
+        }
+        return candidate
+    }
+
+    /// Re-checks validity on the next runloop turn right before executing a taken ticket.
+    public func shouldExecute(
+        _ ticket: WorkspaceInspectorPendingActionTicket<Action>,
+        isLocked: Bool,
+        isAuthenticated: Bool,
+        activeProfileID: UUID?
+    ) -> Bool {
+        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: isLocked),
+              isAuthenticated,
+              let activeProfileID,
+              activeProfileID == ticket.profileID else {
+            return false
+        }
+        return ticket.generation == generation
+    }
+
+    /// Immediately clears any pending action and advances `generation` so both queued
+    /// entries and already-taken tickets are invalidated.
+    public mutating func wipe() {
+        pending = nil
+        generation &+= 1
+    }
+}
+
 /// `@MainActor` coordinator managing inspector visibility, active tab, clamped split ratio,
 /// turn-completion auto-refresh triggers, and paired PTY terminal attachment.
 ///
@@ -409,6 +523,11 @@ public final class WorkspaceInspectorStore: ObservableObject {
 
     private let preferences: WorkspaceSplitPreferencesStore
     private var isLocked: Bool = false
+    private var pendingActionQueue = WorkspaceInspectorPendingActionQueue<WorkspaceInspectorDeferredAction>()
+
+    public var hasPendingSheetAction: Bool {
+        pendingActionQueue.hasPendingAction
+    }
 
     public init(
         preferences: WorkspaceSplitPreferencesStore = WorkspaceSplitPreferencesStore(),
@@ -440,6 +559,7 @@ public final class WorkspaceInspectorStore: ObservableObject {
             clearTransientState()
             return
         }
+        pendingActionQueue.wipe()
         isInspectorOpen.toggle()
     }
 
@@ -449,6 +569,7 @@ public final class WorkspaceInspectorStore: ObservableObject {
             clearTransientState()
             return
         }
+        pendingActionQueue.wipe()
         if let tab {
             selectTab(tab)
         }
@@ -456,7 +577,75 @@ public final class WorkspaceInspectorStore: ObservableObject {
     }
 
     public func closeInspector() {
+        guard isInspectorOpen else { return }
+        pendingActionQueue.wipe()
         isInspectorOpen = false
+    }
+
+    /// Queues an inspector action triggered from narrow-window sheet mode and dismisses
+    /// the inspector sheet so the action executes cleanly after dismissal completes.
+    @discardableResult
+    public func requestDeferredActionFromSheet(
+        _ action: WorkspaceInspectorDeferredAction,
+        profileID: UUID,
+        isLocked: Bool? = nil,
+        isAuthenticated: Bool = true
+    ) -> Bool {
+        let locked = isLocked ?? self.isLocked
+        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: locked),
+              isAuthenticated else {
+            clearTransientState()
+            return false
+        }
+        guard isInspectorOpen else {
+            return false
+        }
+        let queued = pendingActionQueue.enqueue(
+            action,
+            profileID: profileID,
+            isLocked: locked,
+            isAuthenticated: isAuthenticated
+        )
+        guard queued else {
+            clearTransientState()
+            return false
+        }
+        isInspectorOpen = false
+        return true
+    }
+
+    /// Atomically consumes a queued sheet action inside the inspector sheet's `onDismiss`.
+    public func takePendingActionOnSheetDismiss(
+        isLocked: Bool? = nil,
+        isAuthenticated: Bool = true,
+        activeProfileID: UUID?
+    ) -> WorkspaceInspectorPendingActionTicket<WorkspaceInspectorDeferredAction>? {
+        let locked = isLocked ?? self.isLocked
+        return pendingActionQueue.takeOnDismiss(
+            isLocked: locked,
+            isAuthenticated: isAuthenticated,
+            activeProfileID: activeProfileID
+        )
+    }
+
+    /// Validates a taken deferred-action ticket on the next runloop turn right before execution.
+    public func shouldExecuteDeferredAction(
+        _ ticket: WorkspaceInspectorPendingActionTicket<WorkspaceInspectorDeferredAction>,
+        isLocked: Bool? = nil,
+        isAuthenticated: Bool = true,
+        activeProfileID: UUID?
+    ) -> Bool {
+        let locked = isLocked ?? self.isLocked
+        return pendingActionQueue.shouldExecute(
+            ticket,
+            isLocked: locked,
+            isAuthenticated: isAuthenticated,
+            activeProfileID: activeProfileID
+        )
+    }
+
+    public func clearPendingAction() {
+        pendingActionQueue.wipe()
     }
 
     public func selectTab(_ tab: WorkspaceInspectorTab) {
@@ -592,10 +781,11 @@ public final class WorkspaceInspectorStore: ObservableObject {
     }
 
     /// Immediately closes the inspector and wipes all session-scoped transient state
-    /// (paired terminal binding, errors, refresh counters) on App Lock, logout,
-    /// server switch, or server deletion. Preserves non-secret UI preferences only.
+    /// (paired terminal binding, deferred sheet actions, errors, refresh counters) on App Lock,
+    /// logout, server switch, or server deletion. Preserves non-secret UI preferences only.
     public func clearTransientState() {
         isInspectorOpen = false
+        pendingActionQueue.wipe()
         pairedTerminal = nil
         isStartingPairedTerminal = false
         pairedTerminalError = nil

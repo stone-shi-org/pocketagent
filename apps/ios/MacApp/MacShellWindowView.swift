@@ -2056,11 +2056,106 @@ public struct MacShellWindowView: View {
                     && inspectorPresentationMode == .sheet
             },
             set: { isPresented in
-                if !isPresented && inspectorPresentationMode == .sheet {
+                if !isPresented && inspectorPresentationMode == .sheet && inspectorStore.isInspectorOpen {
                     inspectorStore.closeInspector()
                 }
             }
         )
+    }
+
+    private func performInspectorAction(
+        _ action: WorkspaceInspectorDeferredAction,
+        for profile: ServerProfile,
+        fromSheet: Bool
+    ) {
+        guard !appState.isLocked,
+              appState.isAuthenticated,
+              activeProfile?.id == profile.id else {
+            inspectorStore.clearPendingAction()
+            return
+        }
+        if fromSheet {
+            _ = inspectorStore.requestDeferredActionFromSheet(
+                action,
+                profileID: profile.id,
+                isLocked: appState.isLocked,
+                isAuthenticated: appState.isAuthenticated
+            )
+        } else {
+            executeInspectorAction(action, for: profile)
+        }
+    }
+
+    private func handleInspectorSheetDismissed() {
+        guard let ticket = inspectorStore.takePendingActionOnSheetDismiss(
+            isLocked: appState.isLocked,
+            isAuthenticated: appState.isAuthenticated,
+            activeProfileID: activeProfile?.id
+        ) else {
+            return
+        }
+        let expectedLogoutSeq = appState.authLogoutSequence
+        let expectedWipeSeq = appState.memoryWipeSequence
+        Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled,
+                  appState.authLogoutSequence == expectedLogoutSeq,
+                  appState.memoryWipeSequence == expectedWipeSeq,
+                  let profile = activeProfile,
+                  inspectorStore.shouldExecuteDeferredAction(
+                      ticket,
+                      isLocked: appState.isLocked,
+                      isAuthenticated: appState.isAuthenticated,
+                      activeProfileID: profile.id
+                  ) else {
+                return
+            }
+            executeInspectorAction(ticket.action, for: profile)
+        }
+    }
+
+    private func executeInspectorAction(
+        _ action: WorkspaceInspectorDeferredAction,
+        for profile: ServerProfile
+    ) {
+        guard !appState.isLocked,
+              appState.isAuthenticated,
+              activeProfile?.id == profile.id else {
+            return
+        }
+        switch action {
+        case .openWorktreeManager(let hostID):
+            guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
+            worktreeManagerInitialHostID = hostID
+            showWorktreeManager = true
+        case .openFullDiffViewer(let diffReq):
+            presentDiffViewer(diffReq)
+        case .openFullFileBrowser(let fileReq):
+            presentFileBrowser(fileReq)
+        case .openRouteInWindow(let hashRoute):
+            let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+            handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+        case .selectTarget(let nextTarget):
+            if isShowingNativeFastPath {
+                openPermanentTab(nextTarget)
+            } else {
+                handoffToWebView(hashRoute: nextTarget.fullWebHashRoute, reason: .fullWebView, profile: profile)
+            }
+        case .openDocWorkspace(let wsID, let wsName, let hostID):
+            presentDocWorkspaces(MacDocWorkspaceOpenRequest(
+                workspaceID: wsID,
+                workspaceName: wsName,
+                hostID: hostID
+            ))
+        case .openVoiceMode:
+            presentVoiceMode(MacVoiceModeOpenPayload(
+                mode: nil,
+                hostLabel: nativeHomeStore.selectedHostLabel ?? profile.name,
+                triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+            ))
+        case .openBrowser(let browserReq):
+            presentSharedBrowser(browserReq)
+        }
     }
 
     @ViewBuilder
@@ -2075,42 +2170,32 @@ public struct MacShellWindowView: View {
             profile: profile,
             isSheet: isSheet,
             onOpenWorktreeManager: { hostID in
-                worktreeManagerInitialHostID = hostID
-                showWorktreeManager = true
+                performInspectorAction(.openWorktreeManager(hostID: hostID), for: profile, fromSheet: isSheet)
             },
             onOpenFullDiffViewer: { diffReq in
-                presentDiffViewer(diffReq)
+                performInspectorAction(.openFullDiffViewer(diffReq), for: profile, fromSheet: isSheet)
             },
             onOpenFullFileBrowser: { fileReq in
-                presentFileBrowser(fileReq)
+                performInspectorAction(.openFullFileBrowser(fileReq), for: profile, fromSheet: isSheet)
             },
             onOpenRouteInWindow: { hashRoute in
-                let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
-                handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                performInspectorAction(.openRouteInWindow(hashRoute: hashRoute), for: profile, fromSheet: isSheet)
             },
             onSelectTarget: { nextTarget in
-                if isShowingNativeFastPath {
-                    openPermanentTab(nextTarget)
-                } else {
-                    handoffToWebView(hashRoute: nextTarget.fullWebHashRoute, reason: .fullWebView, profile: profile)
-                }
+                performInspectorAction(.selectTarget(nextTarget), for: profile, fromSheet: isSheet)
             },
             onOpenDocWorkspace: { wsID, wsName, hostID in
-                presentDocWorkspaces(MacDocWorkspaceOpenRequest(
-                    workspaceID: wsID,
-                    workspaceName: wsName,
-                    hostID: hostID
-                ))
+                performInspectorAction(
+                    .openDocWorkspace(workspaceID: wsID, workspaceName: wsName, hostID: hostID),
+                    for: profile,
+                    fromSheet: isSheet
+                )
             },
             onOpenVoiceMode: {
-                presentVoiceMode(MacVoiceModeOpenPayload(
-                    mode: nil,
-                    hostLabel: nativeHomeStore.selectedHostLabel ?? profile.name,
-                    triggerWebStart: !voiceModeStore.voiceHUD.voice.active
-                ))
+                performInspectorAction(.openVoiceMode, for: profile, fromSheet: isSheet)
             },
             onOpenBrowser: { browserReq in
-                presentSharedBrowser(browserReq)
+                performInspectorAction(.openBrowser(browserReq), for: profile, fromSheet: isSheet)
             },
             onToast: { toast in
                 showToast(toast)
@@ -2717,7 +2802,9 @@ public struct MacShellWindowView: View {
         .sheet(isPresented: $showServerSwitcher) {
             MacServerSwitcherSheet(appState: appState, isPresented: $showServerSwitcher)
         }
-        .sheet(isPresented: inspectorSheetPresentedBinding) {
+        .sheet(isPresented: inspectorSheetPresentedBinding, onDismiss: {
+            handleInspectorSheetDismissed()
+        }) {
             if let profile = activeProfile {
                 makeWorkspaceInspectorView(for: profile, isSheet: true)
                     .frame(minWidth: 380, idealWidth: 440, minHeight: 520, idealHeight: 620)
@@ -3828,6 +3915,7 @@ public struct MacShellWindowView: View {
     }
 
     private func clearAllWindowStores() {
+        inspectorStore.clearTransientState()
         pendingTabClosePrompt = nil
         nativeHomeStore.clearAll()
         tabStore.clearAll()
