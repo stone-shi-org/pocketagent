@@ -198,6 +198,19 @@ final class NativeFastPathTests: XCTestCase {
         HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: nil)!
     }
 
+    /// Polls for a condition instead of sleeping a fixed time: the test runner coalesces
+    /// timers, so a 15 ms backoff has been measured waking after more than 80 ms.
+    @MainActor
+    private static func waitUntil(
+        timeout: TimeInterval = 5,
+        _ condition: @MainActor () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
     private static func makeProfile(url: String = "https://hub.example.com", kind: ServerKind = .hub) throws -> ServerProfile {
         try ServerProfile(name: "Test Server", urlString: url, kind: kind)
     }
@@ -1139,7 +1152,7 @@ final class NativeFastPathTests: XCTestCase {
         }
 
         await store.open(target: target, profile: profile)
-        try await Task.sleep(nanoseconds: 30_000_000)
+        try await Self.waitUntil { store.isConnectedStream && store.timeline.count == 2 }
         XCTAssertTrue(store.isConnectedStream)
         XCTAssertEqual(store.timeline.count, 2)
         XCTAssertEqual(service.connectCalls.count, 1)
@@ -1147,7 +1160,9 @@ final class NativeFastPathTests: XCTestCase {
 
         // Simulate socket drop -> backoff triggers connection 2 with afterSeq=2, epoch="ep-1".
         service.dropLatestSocket(error: .networkError("Connection reset"))
-        try await Task.sleep(nanoseconds: 80_000_000)
+        try await Self.waitUntil {
+            service.connectCalls.count == 2 && store.isConnectedStream && store.timeline.count == 3
+        }
 
         XCTAssertEqual(service.connectCalls.count, 2)
         XCTAssertEqual(service.connectCalls[1].afterSeq, 2)
@@ -1164,7 +1179,9 @@ final class NativeFastPathTests: XCTestCase {
 
         // Drop again -> connection 3 arrives with epoch "ep-2", clearing stale "ep-1" timeline.
         service.dropLatestSocket(error: .networkError("Server restarted"))
-        try await Task.sleep(nanoseconds: 80_000_000)
+        try await Self.waitUntil {
+            service.connectCalls.count == 3 && store.isConnectedStream && store.timeline.count == 1
+        }
 
         XCTAssertEqual(service.connectCalls.count, 3)
         XCTAssertEqual(service.connectCalls[2].afterSeq, 3)
@@ -1219,6 +1236,10 @@ final class NativeFastPathTests: XCTestCase {
         service.setSSEScript([.fail(.networkError("Wi-Fi dropped")), .hold])
 
         await store.open(target: target, profile: profile)
+        try await Self.waitUntil {
+            service.sseSubscribeCount >= 2 && store.isConnectedStream && store.timeline.count == 4
+        }
+        // Settle so an unwanted extra reconnect would still be caught by the exact counts below.
         try await Task.sleep(nanoseconds: 100_000_000)
 
         // Should have fetched history twice (initial + reconnect) and re-attached SSE twice.
@@ -1234,7 +1255,7 @@ final class NativeFastPathTests: XCTestCase {
         // Foreground + network recovery triggers reconnect cleanly without duplicating messages.
         store.handleSceneDidEnterBackground()
         store.handleSceneDidBecomeActive(profile: profile)
-        try await Task.sleep(nanoseconds: 60_000_000)
+        try await Self.waitUntil { service.historyFetchCount >= 3 && store.timeline.count == 4 }
         XCTAssertGreaterThanOrEqual(service.historyFetchCount, 3)
         XCTAssertEqual(store.timeline.count, 4)
     }

@@ -483,13 +483,14 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             })
 
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                MainActor.assumeIsolated {
+                // NSEvent is not Sendable, so only the "consumed" flag leaves the isolated block.
+                let consumed = MainActor.assumeIsolated { () -> Bool in
                     guard let self,
                           let win = self.attachedWindow,
                           win.isKeyWindow,
                           win.attachedSheet == nil,
                           !self.appState.isLocked else {
-                        return event
+                        return false
                     }
                     var mods: MacTerminalKeyModifiers = []
                     if event.modifierFlags.contains(.shift) { mods.insert(.shift) }
@@ -502,10 +503,11 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
                         isLocked: self.appState.isLocked,
                         tabCount: self.appState.keyWindowTabCapabilities.tabCount
                     ) else {
-                        return event
+                        return false
                     }
-                    return self.onCycleTab(action) ? nil : event
+                    return self.onCycleTab(action)
                 }
+                return consumed ? nil : event
             }
         }
 
@@ -3189,8 +3191,13 @@ public struct MacShellWindowView: View {
             }
     }
 
-    @ViewBuilder
+    // Split so the Swift type checker can solve each modifier chain; application order is unchanged.
     private func applyNotificationObservers<Content: View>(to content: Content) -> some View {
+        applyFeatureNotificationObservers(to: applyTabNotificationObservers(to: applyWindowNotificationObservers(to: content)))
+    }
+
+    @ViewBuilder
+    private func applyWindowNotificationObservers<Content: View>(to content: Content) -> some View {
         content
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToggleInspectorActiveWindow)) { _ in
                 guard bridgeController.isKeyWindow, !appState.isLocked else { return }
@@ -3224,6 +3231,11 @@ public struct MacShellWindowView: View {
                     tabStore.handleSceneDidBecomeActive(profile: profile)
                 }
             }
+    }
+
+    @ViewBuilder
+    private func applyTabNotificationObservers<Content: View>(to content: Content) -> some View {
+        content
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacNewTabActiveWindow)) { _ in
                 guard bridgeController.isKeyWindow,
                       bridgeController.attachedWindow?.attachedSheet == nil,
@@ -3277,6 +3289,11 @@ public struct MacShellWindowView: View {
                       let activeTabID = tabStore.state.activeTabID else { return }
                 pinPreviewSessionTab(id: activeTabID)
             }
+    }
+
+    @ViewBuilder
+    private func applyFeatureNotificationObservers<Content: View>(to content: Content) -> some View {
+        content
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
                 guard bridgeController.isKeyWindow, !appState.isLocked,
                       AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
@@ -3384,8 +3401,13 @@ public struct MacShellWindowView: View {
             }
     }
 
-    @ViewBuilder
+    // Split so the Swift type checker can solve each modifier chain; application order is unchanged.
     private func applyLifecycleHandlers<Content: View>(to content: Content) -> some View {
+        applySessionLifecycleHandlers(to: applyNavigationLifecycleHandlers(to: content))
+    }
+
+    @ViewBuilder
+    private func applyNavigationLifecycleHandlers<Content: View>(to content: Content) -> some View {
         content
             .onChange(of: activeProfile?.id) { _, newID in
                 handleActiveProfileIDChanged(newID)
@@ -3438,6 +3460,11 @@ public struct MacShellWindowView: View {
                     syncFastPathBridgeAndTitle()
                 }
             }
+    }
+
+    @ViewBuilder
+    private func applySessionLifecycleHandlers<Content: View>(to content: Content) -> some View {
+        content
             .onChange(of: appState.authLogoutSequence) { _, _ in
                 dismissTransientOverlaysAndClearInspector()
                 handleFastPathSignedOut(shouldReloadWeb: false, profile: activeProfile)

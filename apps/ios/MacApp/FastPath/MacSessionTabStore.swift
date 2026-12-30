@@ -522,7 +522,7 @@ public final class MacSessionTabStore: ObservableObject {
         }
     }
 
-    public func refreshMatchingNotesTabsAfterQuickCapture(
+    func refreshMatchingNotesTabsAfterQuickCapture(
         event: MacQuickCaptureCommittedEvent,
         profile: ServerProfile,
         isOnline: Bool,

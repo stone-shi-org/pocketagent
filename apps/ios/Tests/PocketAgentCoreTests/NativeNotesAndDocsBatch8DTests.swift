@@ -566,7 +566,11 @@ final class NativeNotesAndDocsBatch8DTests: XCTestCase {
         XCTAssertEqual(countsAfterApprove.approved, 1)
 
         await store.startMaterialize(profile: sampleProfile)
-        try? await Task.sleep(nanoseconds: 40_000_000)
+        // Poll rather than sleep a fixed time: timer coalescing can delay the 5 ms job poll.
+        let deadline = Date().addingTimeInterval(5)
+        while await store.activeJob?.status != .completed, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
         let job = await MainActor.run { store.activeJob }
         XCTAssertEqual(job?.status, .completed)
         XCTAssertEqual(job?.landedPaths, ["systems/distributed-consensus.md"])

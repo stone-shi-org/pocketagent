@@ -648,8 +648,10 @@ final class MacSidebarModelTests: XCTestCase {
             displayName: "Claude",
             available: true,
             windows: [
-                NativeUsageWindow(label: "Weekly", percentUsed: 80.0, resetsAtLabel: "Mon"),
-                NativeUsageWindow(label: "5h", percentUsed: 80.0, resetsAtLabel: "3:30 PM"),
+                // Unparseable labels keep this independent of the machine's time zone: a
+                // clock label like "3:30 PM" parses into a zone-dependent countdown.
+                NativeUsageWindow(label: "Weekly", percentUsed: 80.0, resetsAtLabel: "next week"),
+                NativeUsageWindow(label: "5h", percentUsed: 80.0, resetsAtLabel: "after lunch"),
             ]
         )
         let tiedLine = MacSidebarUsageLineBuilder.build(
@@ -661,7 +663,7 @@ final class MacSidebarModelTests: XCTestCase {
             now: now
         )
         XCTAssertEqual(tiedLine?.windowLabel, "5h limit")
-        XCTAssertEqual(tiedLine?.resetText, "Resets 3:30 PM")
+        XCTAssertEqual(tiedLine?.resetText, "Resets after lunch")
     }
 
     // MARK: - PA-435: Top Summary, Quiet State, Hub Other-Host Approvals & Attention-Only Rows
