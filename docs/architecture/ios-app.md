@@ -603,14 +603,12 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       Finished ones stay out, because the server omits chats the user removed. If the project request failed,
       every session is listed.
     - Five chats per project and five projects before "Show more", like the web. Active rows never count as hidden.
-    - Pending approvals sit first, and only when there are any. The Hub host switcher is in the header.
-    - The former "Overview" list is an icon strip plus a "More tools" menu. Voice Mode and Meeting Recorder move into the
-      strip while the microphone is in use, so an open mic is never hidden in a menu.
     - The list setting its selection to nil (selected row collapsed or filtered out) must not close the open chat.
-  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-436):** Replaces stacked chat headers and chip strips with a single
+  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-435, PA-436):** Replaces stacked chat headers and chip strips with a single
     native macOS window toolbar (`.windowToolbarStyle(.unified(showsTitle: true))`, pure rules in
-    `Sources/PocketAgentCore/MacToolbarModel.swift`) paired with the Workspace Inspector **Info** tab
-    (`MacWorkspaceInspectorInfoView` / `WorkspaceInspectorInfo.swift`, docked or sheet in narrow windows) and a calmer
+    `Sources/PocketAgentCore/MacToolbarModel.swift`) paired with a quiet HIG-aligned source-list sidebar + bottom usage
+    line (`MacNativeHomeView.swift`, `MacUsageView.swift`, `MacSidebarModel.swift`), the Workspace Inspector **Info** tab
+    (`MacWorkspaceInspectorInfoView` / `WorkspaceInspectorInfo.swift`, docked or sheet in narrow windows), and a calmer
     centered transcript + floating composer (`MacNativeChatView.swift` + `MacTranscriptActivityModel.swift`):
     - **One-row toolbar across all views:** `MacShellWindowView` sets `.navigationTitle` to the active chat/terminal/note/view
       title and `.navigationSubtitle` to project and branch (or workspace/vault context) — never the app name while unlocked,
@@ -624,6 +622,37 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       Home, Open in New Window, Share View as QR, Keep Display Awake, Git Worktrees, and destructive Stop Session with
       confirmation), and the `Inspector` toggle (`⌘⌥I`). Every moved and toolbar action exists in `MacMenuCommands` keeping its
       existing shortcut (plus `View Artifacts…` and `Stop Session…`).
+    - **Quiet source-list sidebar & always-visible usage line (PA-435):**
+      - Keeps `MacSidebarModel`'s exact categories, order, and nesting (`Pocket Agents` with Scheduled + Document Workspaces,
+        `Shell`, `Notes`, `Projects` with nested worktrees and coding chats) while adopting native macOS source-list metrics
+        (no fixed point sizes or custom row heights, so rows follow System Settings → Appearance → Sidebar icon size).
+      - *Top layout:* plain host switcher row (server name, address, Refresh, Switch Server…, and Global Search… live inside
+        the host menu; an approval waiting on any other Hub host surfaces as an orange count + dot directly on the switcher
+        row without opening the menu), followed immediately by a quiet search bar, then **Inbox** (showing a count when
+        something waits and an orange dot when approvals/browser help/CI failures need you) and **Activity** (Mission Control,
+        showing the running count). Inline approval cards are removed from the sidebar; Allow and Deny remain in the open chat,
+        in Attention Inbox, and in Mission Control.
+      - *One-line rows & dot priority:* every sidebar row renders one line with a system-accent-colored icon and title, moving
+        full path, agent, model, git branch, and relative time into hover tooltips (`MacSidebarRowFormatter`). Each row shows
+        at most one trailing dot (`MacSidebarTrailingDot`) with strict priority **orange before blue** (orange = needs you,
+        blue = running or unread, none = idle) and an explicit VoiceOver accessibility label; collapsed project and scheduled
+        folders summarize their subtree into the same single dot. Auto-approve is disclosed as one quiet secondary `bolt.shield`
+        icon (never a pill and never orange in the sidebar; the open chat composer and terminal toolbar keep orange disclosure),
+        so with nothing waiting there is zero orange or red anywhere in the sidebar.
+      - *Removed chrome & attention-only tools:* removes the sidebar New Session / New Chat buttons (toolbar + `File` menu),
+        the tool icon strip, the circular usage rings, the always-shown Shared Browsers section, and the `"Web ready"` / Full
+        Web footer (`More` + `Navigation` menu). **Ops Console** (`⌘⌥O`), **Shared Browsers** (`⌘⌥B`), **Flashcard Study**
+        (`⌘⇧L`), and **Offline Reader** live in `MacMenuCommands` (`Navigation` menu) and appear as a quiet one-line sidebar
+        row strictly when they need attention (`MacSidebarTopSummary`: failed CI builds, browser help requests, due flashcards,
+        offline cached notes while offline, or pending/conflicted offline study sync updates).
+      - *Always-visible bottom usage line (Option 1):* `MacUsageView` sits at the bottom of the sidebar showing provider name,
+        percentage, and a thin gray horizontal bar (`MacSidebarUsageLineBuilder`), picking the open chat's provider and its
+        fullest limit window (or the fullest reporting provider when no chat is open or the open chat's provider does not
+        report usage). At or above the shared 80% threshold (`WorkspaceInspectorInfoBuilder.meterWarningThresholdPercent`), it
+        turns orange and displays the reset time, staying consistent with `MacToolbarModel.buildComposerStatusLine`'s
+        `.usageWarning` line above the chat composer. Clicking opens `MacUsageDetailPopover` listing every provider, all limit
+        windows with thin meters and reset times, and **Today's Cost**. Hidden completely when App Lock is active or when no
+        provider reports usage.
     - **Calmer transcript & pinned prompts (PA-436):**
       - Centered readable text column (~680 pt) using system text styles throughout (no fixed point sizes) and zero tinted
         capsules in finished turns.

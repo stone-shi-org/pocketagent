@@ -4,17 +4,23 @@ import Foundation
 import PocketAgentCore
 import SwiftUI
 
-/// Native macOS 14+ `NavigationSplitView` Home / Fleet & Sessions browser (PA-418).
+/// Native macOS 14+ quiet HIG-aligned `NavigationSplitView` source-list sidebar &
+/// detail host (PA-418, PA-435 Option A).
 ///
-/// Native look, but the same structure as the web `DesktopShell` sidebar, because both run on
-/// a wide screen with a mouse and keyboard (iPhone and iPad keep `NativeHomeView`'s layout):
-/// - Header: server, Hub host switcher, New Session / New Chat, usage, compact tool strip
-/// - **Pending Approvals**, only while something waits (explicit inline Allow/Deny, zero
-///   timers, fail-closed on unloaded/truncated inputs, questions -> Full Web)
-/// - **Pocket Agents** (with scheduled chats and document workspaces)
+/// Preserves the exact categories, order, and nesting from `MacSidebarModel` (99a3d043):
+/// - Top: plain host switcher row (server name, address, refresh, switch server live in
+///   its menu; other-host approvals show an orange indicator without opening the menu),
+///   then search.
+/// - Two top rows: **Inbox** (count when something waits, orange dot when needing you) and
+///   **Activity** (Mission Control, running count), followed by conditional attention-only
+///   rows (**Ops Console**, **Shared Browsers**, **Flashcards**, **Offline Reader**)
+///   strictly when they need attention (otherwise in the menu bar).
+/// - **Pocket Agents** (with Scheduled chats and Document Workspaces)
 /// - **Shell** (plain shells and adopted panes only)
 /// - **Notes**
 /// - **Projects** (coding chats nested in their project or worktree, see `MacSidebarModel`)
+/// - Bottom: always-visible thin gray usage line (`MacUsageView`, orange with reset time
+///   from 80%, hidden when no provider reports usage).
 ///
 /// Strictly memory-only: all home lists, search query, and UI expansion state clear
 /// immediately on App Lock, logout, server switch, or deletion.
@@ -58,13 +64,15 @@ public struct MacNativeHomeView: View {
     public let onToast: (NativeToastPayload) -> Void
     public let onTurnCompleted: () -> Void
 
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var sessionPendingStop: FleetSessionItem?
     @State private var collapsedProjectIDs: Set<String> = []
     @State private var showAllChatsProjectIDs: Set<String> = []
     @State private var showsAllProjects = false
     @State private var collapsedSections: Set<SidebarSection> = []
-    @State private var expandedApprovalIDs: Set<String> = []
     @State private var isScheduledChatsExpanded = false
     @State private var isDocWorkspacesExpanded = true
     @State private var showingDiscardNoteDraftAlert = false
@@ -151,6 +159,10 @@ public struct MacNativeHomeView: View {
         self.onTurnCompleted = onTurnCompleted
     }
 
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
     private var selectionBinding: Binding<FastPathTargetSelection?> {
         Binding(
             get: { appState.isLocked ? nil : router.selectedTarget },
@@ -160,6 +172,71 @@ public struct MacNativeHomeView: View {
                 guard let newValue else { return }
                 router.selectNativeTarget(newValue)
             }
+        )
+    }
+
+    private var topSummary: MacSidebarTopSummary {
+        let inbox = appState.attentionInboxStore
+        let offline = appState.offlineNotesStore
+        let homeToolApprovals = homeStore.pendingApprovals.filter { $0.browserID == nil }.count
+        let homeBrowserHelpCount = max(
+            homeStore.browsers.reduce(0) { $0 + $1.pendingHelp },
+            homeStore.pendingApprovals.filter { $0.browserID != nil }.count
+        )
+        return MacSidebarTopSummary.build(
+            isLocked: appState.isLocked,
+            isHub: profile.kind == .hub,
+            hosts: homeStore.hosts,
+            selectedHostID: homeStore.selectedHostID,
+            sessions: homeStore.sessions,
+            plannerChats: homeStore.plannerChats,
+            homePendingApprovalsCount: homeToolApprovals,
+            inboxApprovalsCount: inbox.approvals.count,
+            inboxBrowserHelpsCount: inbox.browserHelps.count,
+            homeBrowsersPendingHelpCount: homeBrowserHelpCount,
+            failedCICount: inbox.ciFailures.count,
+            dueReviewsCount: inbox.dueReviews.count,
+            uncheckedDigestCount: inbox.digest?.uncheckedCount ?? 0,
+            isOnline: appState.networkObserver.isOnline,
+            isOfflineReaderEnabled: offline.isEnabled,
+            offlineCachedNoteCount: offline.stats.noteCount,
+            offlinePendingMasteryCount: offline.pendingMasteryCount,
+            offlineConflictMasteryCount: offline.conflictMasteryCount
+        )
+    }
+
+    private var openChatUsageContext: (hostID: String?, agentID: String?, modelID: String?) {
+        guard !appState.isLocked, let target = router.selectedTarget else {
+            return (nil, nil, nil)
+        }
+        switch target {
+        case .codingSession(let sessionID, let hostID, _, let agentDisplayName, _, _, _):
+            let meta = (chatStore.sessionMetadata?.id == sessionID) ? chatStore.sessionMetadata : nil
+            let session = homeStore.sessions.first { $0.sessionID == sessionID && $0.hostID == hostID }
+            return (hostID, meta?.agent ?? session?.agent ?? agentDisplayName, meta?.model ?? session?.model)
+        case .terminalSession(let sessionID, let hostID, _, let agentDisplayName, _, _, _, _):
+            let session = (homeStore.shells + homeStore.sessions).first {
+                $0.sessionID == sessionID && $0.hostID == hostID
+            }
+            return (hostID, session?.agent ?? agentDisplayName, session?.model)
+        case .conversation(_, let hostID, _, let agentDisplayName, _):
+            return (hostID, agentDisplayName, nil)
+        case .plannerChat(let chatID, let hostID, _, _, _):
+            let meta = (chatStore.plannerMetadata?.id == chatID) ? chatStore.plannerMetadata : nil
+            let chat = homeStore.plannerChats.first { $0.chatID == chatID && $0.hostID == hostID }
+            return (hostID, nil, meta?.lastModelId ?? chat?.lastModelID)
+        case .notesVault, .docWorkspace:
+            return (nil, nil, nil)
+        }
+    }
+
+    /// Pending approval keys (`hostID:chatID`) for Pocket Agent chats so browser-help or
+    /// approval requests always surface as an orange trailing dot on the chat row.
+    private var pendingPlannerApprovalKeys: Set<String> {
+        Set(
+            homeStore.pendingApprovals
+                .filter { $0.agentKind == .pocket }
+                .map { "\($0.hostID ?? "local"):\($0.sessionID)" }
         )
     }
 
@@ -197,7 +274,7 @@ public struct MacNativeHomeView: View {
             } else {
                 NavigationSplitView(columnVisibility: $columnVisibility) {
                     sidebarColumn
-                        .navigationSplitViewColumnWidth(min: 260, ideal: 308, max: 420)
+                        .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 380)
                 } detail: {
                     detailColumn
                 }
@@ -253,19 +330,7 @@ public struct MacNativeHomeView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacReloadActiveWindow)) { _ in
             guard bridgeController.isKeyWindow, !appState.isLocked else { return }
-            Task { @MainActor in
-                await homeStore.refresh(for: profile)
-                if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
-                    await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
-                }
-                if AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked: appState.isLocked) {
-                    await docWorkspacesStore.refreshWorkspaces(
-                        profile: profile,
-                        hostID: homeStore.selectedHostID,
-                        hostLabel: homeStore.selectedHostLabel
-                    )
-                }
-            }
+            refreshSidebar()
         }
         .onChange(of: homeStore.selectedHostID) { _, newHostID in
             noteEditorStore.handleHostChanged(newHostID)
@@ -315,24 +380,48 @@ public struct MacNativeHomeView: View {
         collapsedProjectIDs.removeAll()
         showAllChatsProjectIDs.removeAll()
         showsAllProjects = false
-        expandedApprovalIDs.removeAll()
         showingDiscardNoteDraftAlert = false
     }
 
-    // MARK: - Sidebar
+    private func refreshSidebar() {
+        guard !appState.isLocked else { return }
+        Task { @MainActor in
+            await homeStore.refresh(for: profile)
+            if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+            }
+            if AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked: appState.isLocked) {
+                await docWorkspacesStore.refreshWorkspaces(
+                    profile: profile,
+                    hostID: homeStore.selectedHostID,
+                    hostLabel: homeStore.selectedHostLabel
+                )
+            }
+            await appState.attentionInboxStore.refresh(
+                for: profile,
+                activeHostID: homeStore.selectedHostID
+            )
+        }
+    }
+
+    // MARK: - Sidebar Column
 
     private var sidebarColumn: some View {
         let lines = projectLines
-        let isEmpty = homeStore.filteredPendingApprovals.isEmpty
-            && homeStore.filteredPlannerChats.isEmpty
+        let summary = topSummary
+        let usageContext = openChatUsageContext
+        let isEmpty = homeStore.filteredPlannerChats.isEmpty
             && filteredDocWorkspaces.isEmpty
             && shellRows.isEmpty
             && effectiveVaults.isEmpty
             && lines.isEmpty
-            && homeStore.filteredBrowsers.isEmpty
+
         return VStack(spacing: 0) {
+            hostSwitcherRow(summary: summary)
+            sidebarSearchField
+
             List(selection: selectionBinding) {
-                sidebarHeaderSection
+                topNavigationSection(summary: summary)
 
                 if !appState.isLocked && noteEditorStore.hasUnsavedChanges {
                     unsavedNoteDraftBannerSection
@@ -343,15 +432,13 @@ public struct MacNativeHomeView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack(spacing: 6) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(Color(nsColor: .systemOrange))
                                 Text(error)
-                                    .font(.system(size: 12))
+                                    .font(.caption)
                             }
                             HStack(spacing: 8) {
                                 Button("Retry") {
-                                    Task { @MainActor in
-                                        await homeStore.refresh(for: profile)
-                                    }
+                                    refreshSidebar()
                                 }
                                 .controlSize(.mini)
                                 Button("Open Full Web") {
@@ -372,14 +459,10 @@ public struct MacNativeHomeView: View {
                     Section {
                         ForEach(homeStore.partialWarnings, id: \.self) { warning in
                             Label(warning, systemImage: "info.circle")
-                                .font(.system(size: 11.5))
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                }
-
-                if !homeStore.filteredPendingApprovals.isEmpty {
-                    pendingApprovalsSection
                 }
 
                 if !homeStore.filteredPlannerChats.isEmpty || !filteredDocWorkspaces.isEmpty {
@@ -398,10 +481,6 @@ public struct MacNativeHomeView: View {
                     projectsSection(lines)
                 }
 
-                if !homeStore.filteredBrowsers.isEmpty {
-                    sharedBrowsersSection
-                }
-
                 if homeStore.hasLoadedOnce && isEmpty && homeStore.errorMessage == nil {
                     Section {
                         VStack(spacing: 8) {
@@ -409,7 +488,7 @@ public struct MacNativeHomeView: View {
                                 .font(.title2)
                                 .foregroundStyle(.secondary)
                             Text(homeStore.searchQuery.isEmpty ? "Nothing active yet" : "No matching items")
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.callout.weight(.semibold))
                             if !homeStore.searchQuery.isEmpty {
                                 Button("Search All Transcripts & Notes…") {
                                     onOpenGlobalSearch()
@@ -426,7 +505,7 @@ public struct MacNativeHomeView: View {
                             ProgressView()
                                 .controlSize(.small)
                             Text("Loading fleet & sessions…")
-                                .font(.system(size: 12))
+                                .font(.callout)
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity)
@@ -435,334 +514,358 @@ public struct MacNativeHomeView: View {
                 }
             }
             .listStyle(.sidebar)
-                .refreshable {
-                    guard !appState.isLocked else { return }
-                    await homeStore.refresh(for: profile)
-                    if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
-                        await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
-                    }
+            .refreshable {
+                guard !appState.isLocked else { return }
+                await homeStore.refresh(for: profile)
+                if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                    await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
                 }
-            .searchable(
-                text: $homeStore.searchQuery,
-                placement: .sidebar,
-                prompt: "Search agents, chats, notes, projects"
-            )
+            }
             .accessibilityIdentifier("macNativeHome.list")
-
-            sidebarFooterBar
-        }
-    }
-
-    private var sidebarHeaderSection: some View {
-        Section {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(profile.name)
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1)
-                        if let badge = HostColorTagResolver.resolveBadge(
-                            for: profile,
-                            hostID: homeStore.selectedHostID,
-                            hostLabel: homeStore.selectedHostLabel
-                        ) {
-                            MacHostColorBadgePill(badge: badge, compact: true)
-                        }
-                    }
-                    Text(profile.origin?.host ?? profile.urlString)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                Spacer(minLength: 4)
-                Button {
-                    Task { @MainActor in
-                        await homeStore.refresh(for: profile)
-                        if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
-                            await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
-                        }
-                    }
-                } label: {
-                    if homeStore.isLoading {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12))
-                    }
-                }
-                .buttonStyle(.borderless)
-                .disabled(appState.isLocked || homeStore.isLoading)
-                .help("Refresh (⌘R)")
-                .accessibilityLabel("Refresh Home")
-                .accessibilityIdentifier("macNativeHome.refreshButton")
-
-                Button {
-                    onOpenServerSwitcher()
-                } label: {
-                    Image(systemName: "server.rack")
-                        .font(.system(size: 12))
-                }
-                .buttonStyle(.borderless)
-                .disabled(appState.isLocked)
-                .help("Switch Server (⌘⇧S)")
-                .accessibilityLabel("Switch Server")
-            }
-            .padding(.vertical, 2)
-
-            if profile.kind == .hub && homeStore.hosts.count > 1 {
-                hostSwitcher
-            }
-
-            HStack(spacing: 6) {
-                Button {
-                    onOpenNewSession(.codingSession, homeStore.selectedHostID, nil)
-                } label: {
-                    Label("New Session", systemImage: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(appState.isLocked)
-                .help("Start a new coding session (⌘⇧N)")
-                .accessibilityIdentifier("macNativeHome.newSessionButton")
-
-                Button {
-                    onOpenNewSession(.pocketAgent, homeStore.selectedHostID, nil)
-                } label: {
-                    Label("New Chat", systemImage: "sparkles")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(appState.isLocked)
-                .help("Start a new Pocket Agent chat (⌘⌥N)")
-                .accessibilityIdentifier("macNativeHome.newChatButton")
-            }
-            .padding(.top, 2)
 
             MacUsageView(
                 appState: appState,
                 usageStore: usageStore,
                 profile: profile,
                 selectedHostID: homeStore.selectedHostID,
-                hostLabel: homeStore.selectedHostLabel,
+                openChatHostID: usageContext.hostID,
+                openChatAgentID: usageContext.agentID,
+                openChatModelID: usageContext.modelID,
                 knownHosts: homeStore.hosts,
                 observedSessionSpend: chatStore.observedSpendSummary
             )
-            .padding(.top, 2)
-
-            toolStrip
         }
     }
 
-    // MARK: - Tool Strip
+    // MARK: - Top Host Switcher (Plain Row) & Search
 
-    /// The tools used most, plus anything currently demanding attention, as icons. The rest
-    /// sits in the overflow menu, like the web sidebar's header actions.
-    private var toolStrip: some View {
-        let inbox = appState.attentionInboxStore
-        let inboxCount = inbox.totalBadgeCount
-        let needsYouCount = homeStore.pendingApprovals.count
-        let runningCount = homeStore.sessions.filter { $0.isLive && $0.isBusy }.count
-            + homeStore.plannerChats.filter(\.isBusy).count
-        let failedCICount = inbox.ciFailures.count
-        let browserHelpCount = max(
-            inbox.browserHelps.count,
-            homeStore.browsers.reduce(0) { $0 + $1.pendingHelp }
-        )
-        let activeBrowserCount = homeStore.browsers.filter { $0.state.isActive }.count
-        let recorder = appState.meetingRecorder
-
-        return HStack(spacing: 2) {
-            toolButton(
-                "Attention Inbox",
-                shortcut: "⌘⇧I",
-                systemImage: inboxCount > 0 ? "tray.full.fill" : "tray.full",
-                badge: inboxCount,
-                badgeColor: inbox.approvals.isEmpty ? .accentColor : .red,
-                status: inboxCount > 0 ? "\(inboxCount) waiting" : nil,
-                identifier: "macNativeHome.attentionInboxRow"
-            ) {
-                onOpenAttentionInbox(nil)
+    private func hostSwitcherRow(summary: MacSidebarTopSummary) -> some View {
+        let allHosts = homeStore.hosts
+        let activeHost = allHosts.first(where: { $0.id == homeStore.selectedHostID })
+            ?? allHosts.first(where: \.isDefault)
+            ?? allHosts.first
+        let displayTitle: String = {
+            if profile.kind == .hub, let label = activeHost?.label, !label.isEmpty {
+                return label
             }
-
-            toolButton(
-                "Mission Control",
-                shortcut: "⌘⇧M",
-                systemImage: "rectangle.split.3x1",
-                badge: needsYouCount > 0 ? needsYouCount : runningCount,
-                badgeColor: needsYouCount > 0 ? .orange : .accentColor,
-                status: needsYouCount > 0
-                    ? "\(needsYouCount) waiting"
-                    : (runningCount > 0 ? "\(runningCount) running" : nil),
-                identifier: "macNativeHome.missionControlRow"
-            ) {
-                router.openMissionControl()
-            }
-
-            toolButton(
-                "Ops Console",
-                shortcut: "⌘⌥O",
-                systemImage: "clock.badge.checkmark",
-                badge: failedCICount,
-                badgeColor: .red,
-                status: failedCICount > 0 ? "\(failedCICount) CI failed" : nil,
-                identifier: "macNativeHome.opsConsoleRow"
-            ) {
-                guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else { return }
-                onOpenOpsConsole(failedCICount > 0 ? .ciBuilds : .cron, homeStore.selectedHostID)
-            }
-
-            toolButton(
-                "Shared Browsers",
-                shortcut: "⌘⌥B",
-                systemImage: "globe",
-                badge: browserHelpCount > 0 ? browserHelpCount : activeBrowserCount,
-                badgeColor: browserHelpCount > 0 ? .orange : .green,
-                status: browserHelpCount > 0
-                    ? "\(browserHelpCount) need help"
-                    : (activeBrowserCount > 0 ? "\(activeBrowserCount) live" : nil),
-                identifier: "macNativeHome.sharedBrowsersRow"
-            ) {
-                guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
-                onOpenBrowserPicker(homeStore.selectedHostID)
-            }
-
-            // An open microphone is always visible, never only behind the overflow menu.
-            if appState.audioCoordinator.hasActiveWebVoiceLease {
-                toolButton(
-                    "Voice Mode",
-                    shortcut: "⌘⇧V",
-                    systemImage: "waveform.circle.fill",
-                    tint: .green,
-                    status: "Live",
-                    identifier: "macNativeHome.voiceModeLive",
-                    action: openVoiceMode
-                )
-            }
-            if recorder.isRecording || recorder.isPaused {
-                toolButton(
-                    "Meeting Recorder",
-                    shortcut: "⌘⌥R",
-                    systemImage: recorder.isRecording ? "record.circle.fill" : "pause.circle.fill",
-                    tint: recorder.isRecording ? .red : .orange,
-                    status: recorder.isRecording ? "Recording \(recorder.formattedElapsedTotal)" : "Paused",
-                    identifier: "macNativeHome.meetingRecorderLive",
-                    action: openMeetingRecorder
-                )
-            }
-
-            toolOverflowMenu
-        }
-        .disabled(appState.isLocked)
-        .padding(.top, 2)
-    }
-
-    private var toolOverflowMenu: some View {
-        let dueCount = appState.attentionInboxStore.dueReviews.count
-        let pendingMeetings = appState.meetingRecorder.pendingUploadCount(forProfileID: profile.id)
-        let offlineCount = appState.offlineNotesStore.stats.noteCount
-        let pendingCount = dueCount + pendingMeetings
+            return profile.name
+        }()
+        let isOffline = (profile.kind == .hub && activeHost?.online == false)
+            || !appState.networkObserver.isOnline
+        let otherApprovals = summary.otherHubHostApprovalsCount
+        let serverAddress = profile.origin?.host ?? profile.urlString
 
         return Menu {
-            Button(action: openVoiceMode) {
-                Label("Voice Mode", systemImage: "waveform.circle")
+            Text(profile.name)
+            if serverAddress != profile.name {
+                Text(serverAddress)
             }
-            .accessibilityIdentifier("macNativeHome.voiceModeRow")
 
-            Button(action: openMeetingRecorder) {
-                Label(
-                    pendingMeetings > 0 ? "Meeting Recorder (\(pendingMeetings) pending)" : "Meeting Recorder",
-                    systemImage: "waveform.badge.mic"
-                )
-            }
-            .accessibilityIdentifier("macNativeHome.meetingRecorderRow")
-
-            if !effectiveVaults.isEmpty || dueCount > 0 {
-                Button(action: startFlashcards) {
-                    Label(
-                        dueCount > 0 ? "Flashcard Study (\(dueCount) due)" : "Flashcard Study",
-                        systemImage: "rectangle.stack.fill"
-                    )
+            if profile.kind == .hub && !allHosts.isEmpty {
+                Divider()
+                ForEach(allHosts) { host in
+                    let isSelected = host.id == activeHost?.id
+                    Button {
+                        guard host.enabled else { return }
+                        Task { @MainActor in
+                            await homeStore.selectHost(host.id, profile: profile)
+                        }
+                    } label: {
+                        if isSelected {
+                            Label(FleetSessionRowFormatter.hostMenuLabel(for: host), systemImage: "checkmark")
+                        } else {
+                            Text(FleetSessionRowFormatter.hostMenuLabel(for: host))
+                        }
+                    }
+                    .disabled(!host.enabled)
+                    .accessibilityIdentifier("macNativeHome.host.\(host.id)")
                 }
-                .accessibilityIdentifier("macNativeHome.flashcardsRow")
+
+                if let activeHost {
+                    Divider()
+                    Button {
+                        onOpenWebRoute(FastPathRouteBuilder.homeHash(hostID: activeHost.id), .fullWebView)
+                    } label: {
+                        Label("Open \(activeHost.label) in Web", systemImage: "safari")
+                    }
+                    Button {
+                        onOpenInNewWindow(FastPathRouteBuilder.homeHash(hostID: activeHost.id))
+                    } label: {
+                        Label("Open in New Window", systemImage: "rectangle.badge.plus")
+                    }
+                    Menu {
+                        Button {
+                            appState.serverStore.setHostColorTag(nil, forHostID: activeHost.id, onServerID: profile.id)
+                        } label: {
+                            Label(
+                                "None",
+                                systemImage: profile.hostColorTags[activeHost.id] == nil ? "checkmark" : "nosign"
+                            )
+                        }
+                        ForEach(HostColorTag.allCases) { tag in
+                            Button {
+                                appState.serverStore.setHostColorTag(tag, forHostID: activeHost.id, onServerID: profile.id)
+                            } label: {
+                                Label(
+                                    tag.displayName,
+                                    systemImage: profile.hostColorTags[activeHost.id] == tag ? "checkmark.circle.fill" : "circle.fill"
+                                )
+                            }
+                        }
+                    } label: {
+                        Label("Safety Color Tag", systemImage: "tag")
+                    }
+                }
             }
 
-            if appState.offlineNotesStore.isEnabled {
-                Button {
-                    guard AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else { return }
-                    onOpenOfflineReader()
-                } label: {
-                    Label(
-                        offlineCount > 0 ? "Offline Reader (\(offlineCount))" : "Offline Reader",
-                        systemImage: "book.pages"
-                    )
-                }
-                .accessibilityIdentifier("macNativeHome.offlineReaderRow")
+            Divider()
+
+            Button {
+                refreshSidebar()
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
             }
+            .disabled(appState.isLocked || homeStore.isLoading)
+            .accessibilityIdentifier("macNativeHome.refreshButton")
+
+            Button {
+                onOpenServerSwitcher()
+            } label: {
+                Label("Switch Server…", systemImage: "server.rack")
+            }
+            .disabled(appState.isLocked)
+
+            Button {
+                onOpenGlobalSearch()
+            } label: {
+                Label("Global Search…", systemImage: "doc.text.magnifyingglass")
+            }
+            .disabled(appState.isLocked)
         } label: {
-            toolIcon("ellipsis.circle", tint: .secondary, badge: pendingCount, badgeColor: .accentColor)
-        }
-        .menuStyle(.button)
-        .buttonStyle(.plain)
-        .menuIndicator(.hidden)
-        .help("More tools")
-        .accessibilityLabel(pendingCount > 0 ? "More tools, \(pendingCount) pending" : "More tools")
-        .accessibilityIdentifier("macNativeHome.moreTools")
-    }
-
-    private func toolButton(
-        _ title: String,
-        shortcut: String,
-        systemImage: String,
-        tint: Color = .secondary,
-        badge: Int = 0,
-        badgeColor: Color = .accentColor,
-        status: String?,
-        identifier: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        let label = status.map { "\(title), \($0)" } ?? title
-        return Button(action: action) {
-            toolIcon(systemImage, tint: tint, badge: badge, badgeColor: badgeColor)
-        }
-        .buttonStyle(.plain)
-        .help("\(label) (\(shortcut))")
-        .accessibilityLabel(label)
-        .accessibilityIdentifier(identifier)
-    }
-
-    private func toolIcon(_ systemImage: String, tint: Color, badge: Int, badgeColor: Color) -> some View {
-        Image(systemName: systemImage)
-            .font(.system(size: 15))
-            .foregroundStyle(tint)
-            .frame(maxWidth: .infinity, minHeight: 28)
-            .overlay(alignment: .top) {
-                if badge > 0 {
-                    Text(badge > 99 ? "99+" : "\(badge)")
-                        .font(.system(size: 9.5, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 0.5)
-                        .background(badgeColor, in: Capsule())
-                        .fixedSize()
-                        .offset(x: 11, y: -1)
+            HStack(spacing: 6) {
+                Image(systemName: profile.kind == .hub ? "server.rack" : "desktopcomputer")
+                    .foregroundStyle(isOffline ? Color.secondary : Color.accentColor)
+                Text(displayTitle)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if isOffline {
+                    Text("Offline")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
+                Spacer(minLength: 4)
+                if homeStore.isLoading && !homeStore.hasLoadedOnce {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                if otherApprovals > 0 {
+                    HStack(spacing: 4) {
+                        Text("\(otherApprovals)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Color(nsColor: .systemOrange))
+                        Circle()
+                            .fill(Color(nsColor: .systemOrange))
+                            .frame(width: 7, height: 7)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(
+                        "\(otherApprovals) approval\(otherApprovals == 1 ? "" : "s") waiting on another host"
+                    )
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .disabled(appState.isLocked)
+        .help(
+            summary.otherHubHostApprovalsTooltip
+                ?? "\(profile.name) · \(serverAddress) — Click to switch host, refresh, or change server"
+        )
+        .accessibilityLabel(
+            otherApprovals > 0
+                ? "\(displayTitle), \(otherApprovals) waiting on another host"
+                : displayTitle
+        )
+        .accessibilityIdentifier("macNativeHome.hostSwitcher")
+    }
+
+    private var sidebarSearchField: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            TextField("Search", text: $homeStore.searchQuery)
+                .textFieldStyle(.plain)
+                .font(.callout)
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("macNativeHome.searchField")
+            if !homeStore.searchQuery.isEmpty {
+                Button {
+                    homeStore.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search")
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            Color(nsColor: .textBackgroundColor).opacity(reduceTransparency ? 1.0 : 0.7),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(
+                    Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.95 : 0.55),
+                    lineWidth: isIncreaseContrast ? 1.0 : 0.75
+                )
+        )
+        .padding(.horizontal, 10)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
+    }
+
+    // MARK: - Top Navigation Rows (Inbox, Activity, Conditional Attention Rows)
+
+    private func topNavigationSection(summary: MacSidebarTopSummary) -> some View {
+        Section {
+            Button {
+                onOpenAttentionInbox(nil)
+            } label: {
+                HStack(spacing: 6) {
+                    Label {
+                        Text("Inbox")
+                            .lineLimit(1)
+                    } icon: {
+                        Image(systemName: summary.inboxCount > 0 ? "tray.full" : "tray")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Spacer(minLength: 4)
+                    if summary.inboxCount > 0 {
+                        Text(summary.inboxCount > 99 ? "99+" : "\(summary.inboxCount)")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(
+                                summary.inboxNeedsYou ? Color(nsColor: .systemOrange) : .secondary
+                            )
+                    }
+                    sidebarDotView(summary.inboxDot)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .help(summary.inboxTooltip)
+            .accessibilityLabel(summary.inboxAccessibilityLabel)
+            .accessibilityIdentifier("macNativeHome.attentionInboxRow")
+
+            Button {
+                router.openMissionControl()
+            } label: {
+                HStack(spacing: 6) {
+                    Label {
+                        Text("Activity")
+                            .lineLimit(1)
+                    } icon: {
+                        Image(systemName: "rectangle.split.3x1")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Spacer(minLength: 4)
+                    if summary.activityRunningCount > 0 {
+                        Text(summary.activityRunningCount > 99 ? "99+" : "\(summary.activityRunningCount)")
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isLocked)
+            .help(summary.activityTooltip)
+            .accessibilityLabel(summary.activityAccessibilityLabel)
+            .accessibilityIdentifier("macNativeHome.missionControlRow")
+
+            ForEach(summary.attentionRows) { row in
+                attentionToolRow(row)
+            }
+        }
+    }
+
+    private func attentionToolRow(_ row: MacSidebarAttentionRow) -> some View {
+        Button {
+            handleAttentionRowTap(row.kind)
+        } label: {
+            HStack(spacing: 6) {
+                Label {
+                    Text(row.title)
+                        .lineLimit(1)
+                } icon: {
+                    Image(systemName: row.systemImage)
+                        .foregroundStyle(Color.accentColor)
+                }
+                Spacer(minLength: 4)
+                if let detail = row.detailLabel, !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if row.count > 0 {
+                    Text(row.count > 99 ? "99+" : "\(row.count)")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(
+                            row.dot.tone == .orange ? Color(nsColor: .systemOrange) : .secondary
+                        )
+                }
+                sidebarDotView(row.dot)
             }
             .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(appState.isLocked)
+        .help(row.tooltip)
+        .accessibilityLabel(row.accessibilityLabel)
+        .accessibilityIdentifier(attentionRowIdentifier(for: row.kind))
     }
 
-    private func openVoiceMode() {
-        guard AppLockPolicy.allowsVoiceModePresentation(isLocked: appState.isLocked) else { return }
-        onOpenVoiceMode()
+    private func attentionRowIdentifier(for kind: MacSidebarAttentionToolKind) -> String {
+        switch kind {
+        case .opsConsole: return "macNativeHome.opsConsoleRow"
+        case .sharedBrowsers: return "macNativeHome.sharedBrowsersRow"
+        case .flashcards: return "macNativeHome.flashcardsRow"
+        case .offlineReader: return "macNativeHome.offlineReaderRow"
+        }
     }
 
-    private func openMeetingRecorder() {
-        guard AppLockPolicy.allowsMeetingRecorderPresentation(isLocked: appState.isLocked) else { return }
-        onOpenMeetingRecorder(homeStore.selectedHostID)
+    private func handleAttentionRowTap(_ kind: MacSidebarAttentionToolKind) {
+        switch kind {
+        case .opsConsole:
+            guard AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else { return }
+            onOpenOpsConsole(.ciBuilds, homeStore.selectedHostID)
+        case .sharedBrowsers:
+            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+            if let waitingBrowser = homeStore.browsers.first(where: { $0.pendingHelp > 0 }) {
+                onOpenBrowser(waitingBrowser.openRequest)
+            } else {
+                onOpenBrowserPicker(homeStore.selectedHostID)
+            }
+        case .flashcards:
+            startFlashcards()
+        case .offlineReader:
+            guard AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else { return }
+            onOpenOfflineReader()
+        }
     }
 
     private func startFlashcards() {
@@ -775,279 +878,6 @@ public struct MacNativeHomeView: View {
                 vaultName: firstVault.name,
                 hostID: firstVault.hostID
             ))
-        }
-    }
-
-    private var sidebarFooterBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(warmupDotColor)
-                    .frame(width: 6, height: 6)
-                Text(warmupStatusLabel)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 4)
-            Button {
-                onOpenGlobalSearch()
-            } label: {
-                Image(systemName: "doc.text.magnifyingglass")
-                    .font(.system(size: 12))
-            }
-            .buttonStyle(.borderless)
-            .disabled(appState.isLocked)
-            .help("Global Search Transcripts & Notes (⌘⇧F)")
-            .accessibilityLabel("Global Search")
-
-            Button {
-                let route = router.selectedTarget?.fullWebHashRoute
-                    ?? FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID)
-                onOpenWebRoute(route, .fullWebView)
-            } label: {
-                Label("Full Web", systemImage: "safari")
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .controlSize(.small)
-            .disabled(appState.isLocked)
-            .help("Switch to the pre-warmed full web view")
-            .accessibilityIdentifier("macNativeHome.fullWebButton")
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .overlay(alignment: .top) {
-            Divider()
-        }
-    }
-
-    private var warmupDotColor: Color {
-        if !appState.networkObserver.isOnline { return .orange }
-        switch router.warmupState {
-        case .ready: return .green
-        case .warming: return .accentColor
-        case .idle: return .secondary.opacity(0.6)
-        }
-    }
-
-    private var warmupStatusLabel: String {
-        if !appState.networkObserver.isOnline { return "Offline" }
-        switch router.warmupState {
-        case .ready: return "Web ready"
-        case .warming: return "Warming web…"
-        case .idle: return "Fast-Path"
-        }
-    }
-
-    // MARK: - Sidebar Sections
-
-    private var pendingApprovalsSection: some View {
-        Section {
-            ForEach(homeStore.filteredPendingApprovals) { item in
-                approvalRow(item)
-            }
-        } header: {
-            Label("Pending Approvals (\(homeStore.filteredPendingApprovals.count))", systemImage: "exclamationmark.shield.fill")
-                .foregroundStyle(.orange)
-                .accessibilityIdentifier("macNativeHome.section.approvals")
-        }
-    }
-
-    private func approvalRow(_ item: FleetPendingApprovalItem) -> some View {
-        let isBusy = homeStore.inFlightActionIDs.contains(item.id)
-        let isExpanded = expandedApprovalIDs.contains(item.id)
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                router.selectNativeTarget(item.nativeChatTarget)
-            } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 8, height: 8)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1)
-                        HStack(spacing: 5) {
-                            Text(item.subtitle)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                            if let badge = HostColorTagResolver.resolveBadge(
-                                for: profile,
-                                hostID: item.hostID,
-                                hostLabel: item.hostLabel
-                            ) {
-                                MacHostColorBadgePill(badge: badge, compact: true)
-                            } else if let host = item.hostLabel {
-                                Text("· \(host)")
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
-                            }
-                            if let toolName = item.toolName, !toolName.isEmpty {
-                                Text(toolName)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 3))
-                            }
-                        }
-                    }
-                    Spacer()
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if let preview = item.inputPreview, !preview.isEmpty {
-                let needsToggle = preview.count > 120 || preview.contains("\n")
-                VStack(alignment: .leading, spacing: 3) {
-                    if isExpanded || !needsToggle {
-                        ScrollView(.vertical) {
-                            Text(preview)
-                                .font(.system(size: 11, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                        }
-                        .frame(maxHeight: needsToggle ? 150 : 72)
-                        .padding(5)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
-                    } else {
-                        Text(preview)
-                            .font(.system(size: 11, design: .monospaced))
-                            .lineLimit(2)
-                            .padding(5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 5))
-                    }
-                    if needsToggle {
-                        Button(isExpanded ? "Hide full command" : "Show full command") {
-                            if isExpanded {
-                                expandedApprovalIDs.remove(item.id)
-                            } else {
-                                expandedApprovalIDs.insert(item.id)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                    }
-                }
-            } else if item.isPreviewLoaded {
-                Text("No tool arguments")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-
-            if item.isInputTruncated {
-                Text("Command truncated (>16 KB) — inspect in Full Web before allowing.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.orange)
-            } else if !item.isPreviewLoaded && item.canDecideDirectly && !item.hasQuestions {
-                Text("Open chat or Full Web to inspect command before allowing.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-            }
-
-            if let browserReq = item.browserHelpOpenRequest {
-                VStack(alignment: .leading, spacing: 4) {
-                    if let reason = item.browserHelpReason, !reason.isEmpty {
-                        Text(reason)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 6) {
-                        Button {
-                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
-                            onOpenBrowser(browserReq)
-                        } label: {
-                            Label("Take Over Browser", systemImage: "cursorarrow.click.2")
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .disabled(appState.isLocked)
-                        .accessibilityIdentifier("macNativeHome.approval.takeOverBrowser.\(item.sessionID)")
-
-                        Button {
-                            onOpenWebRoute(browserReq.fullWebHashRoute, .fullWebView)
-                        } label: {
-                            Label("Full Web", systemImage: "safari")
-                                .font(.system(size: 10.5, weight: .medium))
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.bordered)
-                        .disabled(appState.isLocked)
-                    }
-                }
-            } else {
-                HStack(spacing: 6) {
-                    if !item.canDecideDirectly || item.hasQuestions {
-                        Button("Review in Full Web") {
-                            onOpenWebRoute(item.route, .fullWebView)
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.bordered)
-                    } else if !item.allowsInlineApproval {
-                        Button("Deny", role: .destructive) {
-                            resolveHomeApproval(item: item, allow: false)
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                        .disabled(isBusy || appState.isLocked)
-
-                        Button("Full Web") {
-                            onOpenWebRoute(item.route, .fullWebView)
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.borderedProminent)
-                    } else {
-                        Button("Allow") {
-                            resolveHomeApproval(item: item, allow: true)
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                        .disabled(isBusy || appState.isLocked)
-
-                        Button("Deny", role: .destructive) {
-                            resolveHomeApproval(item: item, allow: false)
-                        }
-                        .controlSize(.mini)
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                        .disabled(isBusy || appState.isLocked)
-                    }
-                    Spacer()
-                    if isBusy {
-                        ProgressView().controlSize(.mini)
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 4)
-        .accessibilityIdentifier("macNativeHome.approval.\(item.sessionID)")
-    }
-
-    private func resolveHomeApproval(item: FleetPendingApprovalItem, allow: Bool) {
-        guard !appState.isLocked else { return }
-        Task { @MainActor in
-            let outcome = await homeStore.resolveApproval(
-                itemID: item.id,
-                allow: allow,
-                explicitUserAction: true,
-                profile: profile
-            )
-            switch outcome {
-            case .resolved(let approvalID, _), .alreadyResolved(let approvalID):
-                notifyApprovalResolved(approvalID)
-            case .requiresInApp(let route):
-                onOpenWebRoute(route, .fullWebView)
-            case .needsReauth, .deniedWhileLocked, .requiresExplicitUserAction, .notPending, .staleGeneration, .failed:
-                break
-            }
         }
     }
 
@@ -1064,139 +894,7 @@ public struct MacNativeHomeView: View {
         }
     }
 
-    private var hostSwitcher: some View {
-        let allHosts = homeStore.hosts
-        let activeHost = allHosts.first(where: { $0.id == homeStore.selectedHostID })
-            ?? allHosts.first(where: \.isDefault)
-            ?? allHosts.first
-        let otherApprovals = allHosts
-            .filter { $0.id != activeHost?.id }
-            .reduce(0) { $0 + max(0, $1.pendingApprovalsCount) }
-
-        return Menu {
-            ForEach(allHosts) { host in
-                let isSelected = host.id == activeHost?.id
-                Button {
-                    guard host.enabled else { return }
-                    Task { @MainActor in
-                        await homeStore.selectHost(host.id, profile: profile)
-                    }
-                } label: {
-                    Label(
-                        FleetSessionRowFormatter.hostMenuLabel(for: host),
-                        systemImage: isSelected ? "checkmark" : (host.online ? "circle.fill" : "circle")
-                    )
-                }
-                .disabled(!host.enabled)
-                .accessibilityIdentifier("macNativeHome.host.\(host.id)")
-            }
-            if let activeHost {
-                Divider()
-                Button {
-                    onOpenWebRoute(FastPathRouteBuilder.homeHash(hostID: activeHost.id), .fullWebView)
-                } label: {
-                    Label("Open \(activeHost.label) in Web", systemImage: "safari")
-                }
-                Button {
-                    onOpenInNewWindow(FastPathRouteBuilder.homeHash(hostID: activeHost.id))
-                } label: {
-                    Label("Open in New Window", systemImage: "rectangle.badge.plus")
-                }
-                Menu {
-                    Button {
-                        appState.serverStore.setHostColorTag(nil, forHostID: activeHost.id, onServerID: profile.id)
-                    } label: {
-                        Label(
-                            "None",
-                            systemImage: profile.hostColorTags[activeHost.id] == nil ? "checkmark" : "nosign"
-                        )
-                    }
-                    ForEach(HostColorTag.allCases) { tag in
-                        Button {
-                            appState.serverStore.setHostColorTag(tag, forHostID: activeHost.id, onServerID: profile.id)
-                        } label: {
-                            Label(
-                                tag.displayName,
-                                systemImage: profile.hostColorTags[activeHost.id] == tag ? "checkmark.circle.fill" : "circle.fill"
-                            )
-                        }
-                    }
-                } label: {
-                    Label("Safety Color Tag", systemImage: "tag")
-                }
-            }
-        } label: {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill((activeHost?.online ?? false) ? Color.green : Color.secondary.opacity(0.45))
-                    .frame(width: 8, height: 8)
-                Text(activeHost?.label ?? "Select Host")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                if let activeHost, let hostTag = profile.hostColorTags[activeHost.id] {
-                    MacHostColorBadgePill(tag: hostTag, label: hostTag.displayName, compact: true)
-                }
-                if let activeHost, activeHost.runningCount > 0 {
-                    Text("· \(activeHost.runningCount) running")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if let activeHost, !activeHost.online {
-                    Text("· Offline")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                if otherApprovals > 0 {
-                    Text("\(otherApprovals)")
-                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1)
-                        .background(Color.orange, in: Capsule())
-                }
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.88))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-        }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 2, trailing: 8))
-        .help(
-            otherApprovals > 0
-                ? "Switch Hub host (\(otherApprovals) pending approval(s) on other hosts)"
-                : "Switch Hub host"
-        )
-        .accessibilityIdentifier("macNativeHome.hostSwitcher")
-    }
-
-    private var autoApproveHeaderBadge: some View {
-        HStack(spacing: 3) {
-            Image(systemName: "bolt.shield.fill")
-                .font(.system(size: 10))
-            Text("Auto-approve")
-                .font(.system(size: 10.5, weight: .semibold))
-        }
-        .foregroundStyle(.orange)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 1.5)
-        .background(Color.orange.opacity(0.12), in: Capsule())
-        .textCase(nil)
-    }
+    // MARK: - Section Helpers
 
     /// A search opens every section, so a hit is never hidden in a collapsed one.
     private func sectionExpansion(_ section: SidebarSection) -> Binding<Bool> {
@@ -1234,21 +932,220 @@ public struct MacNativeHomeView: View {
         )
     }
 
+    // MARK: - Pocket Agents Section
+
+    private var pocketAgentsSection: some View {
+        let partition = homeStore.partitionedPlannerChats
+        let autoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
+            flags: homeStore.plannerChats.map(\.skipToolApprovalsEnabled)
+        )
+        let pendingKeys = pendingPlannerApprovalKeys
+        let pendingChatIDs = Set(
+            homeStore.pendingApprovals
+                .filter { $0.agentKind == .pocket && $0.hostID == homeStore.selectedHostID }
+                .map(\.sessionID)
+        )
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let isScheduledOpen = homeStore.isSearching || isScheduledChatsExpanded
+        let scheduledDot = MacSidebarTrailingDot.forCollapsedScheduledFolder(
+            partition,
+            isExpanded: isScheduledOpen,
+            pendingApprovalChatIDs: pendingChatIDs
+        )
+
+        return Section(isExpanded: sectionExpansion(.pocketAgents)) {
+            ForEach(partition.regular) { chat in
+                plannerChatRow(
+                    chat,
+                    showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                    hasPendingApprovalOverride: pendingKeys.contains("\(chat.hostID ?? "local"):\(chat.chatID)"),
+                    nowMs: nowMs
+                )
+            }
+            if !partition.scheduled.isEmpty {
+                DisclosureGroup(
+                    isExpanded: Binding(
+                        get: { homeStore.isSearching || isScheduledChatsExpanded },
+                        set: { isScheduledChatsExpanded = $0 }
+                    )
+                ) {
+                    ForEach(partition.scheduled) { chat in
+                        plannerChatRow(
+                            chat,
+                            showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                            hasPendingApprovalOverride: pendingKeys.contains("\(chat.hostID ?? "local"):\(chat.chatID)"),
+                            nowMs: nowMs
+                        )
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Label {
+                            Text("Scheduled")
+                                .lineLimit(1)
+                        } icon: {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        Spacer(minLength: 4)
+                        if !isScheduledOpen {
+                            Text("\(partition.scheduled.count)")
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        sidebarDotView(scheduledDot)
+                    }
+                }
+                .accessibilityIdentifier("macNativeHome.planner.scheduledFolder")
+            }
+            if !filteredDocWorkspaces.isEmpty {
+                DisclosureGroup(
+                    isExpanded: Binding(
+                        get: { homeStore.isSearching || isDocWorkspacesExpanded },
+                        set: { isDocWorkspacesExpanded = $0 }
+                    )
+                ) {
+                    docWorkspaceRows
+                } label: {
+                    Label {
+                        Text("Document Workspaces")
+                            .lineLimit(1)
+                    } icon: {
+                        Image(systemName: "doc.on.doc")
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .accessibilityIdentifier("macNativeHome.docWorkspacesFolder")
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Text("Pocket Agents")
+                Spacer(minLength: 4)
+                if autoApproveMode == .sectionHeader {
+                    quietAutoApproveShield(
+                        tooltip: "Auto-approve enabled for Pocket Agent chats",
+                        accessibilityLabel: "Auto-approve enabled for Pocket Agents"
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func plannerChatRow(
+        _ chat: FleetPlannerChatItem,
+        showAutoApproveShield: Bool,
+        hasPendingApprovalOverride: Bool,
+        nowMs: Int64
+    ) -> some View {
+        let target = chat.nativeChatTarget
+        let isSelected = router.selectedTarget == target
+        let dot = MacSidebarTrailingDot.forPlannerChat(
+            chat,
+            hasPendingApprovalOverride: hasPendingApprovalOverride
+        )
+
+        NavigationLink(value: target) {
+            HStack(spacing: 6) {
+                Label {
+                    Text(chat.displayTitle)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } icon: {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(Color.accentColor)
+                }
+                Spacer(minLength: 4)
+                if chat.pinned {
+                    quietPinIcon
+                }
+                if showAutoApproveShield {
+                    quietAutoApproveShield()
+                }
+                sidebarDotView(dot, isSelected: isSelected)
+            }
+            .contentShape(Rectangle())
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            Button {
+                Task { @MainActor in
+                    await homeStore.togglePinPlannerChat(chat, profile: profile)
+                }
+            } label: {
+                Label(chat.pinned ? "Unpin" : "Pin", systemImage: chat.pinned ? "pin.slash" : "pin")
+            }
+            .tint(.accentColor)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button {
+                onOpenWebRoute(chat.hashRoute, .fullWebView)
+            } label: {
+                Label("Full Web", systemImage: "safari")
+            }
+            .tint(.indigo)
+        }
+        .contextMenu {
+            Button {
+                router.selectNativeTarget(target)
+            } label: {
+                Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
+            }
+            Button {
+                onOpenWebRoute(chat.hashRoute, .fullWebView)
+            } label: {
+                Label("Open Full Web", systemImage: "safari")
+            }
+            Button {
+                onOpenInNewWindow(chat.hashRoute)
+            } label: {
+                Label("Open in New Window", systemImage: "rectangle.badge.plus")
+            }
+            if let diffReq = chat.diffViewerRequest {
+                Button {
+                    onOpenDiffViewer(diffReq, target)
+                } label: {
+                    Label("View Artifacts", systemImage: "doc.richtext")
+                }
+            }
+            Divider()
+            Button {
+                Task { @MainActor in
+                    await homeStore.togglePinPlannerChat(chat, profile: profile)
+                }
+            } label: {
+                Label(chat.pinned ? "Unpin" : "Pin", systemImage: chat.pinned ? "pin.slash" : "pin")
+            }
+        }
+        .help(MacSidebarRowFormatter.plannerChatTooltip(for: chat, nowMs: nowMs))
+        .accessibilityIdentifier("macNativeHome.planner.\(chat.chatID)")
+    }
+
+    // MARK: - Shell Section
+
     private var shellSection: some View {
         let rows = shellRows
-        let shortPaths = FleetSessionRowFormatter.shortWorkspaceLabels(
-            for: rows.map { $0.cwd.isEmpty ? $0.workspaceLabel : $0.cwd }
+        let autoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
+            flags: rows.map(\.skipPermissionsEnabled)
         )
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
-        return Section("Shell", isExpanded: sectionExpansion(.shell)) {
+        return Section(isExpanded: sectionExpansion(.shell)) {
             ForEach(rows) { shell in
-                let rawPath = shell.cwd.isEmpty ? shell.workspaceLabel : shell.cwd
                 terminalShellRow(
                     shell,
-                    shortWorkspace: shortPaths[rawPath] ?? FleetSessionRowFormatter.shortWorkspaceName(rawPath),
+                    showAutoApproveShield: autoApproveMode == .perRow && shell.skipPermissionsEnabled,
                     nowMs: nowMs
                 )
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Text("Shell")
+                Spacer(minLength: 4)
+                if autoApproveMode == .sectionHeader {
+                    quietAutoApproveShield(
+                        tooltip: "Auto-approve enabled for shells",
+                        accessibilityLabel: "Auto-approve enabled for Shell"
+                    )
+                }
             }
         }
     }
@@ -1256,66 +1153,35 @@ public struct MacNativeHomeView: View {
     @ViewBuilder
     private func codingSessionRow(
         _ session: FleetSessionItem,
-        shortWorkspace: String,
         showAutoApproveShield: Bool,
         indent: CGFloat = 0,
         nowMs: Int64
     ) -> some View {
-        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: session.updatedAtMs, nowMs: nowMs)
-        let subtitle = FleetSessionRowFormatter.sessionSubtitle(
-            shortWorkspace: shortWorkspace,
-            agent: session.agent,
-            displayName: session.agentDisplayName
-        )
-        let rowBody = HStack(spacing: 8) {
-            sessionStatusDot(
-                isLive: session.isLive,
-                isBusy: session.isBusy,
-                awaitingApproval: session.awaitingApproval,
-                unread: session.unread
-            )
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    if session.pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 11.5))
+        if let target = session.nativeChatTarget {
+            let isSelected = router.selectedTarget == target
+            let dot = MacSidebarTrailingDot.forSession(session)
+
+            NavigationLink(value: target) {
+                HStack(spacing: 6) {
+                    Label {
+                        Text(session.displayTitle)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } icon: {
+                        Image(systemName: "bubble.left")
                             .foregroundStyle(Color.accentColor)
                     }
-                    Text(session.displayTitle)
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                        .layoutPriority(1)
                     Spacer(minLength: 4)
-                    if !relativeTime.isEmpty {
-                        Text(relativeTime)
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .fixedSize()
+                    if session.pinned {
+                        quietPinIcon
                     }
-                }
-                HStack(spacing: 4) {
-                    Text(subtitle)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
                     if showAutoApproveShield {
-                        Spacer(minLength: 2)
-                        Image(systemName: "bolt.shield.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                            .accessibilityLabel("Auto-approve enabled")
+                        quietAutoApproveShield()
                     }
+                    sidebarDotView(dot, isSelected: isSelected)
                 }
-            }
-        }
-        .padding(.vertical, 2)
-        .padding(.leading, indent)
-        .contentShape(Rectangle())
-
-        if let target = session.nativeChatTarget {
-            NavigationLink(value: target) {
-                rowBody
+                .padding(.leading, indent)
+                .contentShape(Rectangle())
             }
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 Button {
@@ -1388,12 +1254,11 @@ public struct MacNativeHomeView: View {
                     }
                 }
             }
-            .help(FleetSessionRowFormatter.sessionTooltip(for: session))
+            .help(MacSidebarRowFormatter.sessionTooltip(for: session, nowMs: nowMs))
             .accessibilityIdentifier("macNativeHome.session.\(session.sessionID)")
         } else {
             terminalShellRow(
                 session,
-                shortWorkspace: shortWorkspace,
                 showAutoApproveShield: showAutoApproveShield,
                 indent: indent,
                 nowMs: nowMs
@@ -1404,65 +1269,33 @@ public struct MacNativeHomeView: View {
     @ViewBuilder
     private func terminalShellRow(
         _ shell: FleetSessionItem,
-        shortWorkspace: String,
         showAutoApproveShield: Bool = false,
         indent: CGFloat = 0,
         nowMs: Int64
     ) -> some View {
         let nativeTarget = shell.nativeTerminalTarget
         let useNative = router.shouldUseNativeTerminal && nativeTarget != nil
-        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: shell.updatedAtMs, nowMs: nowMs)
-        let rowContent = HStack(spacing: 8) {
-            Image(systemName: "terminal.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(shell.isLive ? .green : .secondary)
-                .frame(width: 14)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    if shell.pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(Color.accentColor)
-                    }
-                    Text(shell.displayTitle)
-                        .font(.system(size: 13, weight: .medium))
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                    Spacer(minLength: 4)
-                    if !relativeTime.isEmpty {
-                        Text(relativeTime)
-                            .font(.system(size: 11.5).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                }
-                HStack(spacing: 4) {
-                    Text(
-                        shortWorkspace.isEmpty
-                            ? (useNative ? "Native Terminal" : "Terminal (Web)")
-                            : "\(shortWorkspace) · \(useNative ? "Native PTY" : "Terminal")"
-                    )
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+        let isSelected = useNative && nativeTarget != nil && router.selectedTarget == nativeTarget
+        let dot = MacSidebarTrailingDot.forSession(shell)
+
+        let rowContent = HStack(spacing: 6) {
+            Label {
+                Text(shell.displayTitle)
                     .lineLimit(1)
-                    if showAutoApproveShield {
-                        Spacer(minLength: 2)
-                        Image(systemName: "bolt.shield.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.orange)
-                            .accessibilityLabel("Auto-approve enabled")
-                    }
-                    if !useNative {
-                        Spacer(minLength: 2)
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                    .truncationMode(.tail)
+            } icon: {
+                Image(systemName: "terminal")
+                    .foregroundStyle(Color.accentColor)
             }
+            Spacer(minLength: 4)
+            if shell.pinned {
+                quietPinIcon
+            }
+            if showAutoApproveShield {
+                quietAutoApproveShield()
+            }
+            sidebarDotView(dot, isSelected: isSelected)
         }
-        .padding(.vertical, 2)
         .padding(.leading, indent)
         .contentShape(Rectangle())
 
@@ -1510,7 +1343,7 @@ public struct MacNativeHomeView: View {
                 Button {
                     router.selectNativeTarget(nativeTarget)
                 } label: {
-                    Label("Open Native Terminal", systemImage: "terminal.fill")
+                    Label("Open Native Terminal", systemImage: "terminal")
                 }
             }
             Button {
@@ -1553,200 +1386,11 @@ public struct MacNativeHomeView: View {
                 }
             }
         }
-        .help(FleetSessionRowFormatter.sessionTooltip(for: shell))
+        .help(MacSidebarRowFormatter.sessionTooltip(for: shell, nowMs: nowMs))
         .accessibilityIdentifier("macNativeHome.terminal.\(shell.sessionID)")
     }
 
-    private var pocketAgentsSection: some View {
-        let partition = homeStore.partitionedPlannerChats
-        let autoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
-            flags: homeStore.plannerChats.map(\.skipToolApprovalsEnabled)
-        )
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-
-        return Section(isExpanded: sectionExpansion(.pocketAgents)) {
-            ForEach(partition.regular) { chat in
-                plannerChatRow(
-                    chat,
-                    showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
-                    nowMs: nowMs
-                )
-            }
-            if !partition.scheduled.isEmpty {
-                DisclosureGroup(
-                    isExpanded: Binding(
-                        get: { homeStore.isSearching || isScheduledChatsExpanded },
-                        set: { isScheduledChatsExpanded = $0 }
-                    )
-                ) {
-                    ForEach(partition.scheduled) { chat in
-                        plannerChatRow(
-                            chat,
-                            showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
-                            nowMs: nowMs
-                        )
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "clock.arrow.circlepath")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                        Text("Scheduled")
-                            .font(.system(size: 13, weight: .medium))
-                        Text("\(partition.scheduled.count)")
-                            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.primary.opacity(0.07), in: Capsule())
-                        if partition.scheduledApprovalCount > 0 {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 6, height: 6)
-                        } else if partition.scheduledBusyCount > 0 {
-                            Circle()
-                                .fill(Color.accentColor)
-                                .frame(width: 6, height: 6)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                }
-                .accessibilityIdentifier("macNativeHome.planner.scheduledFolder")
-            }
-            if !filteredDocWorkspaces.isEmpty {
-                DisclosureGroup(
-                    isExpanded: Binding(
-                        get: { homeStore.isSearching || isDocWorkspacesExpanded },
-                        set: { isDocWorkspacesExpanded = $0 }
-                    )
-                ) {
-                    docWorkspaceRows
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                        Text("Document Workspaces")
-                            .font(.system(size: 13, weight: .medium))
-                        Spacer(minLength: 4)
-                    }
-                }
-                .accessibilityIdentifier("macNativeHome.docWorkspacesFolder")
-            }
-        } header: {
-            HStack(spacing: 6) {
-                Text("Pocket Agents")
-                Spacer(minLength: 4)
-                if autoApproveMode == .sectionHeader {
-                    autoApproveHeaderBadge
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func plannerChatRow(
-        _ chat: FleetPlannerChatItem,
-        showAutoApproveShield: Bool,
-        nowMs: Int64
-    ) -> some View {
-        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: chat.lastActivityAtMs, nowMs: nowMs)
-        NavigationLink(value: chat.nativeChatTarget) {
-                    HStack(spacing: 8) {
-                        plannerStatusDot(
-                            isBusy: chat.isBusy,
-                            awaitingApproval: chat.awaitingApproval,
-                            unread: chat.unread
-                        )
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 4) {
-                                if chat.pinned {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                                Text(chat.displayTitle)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .lineLimit(1)
-                                    .layoutPriority(1)
-                                Spacer(minLength: 4)
-                                if !relativeTime.isEmpty {
-                                    Text(relativeTime)
-                                        .font(.system(size: 11.5).monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                }
-                            }
-                            HStack(spacing: 4) {
-                                Text(chat.workspaceName)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                if showAutoApproveShield {
-                                    Spacer(minLength: 2)
-                                    Image(systemName: "bolt.shield.fill")
-                                        .font(.system(size: 11))
-                                        .foregroundStyle(.orange)
-                                        .accessibilityLabel("Auto-approve enabled")
-                                }
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                    Button {
-                        Task { @MainActor in
-                            await homeStore.togglePinPlannerChat(chat, profile: profile)
-                        }
-                    } label: {
-                        Label(chat.pinned ? "Unpin" : "Pin", systemImage: chat.pinned ? "pin.slash" : "pin")
-                    }
-                    .tint(.accentColor)
-                }
-                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    Button {
-                        onOpenWebRoute(chat.hashRoute, .fullWebView)
-                    } label: {
-                        Label("Full Web", systemImage: "safari")
-                    }
-                    .tint(.indigo)
-                }
-                .contextMenu {
-                    Button {
-                        router.selectNativeTarget(chat.nativeChatTarget)
-                    } label: {
-                        Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
-                    }
-                    Button {
-                        onOpenWebRoute(chat.hashRoute, .fullWebView)
-                    } label: {
-                        Label("Open Full Web", systemImage: "safari")
-                    }
-                    Button {
-                        onOpenInNewWindow(chat.hashRoute)
-                    } label: {
-                        Label("Open in New Window", systemImage: "rectangle.badge.plus")
-                    }
-                    if let diffReq = chat.diffViewerRequest {
-                        Button {
-                            onOpenDiffViewer(diffReq, chat.nativeChatTarget)
-                        } label: {
-                            Label("View Artifacts", systemImage: "doc.richtext")
-                        }
-                    }
-                    Divider()
-                    Button {
-                        Task { @MainActor in
-                            await homeStore.togglePinPlannerChat(chat, profile: profile)
-                        }
-                    } label: {
-                        Label(chat.pinned ? "Unpin" : "Pin", systemImage: chat.pinned ? "pin.slash" : "pin")
-                    }
-                }
-                .accessibilityIdentifier("macNativeHome.planner.\(chat.chatID)")
-    }
+    // MARK: - Notes & Document Workspaces
 
     private var effectiveVaults: [FleetVaultItem] {
         let offlineEnabled = appState.offlineNotesCache.isEnabled
@@ -1774,12 +1418,12 @@ public struct MacNativeHomeView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Image(systemName: hasConflict ? "exclamationmark.triangle.fill" : "pencil.and.ellipsis.rectangle")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color(nsColor: .systemOrange))
                     VStack(alignment: .leading, spacing: 1) {
                         Text(hasConflict ? "Unsaved Note Conflict" : "Unsaved Note Draft")
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.callout.weight(.semibold))
                         Text(draftSummary)
-                            .font(.system(size: 11.5))
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -1845,20 +1489,15 @@ public struct MacNativeHomeView: View {
                     name: vault.name
                 )
                 NavigationLink(value: target) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "book.closed.fill")
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 14)
+                    Label {
                         Text(vault.name)
-                            .font(.system(size: 13, weight: .medium))
                             .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text("Reader")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
+                            .truncationMode(.tail)
+                    } icon: {
+                        Image(systemName: "book.closed")
+                            .foregroundStyle(Color.accentColor)
                     }
-                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
                 }
                 .contextMenu {
                     Button {
@@ -1873,7 +1512,7 @@ public struct MacNativeHomeView: View {
                             hostID: vault.hostID
                         ))
                     } label: {
-                        Label("Flashcard Study", systemImage: "rectangle.stack.fill")
+                        Label("Flashcard Study", systemImage: "rectangle.stack")
                     }
                     Button {
                         onOpenImportTriage(MacImportTriageRequest(
@@ -1905,6 +1544,7 @@ public struct MacNativeHomeView: View {
                         Label("Open in New Window", systemImage: "rectangle.badge.plus")
                     }
                 }
+                .help(MacSidebarRowFormatter.vaultTooltip(for: vault))
                 .accessibilityIdentifier("macNativeHome.vault.\(vault.vaultID)")
             }
         }
@@ -1922,26 +1562,24 @@ public struct MacNativeHomeView: View {
                 name: ws.name
             )
             NavigationLink(value: target) {
-                HStack(spacing: 8) {
-                    Image(systemName: "doc.on.doc.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 14)
-                    VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Label {
                         Text(ws.name)
-                            .font(.system(size: 13, weight: .medium))
                             .lineLimit(1)
-                        if !ws.path.isEmpty {
-                            Text(ws.path)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
+                            .truncationMode(.tail)
+                    } icon: {
+                        Image(systemName: "doc.text")
+                            .foregroundStyle(Color.accentColor)
                     }
                     Spacer(minLength: 4)
+                    if ws.autoApproveEdits {
+                        quietAutoApproveShield(
+                            tooltip: "Edits auto-approved",
+                            accessibilityLabel: "Edits auto-approved"
+                        )
+                    }
                 }
-                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
             .contextMenu {
                 Button {
@@ -1955,89 +1593,38 @@ public struct MacNativeHomeView: View {
                     Label("Open Full Web", systemImage: "safari")
                 }
             }
+            .help(MacSidebarRowFormatter.docWorkspaceTooltip(for: ws))
             .accessibilityIdentifier("macNativeHome.docWorkspace.\(ws.workspaceID)")
         }
     }
 
-    private var sharedBrowsersSection: some View {
-        Section {
-            ForEach(homeStore.filteredBrowsers) { browser in
-                Button {
-                    guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
-                    onOpenBrowser(browser.openRequest)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "globe")
-                            .font(.system(size: 12))
-                            .foregroundStyle(browser.pendingHelp > 0 ? Color.orange : (browser.state.isActive ? Color.green : Color.secondary))
-                            .frame(width: 14)
-                        VStack(alignment: .leading, spacing: 1) {
-                            HStack(spacing: 5) {
-                                Text(browser.label)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .lineLimit(1)
-                                if browser.pendingHelp > 0 {
-                                    Text("Needs Help")
-                                        .font(.system(size: 10.5, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(Color.orange, in: Capsule())
-                                }
-                            }
-                            Text("\(browser.state.displayLabel) · Shared Chromium")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.vertical, 2)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(appState.isLocked)
-                .contextMenu {
-                    Button {
-                        onOpenBrowser(browser.openRequest)
-                    } label: {
-                        Label("Open Native Browser", systemImage: "cursorarrow.click.2")
-                    }
-                    Button {
-                        onOpenWebRoute(browser.openRequest.fullWebHashRoute, .fullWebView)
-                    } label: {
-                        Label("Open Full Web", systemImage: "safari")
-                    }
-                    Button {
-                        onOpenInNewWindow(browser.openRequest.fullWebHashRoute)
-                    } label: {
-                        Label("Open in New Window", systemImage: "rectangle.badge.plus")
-                    }
-                }
-                .accessibilityIdentifier("macNativeHome.browser.\(browser.id)")
-            }
-        } header: {
-            Text("Shared Browsers")
-                .accessibilityIdentifier("macNativeHome.section.browsers")
-        }
-    }
+    // MARK: - Projects Section (Preserving `MacSidebarModel` Nesting & Paging)
 
     private func projectsSection(_ lines: [MacSidebarProjectLine]) -> some View {
+        let sessions = projectSessions
         let autoApproveMode = FleetSessionRowFormatter.autoApproveDisclosure(
-            flags: projectSessions.map(\.skipPermissionsEnabled)
+            flags: sessions.map(\.skipPermissionsEnabled)
         )
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
         return Section(isExpanded: sectionExpansion(.projects)) {
             ForEach(lines) { line in
-                projectLineRow(line, autoApproveMode: autoApproveMode, nowMs: nowMs)
+                projectLineRow(
+                    line,
+                    sessions: sessions,
+                    autoApproveMode: autoApproveMode,
+                    nowMs: nowMs
+                )
             }
         } header: {
             HStack(spacing: 6) {
                 Text("Projects")
                 Spacer(minLength: 4)
                 if autoApproveMode == .sectionHeader {
-                    autoApproveHeaderBadge
+                    quietAutoApproveShield(
+                        tooltip: "Auto-approve enabled for project sessions",
+                        accessibilityLabel: "Auto-approve enabled for Projects"
+                    )
                 }
             }
         }
@@ -2046,6 +1633,7 @@ public struct MacNativeHomeView: View {
     @ViewBuilder
     private func projectLineRow(
         _ line: MacSidebarProjectLine,
+        sessions: [FleetSessionItem],
         autoApproveMode: FleetAutoApproveDisclosure,
         nowMs: Int64
     ) -> some View {
@@ -2053,20 +1641,15 @@ public struct MacNativeHomeView: View {
         case .folder(let project, let depth, let isExpanded, let chatCount, let awaitingApproval):
             projectRow(
                 project,
+                sessions: sessions,
                 depth: depth,
                 isExpanded: isExpanded,
                 chatCount: chatCount,
                 awaitingApproval: awaitingApproval
             )
         case .chat(.session(let session), let depth):
-            // The folder above already names the directory; only an unplaced session needs it.
             codingSessionRow(
                 session,
-                shortWorkspace: depth > 0
-                    ? ""
-                    : FleetSessionRowFormatter.shortWorkspaceName(
-                        session.cwd.isEmpty ? session.workspaceLabel : session.cwd
-                    ),
                 showAutoApproveShield: autoApproveMode == .perRow && session.skipPermissionsEnabled,
                 indent: CGFloat(depth) * 14,
                 nowMs: nowMs
@@ -2083,7 +1666,7 @@ public struct MacNativeHomeView: View {
             }
         case .otherSessionsHeader:
             Text("Other Sessions")
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .padding(.top, 4)
         }
@@ -2092,23 +1675,31 @@ public struct MacNativeHomeView: View {
     private func moreRow(_ title: String, depth: Int, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 11.5))
+                .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.leading, CGFloat(depth) * 14 + 22)
+        .padding(.leading, CGFloat(depth) * 14 + 20)
     }
 
     private func projectRow(
         _ project: FleetProjectItem,
+        sessions: [FleetSessionItem],
         depth: Int,
         isExpanded: Bool,
         chatCount: Int,
         awaitingApproval: Bool
     ) -> some View {
-        Button {
+        let collapsedDot = MacSidebarTrailingDot.forCollapsedProject(
+            project,
+            sessions: sessions,
+            isExpanded: isExpanded,
+            awaitingApproval: awaitingApproval
+        )
+
+        return Button {
             if chatCount == 0 && project.worktrees.isEmpty {
                 onOpenWebRoute(project.composeHashRoute, .compose)
             } else if isExpanded {
@@ -2117,54 +1708,29 @@ public struct MacNativeHomeView: View {
                 collapsedProjectIDs.remove(project.id)
             }
         } label: {
-            HStack(spacing: 8) {
-                Image(systemName: depth > 0
-                    ? "arrow.triangle.branch"
-                    : (project.isGitRepo ? "folder.badge.gearshape" : "folder.fill"))
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(width: 14)
-                VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                Label {
                     Text(project.name)
-                        .font(.system(size: 13, weight: .semibold))
                         .lineLimit(1)
-                    HStack(spacing: 5) {
-                        if let branch = project.gitBranch, !branch.isEmpty {
-                            Label(branch, systemImage: "arrow.triangle.branch")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(gitStatusColor(project.gitStatus))
-                                .lineLimit(1)
-                        } else {
-                            Text(project.workspaceLabel)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        if project.liveChatCount > 0 {
-                            Text("· \(project.liveChatCount) live")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.green)
-                        }
-                    }
+                        .truncationMode(.tail)
+                } icon: {
+                    Image(systemName: depth > 0 ? "arrow.triangle.branch" : "folder")
+                        .foregroundStyle(Color.accentColor)
                 }
                 Spacer(minLength: 4)
-                if awaitingApproval && !isExpanded {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 7, height: 7)
-                        .accessibilityLabel("Waiting for approval")
-                }
+                sidebarDotView(collapsedDot)
                 if chatCount > 0 || !project.worktrees.isEmpty {
                     if !isExpanded {
                         Text("\(chatCount)")
-                            .font(.system(size: 11.5).monospacedDigit())
+                            .font(.callout.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 11.5))
+                        .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
             }
+            .padding(.leading, CGFloat(depth) * 14)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2172,12 +1738,12 @@ public struct MacNativeHomeView: View {
             Button {
                 onOpenNewSession(.codingSession, project.hostID ?? homeStore.selectedHostID, project.cwd)
             } label: {
-                Label("New Coding Session…", systemImage: "plus.circle.fill")
+                Label("New Coding Session…", systemImage: "plus.circle")
             }
             Button {
                 onOpenWebRoute(project.composeHashRoute, .compose)
             } label: {
-                Label("New Session in Full Web", systemImage: "plus.circle")
+                Label("New Session in Full Web", systemImage: "safari")
             }
             Button {
                 onOpenInNewWindow(project.composeHashRoute)
@@ -2211,39 +1777,34 @@ public struct MacNativeHomeView: View {
                 }
             }
         }
-        .padding(.vertical, 2)
-        .padding(.leading, CGFloat(depth) * 14)
+        .help(MacSidebarRowFormatter.projectTooltip(for: project))
         .accessibilityIdentifier("macNativeHome.project.\(project.name)")
     }
 
     @ViewBuilder
     private func projectChatRow(_ ref: FleetProjectChatRef, depth: Int, nowMs: Int64) -> some View {
-        let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: ref.updatedAtMs, nowMs: nowMs)
-        let content = HStack(spacing: 7) {
-            sessionStatusDot(
-                isLive: ref.isLive,
-                isBusy: ref.isBusy,
-                awaitingApproval: ref.awaitingApproval,
-                unread: ref.unread
-            )
-            VStack(alignment: .leading, spacing: 1) {
+        let dot = MacSidebarTrailingDot.forProjectChat(ref)
+        let selectedTarget: FastPathTargetSelection? = ref.nativeChatTarget
+            ?? (router.shouldUseNativeTerminal ? ref.nativeTerminalTarget : nil)
+        let isSelected = selectedTarget != nil && router.selectedTarget == selectedTarget
+
+        let content = HStack(spacing: 6) {
+            Label {
                 Text(ref.title)
-                    .font(.system(size: 13, weight: .medium))
                     .lineLimit(1)
-                Text(ref.agentDisplayName)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
+                    .truncationMode(.tail)
+            } icon: {
+                Image(systemName: ref.isTerminal ? "terminal" : "bubble.left")
+                    .foregroundStyle(Color.accentColor)
             }
             Spacer(minLength: 4)
-            if !relativeTime.isEmpty {
-                Text(relativeTime)
-                    .font(.system(size: 11.5).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
+            if ref.pinned {
+                quietPinIcon
             }
+            sidebarDotView(dot, isSelected: isSelected)
         }
-        .padding(.vertical, 2)
         .padding(.leading, CGFloat(depth) * 14)
+        .contentShape(Rectangle())
 
         if let target = ref.nativeChatTarget {
             NavigationLink(value: target) {
@@ -2273,6 +1834,7 @@ public struct MacNativeHomeView: View {
                     }
                 }
             }
+            .help(MacSidebarRowFormatter.projectChatTooltip(for: ref, nowMs: nowMs))
         } else if router.shouldUseNativeTerminal, let termTarget = ref.nativeTerminalTarget {
             NavigationLink(value: termTarget) {
                 content
@@ -2281,7 +1843,7 @@ public struct MacNativeHomeView: View {
                 Button {
                     router.selectNativeTarget(termTarget)
                 } label: {
-                    Label("Open Native Terminal", systemImage: "terminal.fill")
+                    Label("Open Native Terminal", systemImage: "terminal")
                 }
                 Button {
                     onOpenWebRoute(ref.hashRoute, .terminal)
@@ -2294,6 +1856,7 @@ public struct MacNativeHomeView: View {
                     Label("Open in New Window", systemImage: "rectangle.badge.plus")
                 }
             }
+            .help(MacSidebarRowFormatter.projectChatTooltip(for: ref, nowMs: nowMs))
         } else {
             Button {
                 onOpenWebRoute(ref.hashRoute, .terminal)
@@ -2306,7 +1869,7 @@ public struct MacNativeHomeView: View {
                     Button {
                         router.selectNativeTarget(termTarget)
                     } label: {
-                        Label("Open Native Terminal", systemImage: "terminal.fill")
+                        Label("Open Native Terminal", systemImage: "terminal")
                     }
                 }
                 Button {
@@ -2320,6 +1883,7 @@ public struct MacNativeHomeView: View {
                     Label("Open in New Window", systemImage: "rectangle.badge.plus")
                 }
             }
+            .help(MacSidebarRowFormatter.projectChatTooltip(for: ref, nowMs: nowMs))
         }
     }
 
@@ -2441,13 +2005,12 @@ public struct MacNativeHomeView: View {
     }
 
     private var emptyDetailView: some View {
-        let runningCount = homeStore.sessions.filter { $0.isLive && $0.isBusy }.count
-            + homeStore.plannerChats.filter(\.isBusy).count
-        let approvalCount = homeStore.pendingApprovals.count
+        let summary = topSummary
+        let approvalCount = homeStore.pendingApprovals.filter { $0.browserID == nil }.count
 
         return VStack(spacing: 14) {
             Image(systemName: "bolt.horizontal.circle")
-                .font(.system(size: 38, weight: .medium))
+                .font(.largeTitle)
                 .foregroundStyle(Color.accentColor)
 
             VStack(spacing: 4) {
@@ -2455,15 +2018,15 @@ public struct MacNativeHomeView: View {
                     .font(.title3.weight(.semibold))
                 Text(
                     approvalCount > 0
-                        ? "\(approvalCount) pending approval\(approvalCount == 1 ? "" : "s") · \(runningCount) running"
+                        ? "\(approvalCount) pending approval\(approvalCount == 1 ? "" : "s") · \(summary.activityRunningCount) running"
                         : "\(homeStore.sessions.count) session\(homeStore.sessions.count == 1 ? "" : "s") · \(homeStore.plannerChats.count) Pocket Agent chat\(homeStore.plannerChats.count == 1 ? "" : "s")"
                 )
-                .font(.system(size: 13))
-                .foregroundStyle(approvalCount > 0 ? .orange : .secondary)
+                .font(.callout)
+                .foregroundStyle(approvalCount > 0 ? Color(nsColor: .systemOrange) : .secondary)
             }
 
-            Text("Select a Pocket Agent chat, coding session, PTY terminal, or Notes vault from the sidebar, or switch to Full Web anytime.")
-                .font(.system(size: 12))
+            Text("Select a Pocket Agent chat, coding session, PTY terminal, or Notes vault from the sidebar.")
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 380)
@@ -2480,7 +2043,7 @@ public struct MacNativeHomeView: View {
                 Button {
                     router.openMissionControl()
                 } label: {
-                    Label("Mission Control", systemImage: "rectangle.split.3x1")
+                    Label("Activity", systemImage: "rectangle.split.3x1")
                 }
                 .buttonStyle(.bordered)
                 .disabled(appState.isLocked)
@@ -2488,18 +2051,7 @@ public struct MacNativeHomeView: View {
                 Button {
                     onOpenAttentionInbox(nil)
                 } label: {
-                    Label("Attention Inbox", systemImage: "tray.full")
-                }
-                .buttonStyle(.bordered)
-                .disabled(appState.isLocked)
-
-                Button {
-                    onOpenWebRoute(
-                        FastPathRouteBuilder.homeHash(hostID: homeStore.selectedHostID),
-                        .fullWebView
-                    )
-                } label: {
-                    Label("Full Web", systemImage: "safari")
+                    Label("Inbox", systemImage: "tray")
                 }
                 .buttonStyle(.bordered)
                 .disabled(appState.isLocked)
@@ -2510,57 +2062,51 @@ public struct MacNativeHomeView: View {
         .background(Color(nsColor: .textBackgroundColor))
     }
 
-    // MARK: - Status Dots & Helpers
+    // MARK: - Quiet Indicators (Single Trailing Dot, Quiet Auto-Approve Shield, Pin)
 
-    private func sessionStatusDot(
-        isLive: Bool,
-        isBusy: Bool,
-        awaitingApproval: Bool,
-        unread: Bool
-    ) -> some View {
-        let color: Color
-        if awaitingApproval {
-            color = .orange
-        } else if isBusy {
-            color = .accentColor
-        } else if isLive {
-            color = .green
-        } else if unread {
-            color = .blue
-        } else {
-            color = .secondary.opacity(0.45)
-        }
-        return Circle()
-            .fill(color)
-            .frame(width: 8, height: 8)
+    private var quietPinIcon: some View {
+        Image(systemName: "pin.fill")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("Pinned")
     }
 
-    private func plannerStatusDot(
-        isBusy: Bool,
-        awaitingApproval: Bool,
-        unread: Bool
+    private func quietAutoApproveShield(
+        tooltip: String = "Auto-approve enabled",
+        accessibilityLabel: String = "Auto-approve enabled"
     ) -> some View {
-        let color: Color
-        if awaitingApproval {
-            color = .orange
-        } else if isBusy {
-            color = .accentColor
-        } else if unread {
-            color = .blue
-        } else {
-            color = .secondary.opacity(0.5)
-        }
-        return Circle()
-            .fill(color)
-            .frame(width: 8, height: 8)
+        Image(systemName: "bolt.shield")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .help(tooltip)
+            .accessibilityLabel(accessibilityLabel)
     }
 
-    private func gitStatusColor(_ status: String?) -> Color {
-        guard let status = status?.lowercased(), !status.isEmpty else { return .secondary }
-        if status.contains("dirty") || status.contains("modified") || status.contains("conflict") {
-            return .orange
+    @ViewBuilder
+    private func sidebarDotView(_ dot: MacSidebarTrailingDot, isSelected: Bool = false) -> some View {
+        if let tone = dot.tone, let label = dot.accessibilityLabel {
+            let fillColor: Color = {
+                switch tone {
+                case .orange:
+                    return Color(nsColor: .systemOrange)
+                case .blue:
+                    return isSelected ? Color.white : Color.accentColor
+                }
+            }()
+            Circle()
+                .fill(fillColor)
+                .frame(width: 7, height: 7)
+                .overlay {
+                    if isSelected && tone == .orange {
+                        Circle()
+                            .strokeBorder(Color.white.opacity(0.85), lineWidth: 1)
+                    } else if isIncreaseContrast {
+                        Circle()
+                            .strokeBorder(Color.primary.opacity(0.35), lineWidth: 0.75)
+                    }
+                }
+                .accessibilityLabel(label)
         }
-        return .secondary
     }
 }
 #endif

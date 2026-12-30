@@ -961,6 +961,7 @@ public enum MacToolbarModel {
         isHub: Bool = false,
         selectedHostID: String? = nil,
         activeAgentID: String? = nil,
+        activeModelID: String? = nil,
         hasRecoveredDraft: Bool = false,
         now: Date = Date(),
         locale: Locale = .current,
@@ -1048,6 +1049,7 @@ public enum MacToolbarModel {
                isHub: isHub,
                selectedHostID: selectedHostID,
                activeAgentID: activeAgentID,
+               activeModelID: activeModelID,
                now: now
            ) {
             return MacComposerStatusLine(
@@ -1082,9 +1084,10 @@ public enum MacToolbarModel {
         isHub: Bool,
         selectedHostID: String?,
         activeAgentID: String?,
+        activeModelID: String?,
         now: Date
     ) -> String? {
-        let threshold = WorkspaceInspectorInfoBuilder.meterWarningThresholdPercent
+        let threshold = MacSidebarUsageLineBuilder.warningThresholdPercent
 
         let contextWarningPercent: Int? = {
             guard let contextUsage, contextUsage.contextWindow > 0 else { return nil }
@@ -1093,60 +1096,27 @@ public enum MacToolbarModel {
         }()
 
         let providerWarning: (label: String, percent: Int, reset: String?)? = {
-            let hostScoped: [NativeUsageProviderSnapshot]
-            if isHub, let selectedHostID, !selectedHostID.isEmpty {
-                hostScoped = usageProviders.filter { $0.isRenderable && $0.hostID == selectedHostID }
-            } else {
-                hostScoped = usageProviders.filter(\.isRenderable)
-            }
-            guard !hostScoped.isEmpty else { return nil }
-
-            let activeKind = isCodingSession
-                ? activeAgentID.flatMap(NativeUsageProviderKind.from(rawAgentID:))
-                : nil
-            let candidates: [NativeUsageProviderSnapshot]
-            if let activeKind {
-                candidates = hostScoped.filter { $0.provider == activeKind }
-            } else {
-                candidates = hostScoped
+            guard let selection = MacSidebarUsageLineBuilder.selectProviderAndWindow(
+                providers: usageProviders,
+                isHub: isHub,
+                selectedHostID: selectedHostID,
+                openChatAgentID: isCodingSession ? activeAgentID : nil,
+                openChatModelID: activeModelID,
+                fallbackToFullestWhenPreferredUnavailable: !isCodingSession
+            ),
+                  selection.window.percentUsed >= threshold else {
+                return nil
             }
 
-            var worst: (provider: NativeUsageProviderSnapshot, window: NativeUsageWindow)?
-            for provider in candidates {
-                for window in provider.effectiveWindows where window.percentUsed >= threshold {
-                    if let current = worst {
-                        if window.percentUsed > current.window.percentUsed {
-                            worst = (provider, window)
-                        }
-                    } else {
-                        worst = (provider, window)
-                    }
-                }
-            }
-            guard let worst else { return nil }
-
-            let rawLabel = nonEmpty(worst.window.label)
-            let compactWindow: String
-            if let rawLabel {
-                if NativeUsageGaugeLayout.isFiveHourLabel(rawLabel) {
-                    compactWindow = "5h limit"
-                } else if NativeUsageGaugeLayout.isWeeklyLabel(rawLabel) {
-                    compactWindow = "weekly limit"
-                } else {
-                    compactWindow = rawLabel
-                }
-            } else {
-                compactWindow = "limit"
-            }
-
+            let compactWindow = MacSidebarUsageLineBuilder.compactWindowName(for: selection.window.label)
             let subject: String
-            if compactWindow.localizedCaseInsensitiveContains(worst.provider.displayName) {
+            if compactWindow.localizedCaseInsensitiveContains(selection.provider.displayName) {
                 subject = compactWindow
             } else {
-                subject = "\(worst.provider.displayName) \(compactWindow)"
+                subject = "\(selection.provider.displayName) \(compactWindow)"
             }
-            let reset = WorkspaceInspectorInfoBuilder.formatResetDetail(for: worst.window, now: now)
-            return (subject, worst.window.roundedPercentUsed, reset)
+            let reset = WorkspaceInspectorInfoBuilder.formatResetDetail(for: selection.window, now: now)
+            return (subject, selection.window.roundedPercentUsed, reset)
         }()
 
         switch (contextWarningPercent, providerWarning) {

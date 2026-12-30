@@ -134,6 +134,16 @@ public struct MacNativeChatView: View {
         return nil
     }
 
+    private var activeModelIDForUsage: String? {
+        if target.isCodingSession {
+            return chatStore.sessionMetadata?.model
+        }
+        if target.isPlannerChat {
+            return chatStore.plannerMetadata?.lastModelId
+        }
+        return nil
+    }
+
     private var composerApprovalMode: MacComposerApprovalModePresentation? {
         MacToolbarModel.resolveComposerApprovalMode(
             isLocked: appState.isLocked,
@@ -164,10 +174,11 @@ public struct MacNativeChatView: View {
             chatErrorMessage: chatStore.errorMessage,
             dictationErrorMessage: dictation.errorMessage,
             contextUsage: chatStore.contextUsage,
-            usageProviders: usageStore.snapshot.providers,
+            usageProviders: usageStore.providers,
             isHub: profile.kind == .hub,
             selectedHostID: target.hostID,
             activeAgentID: activeAgentIDForUsage,
+            activeModelID: activeModelIDForUsage,
             hasRecoveredDraft: chatStore.draftRecoveredBanner
                 && !chatStore.draftText.isEmpty
                 && supportsComposerInput

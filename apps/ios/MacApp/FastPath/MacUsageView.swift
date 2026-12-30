@@ -4,105 +4,36 @@ import Foundation
 import PocketAgentCore
 import SwiftUI
 
-// MARK: - Concentric Circular Quota Ring Gauge (Matching Web `UsageBar.tsx`)
+// MARK: - Bottom Sidebar Usage Line (Option 1, PA-435)
 
-/// Concentric SwiftUI circular quota ring matching web `UsageBar.tsx` and iOS
-/// `NativeUsageRingGauge` (2-ring 5h/weekly for Claude & Codex, 4-ring model
-/// tier gauge for Antigravity CLI). Unknown providers are ignored cleanly by
-/// `NativeUsageParser`.
-public struct MacUsageRingGauge: View {
-    public let snapshot: NativeUsageProviderSnapshot
-    public var diameter: CGFloat
-
-    public init(snapshot: NativeUsageProviderSnapshot, diameter: CGFloat = 38) {
-        self.snapshot = snapshot
-        self.diameter = diameter
-    }
-
-    public var body: some View {
-        let scale = diameter / 44.0
-        let specs = snapshot.ringSpecs
-        ZStack {
-            ForEach(specs) { spec in
-                let ringDiameter = CGFloat(spec.radius44 * 2.0) * scale
-                let lineWidth = max(1.5, CGFloat(spec.strokeWidth44) * scale)
-
-                Circle()
-                    .stroke(Color.secondary.opacity(0.22), lineWidth: lineWidth)
-                    .frame(width: ringDiameter, height: ringDiameter)
-
-                if spec.fractionUsed > 0 {
-                    Circle()
-                        .trim(from: 0, to: CGFloat(spec.fractionUsed))
-                        .stroke(
-                            Self.strokeColor(for: spec.severity),
-                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                        )
-                        .rotationEffect(.degrees(-90))
-                        .frame(width: ringDiameter, height: ringDiameter)
-                        .animation(.spring(response: 0.36, dampingFraction: 0.85), value: spec.fractionUsed)
-                }
-            }
-
-            Text(snapshot.abbreviation)
-                .font(
-                    .system(
-                        size: (snapshot.isDenseFourRing ? 9.5 : 11.0) * scale,
-                        weight: .bold,
-                        design: .rounded
-                    )
-                )
-                .foregroundStyle(Self.labelColor(for: snapshot.worstSeverity))
-        }
-        .frame(width: diameter, height: diameter)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilitySummary)
-        .accessibilityIdentifier("macUsage.ring.\(snapshot.provider.rawValue)")
-    }
-
-    private var accessibilitySummary: String {
-        let windowsText = snapshot.ringSpecs.map { spec in
-            let name = spec.window.label.isEmpty ? "Quota" : spec.window.label
-            return "\(name) \(spec.window.roundedPercentUsed)% used"
-        }.joined(separator: ", ")
-        let hostPrefix = snapshot.hostLabel.map { "\($0), " } ?? ""
-        return "\(hostPrefix)\(snapshot.displayName): \(windowsText)"
-    }
-
-    public static func strokeColor(for severity: NativeUsageSeverity) -> Color {
-        switch severity {
-        case .ok: return Color.accentColor
-        case .warn: return Color.orange
-        case .danger: return Color.red
-        }
-    }
-
-    public static func labelColor(for severity: NativeUsageSeverity) -> Color {
-        switch severity {
-        case .ok: return Color.primary
-        case .warn: return Color.orange
-        case .danger: return Color.red
-        }
-    }
-}
-
-// MARK: - Home Header Quota Rings + Expandable Detail Popover (PA-419)
-
-/// Compact concentric SwiftUI quota ring summary card embedded in
-/// `MacNativeHomeView`'s header, expanding into a detail popover showing all
-/// windows, live reset countdowns, and spend/token breakdown.
+/// Always-visible quiet usage line pinned to the bottom of the macOS sidebar (PA-435).
 ///
-/// Strictly memory-only: hides, dismisses the popover, and relies on
-/// `NativeUsageStore` wipes on App Lock, logout, server switch, or deletion.
+/// - Below 80%: provider name, percent, and a thin gray bar.
+/// - Shows the provider of the open chat and whichever of its limits is fullest;
+///   with no chat open (or when the open chat's provider doesn't report usage),
+///   shows the fullest reporting provider.
+/// - From 80% (`WorkspaceInspectorInfoBuilder.meterWarningThresholdPercent`):
+///   turns orange and shows the reset time, staying consistent with
+///   `MacToolbarModel.buildComposerStatusLine`'s `.usageWarning` notice.
+/// - Click opens `MacUsageDetailPopover` with every provider, all limits & reset
+///   times, and today's cost.
+/// - Hidden completely when App Lock is active or when no provider reports usage.
+/// - Strictly memory-only: dismisses and relies on `NativeUsageStore` wipes on
+///   App Lock, logout, server switch, or deletion.
 public struct MacUsageView: View {
     @ObservedObject var appState: MacAppState
     @ObservedObject var usageStore: NativeUsageStore
 
     public let profile: ServerProfile
     public let selectedHostID: String?
-    public let hostLabel: String?
+    public let openChatHostID: String?
+    public let openChatAgentID: String?
+    public let openChatModelID: String?
     public let knownHosts: [FleetHostItem]
     public let observedSessionSpend: NativeUsageSpendBreakdown?
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isPopoverPresented = false
 
@@ -111,7 +42,9 @@ public struct MacUsageView: View {
         usageStore: NativeUsageStore,
         profile: ServerProfile,
         selectedHostID: String? = nil,
-        hostLabel: String? = nil,
+        openChatHostID: String? = nil,
+        openChatAgentID: String? = nil,
+        openChatModelID: String? = nil,
         knownHosts: [FleetHostItem] = [],
         observedSessionSpend: NativeUsageSpendBreakdown? = nil
     ) {
@@ -119,89 +52,116 @@ public struct MacUsageView: View {
         self.usageStore = usageStore
         self.profile = profile
         self.selectedHostID = selectedHostID
-        self.hostLabel = hostLabel
+        self.openChatHostID = openChatHostID
+        self.openChatAgentID = openChatAgentID
+        self.openChatModelID = openChatModelID
         self.knownHosts = knownHosts
         self.observedSessionSpend = observedSessionSpend
     }
 
-    private var visibleProviders: [NativeUsageProviderSnapshot] {
-        usageStore.renderableProviders(forHostID: profile.kind == .hub ? selectedHostID : nil)
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
     }
 
     public var body: some View {
-        let providers = visibleProviders
-        if MacFastPathPolicy.shouldPresentUsageRings(
-            renderableCount: providers.count,
-            isLoading: usageStore.isLoading && !usageStore.hasLoadedOnce,
-            isLocked: appState.isLocked
-        ) {
+        Group {
+            if !appState.isLocked && !usageStore.renderableProviders.isEmpty {
+                TimelineView(.periodic(from: .now, by: 30.0)) { context in
+                    if let line = MacSidebarUsageLineBuilder.build(
+                        isLocked: appState.isLocked,
+                        providers: usageStore.providers,
+                        isHub: profile.kind == .hub,
+                        selectedHostID: selectedHostID,
+                        openChatHostID: openChatHostID,
+                        openChatAgentID: openChatAgentID,
+                        openChatModelID: openChatModelID,
+                        now: context.date
+                    ) {
+                        usageLineButton(line)
+                    }
+                }
+            }
+        }
+        .onChange(of: appState.isLocked) { _, locked in
+            if locked { isPopoverPresented = false }
+        }
+        .onChange(of: appState.memoryWipeSequence) { _, _ in
+            isPopoverPresented = false
+        }
+        .onChange(of: appState.authLogoutSequence) { _, _ in
+            isPopoverPresented = false
+        }
+        .onChange(of: profile.id) { _, _ in
+            isPopoverPresented = false
+        }
+    }
+
+    private func usageLineButton(_ line: MacSidebarUsageLine) -> some View {
+        let isWarn = line.isWarning
+        let textColor: Color = isWarn ? Color(nsColor: .systemOrange) : .secondary
+        let barColor: Color = isWarn
+            ? Color(nsColor: .systemOrange)
+            : Color.secondary.opacity(isIncreaseContrast ? 0.85 : 0.55)
+        let trackColor: Color = Color.primary.opacity(isIncreaseContrast ? 0.22 : 0.11)
+
+        return VStack(spacing: 0) {
+            Divider()
+
             Button {
                 guard AppLockPolicy.allowsUsagePresentation(isLocked: appState.isLocked) else { return }
                 isPopoverPresented.toggle()
             } label: {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "gauge.with.dots.needle.67percent")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                        Text("Usage & Quotas")
-                            .font(.caption2.weight(.semibold))
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(line.providerDisplayName)
+                            .font(.caption)
+                            .foregroundStyle(textColor)
                             .lineLimit(1)
-                        Spacer(minLength: 4)
-                        if let hostLabel, !hostLabel.isEmpty, profile.kind == .hub {
-                            Text(hostLabel)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        } else if let worst = providers.map(\.worstPercentUsed).max() {
-                            Text("Peak \(Int(worst.rounded()))%")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 6)
+                        Text("\(line.roundedPercent)%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(textColor)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
 
-                    if providers.isEmpty && usageStore.isLoading {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text("Loading quotas…")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 4)
-                    } else {
-                        HStack(spacing: 8) {
-                            ForEach(providers.prefix(4)) { snapshot in
-                                VStack(spacing: 3) {
-                                    MacUsageRingGauge(snapshot: snapshot, diameter: 36)
-                                    Text("\(Int(snapshot.worstPercentUsed.rounded()))%")
-                                        .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
-                                        .foregroundStyle(MacUsageRingGauge.labelColor(for: snapshot.worstSeverity))
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(trackColor)
+                                .frame(height: 3.5)
+                            if line.fraction > 0 {
+                                Capsule()
+                                    .fill(barColor)
+                                    .frame(
+                                        width: max(3, geo.size.width * CGFloat(line.fraction)),
+                                        height: 3.5
+                                    )
+                                    .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: line.fraction)
                             }
                         }
                     }
+                    .frame(height: 3.5)
+
+                    if isWarn, let resetText = line.resetText, !resetText.isEmpty {
+                        Text(resetText)
+                            .font(.caption2)
+                            .foregroundStyle(Color(nsColor: .systemOrange))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color(nsColor: .separatorColor), lineWidth: 0.75)
-                )
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("Click to inspect quota windows, reset countdowns, and spend breakdown")
+            .help(line.tooltip)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("Usage and Quotas. Click to open detailed breakdown popover.")
-            .accessibilityIdentifier("macUsage.summaryCard")
+            .accessibilityLabel(line.accessibilityLabel)
+            .accessibilityHint("Click to inspect all providers, limits, reset times, and today's cost")
+            .accessibilityIdentifier("macUsage.sidebarLine")
             .popover(isPresented: $isPopoverPresented, arrowEdge: .trailing) {
                 MacUsageDetailPopover(
                     appState: appState,
@@ -212,26 +172,15 @@ public struct MacUsageView: View {
                     onDismiss: { isPopoverPresented = false }
                 )
             }
-            .onChange(of: appState.isLocked) { _, locked in
-                if locked { isPopoverPresented = false }
-            }
-            .onChange(of: appState.memoryWipeSequence) { _, _ in
-                isPopoverPresented = false
-            }
-            .onChange(of: appState.authLogoutSequence) { _, _ in
-                isPopoverPresented = false
-            }
-            .onChange(of: profile.id) { _, _ in
-                isPopoverPresented = false
-            }
         }
     }
 }
 
-// MARK: - Expandable Detail Popover
+// MARK: - Usage & Today's Cost Detail Popover
 
-/// Popover listing per-provider concentric rings, all rate-limit windows, live
-/// reset countdowns, and spend/token breakdown (strictly memory-only).
+/// Quiet HIG-aligned popover listing every provider, all of its limits and reset
+/// times (thin gray meters turning orange from 80%), and Today's Cost.
+/// Strictly memory-only.
 public struct MacUsageDetailPopover: View {
     @ObservedObject var appState: MacAppState
     @ObservedObject var usageStore: NativeUsageStore
@@ -240,6 +189,9 @@ public struct MacUsageDetailPopover: View {
     public let knownHosts: [FleetHostItem]
     public let observedSessionSpend: NativeUsageSpendBreakdown?
     public let onDismiss: () -> Void
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         appState: MacAppState,
@@ -255,6 +207,10 @@ public struct MacUsageDetailPopover: View {
         self.knownHosts = knownHosts
         self.observedSessionSpend = observedSessionSpend
         self.onDismiss = onDismiss
+    }
+
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
     }
 
     private var groupedByHost: [(hostKey: String, hostLabel: String?, hostID: String?, providers: [NativeUsageProviderSnapshot])] {
@@ -281,7 +237,7 @@ public struct MacUsageDetailPopover: View {
     public var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Label("Usage & Quotas", systemImage: "gauge.with.dots.needle.67percent")
+                Text("Usage")
                     .font(.headline)
                 Spacer()
                 Button {
@@ -318,30 +274,29 @@ public struct MacUsageDetailPopover: View {
                         .font(.title2)
                         .foregroundStyle(.secondary)
                     Text("Unlock PocketAgent to view usage.")
-                        .font(.caption)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 16) {
                         if usageStore.isLoading && usageStore.providers.isEmpty {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
-                                Text("Fetching provider quotas…")
-                                    .font(.caption)
+                                Text("Fetching provider usage…")
+                                    .font(.callout)
                                     .foregroundStyle(.secondary)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 32)
+                            .padding(.vertical, 28)
                         } else if usageStore.providers.isEmpty {
-                            emptyUsageCard
+                            emptyUsageView
                         } else {
-                            // Display-only 30s refresh clock for reset countdown labels.
                             TimelineView(.periodic(from: .now, by: 30.0)) { context in
-                                VStack(alignment: .leading, spacing: 14) {
+                                VStack(alignment: .leading, spacing: 16) {
                                     ForEach(groupedByHost, id: \.hostKey) { group in
-                                        VStack(alignment: .leading, spacing: 8) {
+                                        VStack(alignment: .leading, spacing: 12) {
                                             if let hostLabel = group.hostLabel, !hostLabel.isEmpty {
                                                 HStack(spacing: 6) {
                                                     if let badge = HostColorTagResolver.resolveBadge(
@@ -352,7 +307,7 @@ public struct MacUsageDetailPopover: View {
                                                         MacHostColorBadgePill(badge: badge, compact: true)
                                                     } else {
                                                         Text(hostLabel)
-                                                            .font(.caption.weight(.bold))
+                                                            .font(.caption.weight(.semibold))
                                                             .foregroundStyle(.secondary)
                                                     }
                                                     Spacer()
@@ -360,7 +315,7 @@ public struct MacUsageDetailPopover: View {
                                             }
 
                                             ForEach(group.providers) { provider in
-                                                providerDetailCard(provider, now: context.date)
+                                                providerSection(provider, now: context.date)
                                             }
                                         }
                                     }
@@ -368,29 +323,31 @@ public struct MacUsageDetailPopover: View {
                             }
                         }
 
-                        spendBreakdownSection
+                        Divider()
+
+                        todaysCostSection
 
                         if let err = usageStore.errorMessage, !err.isEmpty, usageStore.providers.isEmpty {
-                            Label(err, systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
+                            Label(err, systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(Color(nsColor: .systemOrange))
                         }
 
                         if !usageStore.partialWarnings.isEmpty {
                             VStack(alignment: .leading, spacing: 4) {
                                 ForEach(usageStore.partialWarnings, id: \.self) { warning in
                                     Label(warning, systemImage: "info.circle")
-                                        .font(.caption2)
+                                        .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
                             }
                         }
                     }
-                    .padding(12)
+                    .padding(14)
                 }
             }
         }
-        .frame(width: 390, height: 460)
+        .frame(width: 340, height: 420)
         .accessibilityIdentifier("macUsage.popover")
         .task(id: profile.id) {
             guard AppLockPolicy.allowsUsagePresentation(isLocked: appState.isLocked) else {
@@ -415,270 +372,189 @@ public struct MacUsageDetailPopover: View {
         }
     }
 
-    // MARK: - Provider Detail Card
+    // MARK: - Provider Section
 
-    private func providerDetailCard(_ provider: NativeUsageProviderSnapshot, now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                if provider.isRenderable {
-                    MacUsageRingGauge(snapshot: provider, diameter: 48)
-                } else {
-                    ZStack {
-                        Circle()
-                            .stroke(Color.secondary.opacity(0.25), lineWidth: 3)
-                            .frame(width: 44, height: 44)
-                        Text(provider.abbreviation)
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
-                    }
+    private func providerSection(_ provider: NativeUsageProviderSnapshot, now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(provider.displayName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
+                if !provider.isRenderable {
+                    Text("Unavailable")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(provider.displayName)
-                            .font(.subheadline.weight(.semibold))
-                        if provider.isRenderable {
-                            Text("\(Int(provider.worstPercentUsed.rounded()))% peak")
-                                .font(.caption2.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(MacUsageRingGauge.labelColor(for: provider.worstSeverity))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(
-                                    MacUsageRingGauge.strokeColor(for: provider.worstSeverity).opacity(0.12),
-                                    in: Capsule()
-                                )
-                        } else {
-                            Text("Unavailable")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Color.secondary.opacity(0.12), in: Capsule())
-                        }
-                    }
-
-                    if let err = provider.error, !provider.available {
-                        Text(err)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                    }
-                }
-                Spacer()
             }
 
             if provider.isRenderable {
-                VStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     ForEach(provider.effectiveWindows) { window in
-                        windowRow(window, now: now)
+                        windowMeterRow(window, now: now)
                     }
                 }
 
                 if let spend = provider.spend, spend.hasAnyMetric {
-                    Divider()
-                    spendMetricsRow(title: "Provider Billing & Tokens", breakdown: spend)
+                    spendDetailLine(title: "Billing", breakdown: spend)
                 }
+            } else if let err = provider.error, !err.isEmpty {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(11)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color(nsColor: .separatorColor), lineWidth: 0.75)
-        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("macUsage.popover.provider.\(provider.provider.rawValue)")
     }
 
-    private func windowRow(_ window: NativeUsageWindow, now: Date) -> some View {
-        let color = MacUsageRingGauge.strokeColor(for: window.severity)
-        let countdown = NativeUsageGaugeLayout.formatResetCountdown(for: window, now: now)
+    private func windowMeterRow(_ window: NativeUsageWindow, now: Date) -> some View {
+        let tone = WorkspaceInspectorInfoBuilder.meterTone(percent: window.percentUsed)
+        let isWarn = tone == .warn
+        let barColor: Color = isWarn
+            ? Color(nsColor: .systemOrange)
+            : Color.secondary.opacity(isIncreaseContrast ? 0.85 : 0.60)
+        let trackColor: Color = Color.primary.opacity(isIncreaseContrast ? 0.22 : 0.11)
+        let valueColor: Color = isWarn ? Color(nsColor: .systemOrange) : .primary
+        let resetDetail = WorkspaceInspectorInfoBuilder.formatResetDetail(for: window, now: now)
+        let windowTitle = window.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "Limit"
+            : window.label
 
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(window.label.isEmpty ? "Quota Window" : window.label)
-                    .font(.caption.weight(.semibold))
-                Spacer(minLength: 6)
-                Text("\(window.roundedPercentUsed)% used")
-                    .font(.caption2.weight(.bold).monospacedDigit())
-                    .foregroundStyle(color)
-                Text("(\(Int(window.percentRemaining.rounded()))% left)")
-                    .font(.caption2.monospacedDigit())
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(windowTitle)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                Text("\(window.roundedPercentUsed)%")
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(valueColor)
             }
 
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(Color.secondary.opacity(0.20))
-                        .frame(height: 6)
-                    Capsule()
-                        .fill(color)
-                        .frame(width: max(0, geo.size.width * CGFloat(window.percentUsed / 100.0)), height: 6)
+                        .fill(trackColor)
+                        .frame(height: 3.5)
+                    if window.percentUsed > 0 {
+                        Capsule()
+                            .fill(barColor)
+                            .frame(
+                                width: max(3, geo.size.width * CGFloat(window.percentUsed / 100.0)),
+                                height: 3.5
+                            )
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: window.percentUsed)
+                    }
                 }
             }
-            .frame(height: 6)
+            .frame(height: 3.5)
 
-            HStack(spacing: 5) {
-                if let countdown {
-                    HStack(spacing: 3) {
-                        Image(systemName: "clock")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text("Resets \(countdown)")
-                            .font(.caption2.weight(.medium))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(Color.accentColor)
-                }
-                if let resetLabel = window.resetsAtLabel, !resetLabel.isEmpty {
-                    Text(countdown != nil ? "(\(resetLabel))" : "Resets \(resetLabel)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                if let tz = window.timezone, !tz.isEmpty {
-                    Text(tz)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
+            if let resetDetail, !resetDetail.isEmpty {
+                Text(resetDetail)
+                    .font(.caption2)
+                    .foregroundStyle(isWarn ? Color(nsColor: .systemOrange) : .secondary)
+                    .lineLimit(2)
             }
 
             if let spend = window.spend, spend.hasAnyMetric {
-                spendMetricsRow(title: nil, breakdown: spend)
+                spendDetailLine(title: nil, breakdown: spend)
             }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(windowTitle)
+        .accessibilityValue([
+            "\(window.roundedPercentUsed)% used",
+            resetDetail,
+        ].compactMap { $0 }.joined(separator: ", "))
     }
 
-    // MARK: - Spend & Token Breakdown
+    // MARK: - Today's Cost Section
 
-    private var aggregatedProviderSpend: NativeUsageSpendBreakdown? {
-        var totalSpend = 0.0
-        var hasSpend = false
-        var totalBudget = 0.0
-        var hasBudget = false
-        var totalTokens = 0
-        var hasTokens = false
-        var totalIn = 0
-        var hasIn = false
-        var totalOut = 0
-        var hasOut = false
-
-        for provider in usageStore.providers {
-            if let s = provider.spend {
-                if let usd = s.spendUsd { totalSpend += usd; hasSpend = true }
-                if let budget = s.budgetUsd { totalBudget += budget; hasBudget = true }
-                if let tok = s.totalTokens { totalTokens += tok; hasTokens = true }
-                if let inp = s.inputTokens { totalIn += inp; hasIn = true }
-                if let out = s.outputTokens { totalOut += out; hasOut = true }
-            }
-        }
-        guard hasSpend || hasBudget || hasTokens || hasIn || hasOut else { return nil }
-        return NativeUsageSpendBreakdown(
-            spendUsd: hasSpend ? totalSpend : nil,
-            budgetUsd: hasBudget ? totalBudget : nil,
-            totalTokens: hasTokens ? totalTokens : nil,
-            inputTokens: hasIn ? totalIn : nil,
-            outputTokens: hasOut ? totalOut : nil
+    private var todaysCostSection: some View {
+        let summary = MacSidebarUsageLineBuilder.buildCostSummary(
+            providers: usageStore.providers,
+            observedSessionSpend: observedSessionSpend
         )
-    }
 
-    private var spendBreakdownSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label("Spend & Token Breakdown", systemImage: "chart.bar.doc.horizontal")
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Today's Cost")
                 .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
 
-            if let providerSpend = aggregatedProviderSpend {
-                spendMetricsRow(title: "Reported by Providers", breakdown: providerSpend)
+            if let providerSpend = summary.providerSpend {
+                spendDetailLine(title: "Providers", breakdown: providerSpend)
             }
 
-            if let sessionSpend = observedSessionSpend, sessionSpend.hasAnyMetric {
-                spendMetricsRow(title: "Active Native Chat Session (In-Memory)", breakdown: sessionSpend)
+            if let sessionSpend = summary.sessionSpend {
+                spendDetailLine(title: "Open chat", breakdown: sessionSpend)
             }
 
-            if aggregatedProviderSpend == nil && observedSessionSpend == nil {
-                Text("Connected CLI providers report percentage rate-limit windows rather than live USD/token billing totals. Active Native Chat turn costs and token counts appear here automatically during a session.")
-                    .font(.caption2)
+            if !summary.hasAnyData {
+                Text("No cost reported yet. Connected CLI providers report rate-limit windows; active chat costs appear here as turns complete.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(11)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color(nsColor: .separatorColor), lineWidth: 0.75)
-        )
         .accessibilityIdentifier("macUsage.popover.spendSection")
     }
 
-    private func spendMetricsRow(title: String?, breakdown: NativeUsageSpendBreakdown) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let title {
-                Text(title)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
+    private func spendDetailLine(title: String?, breakdown: NativeUsageSpendBreakdown) -> some View {
+        let costText = breakdown.spendUsd.flatMap(MacSidebarUsageLineBuilder.formatUsd)
+        let budgetText = breakdown.budgetUsd.flatMap(MacSidebarUsageLineBuilder.formatUsd)
+        let tokenText = MacSidebarUsageLineBuilder.formatTokens(breakdown)
+        let primaryValue: String = {
+            if let costText, let budgetText {
+                return "\(costText) / \(budgetText)"
             }
-            HStack(spacing: 8) {
-                if let spendUsd = breakdown.spendUsd {
-                    metricChip(label: "Spend", value: String(format: "$%.4f", spendUsd))
+            if let costText {
+                return costText
+            }
+            if let budgetText {
+                return "Budget \(budgetText)"
+            }
+            return tokenText ?? "—"
+        }()
+
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if let title {
+                    Text(title)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
-                if let budgetUsd = breakdown.budgetUsd {
-                    metricChip(label: "Budget", value: String(format: "$%.2f", budgetUsd))
-                }
-                if let total = breakdown.totalTokens {
-                    metricChip(label: "Tokens", value: Self.formatTokenCount(total))
-                } else {
-                    if let inp = breakdown.inputTokens {
-                        metricChip(label: "In", value: Self.formatTokenCount(inp))
-                    }
-                    if let out = breakdown.outputTokens {
-                        metricChip(label: "Out", value: Self.formatTokenCount(out))
-                    }
+                Spacer(minLength: 8)
+                Text(primaryValue)
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.primary)
+            }
+            if costText != nil, let tokenText {
+                HStack {
+                    Spacer()
+                    Text(tokenText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
             }
         }
     }
 
-    private func metricChip(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.caption.weight(.bold).monospacedDigit())
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-    }
-
-    private var emptyUsageCard: some View {
+    private var emptyUsageView: some View {
         VStack(spacing: 8) {
-            Image(systemName: "gauge.with.dots.needle.0percent")
-                .font(.title2)
-                .foregroundStyle(.secondary)
-            Text("No provider quota readings available yet.")
+            Text("No provider usage reported.")
                 .font(.subheadline.weight(.semibold))
-            Text("Claude, Codex, and Antigravity CLI report rate-limit rings once authenticated on the host.")
+            Text("Claude, Codex, Gemini, and Antigravity CLI report limits once authenticated on the host.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 24)
-        .padding(.horizontal, 14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private static func formatTokenCount(_ count: Int) -> String {
-        if count >= 1_000_000 {
-            return String(format: "%.1fM", Double(count) / 1_000_000.0)
-        }
-        if count >= 1_000 {
-            return String(format: "%.1fk", Double(count) / 1_000.0)
-        }
-        return "\(count)"
+        .padding(.vertical, 20)
     }
 }
 #endif
