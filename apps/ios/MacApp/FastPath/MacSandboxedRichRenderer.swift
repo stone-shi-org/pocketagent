@@ -50,6 +50,8 @@ private struct RichRendererJSMetrics: Sendable {
     let ok: Bool
     let width: Double
     let height: Double
+    /// Distance from the bottom of the snapshot to the text baseline (inline math only).
+    let descent: Double
 }
 
 private final class RichRendererOneShotContinuation<T: Sendable>: @unchecked Sendable {
@@ -83,6 +85,7 @@ public final class MacSandboxedRichRenderer {
         let logicalSize: CGSize
         let pngData: Data?
         let estimatedBytes: Int
+        let descent: CGFloat
     }
 
     private struct BundledAssets {
@@ -409,7 +412,8 @@ public final class MacSandboxedRichRenderer {
             image: rawImage,
             logicalSize: logicalSize,
             pngData: pngData,
-            estimatedBytes: estBytes
+            estimatedBytes: estBytes,
+            descent: max(0, min(clampedH, metrics.descent))
         )
     }
 
@@ -460,7 +464,8 @@ public final class MacSandboxedRichRenderer {
                         let ok = (dict["ok"] as? Bool) ?? false
                         let width = (dict["width"] as? Double) ?? (dict["width"] as? NSNumber)?.doubleValue ?? 0
                         let height = (dict["height"] as? Double) ?? (dict["height"] as? NSNumber)?.doubleValue ?? 0
-                        oneShot.resume(returning: RichRendererJSMetrics(ok: ok, width: width, height: height))
+                        let descent = (dict["descent"] as? NSNumber)?.doubleValue ?? 0
+                        oneShot.resume(returning: RichRendererJSMetrics(ok: ok, width: width, height: height, descent: descent))
                     } else {
                         oneShot.resume(returning: nil)
                     }
@@ -798,8 +803,20 @@ public final class MacSandboxedRichRenderer {
           maxExpand: 1000,
           output: 'html'
         });
+        // The inlined KaTeX fonts load on first use; measuring with fallback metrics clips the snapshot.
+        void root.offsetWidth;
+        if (document.fonts && document.fonts.ready) await document.fonts.ready;
         const rect = root.getBoundingClientRect();
-        return { ok: rect.width > 1 && rect.height > 1, width: rect.width, height: rect.height };
+        let descent = 0;
+        if (!isBlock) {
+          // A zero-size inline-block sits on the baseline, so SwiftUI can align the image to the prose.
+          const probe = document.createElement('span');
+          probe.style.cssText = 'display:inline-block;width:0;height:0;vertical-align:baseline';
+          target.appendChild(probe);
+          descent = rect.bottom - probe.getBoundingClientRect().bottom;
+          probe.remove();
+        }
+        return { ok: rect.width > 1 && rect.height > 1, width: rect.width, height: rect.height, descent: descent };
       }
 
       return { ok: false, width: 0, height: 0, error: 'Unknown kind.' };
@@ -1140,9 +1157,12 @@ struct MacMathBlockCardView: View {
                             width: rendered.logicalSize.width,
                             height: rendered.logicalSize.height
                         )
-                        .frame(minWidth: 1, maxWidth: .infinity, alignment: .center)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
+                        // `maxWidth: .infinity` does not expand inside a horizontal ScrollView.
+                        .containerRelativeFrame(.horizontal) { length, _ in
+                            max(length, rendered.logicalSize.width + 24)
+                        }
                 }
                 .accessibilityLabel("Math expression: \(tex)")
                 .accessibilityIdentifier("macNativeChat.mathBlockImage.\(blockID)")
@@ -1320,9 +1340,8 @@ struct MacInlineMathProseView: View {
             case .math(let tex, let displayMode, let raw):
                 let key = "\(displayMode ? "b" : "i"):\(tex)"
                 if let snap = renderedByKey[key] {
-                    // Align inline math image slightly below baseline to match surrounding text x-height.
-                    let offset = -min(6, max(1, snap.logicalSize.height * 0.16))
-                    return partial + Text(Image(nsImage: snap.image)).baselineOffset(offset)
+                    // Drop the image by its measured descent so its baseline matches the prose.
+                    return partial + Text(Image(nsImage: snap.image)).baselineOffset(-snap.descent)
                 }
                 var fallback = Text(verbatim: raw).font(codeFont).foregroundStyle(color)
                 if italic { fallback = fallback.italic() }
