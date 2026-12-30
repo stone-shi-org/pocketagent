@@ -623,4 +623,289 @@ final class MacToolbarModelTests: XCTestCase {
         XCTAssertTrue(fullWebCaps.canReturnToNativeHome)
         XCTAssertFalse(fullWebCaps.canOpenFullWeb)
     }
+
+    // MARK: - Key-Window Surface Menu Bar Capabilities
+
+    func testToolbarMenuCapabilitiesFailClosedWhenLockedSheetOrNoProfile() {
+        let codingToolbarCaps = MacToolbarCapabilities(surface: .codingSession, parentChatID: "p-1")
+        let modes = [NativeAgentModeInfo(id: "default", name: "Default")]
+
+        let locked = MacWindowToolbarMenuCapabilities.build(
+            isLocked: true,
+            hasActiveProfile: true,
+            hasAttachedSheet: false,
+            toolbarCapabilities: codingToolbarCaps,
+            sessionIsLive: true,
+            isChatConnected: true,
+            availableAgentModes: modes,
+            currentAgentModeID: "default",
+            hasConversationTimeline: true,
+            hasNewWindowRoute: true
+        )
+        XCTAssertEqual(locked, .empty)
+
+        let sheetOpen = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            hasAttachedSheet: true,
+            toolbarCapabilities: codingToolbarCaps,
+            sessionIsLive: true,
+            isChatConnected: true,
+            availableAgentModes: modes,
+            currentAgentModeID: "default",
+            hasConversationTimeline: true,
+            hasNewWindowRoute: true
+        )
+        XCTAssertEqual(sheetOpen, .empty)
+
+        let noProfile = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: false,
+            hasAttachedSheet: false,
+            toolbarCapabilities: codingToolbarCaps,
+            sessionIsLive: true,
+            isChatConnected: true,
+            availableAgentModes: modes,
+            currentAgentModeID: "default",
+            hasConversationTimeline: true,
+            hasNewWindowRoute: true
+        )
+        XCTAssertEqual(noProfile, .empty)
+    }
+
+    func testToolbarMenuCapabilitiesForCodingSessionAndPlannerChat() {
+        let modes = [
+            NativeAgentModeInfo(id: "default", name: "Default"),
+            NativeAgentModeInfo(id: "plan", name: "Plan")
+        ]
+        let codingToolbarCaps = MacToolbarCapabilities(surface: .codingSession)
+
+        // Connected live coding session exposes Agent Mode + Markdown export + New Window,
+        // while keeping terminal, notes, parent chat, and document actions disabled.
+        let liveConnected = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: codingToolbarCaps,
+            sessionIsLive: true,
+            isChatConnected: true,
+            availableAgentModes: modes,
+            currentAgentModeID: "plan",
+            hasConversationTimeline: true,
+            hasNewWindowRoute: true,
+            hasTerminalShowLinksHandler: true,
+            hasNotesVaultTarget: true,
+            hasNotesToggleSidebarHandler: true,
+            hasDocWorkspaceRefreshHandler: true
+        )
+        XCTAssertTrue(liveConnected.hasAgentModes)
+        XCTAssertTrue(liveConnected.canSelectAgentMode)
+        XCTAssertEqual(liveConnected.currentAgentModeID, "plan")
+        XCTAssertTrue(liveConnected.canExportConversation)
+        XCTAssertTrue(liveConnected.canOpenCurrentInNewWindow)
+        XCTAssertFalse(liveConnected.canOpenParentChat)
+        XCTAssertFalse(liveConnected.isTerminalSurface)
+        XCTAssertFalse(liveConnected.canTerminalShowLinks)
+        XCTAssertFalse(liveConnected.isNotesSurface)
+        XCTAssertFalse(liveConnected.canNotesToggleSidebar)
+        XCTAssertFalse(liveConnected.canRefreshDocuments)
+
+        // Disconnected live session retains mode list for display, but disables selection.
+        let disconnected = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: codingToolbarCaps,
+            sessionIsLive: true,
+            isChatConnected: false,
+            availableAgentModes: modes,
+            currentAgentModeID: "default",
+            hasConversationTimeline: false
+        )
+        XCTAssertTrue(disconnected.hasAgentModes)
+        XCTAssertFalse(disconnected.canSelectAgentMode)
+        XCTAssertFalse(disconnected.canExportConversation)
+
+        // Exited coding session clears modes completely.
+        let exited = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: codingToolbarCaps,
+            sessionIsLive: false,
+            isChatConnected: true,
+            availableAgentModes: modes,
+            currentAgentModeID: "default",
+            hasConversationTimeline: true
+        )
+        XCTAssertFalse(exited.hasAgentModes)
+        XCTAssertFalse(exited.canSelectAgentMode)
+        XCTAssertTrue(exited.canExportConversation)
+
+        // Planner chat with parentChatID enables Open Parent Chat, disables Agent Mode.
+        let planner = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: MacToolbarCapabilities(surface: .plannerChat, parentChatID: "parent-42"),
+            sessionIsLive: true,
+            isChatConnected: true,
+            availableAgentModes: modes,
+            hasConversationTimeline: true,
+            hasNewWindowRoute: true
+        )
+        XCTAssertTrue(planner.canOpenParentChat)
+        XCTAssertFalse(planner.hasAgentModes)
+        XCTAssertFalse(planner.canSelectAgentMode)
+        XCTAssertTrue(planner.canExportConversation)
+        XCTAssertTrue(planner.canOpenCurrentInNewWindow)
+    }
+
+    func testToolbarMenuCapabilitiesForTerminalZoomBoundsAndActions() {
+        let termToolbarCaps = MacToolbarCapabilities(surface: .terminal)
+
+        // At default font size: Zoom In + Zoom Out enabled, Reset Zoom disabled.
+        let atDefault = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: termToolbarCaps,
+            hasNewWindowRoute: true,
+            terminalFontSizePt: MacTerminalFontZoom.defaultFontSizePt,
+            terminalCols: 120,
+            terminalRows: 40,
+            hasTerminalZoomInHandler: true,
+            hasTerminalZoomOutHandler: true,
+            hasTerminalZoomResetHandler: true,
+            hasTerminalShowLinksHandler: true,
+            hasTerminalSummarizeHandler: true,
+            canShowSummaryAction: true
+        )
+        XCTAssertTrue(atDefault.isTerminalSurface)
+        XCTAssertTrue(atDefault.canTerminalZoomIn)
+        XCTAssertTrue(atDefault.canTerminalZoomOut)
+        XCTAssertFalse(atDefault.canTerminalZoomReset)
+        XCTAssertTrue(atDefault.canTerminalShowLinks)
+        XCTAssertTrue(atDefault.canTerminalSummarize)
+        XCTAssertEqual(atDefault.terminalTextSizeLabel, "Text Size (120×40 · \(MacTerminalFontZoom.defaultFontSizePt)pt)")
+        XCTAssertFalse(atDefault.isNotesSurface)
+        XCTAssertFalse(atDefault.canRefreshDocuments)
+
+        // At max font size: Zoom In disabled, Zoom Out + Reset Zoom enabled.
+        let atMax = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: termToolbarCaps,
+            terminalFontSizePt: MacTerminalFontZoom.maxFontSizePt,
+            hasTerminalZoomInHandler: true,
+            hasTerminalZoomOutHandler: true,
+            hasTerminalZoomResetHandler: true,
+            hasTerminalSummarizeHandler: true,
+            canShowSummaryAction: false
+        )
+        XCTAssertFalse(atMax.canTerminalZoomIn)
+        XCTAssertTrue(atMax.canTerminalZoomOut)
+        XCTAssertTrue(atMax.canTerminalZoomReset)
+        XCTAssertFalse(atMax.canTerminalSummarize)
+
+        // At min font size: Zoom Out disabled, Zoom In + Reset Zoom enabled.
+        let atMin = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: termToolbarCaps,
+            terminalFontSizePt: MacTerminalFontZoom.minFontSizePt,
+            hasTerminalZoomInHandler: true,
+            hasTerminalZoomOutHandler: true,
+            hasTerminalZoomResetHandler: true
+        )
+        XCTAssertTrue(atMin.canTerminalZoomIn)
+        XCTAssertFalse(atMin.canTerminalZoomOut)
+        XCTAssertTrue(atMin.canTerminalZoomReset)
+    }
+
+    func testToolbarMenuCapabilitiesForNotesAndDocumentWorkspace() {
+        let notesToolbarCaps = MacToolbarCapabilities(surface: .notes)
+        let notesWithDoc = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: notesToolbarCaps,
+            hasNewWindowRoute: true,
+            canShowSummaryAction: true,
+            hasNotesVaultTarget: true,
+            hasActiveNoteDocument: true,
+            notesShowsSidebar: false,
+            hasNotesToggleSidebarHandler: true,
+            notesCanNavigateBack: true,
+            hasNotesNavigateBackHandler: true,
+            notesCanQuickEdit: true,
+            hasNotesQuickEditHandler: true,
+            notesShowsAnnotations: true,
+            notesAnnotationCount: 4,
+            hasNotesToggleAnnotationsHandler: true,
+            hasNotesRefreshHandler: true,
+            notesCanSummarize: true,
+            hasNotesSummarizeHandler: true
+        )
+        XCTAssertTrue(notesWithDoc.isNotesSurface)
+        XCTAssertTrue(notesWithDoc.canNotesToggleSidebar)
+        XCTAssertEqual(notesWithDoc.notesToggleSidebarLabel, "Show Vault Sidebar")
+        XCTAssertTrue(notesWithDoc.canNotesNavigateBack)
+        XCTAssertTrue(notesWithDoc.canNotesQuickEdit)
+        XCTAssertTrue(notesWithDoc.canNotesToggleAnnotations)
+        XCTAssertTrue(notesWithDoc.notesShowsAnnotations)
+        XCTAssertEqual(notesWithDoc.notesAnnotationCount, 4)
+        XCTAssertEqual(notesWithDoc.notesAnnotationsLabel, "Annotations (4)")
+        XCTAssertTrue(notesWithDoc.canNotesRefreshVault)
+        XCTAssertTrue(notesWithDoc.canNotesOpenInkBreakout)
+        XCTAssertTrue(notesWithDoc.canNotesSummarize)
+        XCTAssertFalse(notesWithDoc.isTerminalSurface)
+        XCTAssertFalse(notesWithDoc.canRefreshDocuments)
+
+        // Notes without an active note document suppresses Annotations and annotation count.
+        let notesWithoutDoc = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: notesToolbarCaps,
+            hasNotesVaultTarget: true,
+            hasActiveNoteDocument: false,
+            notesShowsSidebar: true,
+            hasNotesToggleSidebarHandler: true,
+            notesShowsAnnotations: true,
+            notesAnnotationCount: 9,
+            hasNotesToggleAnnotationsHandler: true,
+            hasNotesRefreshHandler: true
+        )
+        XCTAssertEqual(notesWithoutDoc.notesToggleSidebarLabel, "Hide Vault Sidebar")
+        XCTAssertFalse(notesWithoutDoc.canNotesToggleAnnotations)
+        XCTAssertFalse(notesWithoutDoc.notesShowsAnnotations)
+        XCTAssertEqual(notesWithoutDoc.notesAnnotationCount, 0)
+        XCTAssertEqual(notesWithoutDoc.notesAnnotationsLabel, "Annotations")
+        XCTAssertTrue(notesWithoutDoc.canNotesOpenInkBreakout)
+
+        // Document Workspace enables only Refresh Documents + New Window.
+        let docWs = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: MacToolbarCapabilities(surface: .docWorkspace),
+            hasNewWindowRoute: true,
+            hasNotesVaultTarget: false,
+            hasNotesToggleSidebarHandler: true,
+            hasDocWorkspaceRefreshHandler: true
+        )
+        XCTAssertTrue(docWs.canRefreshDocuments)
+        XCTAssertTrue(docWs.canOpenCurrentInNewWindow)
+        XCTAssertFalse(docWs.isNotesSurface)
+        XCTAssertFalse(docWs.canNotesToggleSidebar)
+        XCTAssertFalse(docWs.isTerminalSurface)
+
+        // Home surface with no target disables all surface-specific menu actions.
+        let home = MacWindowToolbarMenuCapabilities.build(
+            isLocked: false,
+            hasActiveProfile: true,
+            toolbarCapabilities: MacToolbarCapabilities(surface: .home),
+            hasNewWindowRoute: false,
+            hasDocWorkspaceRefreshHandler: true
+        )
+        XCTAssertFalse(home.canRefreshDocuments)
+        XCTAssertFalse(home.canOpenCurrentInNewWindow)
+        XCTAssertFalse(home.canOpenParentChat)
+        XCTAssertFalse(home.canExportConversation)
+        XCTAssertFalse(home.isTerminalSurface)
+        XCTAssertFalse(home.isNotesSurface)
+    }
 }

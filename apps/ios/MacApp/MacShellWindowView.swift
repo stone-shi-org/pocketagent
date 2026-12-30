@@ -141,6 +141,9 @@ public final class MacShellWindowBridgeController: ObservableObject {
     @Published public var notesShowsAnnotations: Bool = false
     /// True when the active embedded Note is eligible for on-device summarization.
     @Published public var notesCanSummarize: Bool = false
+    /// Monotonic revision bumped whenever any surface action closure toggles between `nil` and non-`nil`
+    /// so key-window menu bar capabilities stay live even when no other `@Published` property changes.
+    @Published public private(set) var surfaceActionRevision: UInt64 = 0
 
     var navigateHandler: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
     var dispatchDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
@@ -151,22 +154,54 @@ public final class MacShellWindowBridgeController: ObservableObject {
     var pendingChromeAction: NativeChromeActionPayload?
 
     // Per-window surface action closures registered by the active embedded detail view
-    // so the single window toolbar's More menu acts on this exact window without duplicates.
-    var terminalZoomInHandler: (@MainActor () -> Void)?
-    var terminalZoomOutHandler: (@MainActor () -> Void)?
-    var terminalZoomResetHandler: (@MainActor () -> Void)?
-    var terminalShowLinksHandler: (@MainActor () -> Void)?
-    var terminalSummarizeHandler: (@MainActor () -> Void)?
+    // so the single window toolbar's More menu and menu bar commands act on this exact window without duplicates.
+    var terminalZoomInHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: terminalZoomInHandler != nil) }
+    }
+    var terminalZoomOutHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: terminalZoomOutHandler != nil) }
+    }
+    var terminalZoomResetHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: terminalZoomResetHandler != nil) }
+    }
+    var terminalShowLinksHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: terminalShowLinksHandler != nil) }
+    }
+    var terminalSummarizeHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: terminalSummarizeHandler != nil) }
+    }
 
-    var notesToggleSidebarHandler: (@MainActor () -> Void)?
-    var notesRefreshVaultHandler: (@MainActor () -> Void)?
-    var notesQuickEditHandler: (@MainActor () -> Void)?
-    var notesToggleAnnotationsHandler: (@MainActor () -> Void)?
-    var notesNavigateBackHandler: (@MainActor () -> Void)?
-    var notesReloadNoteHandler: (@MainActor () -> Void)?
-    var notesSummarizeNoteHandler: (@MainActor () -> Void)?
+    var notesToggleSidebarHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: notesToggleSidebarHandler != nil) }
+    }
+    var notesRefreshVaultHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: notesRefreshVaultHandler != nil) }
+    }
+    var notesQuickEditHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: notesQuickEditHandler != nil) }
+    }
+    var notesToggleAnnotationsHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: notesToggleAnnotationsHandler != nil) }
+    }
+    var notesNavigateBackHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: notesNavigateBackHandler != nil) }
+    }
+    var notesReloadNoteHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: notesReloadNoteHandler != nil) }
+    }
+    var notesSummarizeNoteHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: notesSummarizeNoteHandler != nil) }
+    }
 
-    var docWorkspaceRefreshHandler: (@MainActor () -> Void)?
+    var docWorkspaceRefreshHandler: (@MainActor () -> Void)? {
+        didSet { bumpSurfaceRevisionIfPresenceChanged(oldPresent: oldValue != nil, newPresent: docWorkspaceRefreshHandler != nil) }
+    }
+
+    private func bumpSurfaceRevisionIfPresenceChanged(oldPresent: Bool, newPresent: Bool) {
+        if oldPresent != newPresent {
+            surfaceActionRevision &+= 1
+        }
+    }
 
     public init() {}
 
@@ -3311,9 +3346,18 @@ public struct MacShellWindowView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenFullWebActiveWindow)) { _ in
                 guard bridgeController.isKeyWindow, !appState.isLocked, let profile = activeProfile else { return }
-                let route = fastPathRouter.selectedTarget?.fullWebHashRoute
-                    ?? FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
-                handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
+                let route = currentFullWebRoute(for: profile)
+                let reason: WebViewHandoffReason = {
+                    switch activeToolbarSurface {
+                    case .terminal: return .terminal
+                    case .notes: return .notes
+                    default: return .fullWebView
+                    }
+                }()
+                handoffToWebView(hashRoute: route, reason: reason, profile: profile)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacToolbarMenuActionActiveWindow)) { note in
+                handleToolbarMenuActionNotification(note)
             }
             .onReceive(NotificationCenter.default.publisher(for: MacNetworkPathObserver.networkDidChangeNotification)) { _ in
                 handleWindowNetworkDidChange()
@@ -3624,6 +3668,9 @@ public struct MacShellWindowView: View {
                 if enabled {
                     syncNativeSpotlightItemsIfNeeded()
                 }
+            }
+            .onChange(of: resolvedToolbarMenuCapabilities) { _, newCaps in
+                appState.updateShellWindowToolbarMenuCapabilities(id: shellWindowID, capabilities: newCaps)
             }
     }
 
@@ -5736,6 +5783,164 @@ public struct MacShellWindowView: View {
         }
     }
 
+    private var resolvedToolbarMenuCapabilities: MacWindowToolbarMenuCapabilities {
+        _ = bridgeController.surfaceActionRevision
+        let caps = toolbarCapabilities
+        let hasNotesVaultTarget: Bool = {
+            if case .notesVault = fastPathRouter.selectedTarget { return true }
+            return false
+        }()
+        let hasNotesRefreshHandler = (
+            notesBrowserStore.activeDocument?.isOfflineFallback == false
+                && bridgeController.notesReloadNoteHandler != nil
+        ) || (bridgeController.notesRefreshVaultHandler != nil)
+        return MacWindowToolbarMenuCapabilities.build(
+            isLocked: appState.isLocked,
+            hasActiveProfile: activeProfile != nil,
+            hasAttachedSheet: false,
+            toolbarCapabilities: caps,
+            sessionIsLive: nativeChatStore.sessionIsLive,
+            isChatConnected: nativeChatStore.connectionBadgeState == .connected,
+            availableAgentModes: nativeChatStore.availableModes,
+            currentAgentModeID: nativeChatStore.effectiveModeID,
+            hasConversationTimeline: !nativeChatStore.timeline.isEmpty,
+            hasNewWindowRoute: currentNewWindowHashRoute != nil,
+            terminalFontSizePt: bridgeController.terminalFontSizePt,
+            terminalCols: nativeTerminalStore.cols,
+            terminalRows: nativeTerminalStore.rows,
+            hasTerminalZoomInHandler: bridgeController.terminalZoomInHandler != nil,
+            hasTerminalZoomOutHandler: bridgeController.terminalZoomOutHandler != nil,
+            hasTerminalZoomResetHandler: bridgeController.terminalZoomResetHandler != nil,
+            hasTerminalShowLinksHandler: bridgeController.terminalShowLinksHandler != nil,
+            hasTerminalSummarizeHandler: bridgeController.terminalSummarizeHandler != nil,
+            canShowSummaryAction: appState.summaryManager.shouldShowAction(isLocked: appState.isLocked),
+            hasNotesVaultTarget: hasNotesVaultTarget,
+            hasActiveNoteDocument: notesBrowserStore.activeDocument != nil,
+            notesShowsSidebar: bridgeController.notesShowsSidebar,
+            hasNotesToggleSidebarHandler: bridgeController.notesToggleSidebarHandler != nil,
+            notesCanNavigateBack: bridgeController.notesCanNavigateBack,
+            hasNotesNavigateBackHandler: bridgeController.notesNavigateBackHandler != nil,
+            notesCanQuickEdit: bridgeController.notesCanQuickEdit,
+            hasNotesQuickEditHandler: bridgeController.notesQuickEditHandler != nil,
+            notesShowsAnnotations: bridgeController.notesShowsAnnotations,
+            notesAnnotationCount: bridgeController.notesAnnotationCount,
+            hasNotesToggleAnnotationsHandler: bridgeController.notesToggleAnnotationsHandler != nil,
+            hasNotesRefreshHandler: hasNotesRefreshHandler,
+            notesCanSummarize: bridgeController.notesCanSummarize,
+            hasNotesSummarizeHandler: bridgeController.notesSummarizeNoteHandler != nil,
+            hasDocWorkspaceRefreshHandler: bridgeController.docWorkspaceRefreshHandler != nil
+        )
+    }
+
+    private func syncToolbarMenuCapabilities() {
+        appState.updateShellWindowToolbarMenuCapabilities(
+            id: shellWindowID,
+            capabilities: resolvedToolbarMenuCapabilities
+        )
+    }
+
+    private func handleToolbarMenuActionNotification(_ note: Notification) {
+        guard bridgeController.isKeyWindow,
+              bridgeController.attachedWindow?.attachedSheet == nil,
+              !appState.isLocked,
+              let profile = activeProfile,
+              let action = note.object as? MacToolbarMenuAction else {
+            return
+        }
+        let caps = toolbarCapabilities
+        let surface = caps.surface
+        switch action {
+        case .openParentChat:
+            guard surface == .plannerChat, let parentChatID = caps.parentChatID else { return }
+            let parentTarget = FastPathTargetSelection.plannerChat(
+                chatID: parentChatID,
+                hostID: fastPathRouter.selectedTarget?.hostID,
+                title: "Parent Chat",
+                workspaceName: nativeChatStore.plannerMetadata?.workspaceName
+            )
+            openPermanentTab(parentTarget)
+        case .selectAgentMode(let modeID):
+            guard surface == .codingSession,
+                  nativeChatStore.sessionIsLive,
+                  nativeChatStore.connectionBadgeState == .connected,
+                  nativeChatStore.availableModes.contains(where: { $0.id == modeID }) else {
+                return
+            }
+            Task { @MainActor in
+                await nativeChatStore.setAgentMode(modeID, profile: profile)
+            }
+        case .copyConversationAsMarkdown:
+            guard (surface == .codingSession || surface == .plannerChat || surface == .conversation),
+                  !nativeChatStore.timeline.isEmpty else {
+                return
+            }
+            copyActiveConversationAsMarkdown()
+        case .exportConversationAsMarkdown:
+            guard (surface == .codingSession || surface == .plannerChat || surface == .conversation),
+                  !nativeChatStore.timeline.isEmpty else {
+                return
+            }
+            exportActiveConversationAsMarkdown()
+        case .openCurrentInNewWindow:
+            guard let targetRoute = currentNewWindowHashRoute else { return }
+            openRouteInNewWindow(targetRoute, profile: profile)
+        case .refreshDocuments:
+            guard surface == .docWorkspace else { return }
+            bridgeController.docWorkspaceRefreshHandler?()
+        case .terminalZoomIn:
+            guard surface == .terminal,
+                  bridgeController.terminalFontSizePt < MacTerminalFontZoom.maxFontSizePt else { return }
+            bridgeController.terminalZoomInHandler?()
+        case .terminalZoomOut:
+            guard surface == .terminal,
+                  bridgeController.terminalFontSizePt > MacTerminalFontZoom.minFontSizePt else { return }
+            bridgeController.terminalZoomOutHandler?()
+        case .terminalZoomReset:
+            guard surface == .terminal,
+                  bridgeController.terminalFontSizePt != MacTerminalFontZoom.defaultFontSizePt else { return }
+            bridgeController.terminalZoomResetHandler?()
+        case .terminalShowLinks:
+            guard surface == .terminal else { return }
+            bridgeController.terminalShowLinksHandler?()
+        case .terminalSummarize:
+            guard surface == .terminal,
+                  appState.summaryManager.shouldShowAction(isLocked: appState.isLocked) else { return }
+            bridgeController.terminalSummarizeHandler?()
+        case .notesToggleSidebar:
+            guard surface == .notes else { return }
+            bridgeController.notesToggleSidebarHandler?()
+        case .notesNavigateBack:
+            guard surface == .notes, bridgeController.notesCanNavigateBack else { return }
+            bridgeController.notesNavigateBackHandler?()
+        case .notesQuickEdit:
+            guard surface == .notes, bridgeController.notesCanQuickEdit else { return }
+            bridgeController.notesQuickEditHandler?()
+        case .notesToggleAnnotations:
+            guard surface == .notes, notesBrowserStore.activeDocument != nil else { return }
+            bridgeController.notesToggleAnnotationsHandler?()
+        case .notesRefreshVault:
+            guard surface == .notes else { return }
+            if notesBrowserStore.activeDocument?.isOfflineFallback == false,
+               let reload = bridgeController.notesReloadNoteHandler {
+                reload()
+            } else {
+                bridgeController.notesRefreshVaultHandler?()
+            }
+        case .notesOpenInkBreakout:
+            guard surface == .notes,
+                  case .notesVault(let vaultID, let hostID, _, _) = fastPathRouter.selectedTarget else {
+                return
+            }
+            let inkRoute = MacNotesPolicy.resolveInkBreakoutHashRoute(vaultID: vaultID, hostID: hostID)
+            handoffToWebView(hashRoute: inkRoute, reason: .notes, profile: profile)
+        case .notesSummarizeNote:
+            guard surface == .notes,
+                  bridgeController.notesCanSummarize,
+                  appState.summaryManager.shouldShowAction(isLocked: appState.isLocked) else { return }
+            bridgeController.notesSummarizeNoteHandler?()
+        }
+    }
+
     private func syncTabMenuCapabilities() {
         let activeTabHasUnsavedNote: Bool = {
             guard let activeTab = tabStore.state.activeTab else { return false }
@@ -5753,6 +5958,7 @@ public struct MacShellWindowView: View {
             activeTabHasUnsavedNote: activeTabHasUnsavedNote
         )
         appState.updateShellWindowTabCapabilities(id: shellWindowID, capabilities: caps)
+        syncToolbarMenuCapabilities()
     }
 
     private func toastIcon(_ kind: NativeToastKind) -> String {

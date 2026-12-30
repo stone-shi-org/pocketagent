@@ -619,10 +619,16 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       without duplicate headers or buttons, relying on macOS system overflow at the 720 pt minimum window width.
     - **At most three monochrome trailing groups when quiet:** `New` (Coding Session, Pocket Agent Chat, Voice Mode, Meeting
       Recorder), `Diff` + `More` (`…`, hosting current-view actions: Files, Artifacts, Shared Browser, Parent Chat, Agent Mode,
-      Terminal Meta/Zoom/Links/Summarize, Notes Sidebar/Quick Edit/Annotations/Study/Imports/Ink, Full Web / Return to Native
-      Home, Open in New Window, Share View as QR, Keep Display Awake, Git Worktrees, and destructive Stop Session with
-      confirmation), and the `Inspector` toggle (`⌘⌥I`). Every moved and toolbar action exists in `MacMenuCommands` keeping its
-      existing shortcut (plus `View Artifacts…` and `Stop Session…`).
+      Copy/Export Conversation as Markdown, Terminal Meta/Zoom/Links/Summarize, Notes Sidebar/Back/Quick Edit/Annotations/
+      Refresh Vault/Study/Imports/Ink/Summarize, Refresh Documents, Full Web / Return to Native Home, Open in New Window,
+      Share View as QR, Keep Display Awake, Git Worktrees, and destructive Stop Session with confirmation), and the `Inspector`
+      toggle (`⌘⌥I`). Every moved and toolbar action exists in `MacMenuCommands` keeping its existing shortcut without
+      conflicting with PA-437 tab shortcuts or in-view shortcuts: `Window → Open in New Window`, `Navigation → Open Parent
+      Chat` (plus `View Artifacts…`, `Stop Session…`, and existing Navigation commands), and `Tools` (`Agent Mode`,
+      Copy/Export Conversation as Markdown, `Terminal` Meta/Zoom/Links/Summarize, `Notes` Sidebar/Back/Quick Edit/Annotations/
+      Refresh Vault/Ink Breakout/Summarize, and `Refresh Documents`), all enabled/disabled per active surface on the key window
+      via `MacWindowToolbarMenuCapabilities` (`MacToolbarModel.swift`) and `MacShellWindowBridgeController` (and failing closed
+      to `.empty` under App Lock, attached sheets, logout, or server switches).
     - **Quiet source-list sidebar & always-visible usage line (PA-435):**
       - Keeps `MacSidebarModel`'s exact categories, order, and nesting (`Pocket Agents` with Scheduled + Document Workspaces,
         `Shell`, `Notes`, `Projects` with nested worktrees and coding chats) while adopting native macOS source-list metrics

@@ -795,6 +795,9 @@ public struct MacNoteReaderView: View {
         .onChange(of: editorStore.isEditing) { _, _ in
             syncReaderToolbarActionsIfEmbedded()
         }
+        .onChange(of: summaryManager.isEnabled) { _, _ in
+            syncReaderToolbarActionsIfEmbedded()
+        }
         .sheet(isPresented: $showOnDeviceSummary, onDismiss: {
             summaryManager.clearAll()
         }) {

@@ -267,6 +267,11 @@ struct MacMenuCommands: Commands {
     @ObservedObject var appState: MacAppState
     @Environment(\.openWindow) private var openWindow
 
+    @MainActor
+    private var toolbarCaps: MacWindowToolbarMenuCapabilities {
+        appState.keyWindowToolbarMenuCapabilities
+    }
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New Window") {
@@ -379,6 +384,11 @@ struct MacMenuCommands: Commands {
             }
             .disabled(!appState.keyWindowTabCapabilities.canMoveTabToNewWindow)
 
+            Button("Open in New Window") {
+                postToolbarMenuAction(.openCurrentInNewWindow)
+            }
+            .disabled(!toolbarCaps.canOpenCurrentInNewWindow)
+
             Divider()
         }
 
@@ -417,6 +427,11 @@ struct MacMenuCommands: Commands {
             }
             .keyboardShortcut("[", modifiers: [.command])
             .disabled(appState.isLocked)
+
+            Button("Open Parent Chat") {
+                postToolbarMenuAction(.openParentChat)
+            }
+            .disabled(!toolbarCaps.canOpenParentChat)
 
             if appState.fastPathRouter.isFastPathEnabled {
                 Button("Return to Native Home") {
@@ -586,6 +601,143 @@ struct MacMenuCommands: Commands {
                 .disabled(appState.isLocked || (!appState.floatingMonitor.canShowPanel && !appState.floatingMonitor.isPanelVisible))
             }
         }
+
+        CommandMenu("Tools") {
+            Menu("Agent Mode") {
+                if toolbarCaps.availableAgentModes.isEmpty {
+                    Button("Unavailable for This View") {}
+                        .disabled(true)
+                } else {
+                    ForEach(toolbarCaps.availableAgentModes) { mode in
+                        Toggle(
+                            mode.name,
+                            isOn: Binding(
+                                get: { mode.id == toolbarCaps.currentAgentModeID },
+                                set: { isOn in
+                                    guard isOn else { return }
+                                    postToolbarMenuAction(.selectAgentMode(mode.id))
+                                }
+                            )
+                        )
+                        .disabled(!toolbarCaps.canSelectAgentMode)
+                    }
+                }
+            }
+            .disabled(!toolbarCaps.hasAgentModes)
+
+            Button("Copy Conversation as Markdown") {
+                postToolbarMenuAction(.copyConversationAsMarkdown)
+            }
+            .disabled(!toolbarCaps.canExportConversation)
+
+            Button("Export Conversation as Markdown…") {
+                postToolbarMenuAction(.exportConversationAsMarkdown)
+            }
+            .disabled(!toolbarCaps.canExportConversation)
+
+            Divider()
+
+            Menu("Terminal") {
+                Toggle(
+                    "Option (⌥) as Meta",
+                    isOn: Binding(
+                        get: { appState.terminalOptionAsMeta },
+                        set: { appState.setTerminalOptionAsMeta($0) }
+                    )
+                )
+                .disabled(!toolbarCaps.isTerminalSurface)
+
+                Divider()
+
+                Button("Zoom In") {
+                    postToolbarMenuAction(.terminalZoomIn)
+                }
+                .disabled(!toolbarCaps.canTerminalZoomIn)
+
+                Button("Zoom Out") {
+                    postToolbarMenuAction(.terminalZoomOut)
+                }
+                .disabled(!toolbarCaps.canTerminalZoomOut)
+
+                Button("Reset Zoom") {
+                    postToolbarMenuAction(.terminalZoomReset)
+                }
+                .disabled(!toolbarCaps.canTerminalZoomReset)
+
+                Divider()
+
+                Button("Detected Links & Commits…") {
+                    postToolbarMenuAction(.terminalShowLinks)
+                }
+                .disabled(!toolbarCaps.canTerminalShowLinks)
+
+                Button("Summarize Terminal Log…") {
+                    postToolbarMenuAction(.terminalSummarize)
+                }
+                .disabled(!toolbarCaps.canTerminalSummarize)
+            }
+
+            Menu("Notes") {
+                Button(toolbarCaps.notesToggleSidebarLabel) {
+                    postToolbarMenuAction(.notesToggleSidebar)
+                }
+                .disabled(!toolbarCaps.canNotesToggleSidebar)
+
+                Button("Back to Previous Note") {
+                    postToolbarMenuAction(.notesNavigateBack)
+                }
+                .disabled(!toolbarCaps.canNotesNavigateBack)
+
+                Button("Quick Edit") {
+                    postToolbarMenuAction(.notesQuickEdit)
+                }
+                .disabled(!toolbarCaps.canNotesQuickEdit)
+
+                Toggle(
+                    toolbarCaps.notesAnnotationsLabel,
+                    isOn: Binding(
+                        get: { toolbarCaps.notesShowsAnnotations },
+                        set: { _ in
+                            postToolbarMenuAction(.notesToggleAnnotations)
+                        }
+                    )
+                )
+                .disabled(!toolbarCaps.canNotesToggleAnnotations)
+
+                Button("Refresh Vault") {
+                    postToolbarMenuAction(.notesRefreshVault)
+                }
+                .disabled(!toolbarCaps.canNotesRefreshVault)
+
+                Divider()
+
+                Button("Open Ink Breakout") {
+                    postToolbarMenuAction(.notesOpenInkBreakout)
+                }
+                .disabled(!toolbarCaps.canNotesOpenInkBreakout)
+
+                Button("Summarize Note…") {
+                    postToolbarMenuAction(.notesSummarizeNote)
+                }
+                .disabled(!toolbarCaps.canNotesSummarize)
+            }
+
+            Divider()
+
+            Button("Refresh Documents") {
+                postToolbarMenuAction(.refreshDocuments)
+            }
+            .disabled(!toolbarCaps.canRefreshDocuments)
+        }
+    }
+
+    @MainActor
+    private func postToolbarMenuAction(_ action: MacToolbarMenuAction) {
+        guard !appState.isLocked else { return }
+        NotificationCenter.default.post(
+            name: .pocketAgentMacToolbarMenuActionActiveWindow,
+            object: action
+        )
     }
 
     @MainActor

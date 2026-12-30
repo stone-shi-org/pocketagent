@@ -1414,3 +1414,244 @@ public enum MacToolbarModel {
         return child.hasPrefix("\(parent)/")
     }
 }
+
+// MARK: - Key-Window Surface Menu Bar Capabilities & Actions (PA-433)
+
+/// Key-window menu bar actions mirroring every surface-specific action in the
+/// window toolbar's `More` menu so every toolbar action also exists as a menu bar
+/// command across Chat, Terminal, Notes, and Document Workspace views (PA-433).
+public enum MacToolbarMenuAction: Equatable, Hashable, Sendable {
+    case openParentChat
+    case selectAgentMode(String)
+    case copyConversationAsMarkdown
+    case exportConversationAsMarkdown
+    case openCurrentInNewWindow
+    case refreshDocuments
+    case terminalZoomIn
+    case terminalZoomOut
+    case terminalZoomReset
+    case terminalShowLinks
+    case terminalSummarize
+    case notesToggleSidebar
+    case notesNavigateBack
+    case notesQuickEdit
+    case notesToggleAnnotations
+    case notesRefreshVault
+    case notesOpenInkBreakout
+    case notesSummarizeNote
+}
+
+/// Key-window surface menu capability snapshot powering `MacMenuCommands`
+/// (`PocketAgentMacApp`) so surface-specific toolbar commands are enabled strictly
+/// on their matching surface and fail closed to `.empty` whenever App Lock is active,
+/// no server profile is loaded, no shell window is key, or a sheet is attached (PA-433).
+public struct MacWindowToolbarMenuCapabilities: Equatable, Sendable {
+    public let surface: MacToolbarSurfaceKind?
+    public let canOpenParentChat: Bool
+    public let availableAgentModes: [NativeAgentModeInfo]
+    public let currentAgentModeID: String?
+    public let canSelectAgentMode: Bool
+    public let canExportConversation: Bool
+    public let canOpenCurrentInNewWindow: Bool
+    public let canRefreshDocuments: Bool
+
+    public let isTerminalSurface: Bool
+    public let terminalFontSizePt: Int
+    public let terminalCols: Int
+    public let terminalRows: Int
+    public let canTerminalZoomIn: Bool
+    public let canTerminalZoomOut: Bool
+    public let canTerminalZoomReset: Bool
+    public let canTerminalShowLinks: Bool
+    public let canTerminalSummarize: Bool
+
+    public let isNotesSurface: Bool
+    public let notesShowsSidebar: Bool
+    public let canNotesToggleSidebar: Bool
+    public let canNotesNavigateBack: Bool
+    public let canNotesQuickEdit: Bool
+    public let canNotesToggleAnnotations: Bool
+    public let notesShowsAnnotations: Bool
+    public let notesAnnotationCount: Int
+    public let canNotesRefreshVault: Bool
+    public let canNotesOpenInkBreakout: Bool
+    public let canNotesSummarize: Bool
+
+    public static let empty = MacWindowToolbarMenuCapabilities()
+
+    public init(
+        surface: MacToolbarSurfaceKind? = nil,
+        canOpenParentChat: Bool = false,
+        availableAgentModes: [NativeAgentModeInfo] = [],
+        currentAgentModeID: String? = nil,
+        canSelectAgentMode: Bool = false,
+        canExportConversation: Bool = false,
+        canOpenCurrentInNewWindow: Bool = false,
+        canRefreshDocuments: Bool = false,
+        isTerminalSurface: Bool = false,
+        terminalFontSizePt: Int = MacTerminalFontZoom.defaultFontSizePt,
+        terminalCols: Int = 0,
+        terminalRows: Int = 0,
+        canTerminalZoomIn: Bool = false,
+        canTerminalZoomOut: Bool = false,
+        canTerminalZoomReset: Bool = false,
+        canTerminalShowLinks: Bool = false,
+        canTerminalSummarize: Bool = false,
+        isNotesSurface: Bool = false,
+        notesShowsSidebar: Bool = true,
+        canNotesToggleSidebar: Bool = false,
+        canNotesNavigateBack: Bool = false,
+        canNotesQuickEdit: Bool = false,
+        canNotesToggleAnnotations: Bool = false,
+        notesShowsAnnotations: Bool = false,
+        notesAnnotationCount: Int = 0,
+        canNotesRefreshVault: Bool = false,
+        canNotesOpenInkBreakout: Bool = false,
+        canNotesSummarize: Bool = false
+    ) {
+        self.surface = surface
+        self.canOpenParentChat = canOpenParentChat
+        self.availableAgentModes = availableAgentModes
+        self.currentAgentModeID = currentAgentModeID
+        self.canSelectAgentMode = canSelectAgentMode
+        self.canExportConversation = canExportConversation
+        self.canOpenCurrentInNewWindow = canOpenCurrentInNewWindow
+        self.canRefreshDocuments = canRefreshDocuments
+        self.isTerminalSurface = isTerminalSurface
+        self.terminalFontSizePt = terminalFontSizePt
+        self.terminalCols = terminalCols
+        self.terminalRows = terminalRows
+        self.canTerminalZoomIn = canTerminalZoomIn
+        self.canTerminalZoomOut = canTerminalZoomOut
+        self.canTerminalZoomReset = canTerminalZoomReset
+        self.canTerminalShowLinks = canTerminalShowLinks
+        self.canTerminalSummarize = canTerminalSummarize
+        self.isNotesSurface = isNotesSurface
+        self.notesShowsSidebar = notesShowsSidebar
+        self.canNotesToggleSidebar = canNotesToggleSidebar
+        self.canNotesNavigateBack = canNotesNavigateBack
+        self.canNotesQuickEdit = canNotesQuickEdit
+        self.canNotesToggleAnnotations = canNotesToggleAnnotations
+        self.notesShowsAnnotations = notesShowsAnnotations
+        self.notesAnnotationCount = notesAnnotationCount
+        self.canNotesRefreshVault = canNotesRefreshVault
+        self.canNotesOpenInkBreakout = canNotesOpenInkBreakout
+        self.canNotesSummarize = canNotesSummarize
+    }
+
+    public var hasAgentModes: Bool {
+        !availableAgentModes.isEmpty
+    }
+
+    public var notesToggleSidebarLabel: String {
+        notesShowsSidebar ? "Hide Vault Sidebar" : "Show Vault Sidebar"
+    }
+
+    public var notesAnnotationsLabel: String {
+        notesAnnotationCount > 0 ? "Annotations (\(notesAnnotationCount))" : "Annotations"
+    }
+
+    public var terminalTextSizeLabel: String {
+        guard isTerminalSurface, terminalCols > 0, terminalRows > 0 else {
+            return "Text Size"
+        }
+        return "Text Size (\(terminalCols)×\(terminalRows) · \(terminalFontSizePt)pt)"
+    }
+
+    public static func build(
+        isLocked: Bool,
+        hasActiveProfile: Bool,
+        hasAttachedSheet: Bool = false,
+        toolbarCapabilities: MacToolbarCapabilities,
+        sessionIsLive: Bool = false,
+        isChatConnected: Bool = false,
+        availableAgentModes: [NativeAgentModeInfo] = [],
+        currentAgentModeID: String? = nil,
+        hasConversationTimeline: Bool = false,
+        hasNewWindowRoute: Bool = false,
+        terminalFontSizePt: Int = MacTerminalFontZoom.defaultFontSizePt,
+        terminalCols: Int = 0,
+        terminalRows: Int = 0,
+        hasTerminalZoomInHandler: Bool = false,
+        hasTerminalZoomOutHandler: Bool = false,
+        hasTerminalZoomResetHandler: Bool = false,
+        hasTerminalShowLinksHandler: Bool = false,
+        hasTerminalSummarizeHandler: Bool = false,
+        canShowSummaryAction: Bool = false,
+        hasNotesVaultTarget: Bool = false,
+        hasActiveNoteDocument: Bool = false,
+        notesShowsSidebar: Bool = true,
+        hasNotesToggleSidebarHandler: Bool = false,
+        notesCanNavigateBack: Bool = false,
+        hasNotesNavigateBackHandler: Bool = false,
+        notesCanQuickEdit: Bool = false,
+        hasNotesQuickEditHandler: Bool = false,
+        notesShowsAnnotations: Bool = false,
+        notesAnnotationCount: Int = 0,
+        hasNotesToggleAnnotationsHandler: Bool = false,
+        hasNotesRefreshHandler: Bool = false,
+        notesCanSummarize: Bool = false,
+        hasNotesSummarizeHandler: Bool = false,
+        hasDocWorkspaceRefreshHandler: Bool = false
+    ) -> MacWindowToolbarMenuCapabilities {
+        guard !isLocked, hasActiveProfile, !hasAttachedSheet else {
+            return .empty
+        }
+
+        let surface = toolbarCapabilities.surface
+        let canOpenParentChat = (surface == .plannerChat) && (toolbarCapabilities.parentChatID != nil)
+
+        let modesEligible = (surface == .codingSession) && sessionIsLive && !availableAgentModes.isEmpty
+        let resolvedModes = modesEligible ? availableAgentModes : []
+        let resolvedModeID = modesEligible ? currentAgentModeID : nil
+        let canSelectAgentMode = modesEligible && isChatConnected
+
+        let isChatSurface = (surface == .codingSession || surface == .plannerChat || surface == .conversation)
+        let canExportConversation = isChatSurface && hasConversationTimeline
+        let canRefreshDocuments = (surface == .docWorkspace) && hasDocWorkspaceRefreshHandler
+
+        let isTerm = (surface == .terminal)
+        let clampedFont = MacTerminalFontZoom.clamp(terminalFontSizePt)
+        let canTermZoomIn = isTerm && hasTerminalZoomInHandler && clampedFont < MacTerminalFontZoom.maxFontSizePt
+        let canTermZoomOut = isTerm && hasTerminalZoomOutHandler && clampedFont > MacTerminalFontZoom.minFontSizePt
+        let canTermZoomReset = isTerm && hasTerminalZoomResetHandler && clampedFont != MacTerminalFontZoom.defaultFontSizePt
+        let canTermLinks = isTerm && hasTerminalShowLinksHandler
+        let canTermSummarize = isTerm && canShowSummaryAction && hasTerminalSummarizeHandler
+
+        let isNotes = (surface == .notes) && hasNotesVaultTarget
+        let activeNoteVisible = isNotes && hasActiveNoteDocument
+        let resolvedAnnotationCount = activeNoteVisible ? max(0, notesAnnotationCount) : 0
+        let resolvedShowsAnnotations = activeNoteVisible && notesShowsAnnotations
+
+        return MacWindowToolbarMenuCapabilities(
+            surface: surface,
+            canOpenParentChat: canOpenParentChat,
+            availableAgentModes: resolvedModes,
+            currentAgentModeID: resolvedModeID,
+            canSelectAgentMode: canSelectAgentMode,
+            canExportConversation: canExportConversation,
+            canOpenCurrentInNewWindow: hasNewWindowRoute,
+            canRefreshDocuments: canRefreshDocuments,
+            isTerminalSurface: isTerm,
+            terminalFontSizePt: isTerm ? clampedFont : MacTerminalFontZoom.defaultFontSizePt,
+            terminalCols: isTerm ? max(0, terminalCols) : 0,
+            terminalRows: isTerm ? max(0, terminalRows) : 0,
+            canTerminalZoomIn: canTermZoomIn,
+            canTerminalZoomOut: canTermZoomOut,
+            canTerminalZoomReset: canTermZoomReset,
+            canTerminalShowLinks: canTermLinks,
+            canTerminalSummarize: canTermSummarize,
+            isNotesSurface: isNotes,
+            notesShowsSidebar: isNotes ? notesShowsSidebar : true,
+            canNotesToggleSidebar: isNotes && hasNotesToggleSidebarHandler,
+            canNotesNavigateBack: isNotes && notesCanNavigateBack && hasNotesNavigateBackHandler,
+            canNotesQuickEdit: isNotes && notesCanQuickEdit && hasNotesQuickEditHandler,
+            canNotesToggleAnnotations: activeNoteVisible && hasNotesToggleAnnotationsHandler,
+            notesShowsAnnotations: resolvedShowsAnnotations,
+            notesAnnotationCount: resolvedAnnotationCount,
+            canNotesRefreshVault: isNotes && hasNotesRefreshHandler,
+            canNotesOpenInkBreakout: isNotes,
+            canNotesSummarize: isNotes && notesCanSummarize && canShowSummaryAction && hasNotesSummarizeHandler
+        )
+    }
+}

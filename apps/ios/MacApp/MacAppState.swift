@@ -100,6 +100,7 @@ extension Notification.Name {
     static let pocketAgentMacPreviousTabActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.previousTab")
     static let pocketAgentMacMoveTabToNewWindowActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.moveTabToNewWindow")
     static let pocketAgentMacPinActivePreviewTabActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.pinActivePreviewTab")
+    static let pocketAgentMacToolbarMenuActionActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.toolbarMenuAction")
 }
 
 /// Strictly in-memory handoff payload staged when **Move to New Window** pops a
@@ -257,6 +258,8 @@ public final class MacAppState: ObservableObject {
     @Published public private(set) var commandPaletteState: CommandPaletteIndexState
     /// Key-window tab menu capabilities driving `Close Tab (⌘W)` and Window tab commands (PA-437).
     @Published public private(set) var keyWindowTabCapabilities: MacWindowTabMenuCapabilities = .empty
+    /// Key-window surface menu capabilities driving surface-specific menu bar commands (PA-433).
+    @Published public private(set) var keyWindowToolbarMenuCapabilities: MacWindowToolbarMenuCapabilities = .empty
 
     /// Latest-wins deferred deep-link / activity buffer populated while App Lock is active.
     public var deferredUnlockBuffer = DeferredUnlockBuffer()
@@ -286,6 +289,7 @@ public final class MacAppState: ObservableObject {
         var isBreakout: Bool
         var focusSequence: UInt64
         var tabCapabilities: MacWindowTabMenuCapabilities
+        var toolbarMenuCapabilities: MacWindowToolbarMenuCapabilities
         var onNavigate: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
         var onShowServerSwitcher: (@MainActor () -> Void)?
         var onPresentShell: (@MainActor (MacPendingShellPresentation) -> Void)?
@@ -646,7 +650,9 @@ public final class MacAppState: ObservableObject {
             memoryWipeSequence &+= 1
             pendingShellPresentation = nil
             stagedMovedTabPayloads.removeAll()
+            clearAllRegisteredWindowCapabilities()
             keyWindowTabCapabilities = .empty
+            keyWindowToolbarMenuCapabilities = .empty
             isLocked = true
             isRefreshing = false
             fastPathRouter.setLocked(true)
@@ -677,6 +683,7 @@ public final class MacAppState: ObservableObject {
         } else {
             isLocked = false
             syncSharedAppLockState(isEnabled: appLock.isEnabled, isLocked: false)
+            recomputeKeyWindowCapabilities()
             fastPathRouter.setLocked(false)
             attentionInboxStore.setLocked(false)
             let needsResync = commandPaletteState.setLocked(false)
@@ -967,7 +974,9 @@ public final class MacAppState: ObservableObject {
             memoryWipeSequence &+= 1
             pendingShellPresentation = nil
             stagedMovedTabPayloads.removeAll()
+            clearAllRegisteredWindowCapabilities()
             keyWindowTabCapabilities = .empty
+            keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         }
@@ -1050,7 +1059,9 @@ public final class MacAppState: ObservableObject {
             memoryWipeSequence &+= 1
             pendingShellPresentation = nil
             stagedMovedTabPayloads.removeAll()
+            clearAllRegisteredWindowCapabilities()
             keyWindowTabCapabilities = .empty
+            keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             isAuthenticated = true
@@ -1116,7 +1127,9 @@ public final class MacAppState: ObservableObject {
             authLogoutSequence &+= 1
             pendingShellPresentation = nil
             stagedMovedTabPayloads.removeAll()
+            clearAllRegisteredWindowCapabilities()
             keyWindowTabCapabilities = .empty
+            keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             let remaining = serverStore.profiles
@@ -1204,7 +1217,9 @@ public final class MacAppState: ObservableObject {
         memoryWipeSequence &+= 1
         pendingShellPresentation = nil
         stagedMovedTabPayloads.removeAll()
+        clearAllRegisteredWindowCapabilities()
         keyWindowTabCapabilities = .empty
+        keyWindowToolbarMenuCapabilities = .empty
         MacChatImageCache.shared.wipeAll()
         MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         let fallbackCookie = oldOrigin.flatMap { keychain.load(for: $0)?.cookieHeader }
@@ -1842,6 +1857,7 @@ public final class MacAppState: ObservableObject {
             window.subtitle = ""
         }
         let existingCaps = registeredShellWindows[id]?.tabCapabilities ?? .empty
+        let existingToolbarCaps = registeredShellWindows[id]?.toolbarMenuCapabilities ?? .empty
         registeredShellWindows[id] = RegisteredShellWindow(
             id: id,
             window: window,
@@ -1849,6 +1865,7 @@ public final class MacAppState: ObservableObject {
             isBreakout: isBreakout,
             focusSequence: seq,
             tabCapabilities: existingCaps,
+            toolbarMenuCapabilities: existingToolbarCaps,
             onNavigate: onNavigate,
             onShowServerSwitcher: onShowServerSwitcher,
             onPresentShell: onPresentShell
@@ -1856,7 +1873,7 @@ public final class MacAppState: ObservableObject {
         if !shellWindowOrder.contains(id) {
             shellWindowOrder.append(id)
         }
-        recomputeKeyWindowTabCapabilities()
+        recomputeKeyWindowCapabilities()
     }
 
     func updateShellWindow(id: UUID, profileID: UUID?, isBreakout: Bool) {
@@ -1872,7 +1889,18 @@ public final class MacAppState: ObservableObject {
         guard var entry = registeredShellWindows[id] else { return }
         entry.tabCapabilities = capabilities
         registeredShellWindows[id] = entry
-        recomputeKeyWindowTabCapabilities()
+        recomputeKeyWindowCapabilities()
+    }
+
+    func updateShellWindowToolbarMenuCapabilities(
+        id: UUID,
+        capabilities: MacWindowToolbarMenuCapabilities
+    ) {
+        pruneClosedShellWindows()
+        guard var entry = registeredShellWindows[id] else { return }
+        entry.toolbarMenuCapabilities = capabilities
+        registeredShellWindows[id] = entry
+        recomputeKeyWindowCapabilities()
     }
 
     func markShellWindowFocused(id: UUID) {
@@ -1881,11 +1909,11 @@ public final class MacAppState: ObservableObject {
         focusClock &+= 1
         entry.focusSequence = focusClock
         registeredShellWindows[id] = entry
-        recomputeKeyWindowTabCapabilities()
+        recomputeKeyWindowCapabilities()
     }
 
     func markShellWindowFocusChanged() {
-        recomputeKeyWindowTabCapabilities()
+        recomputeKeyWindowCapabilities()
     }
 
     func unregisterShellWindow(id: UUID) {
@@ -1894,7 +1922,7 @@ public final class MacAppState: ObservableObject {
         if registeredShellWindows.isEmpty {
             handoffManager.invalidate()
         }
-        recomputeKeyWindowTabCapabilities()
+        recomputeKeyWindowCapabilities()
     }
 
     public func stageMovedTabForNewWindow(
@@ -1917,10 +1945,20 @@ public final class MacAppState: ObservableObject {
         return payload
     }
 
-    private func recomputeKeyWindowTabCapabilities() {
+    private func clearAllRegisteredWindowCapabilities() {
+        for id in registeredShellWindows.keys {
+            registeredShellWindows[id]?.tabCapabilities = .empty
+            registeredShellWindows[id]?.toolbarMenuCapabilities = .empty
+        }
+    }
+
+    private func recomputeKeyWindowCapabilities() {
         guard !isLocked else {
             if keyWindowTabCapabilities != .empty {
                 keyWindowTabCapabilities = .empty
+            }
+            if keyWindowToolbarMenuCapabilities != .empty {
+                keyWindowToolbarMenuCapabilities = .empty
             }
             return
         }
@@ -1931,10 +1969,16 @@ public final class MacAppState: ObservableObject {
             if keyWindowTabCapabilities != .empty {
                 keyWindowTabCapabilities = .empty
             }
+            if keyWindowToolbarMenuCapabilities != .empty {
+                keyWindowToolbarMenuCapabilities = .empty
+            }
             return
         }
         if keyWindowTabCapabilities != entry.tabCapabilities {
             keyWindowTabCapabilities = entry.tabCapabilities
+        }
+        if keyWindowToolbarMenuCapabilities != entry.toolbarMenuCapabilities {
+            keyWindowToolbarMenuCapabilities = entry.toolbarMenuCapabilities
         }
     }
 
@@ -2308,6 +2352,10 @@ extension MacAppState: ServerProfileCleanupHandling {
             memoryWipeSequence &+= 1
             authLogoutSequence &+= 1
             pendingShellPresentation = nil
+            stagedMovedTabPayloads.removeAll()
+            clearAllRegisteredWindowCapabilities()
+            keyWindowTabCapabilities = .empty
+            keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerDeleted(remainingEmpty: remainingProfiles.isEmpty)
@@ -2394,6 +2442,10 @@ extension MacAppState: ServerProfileCleanupHandling {
             memoryWipeSequence &+= 1
             authLogoutSequence &+= 1
             pendingShellPresentation = nil
+            stagedMovedTabPayloads.removeAll()
+            clearAllRegisteredWindowCapabilities()
+            keyWindowTabCapabilities = .empty
+            keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerSwitched()
