@@ -339,29 +339,26 @@ final class MacToolbarModelTests: XCTestCase {
             meetingElapsedText: "04:12"
         )
 
+        // PA-436: auto-approve and edits auto-approved move into the composer on
+        // chat surfaces; provider notices, desktop control, and live mic/recording
+        // remain in the toolbar while active.
         XCTAssertEqual(items.map(\.kind), [
-            .autoApprove,
-            .editsAutoApproved,
             .providerNotice,
             .desktopControl,
             .meetingRecording,
             .liveVoiceMic,
         ])
         XCTAssertEqual(items[0].tone, .orange)
-        XCTAssertEqual(items[0].label, "Auto-approve · Auto")
+        XCTAssertEqual(items[0].label, "Provider notice")
         XCTAssertEqual(items[1].tone, .orange)
-        XCTAssertEqual(items[1].label, "Edits auto-approved")
-        XCTAssertEqual(items[2].tone, .orange)
-        XCTAssertEqual(items[2].label, "Provider notice")
-        XCTAssertEqual(items[3].tone, .orange)
-        XCTAssertEqual(items[3].label, "Desktop control")
-        XCTAssertEqual(items[4].tone, .red)
-        XCTAssertEqual(items[4].label, "Recording 04:12")
-        XCTAssertEqual(items[5].tone, .red)
-        XCTAssertEqual(items[5].label, "Mic Live")
+        XCTAssertEqual(items[1].label, "Desktop control")
+        XCTAssertEqual(items[2].tone, .red)
+        XCTAssertEqual(items[2].label, "Recording 04:12")
+        XCTAssertEqual(items[3].tone, .red)
+        XCTAssertEqual(items[3].label, "Mic Live")
     }
 
-    func testAttentionItemsCoverPlannerAutoApproveTerminalSkipAndLockedWipe() {
+    func testAttentionItemsCoverPlannerMovedToComposerTerminalSkipAndLockedWipe() {
         let plannerTarget = FastPathTargetSelection.plannerChat(
             chatID: "p-1",
             hostID: nil,
@@ -381,9 +378,10 @@ final class MacToolbarModelTests: XCTestCase {
                 docWorkspaceAutoApproveEdits: true
             )
         )
-        XCTAssertEqual(plannerItems.map(\.kind), [.autoApprove, .editsAutoApproved])
-        XCTAssertTrue(plannerItems.allSatisfy { $0.tone == .orange })
+        // PA-436: Pocket Agent approval status lives in the composer, not the toolbar.
+        XCTAssertTrue(plannerItems.isEmpty)
 
+        // Terminal sessions have no chat composer, so Auto-approve stays in the toolbar.
         let termTarget = FastPathTargetSelection.terminalSession(
             sessionID: "t-1",
             hostID: nil,

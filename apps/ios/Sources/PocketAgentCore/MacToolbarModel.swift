@@ -77,8 +77,8 @@ public enum MacToolbarAttentionKind: String, Equatable, Hashable, Sendable {
     }
 }
 
-/// One labelled toolbar item that stays visible strictly while active (PA-433):
-/// - Auto-approve / auto-approved edits (orange, text label; stays in toolbar until PA-436)
+/// One labelled toolbar item that stays visible strictly while active (PA-433 / PA-436):
+/// - Auto-approve on terminal sessions (chat auto-approve / edits auto-approved live in the composer)
 /// - Desktop control attached (orange, text label)
 /// - Provider notices (orange, text label)
 /// - Live microphone or active/paused meeting recording (red / orange, text label)
@@ -117,10 +117,25 @@ public enum MacComposerStatusTone: String, Equatable, Hashable, Sendable {
     case secondary
 }
 
+/// Priority-ordered notice categories for the single line above the floating composer
+/// (PA-433 / PA-436): errors > connection > resuming > rate limit > usage >= 80% > recovered draft.
+public enum MacComposerStatusKind: String, Equatable, Hashable, Sendable {
+    case chatError
+    case dictationError
+    case disconnected
+    case reconnecting
+    case resuming
+    case rateLimit
+    case usageWarning
+    case recoveredDraft
+}
+
 /// Single-line status presentation rendered directly above the chat composer ONLY while
-/// disconnected/reconnecting, resuming, rate-limited, or displaying an error (PA-433).
+/// an error, connection problem, resume, rate limit, usage warning (>= 80%), or recovered
+/// unsent draft applies — always choosing the single most important notice first (PA-436).
 public struct MacComposerStatusLine: Equatable, Hashable, Sendable {
     public let id: String
+    public let kind: MacComposerStatusKind
     public let text: String
     public let systemImage: String
     public let tone: MacComposerStatusTone
@@ -130,9 +145,13 @@ public struct MacComposerStatusLine: Equatable, Hashable, Sendable {
     public let showsStopAction: Bool
     public let showsOpenFullWebAction: Bool
     public let showsDismissDictationError: Bool
+    public let showsOpenInspectorInfoAction: Bool
+    public let showsClearRecoveredDraftAction: Bool
+    public let showsDismissRecoveredDraftAction: Bool
 
     public init(
         id: String,
+        kind: MacComposerStatusKind = .chatError,
         text: String,
         systemImage: String,
         tone: MacComposerStatusTone,
@@ -141,9 +160,13 @@ public struct MacComposerStatusLine: Equatable, Hashable, Sendable {
         isContinueScheduled: Bool = false,
         showsStopAction: Bool = false,
         showsOpenFullWebAction: Bool = false,
-        showsDismissDictationError: Bool = false
+        showsDismissDictationError: Bool = false,
+        showsOpenInspectorInfoAction: Bool = false,
+        showsClearRecoveredDraftAction: Bool = false,
+        showsDismissRecoveredDraftAction: Bool = false
     ) {
         self.id = id
+        self.kind = kind
         self.text = text
         self.systemImage = systemImage
         self.tone = tone
@@ -153,6 +176,96 @@ public struct MacComposerStatusLine: Equatable, Hashable, Sendable {
         self.showsStopAction = showsStopAction
         self.showsOpenFullWebAction = showsOpenFullWebAction
         self.showsDismissDictationError = showsDismissDictationError
+        self.showsOpenInspectorInfoAction = showsOpenInspectorInfoAction
+        self.showsClearRecoveredDraftAction = showsClearRecoveredDraftAction
+        self.showsDismissRecoveredDraftAction = showsDismissRecoveredDraftAction
+    }
+}
+
+/// Effective approval mode rendered inside the floating chat composer (PA-436).
+/// Replaces the temporary toolbar Auto-approve / Edits auto-approved label on chat surfaces.
+public enum MacComposerApprovalModeKind: String, Equatable, Hashable, Sendable {
+    case askFirst
+    case editsAutoApproved
+    case autoApprove
+}
+
+/// Always-visible composer presentation of the active chat/session's real approval setting (PA-436).
+///
+/// Invariants:
+/// - Shows `"Ask first"` (neutral) or `"Auto-approve"` / `"Edits auto-approved"` in orange with its icon.
+/// - Reflects the session's real server/metadata setting (with target fallback before metadata loads).
+/// - Never introduces a new bypass toggle; `supportsModeSelection` is true strictly where live
+///   agent mode selection is already supported by the backend (`availableModes` on a live connected
+///   coding session).
+public struct MacComposerApprovalModePresentation: Equatable, Hashable, Sendable {
+    public let kind: MacComposerApprovalModeKind
+    public let label: String
+    public let systemImage: String
+    public let isWarning: Bool
+    public let headline: String
+    public let explanation: String
+    public let additionalDetails: [String]
+    public let supportsModeSelection: Bool
+    public let currentModeID: String?
+    public let currentModeLabel: String?
+    public let skipPermissionsEnabled: Bool
+
+    public init(
+        kind: MacComposerApprovalModeKind,
+        label: String,
+        systemImage: String,
+        isWarning: Bool,
+        headline: String,
+        explanation: String,
+        additionalDetails: [String] = [],
+        supportsModeSelection: Bool = false,
+        currentModeID: String? = nil,
+        currentModeLabel: String? = nil,
+        skipPermissionsEnabled: Bool = false
+    ) {
+        self.kind = kind
+        self.label = label
+        self.systemImage = systemImage
+        self.isWarning = isWarning
+        self.headline = headline
+        self.explanation = explanation
+        self.additionalDetails = additionalDetails
+        self.supportsModeSelection = supportsModeSelection
+        self.currentModeID = currentModeID
+        self.currentModeLabel = currentModeLabel
+        self.skipPermissionsEnabled = skipPermissionsEnabled
+    }
+
+    public var accessibilityLabel: String {
+        "Approval mode"
+    }
+
+    public var accessibilityValue: String {
+        switch kind {
+        case .askFirst:
+            if let mode = currentModeLabel,
+               !mode.isEmpty,
+               mode.caseInsensitiveCompare("Default") != .orderedSame {
+                return "Ask first, \(mode) mode, approvals required"
+            }
+            return "Ask first, approvals required"
+        case .editsAutoApproved:
+            return "Edits auto-approved"
+        case .autoApprove:
+            if let mode = currentModeLabel,
+               !mode.isEmpty,
+               NativeDisclosureBuilder.isAutoApprovingAgentMode(currentModeID) {
+                return "Auto-approve, \(mode) mode, approvals bypassed"
+            }
+            return "Auto-approve, approvals bypassed"
+        }
+    }
+
+    public var accessibilityHint: String {
+        supportsModeSelection
+            ? "Click to inspect approval setting or change agent mode"
+            : "Click to inspect approval setting"
     }
 }
 
@@ -541,7 +654,10 @@ public enum MacToolbarModel {
 
         var items: [MacToolbarAttentionItem] = []
 
-        // 1. Auto-approve, auto-approved edits, desktop control, and provider notices
+        // 1. Standing toolbar notices that stay in the toolbar:
+        //    - Desktop control & provider notices on coding sessions
+        //    - Auto-approve on terminal sessions (terminals have no chat composer)
+        //    (Chat auto-approve & edits auto-approved live inside the composer per PA-436.)
         switch surface {
         case .codingSession:
             if case .codingSession(let sessionID, _, _, let fallbackAgent, _, _, let fallbackSkip) = selectedTarget {
@@ -557,24 +673,6 @@ public enum MacToolbarModel {
                 )
                 for notice in disclosures {
                     switch notice.id {
-                    case "auto-approve":
-                        items.append(MacToolbarAttentionItem(
-                            id: "toolbar.autoApprove",
-                            kind: .autoApprove,
-                            label: notice.label,
-                            systemImage: "exclamationmark.shield.fill",
-                            tone: .orange,
-                            detail: notice.detail
-                        ))
-                    case "approval-disclosure":
-                        items.append(MacToolbarAttentionItem(
-                            id: "toolbar.editsAutoApproved",
-                            kind: .editsAutoApproved,
-                            label: notice.label,
-                            systemImage: "info.circle",
-                            tone: .orange,
-                            detail: notice.detail
-                        ))
                     case "desktop-mcp":
                         items.append(MacToolbarAttentionItem(
                             id: "toolbar.desktopControl",
@@ -600,39 +698,8 @@ public enum MacToolbarModel {
             }
 
         case .plannerChat:
-            if case .plannerChat(let chatID, _, _, _, let fallbackSkip) = selectedTarget {
-                let matchingMeta = (plannerMetadata?.id == chatID) ? plannerMetadata : nil
-                let matchingDocWS = (matchingMeta != nil) ? attachedDocWorkspace : nil
-                let disclosures = NativeDisclosureBuilder.buildPlannerChatDisclosures(
-                    chat: matchingMeta,
-                    attachedDocWorkspace: matchingDocWS,
-                    fallbackSkipToolApprovals: fallbackSkip
-                )
-                for notice in disclosures {
-                    switch notice.id {
-                    case "skip-tool-approvals":
-                        items.append(MacToolbarAttentionItem(
-                            id: "toolbar.autoApprove",
-                            kind: .autoApprove,
-                            label: notice.label,
-                            systemImage: "exclamationmark.shield.fill",
-                            tone: .orange,
-                            detail: notice.detail
-                        ))
-                    case "workspace-auto-approve-edits":
-                        items.append(MacToolbarAttentionItem(
-                            id: "toolbar.editsAutoApproved",
-                            kind: .editsAutoApproved,
-                            label: notice.label,
-                            systemImage: "info.circle",
-                            tone: .orange,
-                            detail: notice.detail
-                        ))
-                    default:
-                        break
-                    }
-                }
-            }
+            // Auto-approve and Edits auto-approved for Pocket Agent chats live in the composer (PA-436).
+            break
 
         case .terminal:
             if case .terminalSession(let sessionID, _, _, _, _, _, _, let fallbackSkip) = selectedTarget {
@@ -710,10 +777,172 @@ public enum MacToolbarModel {
         return items
     }
 
+    // MARK: - Composer Approval Mode (Always-Visible on Chat Surfaces, PA-436)
+
+    /// Resolves the active session or Pocket Agent chat's real approval setting for
+    /// display inside the floating composer. Returns `nil` while App Lock is active or
+    /// on surfaces without a chat approval setting (`.conversation`, `.terminalSession`, etc.).
+    public static func resolveComposerApprovalMode(
+        isLocked: Bool,
+        target: FastPathTargetSelection?,
+        sessionMetadata: NativeChatSessionMetadata? = nil,
+        effectiveModeID: String? = nil,
+        currentModeLabel: String? = nil,
+        plannerMetadata: NativeChatPlannerMetadata? = nil,
+        attachedDocWorkspace: NativeChatAttachedDocWorkspace? = nil,
+        sessionIsLive: Bool = false,
+        connectionState: NativeChatConnectionBadgeState = .disconnected,
+        availableModes: [NativeAgentModeInfo] = []
+    ) -> MacComposerApprovalModePresentation? {
+        guard !isLocked, let target else { return nil }
+
+        switch target {
+        case .codingSession(let sessionID, _, _, let fallbackAgent, _, _, let fallbackSkip):
+            let matchingMeta = (sessionMetadata?.id == sessionID) ? sessionMetadata : nil
+            let skipPermissions = matchingMeta?.skipPermissionsEnabled ?? fallbackSkip
+            let modeID = (matchingMeta != nil) ? nonEmpty(effectiveModeID) : nil
+            let modeLabel = (matchingMeta != nil) ? (nonEmpty(currentModeLabel) ?? modeID) : nil
+            let modeAutoApproves = NativeDisclosureBuilder.isAutoApprovingAgentMode(modeID)
+            let canChangeMode = sessionIsLive
+                && connectionState == .connected
+                && !availableModes.isEmpty
+
+            let disclosures = NativeDisclosureBuilder.buildCodingSessionDisclosures(
+                session: matchingMeta,
+                currentModeID: modeID,
+                currentModeLabel: modeLabel,
+                fallbackSkipPermissions: fallbackSkip,
+                fallbackAgentDisplayName: fallbackAgent
+            )
+            let autoApproveNotice = disclosures.first(where: { $0.id == "auto-approve" })
+            let editsNotice = disclosures.first(where: { $0.id == "approval-disclosure" })
+
+            if skipPermissions || modeAutoApproves {
+                var extra: [String] = []
+                if skipPermissions && modeAutoApproves {
+                    extra.append(NativeDisclosureBuilder.skipPermissionsModeNote)
+                }
+                if let editsNotice {
+                    extra.append(editsNotice.detail)
+                }
+                return MacComposerApprovalModePresentation(
+                    kind: .autoApprove,
+                    label: "Auto-approve",
+                    systemImage: "exclamationmark.shield.fill",
+                    isWarning: true,
+                    headline: autoApproveNotice?.label ?? "Auto-approve",
+                    explanation: autoApproveNotice?.detail
+                        ?? "Approvals are bypassed for this session — tool calls run unattended.",
+                    additionalDetails: extra,
+                    supportsModeSelection: canChangeMode,
+                    currentModeID: modeID,
+                    currentModeLabel: modeLabel,
+                    skipPermissionsEnabled: skipPermissions
+                )
+            }
+
+            if let editsNotice {
+                return MacComposerApprovalModePresentation(
+                    kind: .editsAutoApproved,
+                    label: "Edits auto-approved",
+                    systemImage: "exclamationmark.shield.fill",
+                    isWarning: true,
+                    headline: editsNotice.label,
+                    explanation: editsNotice.detail,
+                    additionalDetails: [],
+                    supportsModeSelection: canChangeMode,
+                    currentModeID: modeID,
+                    currentModeLabel: modeLabel,
+                    skipPermissionsEnabled: false
+                )
+            }
+
+            var extra: [String] = []
+            if let modeID, modeID.lowercased() == "plan" {
+                let title = modeLabel ?? "Plan"
+                extra.append("Current mode: \(title) — planning only; file edits and commands still require approval.")
+            }
+            return MacComposerApprovalModePresentation(
+                kind: .askFirst,
+                label: "Ask first",
+                systemImage: "checkmark.shield",
+                isWarning: false,
+                headline: "Ask first",
+                explanation: "This session asks for your approval before running tools or making changes. PocketAgent never auto-approves requests on a timer.",
+                additionalDetails: extra,
+                supportsModeSelection: canChangeMode,
+                currentModeID: modeID,
+                currentModeLabel: modeLabel,
+                skipPermissionsEnabled: false
+            )
+
+        case .plannerChat(let chatID, _, _, _, let fallbackSkip):
+            let matchingMeta = (plannerMetadata?.id == chatID) ? plannerMetadata : nil
+            let matchingDocWS = (matchingMeta != nil) ? attachedDocWorkspace : nil
+            let disclosures = NativeDisclosureBuilder.buildPlannerChatDisclosures(
+                chat: matchingMeta,
+                attachedDocWorkspace: matchingDocWS,
+                fallbackSkipToolApprovals: fallbackSkip
+            )
+            let skipNotice = disclosures.first(where: { $0.id == "skip-tool-approvals" })
+            let editsNotice = disclosures.first(where: { $0.id == "workspace-auto-approve-edits" })
+
+            if let skipNotice {
+                return MacComposerApprovalModePresentation(
+                    kind: .autoApprove,
+                    label: "Auto-approve",
+                    systemImage: "exclamationmark.shield.fill",
+                    isWarning: true,
+                    headline: "Auto-approve",
+                    explanation: skipNotice.detail,
+                    additionalDetails: editsNotice.map { [$0.detail] } ?? [],
+                    supportsModeSelection: false,
+                    skipPermissionsEnabled: true
+                )
+            }
+
+            if let editsNotice {
+                return MacComposerApprovalModePresentation(
+                    kind: .editsAutoApproved,
+                    label: "Edits auto-approved",
+                    systemImage: "exclamationmark.shield.fill",
+                    isWarning: true,
+                    headline: editsNotice.label,
+                    explanation: editsNotice.detail,
+                    additionalDetails: [],
+                    supportsModeSelection: false,
+                    skipPermissionsEnabled: false
+                )
+            }
+
+            return MacComposerApprovalModePresentation(
+                kind: .askFirst,
+                label: "Ask first",
+                systemImage: "checkmark.shield",
+                isWarning: false,
+                headline: "Ask first",
+                explanation: "This Pocket Agent asks for your approval before running tools or modifying files. PocketAgent never auto-approves requests on a timer.",
+                additionalDetails: [],
+                supportsModeSelection: false,
+                skipPermissionsEnabled: false
+            )
+
+        case .conversation, .terminalSession, .notesVault, .docWorkspace:
+            return nil
+        }
+    }
+
     // MARK: - Single Status Line Above the Chat Message Box
 
-    /// Builds at most ONE concise line above the chat composer, strictly while
-    /// disconnected/reconnecting, resuming, rate-limited, or displaying an error.
+    /// Builds at most ONE concise line above the floating chat composer, strictly
+    /// choosing the most important active notice first (PA-433 / PA-436):
+    /// 1. Chat error (red)
+    /// 2. Dictation error (red)
+    /// 3. Disconnected (red) / Reconnecting (orange) — merges active rate limit
+    /// 4. Resuming after restart (orange)
+    /// 5. Rate limit reached (orange)
+    /// 6. Usage close to a limit (>= 80% context or provider quota, orange)
+    /// 7. Recovered unsent draft (secondary)
     public static func buildComposerStatusLine(
         isLocked: Bool,
         isCodingSession: Bool,
@@ -727,6 +956,13 @@ public enum MacToolbarModel {
         rateLimitScheduledSuccess: Bool,
         chatErrorMessage: String?,
         dictationErrorMessage: String?,
+        contextUsage: NativeContextUsage? = nil,
+        usageProviders: [NativeUsageProviderSnapshot] = [],
+        isHub: Bool = false,
+        selectedHostID: String? = nil,
+        activeAgentID: String? = nil,
+        hasRecoveredDraft: Bool = false,
+        now: Date = Date(),
         locale: Locale = .current,
         timeZone: TimeZone = .current
     ) -> MacComposerStatusLine? {
@@ -735,6 +971,7 @@ public enum MacToolbarModel {
         if let chatErr = nonEmpty(chatErrorMessage) {
             return MacComposerStatusLine(
                 id: "error.chat",
+                kind: .chatError,
                 text: chatErr,
                 systemImage: "exclamationmark.circle.fill",
                 tone: .red,
@@ -745,6 +982,7 @@ public enum MacToolbarModel {
         if let dictErr = nonEmpty(dictationErrorMessage) {
             return MacComposerStatusLine(
                 id: "error.dictation",
+                kind: .dictationError,
                 text: dictErr,
                 systemImage: "mic.slash.fill",
                 tone: .red,
@@ -766,6 +1004,7 @@ public enum MacToolbarModel {
             }
             return MacComposerStatusLine(
                 id: isDisconnected ? "connection.disconnected" : "connection.reconnecting",
+                kind: isDisconnected ? .disconnected : .reconnecting,
                 text: fullText,
                 systemImage: isDisconnected ? "wifi.slash" : "arrow.triangle.2.circlepath",
                 tone: isDisconnected ? .red : .orange,
@@ -780,6 +1019,7 @@ public enum MacToolbarModel {
             let text = nonEmpty(resumingReason) ?? "Resuming after a server restart…"
             return MacComposerStatusLine(
                 id: "session.resuming",
+                kind: .resuming,
                 text: text,
                 systemImage: "arrow.clockwise",
                 tone: .orange,
@@ -791,6 +1031,7 @@ public enum MacToolbarModel {
         if let activeLimit {
             return MacComposerStatusLine(
                 id: "session.rateLimit",
+                kind: .rateLimit,
                 text: activeLimit.detailText(locale: locale, timeZone: timeZone),
                 systemImage: "clock.badge.exclamationmark",
                 tone: .orange,
@@ -799,7 +1040,131 @@ public enum MacToolbarModel {
             )
         }
 
+        if tracksLiveConnection,
+           let usageWarningText = buildUsageWarningText(
+               isCodingSession: isCodingSession,
+               contextUsage: contextUsage,
+               usageProviders: usageProviders,
+               isHub: isHub,
+               selectedHostID: selectedHostID,
+               activeAgentID: activeAgentID,
+               now: now
+           ) {
+            return MacComposerStatusLine(
+                id: "session.usageWarning",
+                kind: .usageWarning,
+                text: usageWarningText,
+                systemImage: "gauge.with.dots.needle.67percent",
+                tone: .orange,
+                showsOpenInspectorInfoAction: true
+            )
+        }
+
+        if hasRecoveredDraft {
+            return MacComposerStatusLine(
+                id: "draft.recovered",
+                kind: .recoveredDraft,
+                text: "Recovered unsent draft",
+                systemImage: "arrow.uturn.backward.circle",
+                tone: .secondary,
+                showsClearRecoveredDraftAction: true,
+                showsDismissRecoveredDraftAction: true
+            )
+        }
+
         return nil
+    }
+
+    private static func buildUsageWarningText(
+        isCodingSession: Bool,
+        contextUsage: NativeContextUsage?,
+        usageProviders: [NativeUsageProviderSnapshot],
+        isHub: Bool,
+        selectedHostID: String?,
+        activeAgentID: String?,
+        now: Date
+    ) -> String? {
+        let threshold = WorkspaceInspectorInfoBuilder.meterWarningThresholdPercent
+
+        let contextWarningPercent: Int? = {
+            guard let contextUsage, contextUsage.contextWindow > 0 else { return nil }
+            let pct = NativeChatHeaderFormatter.formatContextUsage(contextUsage).percent
+            return Double(pct) >= threshold ? pct : nil
+        }()
+
+        let providerWarning: (label: String, percent: Int, reset: String?)? = {
+            let hostScoped: [NativeUsageProviderSnapshot]
+            if isHub, let selectedHostID, !selectedHostID.isEmpty {
+                hostScoped = usageProviders.filter { $0.isRenderable && $0.hostID == selectedHostID }
+            } else {
+                hostScoped = usageProviders.filter(\.isRenderable)
+            }
+            guard !hostScoped.isEmpty else { return nil }
+
+            let activeKind = isCodingSession
+                ? activeAgentID.flatMap(NativeUsageProviderKind.from(rawAgentID:))
+                : nil
+            let candidates: [NativeUsageProviderSnapshot]
+            if let activeKind {
+                candidates = hostScoped.filter { $0.provider == activeKind }
+            } else {
+                candidates = hostScoped
+            }
+
+            var worst: (provider: NativeUsageProviderSnapshot, window: NativeUsageWindow)?
+            for provider in candidates {
+                for window in provider.effectiveWindows where window.percentUsed >= threshold {
+                    if let current = worst {
+                        if window.percentUsed > current.window.percentUsed {
+                            worst = (provider, window)
+                        }
+                    } else {
+                        worst = (provider, window)
+                    }
+                }
+            }
+            guard let worst else { return nil }
+
+            let rawLabel = nonEmpty(worst.window.label)
+            let compactWindow: String
+            if let rawLabel {
+                if NativeUsageGaugeLayout.isFiveHourLabel(rawLabel) {
+                    compactWindow = "5h limit"
+                } else if NativeUsageGaugeLayout.isWeeklyLabel(rawLabel) {
+                    compactWindow = "weekly limit"
+                } else {
+                    compactWindow = rawLabel
+                }
+            } else {
+                compactWindow = "limit"
+            }
+
+            let subject: String
+            if compactWindow.localizedCaseInsensitiveContains(worst.provider.displayName) {
+                subject = compactWindow
+            } else {
+                subject = "\(worst.provider.displayName) \(compactWindow)"
+            }
+            let reset = WorkspaceInspectorInfoBuilder.formatResetDetail(for: worst.window, now: now)
+            return (subject, worst.window.roundedPercentUsed, reset)
+        }()
+
+        switch (contextWarningPercent, providerWarning) {
+        case let (cPct?, pWarn?):
+            if pWarn.percent >= cPct {
+                return "\(pWarn.label) \(pWarn.percent)% · Context \(cPct)%"
+            }
+            return "Context \(cPct)% · \(pWarn.label) \(pWarn.percent)%"
+        case let (cPct?, nil):
+            return "Context \(cPct)% full"
+        case let (nil, pWarn?):
+            if let reset = pWarn.reset {
+                return "\(pWarn.label) \(pWarn.percent)% used · \(reset)"
+            }
+            return "\(pWarn.label) \(pWarn.percent)% used"
+        case (nil, nil):
+            return nil
+        }
     }
 
     // MARK: - Toolbar Action Availability

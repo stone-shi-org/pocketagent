@@ -607,10 +607,11 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     - The former "Overview" list is an icon strip plus a "More tools" menu. Voice Mode and Meeting Recorder move into the
       strip while the microphone is in use, so an open mic is never hidden in a menu.
     - The list setting its selection to nil (selected row collapsed or filtered out) must not close the open chat.
-  - **macOS layout (Option A — PA-432, PA-433, PA-434):** Replaces stacked chat headers and chip strips with a single
+  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-436):** Replaces stacked chat headers and chip strips with a single
     native macOS window toolbar (`.windowToolbarStyle(.unified(showsTitle: true))`, pure rules in
     `Sources/PocketAgentCore/MacToolbarModel.swift`) paired with the Workspace Inspector **Info** tab
-    (`MacWorkspaceInspectorInfoView` / `WorkspaceInspectorInfo.swift`, docked or sheet in narrow windows):
+    (`MacWorkspaceInspectorInfoView` / `WorkspaceInspectorInfo.swift`, docked or sheet in narrow windows) and a calmer
+    centered transcript + floating composer (`MacNativeChatView.swift` + `MacTranscriptActivityModel.swift`):
     - **One-row toolbar across all views:** `MacShellWindowView` sets `.navigationTitle` to the active chat/terminal/note/view
       title and `.navigationSubtitle` to project and branch (or workspace/vault context) — never the app name while unlocked,
       while still redacting strictly to `"PocketAgent"` with an empty subtitle under App Lock. `MacNativeChatView` drops
@@ -623,14 +624,38 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       Home, Open in New Window, Share View as QR, Keep Display Awake, Git Worktrees, and destructive Stop Session with
       confirmation), and the `Inspector` toggle (`⌘⌥I`). Every moved and toolbar action exists in `MacMenuCommands` keeping its
       existing shortcut (plus `View Artifacts…` and `Stop Session…`).
+    - **Calmer transcript & pinned prompts (PA-436):**
+      - Centered readable text column (~680 pt) using system text styles throughout (no fixed point sizes) and zero tinted
+        capsules in finished turns.
+      - Neutral user prompt bubbles and single-fill light/dark code blocks (adaptive syntax colors, no contrasting dark header
+        bar). Preserves PA-430 3-slot pinned prompts, turn layout, and copy actions; restyles the pinned prompt back panel with
+        a standard material (`.regularMaterial` / opaque fallback under Reduce Transparency — never glass on content); copy
+        buttons appear on hover and stay keyboard-focusable (`@FocusState`) and VoiceOver-reachable.
+      - Tool calls and thinking render as one plain gray line with a disclosure arrow (no border, fill, or `"Done"` badge).
+        Consecutive completed (`.ok`) tool calls are grouped by `MacTranscriptActivityGrouper` into a single expandable summary
+        line (e.g. `"Read 4 files, ran 2 searches"`), while failures (`.error` / `.denied`) remain visible in red with explicit
+        `"Failed"` / `"Denied"` text labels and running calls stay live. VoiceOver reads each activity line's state and
+        disclosure state (`MacTranscriptActivityFormatter`).
+    - **One floating composer & neutral approval cards (PA-436):**
+      - One rounded floating field (`RoundedRectangle`, Liquid Glass on macOS 26 over scrollable transcript content,
+        `.regularMaterial` on macOS 14/15, solid fill under Reduce Transparency) holding **Attach**, **Approval mode**,
+        **Dictate**, and **Send / Stop** (Send becomes Stop while a turn runs with no draft, and queues when a draft exists).
+      - Approval cards use a neutral card frame with one prominent **Allow** button and a plain **Deny** button; the full
+        command stays visible without 3-line clipping, and **Allow** stays fail-closed disabled for truncated or unloaded
+        (`isInputLoaded == false`) inputs alongside **Open Full Web**.
     - **Always-visible rules (never hidden solely in the inspector or a menu):**
-      - *Auto-approve / auto-approved edits:* orange labelled toolbar item with popover + Info tab details (stays in toolbar
-        until PA-436 moves it into the composer).
+      - *Auto-approve / auto-approved edits:* always visible inside the chat composer as `"Ask first"` (neutral) or
+        `"Auto-approve"` / `"Edits auto-approved"` in orange with its shield icon (`MacToolbarModel.resolveComposerApprovalMode`,
+        with click-to-explain popover + explicit mode selection strictly where live backend modes are already supported;
+        never adds a new bypass toggle), plus Info tab details. Terminal sessions (which have no chat composer) keep
+        `Auto-approve` in the window toolbar.
       - *Desktop control attached, provider notices, and live microphone or active/paused meeting recording:* labelled toolbar
         items (orange for notices/paused, red for live mic/recording), shown strictly while active.
-      - *Disconnected/reconnecting, resuming, and rate limits:* one quiet line directly above the chat composer (or above the
-        terminal macro bar), shown strictly while they apply.
-      - *Host color tag:* shown in the toolbar whenever configured by the user.
+      - *Errors, connection, resuming, rate limits, usage warnings (>= 80% context or scoped provider quota), and recovered
+        unsent drafts:* at most one quiet line directly above the floating composer (`MacToolbarModel.buildComposerStatusLine`,
+        strict priority order: errors > disconnected/reconnecting > resuming > rate limit > usage >= 80% > recovered draft;
+        terminal sessions keep their status line above the macro bar).
+      - *Host color tag:* shown in the toolbar whenever configured by the user (and on approval/browser-help cards).
   - **M1C Mission Control, New Session Launcher, Attention Inbox & Usage Rings (PA-419):** Mirrors iOS Batch 7A
     (PA-393) and Batch 5B (PA-357) with zero new backend endpoints by reusing Foundation-only `AttentionInboxStore`,
     `NativeMissionControlStore`, `NativeSessionLauncherStore` / `NativeSessionLauncherClient`, and

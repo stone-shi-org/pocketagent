@@ -81,6 +81,9 @@ public struct NativeChatApprovalRequest: Identifiable, Equatable, Hashable, Send
     public let hasQuestions: Bool
     /// Pocket Agent remember scopes (`["workspace", "global"]`, `["workspace"]`, or `[]`).
     public let rememberScopes: [String]
+    /// False when the approval payload omitted or failed to load its command/tool input.
+    /// Fail-closed: inline Allow stays disabled whenever `isInputLoaded == false`.
+    public let isInputLoaded: Bool
 
     public init(
         id: String,
@@ -94,7 +97,8 @@ public struct NativeChatApprovalRequest: Identifiable, Equatable, Hashable, Send
         inputTotalChars: Int? = nil,
         canAllowForSession: Bool = false,
         hasQuestions: Bool = false,
-        rememberScopes: [String] = []
+        rememberScopes: [String] = [],
+        isInputLoaded: Bool = true
     ) {
         self.id = id
         self.toolName = toolName
@@ -108,12 +112,14 @@ public struct NativeChatApprovalRequest: Identifiable, Equatable, Hashable, Send
         self.canAllowForSession = canAllowForSession
         self.hasQuestions = hasQuestions
         self.rememberScopes = rememberScopes
+        self.isInputLoaded = isInputLoaded
     }
 
-    /// True only when the complete tool input is inspectable inline (not truncated
-    /// and not an interactive multi-question prompt). Never auto-approves.
+    /// True only when the complete tool input was loaded and is inspectable inline
+    /// (not unloaded, not truncated, and not an interactive multi-question prompt).
+    /// Never auto-approves.
     public var allowsInlineApproval: Bool {
-        !hasQuestions && !isInputTruncated
+        isInputLoaded && !hasQuestions && !isInputTruncated
     }
 }
 
@@ -331,10 +337,21 @@ public enum NativeChatEventParser {
             } else {
                 rememberScopes = ["workspace", "global"]
             }
+            let rawInput = raw["input"]
             let formattedInput = Self.formatApprovalInput(
-                raw["input"],
+                rawInput,
                 maxChars: NativeChatProtocolConstants.maxApprovalInputChars
             )
+            let serverMarkedUnloaded = (raw["inputLoaded"] as? Bool == false)
+            let inputLoaded: Bool = {
+                if serverMarkedUnloaded { return false }
+                guard let rawInput, !(rawInput is NSNull) else { return false }
+                if let dict = rawInput as? [String: Any], dict.isEmpty {
+                    // Explicitly empty `{}` object for zero-argument tools is loaded.
+                    return true
+                }
+                return formattedInput.text != nil
+            }()
             let serverMarkedTruncated = (raw["inputTruncated"] as? Bool == true)
                 || (raw["truncated"] as? Bool == true)
             return .permissionRequest(NativeChatApprovalRequest(
@@ -349,7 +366,8 @@ public enum NativeChatEventParser {
                 inputTotalChars: formattedInput.totalChars,
                 canAllowForSession: canAllowForSession,
                 hasQuestions: hasQuestions,
-                rememberScopes: rememberScopes
+                rememberScopes: rememberScopes,
+                isInputLoaded: inputLoaded
             ))
 
         case "permission_resolved":

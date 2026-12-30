@@ -2147,6 +2147,10 @@ public struct MacShellWindowView: View {
                                     onOpenMissionInspector: { card, tab in
                                         openInspectorForMissionCard(card, tab: tab, profile: profile)
                                     },
+                                    onOpenInspectorInfo: {
+                                        syncInspectorTargetURL(for: profile)
+                                        inspectorStore.openInspector(tab: .info, isLocked: appState.isLocked)
+                                    },
                                     onRequestStopSession: {
                                         requestStopActiveSession()
                                     },

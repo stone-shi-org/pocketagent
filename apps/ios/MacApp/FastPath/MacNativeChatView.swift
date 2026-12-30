@@ -6,26 +6,36 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Native macOS 14+ streaming Chat fast-path supporting both Pocket Agent chats
-/// (SSE) and structured coding-agent sessions (WebSocket `/api/ws?v=21`) (PA-418).
+/// (SSE) and structured coding-agent sessions (WebSocket `/api/ws?v=21`) (PA-418, PA-430, PA-436).
 ///
-/// Reuses Foundation-only `NativeChatStore`, `NativeChatClient`, and
-/// `NativePromptQueueStore` from `PocketAgentCoreMac`, `MacSpeechDictationController`
-/// from `MacQuickCapturePanel.swift`, and `MacDropHostingView` / `DropPayloadValidator`
-/// from `MacDropTargetView.swift`.
+/// Option A calm layout (PA-436):
+/// - Centered readable text column (~680 pt) with neutral user prompt bubbles,
+///   single-fill light/dark code blocks, and plain gray single-line activity rows
+///   (consecutive completed calls summarized and expandable; failures stay red with
+///   a text label; zero tinted capsules in finished turns).
+/// - Preserves PA-430 3-slot sticky pinned prompts, turn layout, and copy actions
+///   (pinned back panel restyled with a standard material; copy buttons appear on
+///   hover and remain keyboard-reachable).
+/// - One rounded floating composer (Liquid Glass on macOS 26, standard material on
+///   macOS 14/15, solid fill under Reduce Transparency) holding attach, always-visible
+///   approval mode, dictate, and send/stop, with at most one priority-ordered status
+///   line directly above it.
 ///
 /// Security & privacy invariants:
 /// - **Strictly memory-only**: transcripts, queues, staged attachments, and drafts live
 ///   exclusively in RAM and wipe immediately on App Lock, logout, server switch, or deletion.
 /// - **Never auto-approves**: every inline Approval Card action requires an explicit human
-///   click (`explicitUserAction == true`), with zero timers; truncated/question/409 prompts
-///   hand off to Full Web.
+///   click (`explicitUserAction == true`), with zero timers; truncated, unloaded, question,
+///   or HTTP 409 prompts disable Allow and hand off to Full Web.
 /// - **Pre-fill only**: drag-dropped text/URLs and Ask Agent diff/code references only
 ///   pre-fill the composer and never auto-send.
-/// - **Skip-permissions disclosure**: displayed whenever the active session/chat bypasses
-///   approvals.
+/// - **Always-visible approval disclosure**: the active session/chat's real approval mode
+///   (`Ask first`, `Edits auto-approved`, or `Auto-approve` in orange with its icon) stays
+///   visible inside the composer on every visit.
 public struct MacNativeChatView: View {
     @ObservedObject var appState: MacAppState
     @ObservedObject var chatStore: NativeChatStore
+    @ObservedObject var usageStore: NativeUsageStore
     @StateObject private var dictation = MacSpeechDictationController()
 
     public let profile: ServerProfile
@@ -33,6 +43,7 @@ public struct MacNativeChatView: View {
     public let onOpenFullWebView: (String) -> Void
     public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onRequestStopSession: (() -> Void)?
+    public let onOpenInspectorInfo: (() -> Void)?
     public let onToast: (NativeToastPayload) -> Void
     public let onApprovalResolved: ((String) -> Void)?
     public let onTurnCompleted: (() -> Void)?
@@ -40,19 +51,22 @@ public struct MacNativeChatView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private static let transcriptCoordSpace = "macNativeChat.transcript"
-    private static let transcriptHorizontalInset: CGFloat = 12
-    private static let turnBodyLeadingInset: CGFloat = 20
-    private static let turnBodyTrailingInset: CGFloat = 12
+    private static let readableColumnMaxWidth: CGFloat = 680
+    private static let transcriptHorizontalInset: CGFloat = 16
+    private static let turnBodyLeadingInset: CGFloat = 4
+    private static let turnBodyTrailingInset: CGFloat = 4
 
     @State private var expandedToolIDs: Set<String> = []
+    @State private var expandedToolGroupIDs: Set<String> = []
     @State private var expandedThinkingIDs: Set<String> = []
-    @State private var expandedApprovalIDs: Set<String> = []
     @State private var expandedPromptIDs: Set<String> = []
     @State private var rateLimitScheduledSuccess: Bool = false
     @State private var windowHeight: Double = 0
     @State private var transcriptViewportHeight: Double = 0
+    @State private var bottomDockHeight: Double = 0
     @State private var measuredContentWidth: CGFloat = 0
     @State private var headerHeights: [String: Double] = [:]
     @State private var stickyOverlay: NativeChatStickyOverlayState = .empty
@@ -68,29 +82,71 @@ public struct MacNativeChatView: View {
     public init(
         appState: MacAppState,
         chatStore: NativeChatStore,
+        usageStore: NativeUsageStore,
         profile: ServerProfile,
         target: FastPathTargetSelection,
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onRequestStopSession: (() -> Void)? = nil,
+        onOpenInspectorInfo: (() -> Void)? = nil,
         onToast: @escaping (NativeToastPayload) -> Void,
         onApprovalResolved: ((String) -> Void)? = nil,
         onTurnCompleted: (() -> Void)? = nil
     ) {
         self.appState = appState
         self.chatStore = chatStore
+        self.usageStore = usageStore
         self.profile = profile
         self.target = target
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenBrowser = onOpenBrowser
         self.onRequestStopSession = onRequestStopSession
+        self.onOpenInspectorInfo = onOpenInspectorInfo
         self.onToast = onToast
         self.onApprovalResolved = onApprovalResolved
         self.onTurnCompleted = onTurnCompleted
     }
 
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var columnContainerMaxWidth: CGFloat {
+        Self.readableColumnMaxWidth + Self.transcriptHorizontalInset * 2
+    }
+
+    private var visibleTranscriptHeight: Double {
+        max(0, transcriptViewportHeight - bottomDockHeight)
+    }
+
     private var resolvedColorBadge: HostColorBadgeInfo? {
         HostColorTagResolver.resolveBadge(for: profile, hostID: target.hostID)
+    }
+
+    private var activeAgentIDForUsage: String? {
+        if let metaAgent = chatStore.sessionMetadata?.agent,
+           !metaAgent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return metaAgent
+        }
+        if case .codingSession(_, _, _, let agentDisplayName, _, _, _) = target {
+            return agentDisplayName
+        }
+        return nil
+    }
+
+    private var composerApprovalMode: MacComposerApprovalModePresentation? {
+        MacToolbarModel.resolveComposerApprovalMode(
+            isLocked: appState.isLocked,
+            target: target,
+            sessionMetadata: chatStore.sessionMetadata,
+            effectiveModeID: chatStore.effectiveModeID,
+            currentModeLabel: chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID,
+            plannerMetadata: chatStore.plannerMetadata,
+            attachedDocWorkspace: chatStore.attachedDocWorkspace,
+            sessionIsLive: chatStore.sessionIsLive,
+            connectionState: chatStore.connectionBadgeState,
+            availableModes: chatStore.availableModes
+        )
     }
 
     private var composerStatusLine: MacComposerStatusLine? {
@@ -106,7 +162,15 @@ public struct MacNativeChatView: View {
             rateLimit: chatStore.effectiveRateLimit,
             rateLimitScheduledSuccess: rateLimitScheduledSuccess,
             chatErrorMessage: chatStore.errorMessage,
-            dictationErrorMessage: dictation.errorMessage
+            dictationErrorMessage: dictation.errorMessage,
+            contextUsage: chatStore.contextUsage,
+            usageProviders: usageStore.snapshot.providers,
+            isHub: profile.kind == .hub,
+            selectedHostID: target.hostID,
+            activeAgentID: activeAgentIDForUsage,
+            hasRecoveredDraft: chatStore.draftRecoveredBanner
+                && !chatStore.draftText.isEmpty
+                && supportsComposerInput
         )
     }
 
@@ -208,8 +272,8 @@ public struct MacNativeChatView: View {
         jumpHighlightedTurnID = nil
         jumpHighlightIntensity = 0
         expandedToolIDs.removeAll()
+        expandedToolGroupIDs.removeAll()
         expandedThinkingIDs.removeAll()
-        expandedApprovalIDs.removeAll()
         expandedPromptIDs.removeAll()
         rateLimitScheduledSuccess = false
         headerHeights.removeAll()
@@ -220,51 +284,11 @@ public struct MacNativeChatView: View {
         dictationBaseText = ""
     }
 
-    // MARK: - Main Column Layout
+    // MARK: - Main Canvas Layout
 
     private var chatBodyContent: some View {
-        VStack(spacing: 0) {
-            transcriptScrollView
-
-            if !chatStore.pendingBrowserHelps.isEmpty {
-                pendingBrowserHelpsDock
-            }
-
-            if !chatStore.pendingApprovals.isEmpty {
-                pendingApprovalsDock
-            }
-
-            if !chatStore.queuedPrompts.isEmpty {
-                promptQueueManagerDock
-            }
-
-            if let statusLine = composerStatusLine {
-                MacComposerStatusLineView(
-                    status: statusLine,
-                    isSchedulingContinue: chatStore.isSchedulingRateLimitContinue,
-                    isDisabled: appState.isLocked,
-                    onScheduleContinue: {
-                        Task { @MainActor in
-                            let ok = await chatStore.scheduleContinueAfterLimit(profile: profile)
-                            if ok {
-                                rateLimitScheduledSuccess = true
-                                onToast(NativeToastPayload(kind: .success, message: "Continuation scheduled"))
-                            }
-                        }
-                    },
-                    onStop: onRequestStopSession,
-                    onOpenFullWeb: {
-                        onOpenFullWebView(target.fullWebHashRoute)
-                    },
-                    onDismissDictationError: {
-                        dictation.errorMessage = nil
-                    }
-                )
-            }
-
-            composerBar
-        }
-        .background(Color(nsColor: .textBackgroundColor))
+        transcriptScrollView
+            .background(Color(nsColor: .textBackgroundColor))
     }
 
     // MARK: - Transcript
@@ -322,7 +346,9 @@ public struct MacNativeChatView: View {
                             .frame(height: 16)
                             .id("macNativeChat.bottomAnchor")
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Self.transcriptHorizontalInset)
+                    .frame(maxWidth: columnContainerMaxWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .background {
                         GeometryReader { contentGeo in
                             let frame = contentGeo.frame(in: .named(Self.transcriptCoordSpace))
@@ -337,6 +363,9 @@ public struct MacNativeChatView: View {
                     }
                 }
                 .coordinateSpace(name: Self.transcriptCoordSpace)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    floatingBottomDock
+                }
                 .overlay(alignment: .topLeading) {
                     if stickyOverlay.isVisible && !dockedGroups.isEmpty {
                         dockedPromptOverlay(
@@ -375,6 +404,9 @@ public struct MacNativeChatView: View {
                 .onChange(of: Double(viewportGeo.size.height), initial: true) { _, newHeight in
                     guard abs(newHeight - transcriptViewportHeight) > 0.5 else { return }
                     transcriptViewportHeight = newHeight
+                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: lastScrollGeometry)
+                }
+                .onChange(of: bottomDockHeight) { _, _ in
                     recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: lastScrollGeometry)
                 }
                 .onChange(of: windowHeight) { _, _ in
@@ -430,6 +462,70 @@ public struct MacNativeChatView: View {
         }
     }
 
+    private var floatingBottomDock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !chatStore.pendingBrowserHelps.isEmpty {
+                pendingBrowserHelpsDock
+            }
+
+            if !chatStore.pendingApprovals.isEmpty {
+                pendingApprovalsDock
+            }
+
+            if !chatStore.queuedPrompts.isEmpty {
+                promptQueueManagerDock
+            }
+
+            if let statusLine = composerStatusLine {
+                MacComposerStatusLineView(
+                    status: statusLine,
+                    isSchedulingContinue: chatStore.isSchedulingRateLimitContinue,
+                    isDisabled: appState.isLocked,
+                    onScheduleContinue: {
+                        Task { @MainActor in
+                            let ok = await chatStore.scheduleContinueAfterLimit(profile: profile)
+                            if ok {
+                                rateLimitScheduledSuccess = true
+                                onToast(NativeToastPayload(kind: .success, message: "Continuation scheduled"))
+                            }
+                        }
+                    },
+                    onStop: onRequestStopSession,
+                    onOpenFullWeb: {
+                        onOpenFullWebView(target.fullWebHashRoute)
+                    },
+                    onDismissDictationError: {
+                        dictation.errorMessage = nil
+                    },
+                    onOpenInspectorInfo: onOpenInspectorInfo,
+                    onClearRecoveredDraft: {
+                        chatStore.discardCurrentDraft()
+                    },
+                    onDismissRecoveredDraft: {
+                        chatStore.dismissRecoveredDraftBanner()
+                    }
+                )
+            }
+
+            floatingComposerField
+        }
+        .padding(.horizontal, Self.transcriptHorizontalInset)
+        .padding(.top, 6)
+        .padding(.bottom, 12)
+        .frame(maxWidth: columnContainerMaxWidth, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .background {
+            GeometryReader { dockGeo in
+                Color.clear
+                    .onChange(of: Double(dockGeo.size.height), initial: true) { _, newHeight in
+                        if newHeight.isFinite && abs(newHeight - bottomDockHeight) > 0.5 {
+                            bottomDockHeight = newHeight
+                        }
+                    }
+            }
+        }
+    }
+
     private func recomputeStickyOverlay(
         promptTurnIDs: [String],
         geometry: TranscriptScrollGeometry
@@ -449,10 +545,13 @@ public struct MacNativeChatView: View {
             measuredContentWidth = CGFloat(geometry.contentWidth)
         }
 
+        let effectiveContainerHeight = visibleTranscriptHeight > 0
+            ? visibleTranscriptHeight
+            : (transcriptViewportHeight > 0 ? transcriptViewportHeight : nil)
         let effectiveWindow = NativeChatStickyPromptLayout.effectiveStickyWindow(
             viewportHeight: windowHeight > 0 ? windowHeight : nil,
             viewportWidth: nil,
-            containerHeight: transcriptViewportHeight > 0 ? transcriptViewportHeight : nil,
+            containerHeight: effectiveContainerHeight,
             isPhone: false
         )
         let scrollTop = max(0, -(geometry.contentMinY ?? 0))
@@ -484,10 +583,13 @@ public struct MacNativeChatView: View {
         promptTurnIDs: [String],
         proxy: ScrollViewProxy
     ) {
+        let effectiveContainerHeight = visibleTranscriptHeight > 0
+            ? visibleTranscriptHeight
+            : transcriptViewportHeight
         let effectiveWindow = NativeChatStickyPromptLayout.effectiveStickyWindow(
             viewportHeight: windowHeight > 0 ? windowHeight : nil,
             viewportWidth: nil,
-            containerHeight: transcriptViewportHeight > 0 ? transcriptViewportHeight : nil,
+            containerHeight: effectiveContainerHeight > 0 ? effectiveContainerHeight : nil,
             isPhone: false
         )
         let dockHeight = NativeChatStickyPromptLayout.expectedDockHeight(
@@ -498,7 +600,7 @@ public struct MacNativeChatView: View {
         )
         let unitY = NativeChatStickyPromptLayout.jumpToReplyUnitY(
             dockHeight: dockHeight,
-            viewportHeight: transcriptViewportHeight
+            viewportHeight: effectiveContainerHeight
         )
         triggerTurnJumpHighlight(groupID: groupID)
         let targetAnchorID = "replyTop:\(groupID)"
@@ -566,38 +668,45 @@ public struct MacNativeChatView: View {
         dockedGroups: [NativeChatTurnGroup],
         onJumpToReply: @escaping (String) -> Void
     ) -> some View {
-        ZStack(alignment: .topLeading) {
-            dockedGlassBackPanel
-                .frame(maxWidth: .infinity)
-                .frame(height: stickyOverlay.panelHeight)
-                .allowsHitTesting(false)
-
-            VStack(alignment: .leading, spacing: NativeChatStickyPromptLayout.stickyGap) {
-                ForEach(dockedGroups) { group in
-                    if let prompt = group.promptItem {
-                        promptHeaderView(
-                            groupID: group.id,
-                            prompt: prompt,
-                            isDocked: true,
-                            onJumpToReply: { onJumpToReply(group.id) }
-                        )
-                        .background {
-                            GeometryReader { pillGeo in
-                                Color.clear.preference(
-                                    key: DockedHeaderHeightsKey.self,
-                                    value: [group.id: Double(pillGeo.size.height)]
-                                )
-                            }
+        let pillStack = VStack(alignment: .leading, spacing: NativeChatStickyPromptLayout.stickyGap) {
+            ForEach(dockedGroups) { group in
+                if let prompt = group.promptItem {
+                    promptHeaderView(
+                        groupID: group.id,
+                        prompt: prompt,
+                        isDocked: true,
+                        onJumpToReply: { onJumpToReply(group.id) }
+                    )
+                    .background {
+                        GeometryReader { pillGeo in
+                            Color.clear.preference(
+                                key: DockedHeaderHeightsKey.self,
+                                value: [group.id: Double(pillGeo.size.height)]
+                            )
                         }
                     }
                 }
             }
-            .padding(.top, NativeChatStickyPromptLayout.topInset)
-            .padding(.horizontal, Self.transcriptHorizontalInset)
-            .frame(
-                width: measuredContentWidth > 0 ? measuredContentWidth : nil,
-                alignment: .leading
-            )
+        }
+        .padding(.top, NativeChatStickyPromptLayout.topInset)
+        .padding(.horizontal, Self.transcriptHorizontalInset)
+        .frame(maxWidth: columnContainerMaxWidth, alignment: .leading)
+
+        return ZStack(alignment: .topLeading) {
+            dockedMaterialBackPanel
+                .frame(maxWidth: .infinity)
+                .frame(height: stickyOverlay.panelHeight)
+                .allowsHitTesting(false)
+
+            Group {
+                if measuredContentWidth > 0 {
+                    pillStack
+                        .frame(width: measuredContentWidth, alignment: .center)
+                } else {
+                    pillStack
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
             .offset(y: -stickyOverlay.pushOffset)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -607,64 +716,25 @@ public struct MacNativeChatView: View {
         .accessibilityIdentifier("macNativeChat.dockedPromptPanel")
     }
 
-    /// Single unified edge-to-edge glass back panel behind only the currently
-    /// docked prompt pills. Docked pills themselves never apply their own blur,
-    /// preserving the single-panel non-nested blur invariant.
+    /// Standard material back panel behind the currently docked pinned prompts (PA-436).
+    /// Glass is reserved strictly for controls floating over content, never on content
+    /// panels; Reduce Transparency falls back to an opaque window surface.
     @ViewBuilder
-    private var dockedGlassBackPanel: some View {
+    private var dockedMaterialBackPanel: some View {
         if reduceTransparency {
             Color(nsColor: .windowBackgroundColor)
-                .opacity(0.98)
                 .overlay(alignment: .bottom) {
                     Divider()
                 }
         } else {
-            #if compiler(>=6.2) && os(macOS)
-            if #available(macOS 26, *) {
-                Color.clear
-                    .glassEffect(.regular, in: Rectangle())
-                    .overlay(
-                        Color(nsColor: .textBackgroundColor)
-                            .opacity(colorScheme == .dark ? 0.14 : 0.20)
-                    )
-                    .overlay(alignment: .bottom) {
-                        Rectangle()
-                            .fill(Color(nsColor: .separatorColor).opacity(0.55))
-                            .frame(height: 0.75)
-                    }
-                    .shadow(
-                        color: .black.opacity(colorScheme == .dark ? 0.24 : 0.06),
-                        radius: 10,
-                        x: 0,
-                        y: 3
-                    )
-            } else {
-                materialGlassBackPanel
-            }
-            #else
-            materialGlassBackPanel
-            #endif
+            Rectangle()
+                .fill(.regularMaterial)
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.55))
+                        .frame(height: isIncreaseContrast ? 1.0 : 0.75)
+                }
         }
-    }
-
-    private var materialGlassBackPanel: some View {
-        Rectangle()
-            .fill(.ultraThinMaterial)
-            .overlay(
-                Color(nsColor: .textBackgroundColor)
-                    .opacity(colorScheme == .dark ? 0.22 : 0.34)
-            )
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(0.6))
-                    .frame(height: 0.75)
-            }
-            .shadow(
-                color: .black.opacity(colorScheme == .dark ? 0.26 : 0.07),
-                radius: 10,
-                x: 0,
-                y: 3
-            )
     }
 
     @ViewBuilder
@@ -675,6 +745,7 @@ public struct MacNativeChatView: View {
     ) -> some View {
         let isTurnJumped = jumpHighlightedTurnID == group.id && jumpHighlightIntensity > 0.01
         let turnIntensity = isTurnJumped ? jumpHighlightIntensity : 0
+        let bodyRows = MacTranscriptActivityGrouper.groupBodyItems(group.bodyItems)
 
         if let prompt = group.promptItem, let promptIndex {
             let display = promptDisplay(for: prompt)
@@ -705,15 +776,13 @@ public struct MacNativeChatView: View {
             .opacity(isDocked ? 0 : 1)
             .allowsHitTesting(!isDocked)
             .accessibilityHidden(isDocked)
-            .padding(.horizontal, Self.transcriptHorizontalInset)
             .padding(.top, NativeChatStickyPromptLayout.topInset)
-            .padding(.bottom, display.hasSiblingChips ? 6 : 8)
+            .padding(.bottom, display.hasSiblingChips ? 6 : 10)
             .id(prompt.id)
 
             if display.hasSiblingChips {
                 promptAttachmentChipsRow(display: display)
-                    .padding(.horizontal, Self.transcriptHorizontalInset)
-                    .padding(.bottom, 8)
+                    .padding(.bottom, 10)
                     .background(mountedTurnIndexTracker(promptIndex))
             }
 
@@ -723,11 +792,11 @@ public struct MacNativeChatView: View {
                 .background(mountedTurnIndexTracker(promptIndex))
         }
 
-        ForEach(Array(group.bodyItems.enumerated()), id: \.element.id) { idx, item in
+        ForEach(Array(bodyRows.enumerated()), id: \.element.id) { idx, row in
             let isFirst = idx == 0
-            let isLast = idx == group.bodyItems.count - 1
-            highlightedTimelineRow(
-                item,
+            let isLast = idx == bodyRows.count - 1
+            highlightedBodyRow(
+                row,
                 turnHighlightIntensity: turnIntensity,
                 isFirstInTurnBody: isFirst,
                 isLastInTurnBody: isLast
@@ -735,7 +804,7 @@ public struct MacNativeChatView: View {
             .padding(.leading, Self.turnBodyLeadingInset)
             .padding(.trailing, Self.turnBodyTrailingInset)
             .padding(.top, (group.promptItem == nil && isFirst) ? NativeChatStickyPromptLayout.topInset : 0)
-            .padding(.bottom, isLast ? 4 : 0)
+            .padding(.bottom, isLast ? 8 : 0)
             .background {
                 if let promptIndex {
                     mountedTurnIndexTracker(promptIndex)
@@ -791,54 +860,36 @@ public struct MacNativeChatView: View {
     private func promptAttachmentChipsRow(display: NativeChatPromptDisplay) -> some View {
         MacFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
             if display.hasImage {
-                Label("Image", systemImage: "photo")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        Color(nsColor: .controlBackgroundColor),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 0.75)
-                    )
+                neutralPromptChip(label: "Image", systemImage: "photo")
             }
             ForEach(Array(display.attachmentNames.enumerated()), id: \.offset) { _, name in
-                Label(name, systemImage: Self.attachmentSymbolName(for: name))
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        Color(nsColor: .controlBackgroundColor),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 0.75)
-                    )
+                neutralPromptChip(label: name, systemImage: Self.attachmentSymbolName(for: name))
             }
             if let notePath = display.notePath, !notePath.isEmpty {
-                Label("About \(notePath)", systemImage: "doc.text")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
-                    .lineLimit(1)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.08),
-                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .stroke(Color.accentColor.opacity(0.28), lineWidth: 0.75)
-                    )
+                neutralPromptChip(label: "About \(notePath)", systemImage: "doc.text")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func neutralPromptChip(label: String, systemImage: String) -> some View {
+        Label(label, systemImage: systemImage)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.045),
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(
+                        Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.45),
+                        lineWidth: isIncreaseContrast ? 1.0 : 0.75
+                    )
+            )
     }
 
     private static func attachmentSymbolName(for filename: String) -> String {
@@ -860,24 +911,51 @@ public struct MacNativeChatView: View {
         guard let last = chatStore.timeline.last else { return false }
         if case .message(_, .assistant, _, _, true, _) = last { return true }
         if case .thinking(_, _, true) = last { return true }
+        if case .toolCall(let tool) = last, tool.status == .running { return true }
         return false
     }
 
     private var emptyChatPlaceholder: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             Image(systemName: target.isPlannerChat ? "sparkles" : "chevron.left.forwardslash.chevron.right")
-                .font(.system(size: 28, weight: .semibold))
-                .foregroundStyle(Color.accentColor)
+                .font(.title2.weight(.medium))
+                .foregroundStyle(.secondary)
             Text("Ready to chat")
                 .font(.headline)
-            Text("Send a message below for native streaming, drop files or click the paperclip to attach, or switch to Full Web anytime.")
-                .font(.caption)
+            Text("Send a message below, attach files or drop them here, or switch to Full Web anytime.")
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 360)
+                .frame(maxWidth: 380)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 60)
+        .padding(.vertical, 64)
+    }
+
+    @ViewBuilder
+    private func bodyRowView(_ row: MacTranscriptBodyRow) -> some View {
+        switch row {
+        case .toolGroup(let group):
+            let containsHighlight = group.containsTimelineID(chatStore.highlightedTimelineItemID ?? "")
+            let isExpanded = expandedToolGroupIDs.contains(group.id) || containsHighlight
+            MacToolGroupActivityRow(
+                group: group,
+                isExpanded: isExpanded,
+                expandedToolIDs: expandedToolIDs,
+                highlightedTimelineID: chatStore.highlightedTimelineItemID,
+                isLocked: appState.isLocked,
+                onToggleGroup: {
+                    toggleToolGroup(group.id)
+                },
+                onToggleTool: { toolID in
+                    toggleTool(toolID)
+                },
+                onToast: onToast
+            )
+
+        case .timelineItem(let item):
+            timelineRow(item)
+        }
     }
 
     @ViewBuilder
@@ -892,19 +970,42 @@ public struct MacNativeChatView: View {
                     onJumpToReply: nil
                 )
             } else {
-                assistantMessageBlock(
+                MacAssistantMessageBlockView(
                     id: id,
                     text: text,
                     isStreaming: isStreaming,
-                    isInterim: isInterim
+                    isInterim: isInterim,
+                    isLocked: appState.isLocked,
+                    onCopyRaw: { value, toast in
+                        copyToPasteboard(value, toastMessage: toast)
+                    },
+                    onToast: onToast
                 )
             }
 
         case .thinking(let id, let text, let isStreaming):
-            thinkingPill(id: id, text: text, isStreaming: isStreaming)
+            MacThinkingActivityRow(
+                id: id,
+                text: text,
+                isStreaming: isStreaming,
+                isExpanded: expandedThinkingIDs.contains(id),
+                isLocked: appState.isLocked,
+                onToggle: {
+                    toggleThinking(id)
+                },
+                onToast: onToast
+            )
 
         case .toolCall(let tool):
-            toolCallPill(tool)
+            MacSingleToolActivityRow(
+                tool: tool,
+                isExpanded: expandedToolIDs.contains(tool.id),
+                isLocked: appState.isLocked,
+                onToggle: {
+                    toggleTool(tool.id)
+                },
+                onToast: onToast
+            )
 
         case .browserHelp(let help):
             browserHelpCard(help, isInlineTimeline: true)
@@ -915,9 +1016,9 @@ public struct MacNativeChatView: View {
         case .turnFooter(_, let stats):
             HStack(spacing: 6) {
                 if stats.isError {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Image(systemName: "exclamationmark.triangle")
                         .font(.caption2)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(Color(nsColor: .systemRed))
                 }
                 if let label = stats.compactLabel {
                     Text(label)
@@ -926,18 +1027,23 @@ public struct MacNativeChatView: View {
                 }
                 Spacer()
             }
-            .padding(.horizontal, 2)
+            .padding(.top, 2)
         }
     }
 
     @ViewBuilder
-    private func highlightedTimelineRow(
-        _ item: NativeChatTimelineItem,
+    private func highlightedBodyRow(
+        _ row: MacTranscriptBodyRow,
         turnHighlightIntensity: Double = 0,
         isFirstInTurnBody: Bool = false,
         isLastInTurnBody: Bool = false
     ) -> some View {
-        let isItemHighlighted = chatStore.highlightedTimelineItemID == item.id
+        let isItemHighlighted: Bool = {
+            if case .timelineItem(let item) = row {
+                return chatStore.highlightedTimelineItemID == item.id
+            }
+            return false
+        }()
         let topRadius: CGFloat = isFirstInTurnBody ? 10 : 0
         let bottomRadius: CGFloat = isLastInTurnBody ? 10 : 0
         let turnShape = UnevenRoundedRectangle(
@@ -947,8 +1053,8 @@ public struct MacNativeChatView: View {
             topTrailingRadius: topRadius,
             style: .continuous
         )
-        timelineRow(item)
-            .padding(.vertical, 5)
+        bodyRowView(row)
+            .padding(.vertical, 4)
             .padding(.horizontal, isItemHighlighted ? 6 : (turnHighlightIntensity > 0.01 ? 6 : 0))
             .background {
                 if isItemHighlighted {
@@ -956,7 +1062,7 @@ public struct MacNativeChatView: View {
                         .fill(Color.accentColor.opacity(0.12))
                 } else if turnHighlightIntensity > 0.01 {
                     turnShape
-                        .fill(Color.accentColor.opacity(0.14 * turnHighlightIntensity))
+                        .fill(Color.accentColor.opacity(0.12 * turnHighlightIntensity))
                 }
             }
             .overlay(alignment: .leading) {
@@ -974,7 +1080,58 @@ public struct MacNativeChatView: View {
                 }
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isItemHighlighted)
-            .id(item.id)
+            .id(row.id)
+    }
+
+    private func toggleToolGroup(_ id: String) {
+        let update = {
+            if expandedToolGroupIDs.contains(id) {
+                expandedToolGroupIDs.remove(id)
+            } else {
+                expandedToolGroupIDs.insert(id)
+            }
+        }
+        if reduceMotion {
+            update()
+        } else {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                update()
+            }
+        }
+    }
+
+    private func toggleTool(_ id: String) {
+        let update = {
+            if expandedToolIDs.contains(id) {
+                expandedToolIDs.remove(id)
+            } else {
+                expandedToolIDs.insert(id)
+            }
+        }
+        if reduceMotion {
+            update()
+        } else {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                update()
+            }
+        }
+    }
+
+    private func toggleThinking(_ id: String) {
+        let update = {
+            if expandedThinkingIDs.contains(id) {
+                expandedThinkingIDs.remove(id)
+            } else {
+                expandedThinkingIDs.insert(id)
+            }
+        }
+        if reduceMotion {
+            update()
+        } else {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                update()
+            }
+        }
     }
 
     private func copyToPasteboard(_ text: String, toastMessage: String) {
@@ -986,578 +1143,23 @@ public struct MacNativeChatView: View {
         }
     }
 
-    private func assistantMessageBlock(
-        id: String,
-        text: String,
-        isStreaming: Bool,
-        isInterim: Bool
-    ) -> some View {
-        let blocks = NativeNoteMarkdownParser.parse(
-            text,
-            parseFrontmatter: false,
-            parseObsidianInline: false
-        ).blocks
-        let baseSize: CGFloat = isInterim ? 13.5 : 14.5
-        let baseColor: Color = isInterim ? .secondary : .primary
-        return VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
-                let prev = idx > 0 ? blocks[idx - 1] : nil
-                chatMarkdownBlockView(
-                    messageID: id,
-                    blockIndex: idx,
-                    block: block,
-                    baseSize: baseSize,
-                    baseColor: baseColor
-                )
-                .padding(.top, chatBlockTopSpacing(for: block, previous: prev, isFirst: idx == 0))
-            }
-
-            if isStreaming {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 6, height: 6)
-                    Text("Streaming…")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.top, 6)
-            } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                HStack(spacing: 4) {
-                    MacChatCopyButton(
-                        text: text,
-                        label: "Copy answer",
-                        toastMessage: "Copied answer",
-                        isDisabled: appState.isLocked,
-                        accessibilityID: "macNativeChat.copyAnswer.\(id)",
-                        onToast: onToast
-                    )
-                    .contextMenu {
-                        Button("Copy Markdown") {
-                            copyToPasteboard(text, toastMessage: "Copied answer")
-                        }
-                        Button("Copy Plain Text") {
-                            copyToPasteboard(
-                                NativeChatCopyFormatter.plainText(fromMarkdown: text),
-                                toastMessage: "Copied plain text"
-                            )
-                        }
-                    }
-                    Spacer()
-                }
-                .padding(.top, 4)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 2)
-    }
-
-    private static func isChatListBlock(_ block: NativeNoteMarkdownBlock) -> Bool {
-        switch block {
-        case .bulletItem, .numberedItem, .checklistItem: return true
-        default: return false
-        }
-    }
-
-    private func chatBlockTopSpacing(
-        for block: NativeNoteMarkdownBlock,
-        previous: NativeNoteMarkdownBlock?,
-        isFirst: Bool
-    ) -> CGFloat {
-        guard !isFirst, let previous else { return 0 }
-        switch block {
-        case .heading(let level, _, _):
-            return level <= 2 ? 12 : 9
-        case .codeBlock, .table, .callout, .blockquote, .divider:
-            return 8
-        case .bulletItem, .numberedItem, .checklistItem:
-            return Self.isChatListBlock(previous) ? 3.5 : 5
-        case .paragraph:
-            if case .heading = previous { return 3 }
-            return 7
-        }
-    }
-
-    @ViewBuilder
-    private func chatMarkdownBlockView(
-        messageID: String,
-        blockIndex: Int,
-        block: NativeNoteMarkdownBlock,
-        baseSize: CGFloat,
-        baseColor: Color
-    ) -> some View {
-        switch block {
-        case .heading(let level, let headingText, _):
-            let size: CGFloat = level == 1 ? 20 : (level == 2 ? 17.5 : (level == 3 ? 15.5 : 14.5))
-            styledInlineMarkdown(headingText, fontSize: size, weight: level <= 2 ? .bold : .semibold, color: .primary)
-                .lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-        case .paragraph(let segments):
-            styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: baseColor)
-                .lineSpacing(4.5)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-        case .bulletItem(let segments, let indentLevel):
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Text(indentLevel == 0 ? "•" : "◦")
-                    .font(.system(size: baseSize, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 10, alignment: .center)
-                styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: baseColor)
-                    .lineSpacing(4.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.leading, 4 + CGFloat(indentLevel) * 16)
-
-        case .numberedItem(let number, let segments, let indentLevel):
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text("\(number).")
-                    .font(.system(size: baseSize, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 18, alignment: .trailing)
-                styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: baseColor)
-                    .lineSpacing(4.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.leading, 2 + CGFloat(indentLevel) * 16)
-
-        case .checklistItem(_, _, let checked, let segments, let indentLevel):
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: checked ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 14.5))
-                    .foregroundStyle(checked ? Color.green : .secondary)
-                    .padding(.top, 2)
-                styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: checked ? .secondary : baseColor, strikethrough: checked)
-                    .lineSpacing(4.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.leading, 2 + CGFloat(indentLevel) * 16)
-
-        case .blockquote(let segments):
-            HStack(alignment: .top, spacing: 9) {
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.secondary.opacity(0.45))
-                    .frame(width: 3)
-                styledInlineMarkdown(plainMarkdownText(from: segments), fontSize: baseSize, weight: .regular, color: .secondary, italic: true)
-                    .lineSpacing(4.5)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.vertical, 2)
-
-        case .callout(let kind, let title, _, _, let bodyLines):
-            let label = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? kind.capitalized : title
-            let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(label)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-                if !body.isEmpty {
-                    styledInlineMarkdown(body, fontSize: 14, weight: .regular, color: baseColor)
-                        .lineSpacing(3.5)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 8)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.primary.opacity(0.1), lineWidth: 1)
-            )
-
-        case .table(let headers, let alignments, let rows):
-            chatMarkdownTableView(headers: headers, alignments: alignments, rows: rows)
-
-        case .divider:
-            Divider().padding(.vertical, 3)
-
-        case .codeBlock(let language, let code):
-            codeBlockCard(
-                blockID: "\(messageID):b\(blockIndex)",
-                language: language,
-                code: code
-            )
-        }
-    }
-
-    private func plainMarkdownText(from segments: [NativeMarkdownInlineSegment]) -> String {
-        segments.compactMap { seg in
-            if case .text(let s) = seg { return s }
-            return nil
-        }.joined()
-    }
-
-    private func chatMarkdownTableView(
-        headers: [[NativeMarkdownInlineSegment]],
-        alignments: [NativeMarkdownTableAlignment],
-        rows: [[[NativeMarkdownInlineSegment]]]
-    ) -> some View {
-        let colCount = max(headers.count, alignments.count)
-        let widths: [CGFloat] = (0..<colCount).map { col in
-            var maxLen = col < headers.count ? plainMarkdownText(from: headers[col]).count : 0
-            for row in rows where col < row.count {
-                maxLen = max(maxLen, plainMarkdownText(from: row[col]).count)
-            }
-            return min(300, max(100, CGFloat(maxLen) * 7.8 + 24))
-        }
-        let totalWidth = widths.reduce(0, +)
-        func align(_ col: Int) -> Alignment {
-            guard col < alignments.count else { return .leading }
-            switch alignments[col] {
-            case .leading: return .leading
-            case .center: return .center
-            case .trailing: return .trailing
-            }
-        }
-        return ScrollView(.horizontal, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 0) {
-                    ForEach(0..<colCount, id: \.self) { col in
-                        let cell = col < headers.count ? plainMarkdownText(from: headers[col]) : ""
-                        styledInlineMarkdown(cell, fontSize: 13.5, weight: .semibold, color: .primary)
-                            .frame(width: max(40, widths[col] - 18), alignment: align(col))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                    }
-                }
-                .frame(width: totalWidth, alignment: .leading)
-                .background(Color.primary.opacity(0.055))
-                Divider()
-                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                    HStack(alignment: .top, spacing: 0) {
-                        ForEach(0..<colCount, id: \.self) { col in
-                            let cell = col < row.count ? plainMarkdownText(from: row[col]) : ""
-                            styledInlineMarkdown(cell, fontSize: 13.5, weight: .regular, color: .primary)
-                                .frame(width: max(40, widths[col] - 18), alignment: align(col))
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                        }
-                    }
-                    .frame(width: totalWidth, alignment: .leading)
-                    .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.025))
-                    if rIdx + 1 < rows.count { Divider() }
-                }
-            }
-            .frame(width: totalWidth, alignment: .leading)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-            )
-            .padding(.bottom, 2)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func styledInlineMarkdown(
-        _ raw: String,
-        fontSize: CGFloat,
-        weight: Font.Weight,
-        color: Color,
-        italic: Bool = false,
-        strikethrough: Bool = false
-    ) -> Text {
-        let baseFont: Font = .system(size: fontSize, weight: weight)
-        let codeFont: Font = .system(size: max(12, fontSize - 1.5), weight: .regular, design: .monospaced)
-        if var attributed = try? AttributedString(
-            markdown: raw,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-        ) {
-            let codeRanges = attributed.runs.compactMap { run in
-                run.inlinePresentationIntent?.contains(.code) == true ? run.range : nil
-            }
-            let linkRanges = attributed.runs.compactMap { run in
-                run.link != nil ? run.range : nil
-            }
-            for range in codeRanges {
-                attributed[range].font = codeFont
-                attributed[range].backgroundColor = Color.primary.opacity(0.075)
-                attributed[range].foregroundColor = .primary
-            }
-            for range in linkRanges {
-                attributed[range].foregroundColor = .accentColor
-            }
-            var view = Text(attributed).font(baseFont).foregroundStyle(color)
-            if italic { view = view.italic() }
-            if strikethrough { view = view.strikethrough(true, color: color) }
-            return view
-        }
-        var fallback = Text(raw).font(baseFont).foregroundStyle(color)
-        if italic { fallback = fallback.italic() }
-        if strikethrough { fallback = fallback.strikethrough(true, color: color) }
-        return fallback
-    }
-
-    private func codeBlockCard(blockID: String, language: String?, code: String) -> some View {
-        let lines = code.components(separatedBy: "\n")
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text((language?.isEmpty == false) ? language! : "code")
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(Color.white.opacity(0.76))
-                Spacer()
-                MacChatCopyButton(
-                    text: code,
-                    label: "Copy code",
-                    toastMessage: "Copied code block",
-                    showsTitle: true,
-                    tone: .onDark,
-                    isDisabled: appState.isLocked,
-                    accessibilityID: "macNativeChat.copyCode.\(blockID)",
-                    onToast: onToast
-                )
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color(white: 0.14))
-
-            ScrollView(.horizontal, showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                        syntaxTintedLine(line)
-                            .font(.system(size: 13, design: .monospaced))
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-                .textSelection(.enabled)
-                .padding(11)
-            }
-            .background(Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0))
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.white.opacity(0.12), lineWidth: 0.75)
-        )
-    }
-
-    private func syntaxTintedLine(_ line: String) -> Text {
-        let tokens = NativeCodeHighlighter.tokenizeLine(line)
-        guard !tokens.isEmpty else { return Text(" ") }
-        return tokens.reduce(Text("")) { partial, token in
-            partial + Text(token.text).foregroundColor(codeTokenColor(token.kind))
-        }
-    }
-
-    private func codeTokenColor(_ kind: NativeCodeTokenKind) -> Color {
-        switch kind {
-        case .plain: return Color(red: 0xE6 / 255.0, green: 0xED / 255.0, blue: 0xF3 / 255.0)
-        case .keyword: return Color(red: 0xFF / 255.0, green: 0x7B / 255.0, blue: 0xB0 / 255.0)
-        case .string: return Color(red: 0xA5 / 255.0, green: 0xD6 / 255.0, blue: 0xFF / 255.0)
-        case .comment: return Color(red: 0x8B / 255.0, green: 0x99 / 255.0, blue: 0xAF / 255.0)
-        case .number: return Color(red: 0x79 / 255.0, green: 0xC0 / 255.0, blue: 0xFF / 255.0)
-        case .typeName: return Color(red: 0xFF / 255.0, green: 0xA6 / 255.0, blue: 0x57 / 255.0)
-        }
-    }
-
-    // MARK: - Collapsible Thinking & Tool Pills
-
-    private func thinkingPill(id: String, text: String, isStreaming: Bool) -> some View {
-        let isExpanded = expandedThinkingIDs.contains(id)
-        let toggle = {
-            if isExpanded { expandedThinkingIDs.remove(id) } else { expandedThinkingIDs.insert(id) }
-        }
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Button(action: toggle) {
-                    HStack(spacing: 6) {
-                        if isStreaming {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "brain")
-                                .font(.caption2)
-                        }
-                        Text(isStreaming ? "Thinking…" : "Thought process")
-                            .font(.system(size: 12, weight: .medium))
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if isExpanded && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    MacChatCopyButton(
-                        text: text,
-                        label: "Copy thought process",
-                        toastMessage: "Copied thought process",
-                        isDisabled: appState.isLocked,
-                        accessibilityID: "macNativeChat.copyThinking.\(id)",
-                        onToast: onToast
-                    )
-                }
-
-                Button(action: toggle) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .frame(width: 18, height: 18)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isExpanded ? "Collapse thought process" : "Expand thought process")
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
-
-            if isExpanded {
-                ScrollView(.vertical) {
-                    Text(text)
-                        .font(.system(size: 13))
-                        .lineSpacing(3)
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 220)
-                .padding(10)
-                .background(Color(nsColor: .controlBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color(nsColor: .separatorColor), lineWidth: 0.6)
-                )
-            }
-        }
-    }
-
-    private func toolCallPill(_ tool: NativeChatToolCallItem) -> some View {
-        let isExpanded = expandedToolIDs.contains(tool.id)
-        let toggle = {
-            if isExpanded { expandedToolIDs.remove(tool.id) } else { expandedToolIDs.insert(tool.id) }
-        }
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Button(action: toggle) {
-                    HStack(spacing: 7) {
-                        toolStatusIcon(tool.status)
-                        Text(tool.name)
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                        Text(tool.summary)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("macNativeChat.toolPill.\(tool.id)")
-
-                MacChatCopyButton(
-                    textProvider: { NativeChatCopyFormatter.toolCallText(tool) },
-                    label: "Copy tool call",
-                    toastMessage: "Copied tool call",
-                    isDisabled: appState.isLocked,
-                    accessibilityID: "macNativeChat.copyTool.\(tool.id)",
-                    onToast: onToast
-                )
-
-                Button(action: toggle) {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18, height: 18)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isExpanded ? "Collapse tool call" : "Expand tool call")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
-
-            if isExpanded {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let filePath = tool.filePath, !filePath.isEmpty {
-                        Text(filePath)
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(Color.accentColor)
-                            .textSelection(.enabled)
-                    }
-                    if let input = tool.inputPreview, !input.isEmpty {
-                        Text("Input: \(input)")
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                    if let output = tool.outputPreview, !output.isEmpty {
-                        Divider()
-                        ScrollView(.vertical) {
-                            Text(output)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(tool.status == .error ? .red : .primary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(maxHeight: 220)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor).opacity(0.8), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color(nsColor: .separatorColor), lineWidth: 0.6)
-                )
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func toolStatusIcon(_ status: NativeChatToolStatus) -> some View {
-        switch status {
-        case .running:
-            ProgressView().controlSize(.mini)
-        case .ok:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.caption)
-                .foregroundStyle(.green)
-        case .error:
-            Image(systemName: "xmark.circle.fill")
-                .font(.caption)
-                .foregroundStyle(.red)
-        case .denied:
-            Image(systemName: "hand.raised.fill")
-                .font(.caption)
-                .foregroundStyle(.orange)
-        }
-    }
-
     private func noticeRow(level: String, text: String) -> some View {
-        let tint: Color = level == "error" ? .red : (level == "warn" ? .orange : .secondary)
-        return HStack(spacing: 8) {
-            Image(systemName: level == "error" ? "exclamationmark.triangle.fill" : "info.circle")
+        let isError = level == "error"
+        let isWarn = level == "warn"
+        let iconTint: Color = isError
+            ? Color(nsColor: .systemRed)
+            : (isWarn ? Color(nsColor: .systemOrange) : .secondary)
+        return HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: isError ? "exclamationmark.triangle" : "info.circle")
                 .font(.caption)
-                .foregroundStyle(tint)
+                .foregroundStyle(iconTint)
             Text(text)
-                .font(.caption)
+                .font(.callout)
+                .foregroundStyle(isError ? Color(nsColor: .systemRed) : Color.secondary)
                 .textSelection(.enabled)
-            Spacer()
+            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.vertical, 2)
     }
 
     // MARK: - Inline Shared Browser Human-Help Handoff Card
@@ -1568,8 +1170,6 @@ public struct MacNativeChatView: View {
                 browserHelpCard(help, isInlineTimeline: false)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 6)
     }
 
     @ViewBuilder
@@ -1578,22 +1178,21 @@ public struct MacNativeChatView: View {
         isInlineTimeline: Bool
     ) -> some View {
         if help.isResolved {
-            HStack(spacing: 8) {
-                Image(systemName: help.resolvedOutcome == "done" ? "checkmark.circle.fill" : "xmark.circle.fill")
+            HStack(spacing: 6) {
+                Image(systemName: "globe")
                     .font(.caption)
-                    .foregroundStyle(help.resolvedOutcome == "done" ? .green : .secondary)
+                    .foregroundStyle(.secondary)
                 Text(
                     help.resolvedOutcome == "done"
-                        ? "Browser handoff completed — handed back to agent."
-                        : "Browser handoff cancelled."
+                        ? "Browser handoff completed"
+                        : "Browser handoff cancelled"
                 )
-                .font(.system(size: 12))
+                .font(.callout)
                 .foregroundStyle(.secondary)
-                Spacer()
+                Spacer(minLength: 0)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.vertical, 2)
+            .accessibilityElement(children: .combine)
         } else {
             let route = FastPathRouteBuilder.browserHash(browserID: help.browserID, hostID: target.hostID)
             let initialChatID: String? = {
@@ -1610,300 +1209,90 @@ public struct MacNativeChatView: View {
                 initialChatTitle: target.displayTitle
             )
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "globe.badge.chevron.backward")
                         .font(.title3)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(Color(nsColor: .systemOrange))
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text("Browser help needed")
-                                .font(.system(size: 13.5, weight: .semibold))
+                                .font(.subheadline.weight(.semibold))
                             if let badge = resolvedColorBadge {
                                 MacHostColorBadgePill(badge: badge, compact: true)
                             }
                         }
                         Text(help.reason)
-                            .font(.system(size: 12.5))
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
                 HStack(spacing: 8) {
                     if let onOpenBrowser {
-                        Button {
+                        Button("Take Over Browser") {
                             guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
                             onOpenBrowser(browserReq)
-                        } label: {
-                            Label("Take Over Browser", systemImage: "cursorarrow.click.2")
-                                .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                         .disabled(appState.isLocked)
                         .accessibilityIdentifier("macNativeChat.browserHelp.takeOver.\(help.id)")
 
-                        Button {
+                        Button("Open Full Web") {
                             onOpenFullWebView(route)
-                        } label: {
-                            Label("Full Web", systemImage: "safari")
-                                .font(.caption.weight(.medium))
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                         .disabled(appState.isLocked)
                         .accessibilityIdentifier("macNativeChat.browserHelp.fullWeb.\(help.id)")
                     } else {
-                        Button {
+                        Button("Open Browser in Full Web") {
                             onOpenFullWebView(route)
-                        } label: {
-                            Label("Open Browser in Full Web", systemImage: "safari")
-                                .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                         .disabled(appState.isLocked)
                     }
+                    Spacer(minLength: 0)
                 }
             }
-            .padding(10)
-            .background(Color.orange.opacity(isInlineTimeline ? 0.08 : 0.13), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(12)
+            .background(
+                Color(nsColor: .controlBackgroundColor),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(Color.orange.opacity(0.45), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(
+                        Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : (isInlineTimeline ? 0.55 : 0.70)),
+                        lineWidth: isIncreaseContrast ? 1.25 : 0.75
+                    )
             )
         }
     }
 
-    // MARK: - Inline Native Approval Card (Explicit Only, Zero Timers)
+    // MARK: - Inline Native Approval Card (Neutral, Explicit Only, Zero Timers, PA-436)
 
     private var pendingApprovalsDock: some View {
         VStack(spacing: 8) {
             ForEach(chatStore.pendingApprovals) { approval in
-                approvalCard(approval)
+                MacApprovalCardView(
+                    approval: approval,
+                    colorBadge: resolvedColorBadge,
+                    isPlannerChat: target.isPlannerChat,
+                    isCodingSession: target.isCodingSession,
+                    isBusy: chatStore.inFlightApprovalIDs.contains(approval.id),
+                    isLocked: appState.isLocked,
+                    onResolve: { choice in
+                        submitApproval(approvalID: approval.id, choice: choice)
+                    },
+                    onOpenFullWeb: {
+                        onOpenFullWebView(target.fullWebHashRoute)
+                    },
+                    onToast: onToast
+                )
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 6)
-    }
-
-    private func approvalCard(_ approval: NativeChatApprovalRequest) -> some View {
-        let isBusy = chatStore.inFlightApprovalIDs.contains(approval.id)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: "hand.raised.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(approval.title)
-                            .font(.system(size: 13.5, weight: .semibold))
-                        if let badge = resolvedColorBadge {
-                            MacHostColorBadgePill(badge: badge, compact: true)
-                        }
-                    }
-                    Text(approval.displayName ?? approval.toolName)
-                        .font(.system(size: 12.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-
-            if let path = approval.filePath, !path.isEmpty {
-                Text(path)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(Color.accentColor)
-                    .lineLimit(2)
-                    .textSelection(.enabled)
-            }
-
-            if let reason = approval.reason, !reason.isEmpty {
-                Text(reason)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-            }
-
-            if let summary = approval.inputSummary, !summary.isEmpty {
-                let isExpanded = expandedApprovalIDs.contains(approval.id)
-                let needsToggle = summary.count > 160 || summary.contains("\n")
-
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Text(approval.isInputTruncated ? "Command preview (truncated)" : "Command / input")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        MacChatCopyButton(
-                            text: summary,
-                            label: NativeChatCopyFormatter.approvalInputLabel(isTruncated: approval.isInputTruncated),
-                            toastMessage: NativeChatCopyFormatter.approvalInputToast(isTruncated: approval.isInputTruncated),
-                            showsTitle: true,
-                            isDisabled: appState.isLocked,
-                            accessibilityID: "macNativeChat.copyApproval.\(approval.id)",
-                            onToast: onToast
-                        )
-                    }
-
-                    if isExpanded || !needsToggle {
-                        ScrollView(.vertical) {
-                            Text(summary)
-                                .font(.system(size: 12, design: .monospaced))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                        }
-                        .frame(maxHeight: needsToggle ? 240 : 120)
-                        .padding(7)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    } else {
-                        Text(summary)
-                            .font(.system(size: 12, design: .monospaced))
-                            .lineLimit(3)
-                            .padding(7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
-
-                    if needsToggle {
-                        Button {
-                            if isExpanded {
-                                expandedApprovalIDs.remove(approval.id)
-                            } else {
-                                expandedApprovalIDs.insert(approval.id)
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.caption2.weight(.semibold))
-                                Text(isExpanded ? "Hide full command" : "Show full command")
-                                    .font(.caption2.weight(.semibold))
-                                if let total = approval.inputTotalChars {
-                                    Text("(\(total) chars)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .foregroundStyle(Color.accentColor)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("macNativeChat.approval.toggleFull.\(approval.id)")
-                    }
-                }
-            }
-
-            if approval.isInputTruncated {
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    let totalSuffix = approval.inputTotalChars.map { " (\($0) chars)" } ?? ""
-                    Text("Command input exceeds the inline preview limit\(totalSuffix) and is truncated here. Open Full Web to inspect the complete command before allowing.")
-                        .font(.caption2)
-                }
-                .padding(7)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .accessibilityIdentifier("macNativeChat.approval.truncatedNotice.\(approval.id)")
-            }
-
-            HStack(spacing: 8) {
-                if approval.hasQuestions {
-                    Button {
-                        onOpenFullWebView(target.fullWebHashRoute)
-                    } label: {
-                        Label("Answer in Full Web", systemImage: "arrow.up.right.square")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
-                } else if !approval.allowsInlineApproval {
-                    // Fail closed: truncated inputs strictly disable Allow and offer only Deny + Full Web.
-                    Button(role: .destructive) {
-                        submitApproval(approvalID: approval.id, choice: .deny)
-                    } label: {
-                        Label("Deny", systemImage: "xmark")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(.red)
-                    .disabled(isBusy || appState.isLocked)
-                    .accessibilityIdentifier("macNativeChat.approval.deny.\(approval.id)")
-
-                    Button {
-                        onOpenFullWebView(target.fullWebHashRoute)
-                    } label: {
-                        Label("Open Full Web", systemImage: "arrow.up.right.square")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
-                } else {
-                    Button {
-                        submitApproval(approvalID: approval.id, choice: .allowOnce)
-                    } label: {
-                        Label("Allow", systemImage: "checkmark")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .tint(.green)
-                    .disabled(isBusy || appState.isLocked)
-                    .accessibilityIdentifier("macNativeChat.approval.allow.\(approval.id)")
-
-                    Button(role: .destructive) {
-                        submitApproval(approvalID: approval.id, choice: .deny)
-                    } label: {
-                        Label("Deny", systemImage: "xmark")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(.red)
-                    .disabled(isBusy || appState.isLocked)
-                    .accessibilityIdentifier("macNativeChat.approval.deny.\(approval.id)")
-
-                    if target.isPlannerChat && !approval.rememberScopes.isEmpty {
-                        Menu("More") {
-                            if approval.rememberScopes.contains("workspace") {
-                                Button("Allow for this Agent") {
-                                    submitApproval(approvalID: approval.id, choice: .allowWorkspace)
-                                }
-                            }
-                            if approval.rememberScopes.contains("global") {
-                                Button("Allow Globally") {
-                                    submitApproval(approvalID: approval.id, choice: .allowGlobal)
-                                }
-                            }
-                        }
-                        .controlSize(.small)
-                        .disabled(isBusy || appState.isLocked)
-                        .accessibilityIdentifier("macNativeChat.approval.moreScopes.\(approval.id)")
-                    } else if target.isCodingSession && approval.canAllowForSession {
-                        Button("Always (Session)") {
-                            submitApproval(approvalID: approval.id, choice: .allowSession)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isBusy || appState.isLocked)
-                        .accessibilityIdentifier("macNativeChat.approval.allowSession.\(approval.id)")
-                    }
-                }
-
-                Spacer()
-                if isBusy {
-                    ProgressView().controlSize(.small)
-                }
-            }
-        }
-        .padding(11)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.orange.opacity(0.65), lineWidth: 1)
-        )
-        .accessibilityIdentifier("macNativeChat.approvalCard.\(approval.id)")
     }
 
     private func submitApproval(approvalID: String, choice: NativeChatApprovalChoice) {
@@ -1927,10 +1316,11 @@ public struct MacNativeChatView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "text.line.first.and.arrowtriangle.forward")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
                 Text("Queued Follow-Ups (\(chatStore.queuedPrompts.count))")
                     .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
                 Spacer()
                 if chatStore.isMutatingQueue {
                     ProgressView().controlSize(.mini)
@@ -1944,13 +1334,17 @@ public struct MacNativeChatView: View {
             }
         }
         .padding(10)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color(nsColor: .separatorColor), lineWidth: 0.75)
+        .background(
+            Color(nsColor: .controlBackgroundColor),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
-        .padding(.horizontal, 14)
-        .padding(.top, 6)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(
+                    Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.9 : 0.65),
+                    lineWidth: isIncreaseContrast ? 1.25 : 0.75
+                )
+        )
         .accessibilityIdentifier("macNativeChat.promptQueueCard")
     }
 
@@ -1960,29 +1354,26 @@ public struct MacNativeChatView: View {
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .top, spacing: 8) {
                 Text("#\(item.position)")
-                    .font(.caption2.monospacedDigit().weight(.bold))
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.text.isEmpty ? "(Queued prompt)" : item.text)
-                        .font(.system(size: 12.5))
+                        .font(.callout)
                         .lineLimit(2)
 
                     if case .sessionServer(let treeRoot, let waitingForResume, let failedReason) = item.origin {
                         if let failedReason {
                             Text("Resume failed: \(failedReason)")
-                                .font(.caption2)
-                                .foregroundStyle(.red)
+                                .font(.caption)
+                                .foregroundStyle(Color(nsColor: .systemRed))
                         } else if waitingForResume {
                             Text("Waiting for session resume in \(treeRoot)")
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else if !treeRoot.isEmpty {
                             Text("Waiting on working tree: \(treeRoot)")
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     } else if item.hasMediaAttachments {
@@ -1991,7 +1382,7 @@ public struct MacNativeChatView: View {
                                 ? "Includes attached image"
                                 : "Attachments: \(item.attachmentNames.joined(separator: ", "))"
                         )
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                     }
                 }
@@ -2010,6 +1401,7 @@ public struct MacNativeChatView: View {
                     .controlSize(.mini)
                     .disabled(chatStore.isMutatingQueue || appState.isLocked)
                     .help("Move up")
+                    .accessibilityLabel("Move queued prompt up")
                 }
 
                 if canDown {
@@ -2023,6 +1415,7 @@ public struct MacNativeChatView: View {
                     .controlSize(.mini)
                     .disabled(chatStore.isMutatingQueue || appState.isLocked)
                     .help("Move down")
+                    .accessibilityLabel("Move queued prompt down")
                 }
 
                 if item.canEdit {
@@ -2041,7 +1434,6 @@ public struct MacNativeChatView: View {
                         }
                     }
                     .controlSize(.mini)
-                    .tint(.orange)
                     .disabled(chatStore.isMutatingQueue || appState.isLocked)
                 }
 
@@ -2057,10 +1449,13 @@ public struct MacNativeChatView: View {
             }
         }
         .padding(8)
-        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .background(
+            Color(nsColor: .textBackgroundColor),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
         )
     }
 
@@ -2109,138 +1504,120 @@ public struct MacNativeChatView: View {
         .frame(width: 440, height: 240)
     }
 
-    // MARK: - Composer
+    // MARK: - One Rounded Floating Composer Field (PA-436)
 
-    private var composerBar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if chatStore.draftRecoveredBanner && !chatStore.draftText.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.uturn.backward.circle.fill")
-                        .font(.caption2)
-                        .foregroundStyle(Color.accentColor)
-                    Text("Recovered unsent draft (memory-only)")
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Clear") {
-                        chatStore.discardCurrentDraft()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.red)
-                    Button {
-                        chatStore.dismissRecoveredDraftBanner()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 4)
-                .accessibilityIdentifier("macNativeChat.draftRecoveredBanner")
-            }
-
+    private var floatingComposerField: some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        return VStack(alignment: .leading, spacing: 8) {
             if !chatStore.stagedAttachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(chatStore.stagedAttachments) { item in
                             HStack(spacing: 5) {
                                 Image(systemName: item.systemImage)
-                                    .font(.caption2)
-                                    .foregroundStyle(Color.accentColor)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                                 Text(item.fileName)
-                                    .font(.caption2.weight(.medium))
+                                    .font(.caption)
                                     .lineLimit(1)
                                 Button {
                                     chatStore.removeAttachment(id: item.id)
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill")
+                                    Image(systemName: "xmark")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("Remove \(item.fileName)")
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
-                            .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
-                            .overlay(Capsule().stroke(Color(nsColor: .separatorColor), lineWidth: 0.6))
+                            .background(
+                                Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.6)
+                            )
                         }
                     }
                 }
             }
 
-            HStack(alignment: .bottom, spacing: 8) {
+            TextField(
+                composerPlaceholder,
+                text: $chatStore.draftText,
+                axis: .vertical
+            )
+            .textFieldStyle(.plain)
+            .lineLimit(1...6)
+            .font(.body)
+            .disabled(!canAcceptComposerMedia)
+            .onSubmit {
+                submitDraftIfPossible()
+            }
+            .accessibilityIdentifier("macNativeChat.composerInput")
+
+            HStack(alignment: .center, spacing: 8) {
+                // 1. Attach
                 Button {
                     presentAttachmentPanel()
                 } label: {
                     Image(systemName: "paperclip")
-                        .font(.body.weight(.medium))
+                        .font(.body)
+                        .foregroundStyle(
+                            canAcceptComposerMedia
+                                ? Color.secondary
+                                : Color(nsColor: .tertiaryLabelColor)
+                        )
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .disabled(!canAcceptComposerMedia || chatStore.stagedAttachments.count >= SharePayloadExtractor.maxAttachments)
                 .help("Attach files (up to \(SharePayloadExtractor.maxAttachments), max \(SharePayloadExtractor.maxAttachmentBytes / (1024 * 1024)) MB each)")
                 .accessibilityLabel("Attach files")
                 .accessibilityIdentifier("macNativeChat.attachButton")
 
-                TextField(
-                    composerPlaceholder,
-                    text: $chatStore.draftText,
-                    axis: .vertical
-                )
-                .textFieldStyle(.plain)
-                .lineLimit(1...6)
-                .font(.system(size: 14.5))
-                .disabled(!canAcceptComposerMedia)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(
-                    Color(nsColor: .textBackgroundColor),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-                )
-                .onSubmit {
-                    submitDraftIfPossible()
+                // 2. Approval mode (always visible for coding sessions and Pocket Agent chats)
+                if let approvalMode = composerApprovalMode {
+                    MacComposerApprovalModeButton(
+                        presentation: approvalMode,
+                        availableModes: chatStore.availableModes,
+                        isDisabled: appState.isLocked,
+                        onPickAgentMode: approvalMode.supportsModeSelection ? { modeID in
+                            Task { @MainActor in
+                                await chatStore.setAgentMode(modeID, profile: profile)
+                            }
+                        } : nil,
+                        onOpenInspectorInfo: onOpenInspectorInfo
+                    )
                 }
-                .accessibilityIdentifier("macNativeChat.composerInput")
 
+                Spacer(minLength: 8)
+
+                // 3. Dictate
                 Button {
                     toggleDictation()
                 } label: {
                     Image(systemName: dictation.isListening ? "mic.fill" : "mic")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(dictation.isListening ? .red : .secondary)
+                        .font(.body)
+                        .foregroundStyle(
+                            dictation.isListening
+                                ? Color(nsColor: .systemRed)
+                                : (canAcceptComposerMedia ? Color.secondary : Color(nsColor: .tertiaryLabelColor))
+                        )
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .disabled(!canAcceptComposerMedia)
                 .help(dictation.isListening ? "Stop dictation" : "Dictate (prefers on-device speech recognition)")
                 .accessibilityLabel(dictation.isListening ? "Stop dictation" : "Dictate")
                 .accessibilityIdentifier("macNativeChat.dictateButton")
 
-                Button {
-                    guard !appState.isLocked else { return }
-                    if dictation.isListening {
-                        dictation.stop()
-                    }
-                    appState.openVoiceModeInWindow(MacVoiceModeOpenPayload(
-                        mode: nil,
-                        hostLabel: profile.name,
-                        triggerWebStart: true
-                    ))
-                } label: {
-                    Image(systemName: "waveform")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(appState.audioCoordinator.hasActiveWebVoiceLease ? .green : .secondary)
-                }
-                .buttonStyle(.borderless)
-                .disabled(appState.isLocked)
-                .help("Open Voice Mode (⌘⇧V)")
-                .accessibilityLabel("Open Voice Mode")
-                .accessibilityIdentifier("macNativeChat.voiceModeButton")
-
+                // 4. Send / Stop (Stop while turn runs and draft is empty; Queue when draft exists)
                 if chatStore.isStreaming && !chatStore.canSendCurrentDraft {
                     Button {
                         Task { @MainActor in
@@ -2249,11 +1626,11 @@ public struct MacNativeChatView: View {
                     } label: {
                         Image(systemName: "stop.circle.fill")
                             .font(.title2)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(Color(nsColor: .systemRed))
                     }
                     .buttonStyle(.plain)
-                    .help("Interrupt current turn")
-                    .accessibilityLabel("Interrupt")
+                    .help("Stop current turn")
+                    .accessibilityLabel("Stop")
                     .accessibilityIdentifier("macNativeChat.interruptButton")
                 } else {
                     Button {
@@ -2261,7 +1638,11 @@ public struct MacNativeChatView: View {
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.title2)
-                            .foregroundStyle(chatStore.canSendCurrentDraft ? Color.accentColor : Color.secondary.opacity(0.4))
+                            .foregroundStyle(
+                                chatStore.canSendCurrentDraft
+                                    ? Color.accentColor
+                                    : Color.secondary.opacity(0.35)
+                            )
                     }
                     .buttonStyle(.plain)
                     .disabled(!chatStore.canSendCurrentDraft)
@@ -2272,10 +1653,49 @@ public struct MacNativeChatView: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .overlay(alignment: .top) {
-            Divider()
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .background {
+            floatingComposerSurface(shape: shape)
+        }
+        .overlay {
+            shape.stroke(
+                Color(nsColor: .separatorColor).opacity(
+                    isIncreaseContrast ? 0.95 : (colorScheme == .dark ? 0.55 : 0.45)
+                ),
+                lineWidth: isIncreaseContrast ? 1.25 : 0.75
+            )
+        }
+        .shadow(
+            color: .black.opacity(
+                reduceTransparency ? 0.08 : (colorScheme == .dark ? 0.28 : 0.08)
+            ),
+            radius: 12,
+            x: 0,
+            y: 4
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("macNativeChat.composerField")
+    }
+
+    /// Floating composer backdrop: Liquid Glass on macOS 26 (floating control over
+    /// scrollable content), standard `.regularMaterial` on macOS 14/15, and solid
+    /// `controlBackgroundColor` under Reduce Transparency.
+    @ViewBuilder
+    private func floatingComposerSurface(shape: RoundedRectangle) -> some View {
+        if reduceTransparency {
+            shape.fill(Color(nsColor: .controlBackgroundColor))
+        } else {
+            #if compiler(>=6.2) && os(macOS)
+            if #available(macOS 26, *) {
+                Color.clear
+                    .glassEffect(.regular, in: shape)
+            } else {
+                shape.fill(.regularMaterial)
+            }
+            #else
+            shape.fill(.regularMaterial)
+            #endif
         }
     }
 
@@ -2292,7 +1712,7 @@ public struct MacNativeChatView: View {
         if chatStore.isStreaming {
             return target.isPlannerChat ? "Queue follow-up message…" : "Queue follow-up after turn…"
         }
-        return "Message \(target.displayTitle)… (Return to send, ⌥Return for newline)"
+        return "Message \(target.displayTitle)…"
     }
 
     private func submitDraftIfPossible() {
@@ -2455,6 +1875,1018 @@ public struct MacNativeChatView: View {
     }
 }
 
+// MARK: - Calm Plain Activity Rows (Thinking, Single Tool, Grouped Tools, PA-436)
+
+private struct MacThinkingActivityRow: View {
+    let id: String
+    let text: String
+    let isStreaming: Bool
+    let isExpanded: Bool
+    let isLocked: Bool
+    let onToggle: () -> Void
+    let onToast: (NativeToastPayload) -> Void
+
+    @State private var isHovered = false
+
+    private var accessibilityText: String {
+        MacTranscriptActivityFormatter.thinkingAccessibilityLabel(
+            isStreaming: isStreaming,
+            isExpanded: isExpanded
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button(action: onToggle) {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 10, alignment: .center)
+                        if isStreaming {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+                        Text(isStreaming ? "Thinking…" : "Thought process")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(accessibilityText)
+                .accessibilityIdentifier("macNativeChat.thinkingLine.\(id)")
+
+                if isExpanded && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    MacChatCopyButton(
+                        text: text,
+                        label: "Copy thought process",
+                        toastMessage: "Copied thought process",
+                        isParentHovered: isHovered,
+                        isDisabled: isLocked,
+                        accessibilityID: "macNativeChat.copyThinking.\(id)",
+                        onToast: onToast
+                    )
+                }
+            }
+            .padding(.vertical, 2)
+
+            if isExpanded {
+                HStack(alignment: .top, spacing: 10) {
+                    Rectangle()
+                        .fill(Color(nsColor: .separatorColor).opacity(0.65))
+                        .frame(width: 1.5)
+                        .padding(.leading, 4)
+
+                    ScrollView(.vertical) {
+                        Text(text)
+                            .font(.callout)
+                            .lineSpacing(3)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 220)
+                }
+                .padding(.bottom, 2)
+            }
+        }
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+}
+
+private struct MacToolGroupActivityRow: View {
+    let group: MacTranscriptToolGroup
+    let isExpanded: Bool
+    let expandedToolIDs: Set<String>
+    let highlightedTimelineID: String?
+    let isLocked: Bool
+    let onToggleGroup: () -> Void
+    let onToggleTool: (String) -> Void
+    let onToast: (NativeToastPayload) -> Void
+
+    private var accessibilityText: String {
+        MacTranscriptActivityFormatter.toolGroupAccessibilityLabel(
+            group,
+            isExpanded: isExpanded
+        )
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button(action: onToggleGroup) {
+                HStack(spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10, alignment: .center)
+                    Text(group.summaryText)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilityText)
+            .accessibilityIdentifier("macNativeChat.toolGroup.\(group.id)")
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(group.tools) { tool in
+                        let timelineID = "tool:\(tool.id)"
+                        let isHighlighted = highlightedTimelineID == timelineID
+                        MacSingleToolActivityRow(
+                            tool: tool,
+                            isExpanded: expandedToolIDs.contains(tool.id),
+                            isLocked: isLocked,
+                            onToggle: { onToggleTool(tool.id) },
+                            onToast: onToast
+                        )
+                        .padding(.horizontal, isHighlighted ? 6 : 0)
+                        .padding(.vertical, isHighlighted ? 2 : 0)
+                        .background {
+                            if isHighlighted {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.12))
+                            }
+                        }
+                        .overlay {
+                            if isHighlighted {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(Color.accentColor.opacity(0.6), lineWidth: 1.5)
+                            }
+                        }
+                        .id(timelineID)
+                    }
+                }
+                .padding(.leading, 16)
+                .padding(.top, 2)
+            }
+        }
+    }
+}
+
+private struct MacSingleToolActivityRow: View {
+    let tool: NativeChatToolCallItem
+    let isExpanded: Bool
+    let isLocked: Bool
+    let onToggle: () -> Void
+    let onToast: (NativeToastPayload) -> Void
+
+    @State private var isHovered = false
+
+    private var isFailure: Bool {
+        tool.status == .error || tool.status == .denied
+    }
+
+    private var titleText: String {
+        MacTranscriptActivityFormatter.singleToolTitle(tool)
+    }
+
+    private var statusLabel: String? {
+        MacTranscriptActivityFormatter.visibleStatusText(for: tool.status)
+    }
+
+    private var lineColor: Color {
+        isFailure ? Color(nsColor: .systemRed) : .secondary
+    }
+
+    private var accessibilityText: String {
+        MacTranscriptActivityFormatter.toolAccessibilityLabel(tool, isExpanded: isExpanded)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button(action: onToggle) {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(lineColor)
+                            .frame(width: 10, alignment: .center)
+
+                        if tool.status == .running {
+                            ProgressView()
+                                .controlSize(.mini)
+                        }
+
+                        Text(titleText)
+                            .font(.callout)
+                            .foregroundStyle(lineColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if let statusLabel {
+                            Text(statusLabel)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color(nsColor: .systemRed))
+                        }
+
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(accessibilityText)
+                .accessibilityIdentifier("macNativeChat.toolLine.\(tool.id)")
+
+                MacChatCopyButton(
+                    textProvider: { NativeChatCopyFormatter.toolCallText(tool) },
+                    label: "Copy tool call",
+                    toastMessage: "Copied tool call",
+                    isParentHovered: isHovered,
+                    isDisabled: isLocked,
+                    accessibilityID: "macNativeChat.copyTool.\(tool.id)",
+                    onToast: onToast
+                )
+            }
+            .padding(.vertical, 2)
+
+            if isExpanded {
+                HStack(alignment: .top, spacing: 10) {
+                    Rectangle()
+                        .fill(
+                            isFailure
+                                ? Color(nsColor: .systemRed).opacity(0.45)
+                                : Color(nsColor: .separatorColor).opacity(0.65)
+                        )
+                        .frame(width: 1.5)
+                        .padding(.leading, 4)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let filePath = tool.filePath, !filePath.isEmpty {
+                            Text(filePath)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        if let input = tool.inputPreview, !input.isEmpty {
+                            Text("Input: \(input)")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                        if let output = tool.outputPreview, !output.isEmpty {
+                            ScrollView(.vertical) {
+                                Text(output)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(tool.status == .error ? Color(nsColor: .systemRed) : Color.primary)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxHeight: 220)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.bottom, 2)
+            }
+        }
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+}
+
+// MARK: - Assistant Markdown Message Block & Single-Fill Code Blocks (PA-436)
+
+private struct MacAssistantMessageBlockView: View {
+    let id: String
+    let text: String
+    let isStreaming: Bool
+    let isInterim: Bool
+    let isLocked: Bool
+    let onCopyRaw: (String, String) -> Void
+    let onToast: (NativeToastPayload) -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        let blocks = NativeNoteMarkdownParser.parse(
+            text,
+            parseFrontmatter: false,
+            parseObsidianInline: false
+        ).blocks
+        let baseFont: Font = isInterim ? .callout : .body
+        let baseCodeFont: Font = isInterim ? .caption.monospaced() : .callout.monospaced()
+        let baseColor: Color = isInterim ? .secondary : .primary
+
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+                let prev = idx > 0 ? blocks[idx - 1] : nil
+                chatMarkdownBlockView(
+                    blockIndex: idx,
+                    block: block,
+                    baseFont: baseFont,
+                    baseCodeFont: baseCodeFont,
+                    baseColor: baseColor
+                )
+                .padding(.top, chatBlockTopSpacing(for: block, previous: prev, isFirst: idx == 0))
+            }
+
+            if isStreaming {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 6, height: 6)
+                    Text("Streaming…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.top, 6)
+            } else if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(spacing: 4) {
+                    MacChatCopyButton(
+                        text: text,
+                        label: "Copy answer",
+                        toastMessage: "Copied answer",
+                        isParentHovered: isHovered,
+                        isDisabled: isLocked,
+                        accessibilityID: "macNativeChat.copyAnswer.\(id)",
+                        onToast: onToast
+                    )
+                    .contextMenu {
+                        Button("Copy Markdown") {
+                            onCopyRaw(text, "Copied answer")
+                        }
+                        Button("Copy Plain Text") {
+                            onCopyRaw(
+                                NativeChatCopyFormatter.plainText(fromMarkdown: text),
+                                "Copied plain text"
+                            )
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.top, 4)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 2)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    private static func isChatListBlock(_ block: NativeNoteMarkdownBlock) -> Bool {
+        switch block {
+        case .bulletItem, .numberedItem, .checklistItem: return true
+        default: return false
+        }
+    }
+
+    private func chatBlockTopSpacing(
+        for block: NativeNoteMarkdownBlock,
+        previous: NativeNoteMarkdownBlock?,
+        isFirst: Bool
+    ) -> CGFloat {
+        guard !isFirst, let previous else { return 0 }
+        switch block {
+        case .heading(let level, _, _):
+            return level <= 2 ? 14 : 10
+        case .codeBlock, .table, .callout, .blockquote, .divider:
+            return 10
+        case .bulletItem, .numberedItem, .checklistItem:
+            return Self.isChatListBlock(previous) ? 4 : 6
+        case .paragraph:
+            if case .heading = previous { return 4 }
+            return 8
+        }
+    }
+
+    @ViewBuilder
+    private func chatMarkdownBlockView(
+        blockIndex: Int,
+        block: NativeNoteMarkdownBlock,
+        baseFont: Font,
+        baseCodeFont: Font,
+        baseColor: Color
+    ) -> some View {
+        switch block {
+        case .heading(let level, let headingText, _):
+            let headingFont: Font = {
+                switch level {
+                case 1: return .title2.bold()
+                case 2: return .title3.bold()
+                case 3: return .headline
+                default: return .subheadline.weight(.semibold)
+                }
+            }()
+            styledInlineMarkdown(
+                headingText,
+                font: headingFont,
+                codeFont: .callout.monospaced(),
+                color: .primary
+            )
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .paragraph(let segments):
+            styledInlineMarkdown(
+                plainMarkdownText(from: segments),
+                font: baseFont,
+                codeFont: baseCodeFont,
+                color: baseColor
+            )
+            .lineSpacing(4.5)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        case .bulletItem(let segments, let indentLevel):
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text(indentLevel == 0 ? "•" : "◦")
+                    .font(baseFont)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 10, alignment: .center)
+                styledInlineMarkdown(
+                    plainMarkdownText(from: segments),
+                    font: baseFont,
+                    codeFont: baseCodeFont,
+                    color: baseColor
+                )
+                .lineSpacing(4.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, 4 + CGFloat(indentLevel) * 16)
+
+        case .numberedItem(let number, let segments, let indentLevel):
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("\(number).")
+                    .font(baseFont.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 18, alignment: .trailing)
+                styledInlineMarkdown(
+                    plainMarkdownText(from: segments),
+                    font: baseFont,
+                    codeFont: baseCodeFont,
+                    color: baseColor
+                )
+                .lineSpacing(4.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, 2 + CGFloat(indentLevel) * 16)
+
+        case .checklistItem(_, _, let checked, let segments, let indentLevel):
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: checked ? "checkmark.square" : "square")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 1)
+                styledInlineMarkdown(
+                    plainMarkdownText(from: segments),
+                    font: baseFont,
+                    codeFont: baseCodeFont,
+                    color: checked ? .secondary : baseColor,
+                    strikethrough: checked
+                )
+                .lineSpacing(4.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, 2 + CGFloat(indentLevel) * 16)
+
+        case .blockquote(let segments):
+            HStack(alignment: .top, spacing: 9) {
+                RoundedRectangle(cornerRadius: 1.5)
+                    .fill(Color.secondary.opacity(0.45))
+                    .frame(width: 2.5)
+                styledInlineMarkdown(
+                    plainMarkdownText(from: segments),
+                    font: baseFont,
+                    codeFont: baseCodeFont,
+                    color: .secondary,
+                    italic: true
+                )
+                .lineSpacing(4.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 2)
+
+        case .callout(let kind, let title, _, _, let bodyLines):
+            let label = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? kind.capitalized : title
+            let body = bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(label)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.primary)
+                if !body.isEmpty {
+                    styledInlineMarkdown(
+                        body,
+                        font: .callout,
+                        codeFont: .caption.monospaced(),
+                        color: baseColor
+                    )
+                    .lineSpacing(3.5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.75)
+            )
+
+        case .table(let headers, let alignments, let rows):
+            chatMarkdownTableView(headers: headers, alignments: alignments, rows: rows)
+
+        case .divider:
+            Divider().padding(.vertical, 4)
+
+        case .codeBlock(let language, let code):
+            MacCodeBlockCardView(
+                blockID: "\(id):b\(blockIndex)",
+                language: language,
+                code: code,
+                isLocked: isLocked,
+                onToast: onToast
+            )
+        }
+    }
+
+    private func plainMarkdownText(from segments: [NativeMarkdownInlineSegment]) -> String {
+        segments.compactMap { seg in
+            if case .text(let s) = seg { return s }
+            return nil
+        }.joined()
+    }
+
+    private func chatMarkdownTableView(
+        headers: [[NativeMarkdownInlineSegment]],
+        alignments: [NativeMarkdownTableAlignment],
+        rows: [[[NativeMarkdownInlineSegment]]]
+    ) -> some View {
+        let colCount = max(headers.count, alignments.count)
+        let widths: [CGFloat] = (0..<colCount).map { col in
+            var maxLen = col < headers.count ? plainMarkdownText(from: headers[col]).count : 0
+            for row in rows where col < row.count {
+                maxLen = max(maxLen, plainMarkdownText(from: row[col]).count)
+            }
+            return min(280, max(96, CGFloat(maxLen) * 7.8 + 24))
+        }
+        let totalWidth = widths.reduce(0, +)
+        func align(_ col: Int) -> Alignment {
+            guard col < alignments.count else { return .leading }
+            switch alignments[col] {
+            case .leading: return .leading
+            case .center: return .center
+            case .trailing: return .trailing
+            }
+        }
+        return ScrollView(.horizontal, showsIndicators: true) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 0) {
+                    ForEach(0..<colCount, id: \.self) { col in
+                        let cell = col < headers.count ? plainMarkdownText(from: headers[col]) : ""
+                        styledInlineMarkdown(
+                            cell,
+                            font: .callout.weight(.semibold),
+                            codeFont: .caption.monospaced(),
+                            color: .primary
+                        )
+                        .frame(width: max(40, widths[col] - 18), alignment: align(col))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                    }
+                }
+                .frame(width: totalWidth, alignment: .leading)
+                .background(Color.primary.opacity(0.045))
+                Divider()
+                ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(0..<colCount, id: \.self) { col in
+                            let cell = col < row.count ? plainMarkdownText(from: row[col]) : ""
+                            styledInlineMarkdown(
+                                cell,
+                                font: .callout,
+                                codeFont: .caption.monospaced(),
+                                color: .primary
+                            )
+                            .frame(width: max(40, widths[col] - 18), alignment: align(col))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                        }
+                    }
+                    .frame(width: totalWidth, alignment: .leading)
+                    .background(rIdx.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.02))
+                    if rIdx + 1 < rows.count { Divider() }
+                }
+            }
+            .frame(width: totalWidth, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.75)
+            )
+            .padding(.bottom, 2)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func styledInlineMarkdown(
+        _ raw: String,
+        font: Font,
+        codeFont: Font,
+        color: Color,
+        italic: Bool = false,
+        strikethrough: Bool = false
+    ) -> Text {
+        if var attributed = try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(
+                interpretedSyntax: .inlineOnlyPreservingWhitespace
+            )
+        ) {
+            let codeRanges = attributed.runs.compactMap { run in
+                run.inlinePresentationIntent?.contains(.code) == true ? run.range : nil
+            }
+            let linkRanges = attributed.runs.compactMap { run in
+                run.link != nil ? run.range : nil
+            }
+            for range in codeRanges {
+                attributed[range].font = codeFont
+                attributed[range].backgroundColor = Color.primary.opacity(0.06)
+                attributed[range].foregroundColor = .primary
+            }
+            for range in linkRanges {
+                attributed[range].foregroundColor = .accentColor
+            }
+            var view = Text(attributed).font(font).foregroundStyle(color)
+            if italic { view = view.italic() }
+            if strikethrough { view = view.strikethrough(true, color: color) }
+            return view
+        }
+        var fallback = Text(raw).font(font).foregroundStyle(color)
+        if italic { fallback = fallback.italic() }
+        if strikethrough { fallback = fallback.strikethrough(true, color: color) }
+        return fallback
+    }
+}
+
+/// Code block rendered with ONE unified quiet neutral fill in both light and dark modes
+/// (no two-tone dark header bar or harsh black box in light mode) and a hover/keyboard-
+/// reachable Copy button (PA-436).
+private struct MacCodeBlockCardView: View {
+    let blockID: String
+    let language: String?
+    let code: String
+    let isLocked: Bool
+    let onToast: (NativeToastPayload) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @State private var isHovered = false
+
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var quietFill: Color {
+        if colorScheme == .dark {
+            return Color.primary.opacity(isIncreaseContrast ? 0.11 : 0.065)
+        }
+        return Color.primary.opacity(isIncreaseContrast ? 0.07 : 0.04)
+    }
+
+    var body: some View {
+        let lines = code.components(separatedBy: "\n")
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                if let lang = language, !lang.isEmpty {
+                    Text(lang)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                MacChatCopyButton(
+                    text: code,
+                    label: "Copy code",
+                    toastMessage: "Copied code block",
+                    showsTitle: true,
+                    isParentHovered: isHovered,
+                    isDisabled: isLocked,
+                    accessibilityID: "macNativeChat.copyCode.\(blockID)",
+                    onToast: onToast
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 7)
+            .padding(.bottom, 2)
+
+            ScrollView(.horizontal, showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        syntaxTintedLine(line)
+                            .font(.callout.monospaced())
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                .padding(.bottom, 10)
+            }
+        }
+        .background(quietFill, in: shape)
+        .overlay(
+            shape.stroke(
+                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.40),
+                lineWidth: isIncreaseContrast ? 1.0 : 0.75
+            )
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    private func syntaxTintedLine(_ line: String) -> Text {
+        let tokens = NativeCodeHighlighter.tokenizeLine(line)
+        guard !tokens.isEmpty else { return Text(" ") }
+        return tokens.reduce(Text("")) { partial, token in
+            partial + Text(token.text).foregroundColor(codeTokenColor(token.kind))
+        }
+    }
+
+    private func codeTokenColor(_ kind: NativeCodeTokenKind) -> Color {
+        switch kind {
+        case .plain:
+            return .primary
+        case .keyword:
+            return colorScheme == .dark
+                ? Color(red: 0.96, green: 0.53, blue: 0.70)
+                : Color(red: 0.65, green: 0.11, blue: 0.36)
+        case .string:
+            return colorScheme == .dark
+                ? Color(red: 0.58, green: 0.82, blue: 0.98)
+                : Color(red: 0.05, green: 0.35, blue: 0.62)
+        case .comment:
+            return .secondary
+        case .number:
+            return colorScheme == .dark
+                ? Color(red: 0.52, green: 0.76, blue: 1.0)
+                : Color(red: 0.11, green: 0.32, blue: 0.76)
+        case .typeName:
+            return colorScheme == .dark
+                ? Color(red: 0.95, green: 0.68, blue: 0.40)
+                : Color(red: 0.52, green: 0.30, blue: 0.04)
+        }
+    }
+}
+
+// MARK: - Neutral Approval Card (Full Command Visible, Prominent Allow, Plain Deny, PA-436)
+
+private struct MacApprovalCardView: View {
+    let approval: NativeChatApprovalRequest
+    let colorBadge: HostColorBadgeInfo?
+    let isPlannerChat: Bool
+    let isCodingSession: Bool
+    let isBusy: Bool
+    let isLocked: Bool
+    let onResolve: (NativeChatApprovalChoice) -> Void
+    let onOpenFullWeb: () -> Void
+    let onToast: (NativeToastPayload) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @State private var isHovered = false
+
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var canAllow: Bool {
+        approval.allowsInlineApproval && !isBusy && !isLocked
+    }
+
+    private var allowDisabledHelp: String {
+        if approval.isInputTruncated {
+            return "Allow is disabled because the command input is truncated. Inspect in Full Web."
+        }
+        if !approval.isInputLoaded {
+            return "Allow is disabled because the command input was not loaded. Inspect in Full Web."
+        }
+        return "Allow this tool call once"
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "hand.raised.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(Color(nsColor: .systemOrange))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(approval.title)
+                            .font(.subheadline.weight(.semibold))
+                        if let colorBadge {
+                            MacHostColorBadgePill(badge: colorBadge, compact: true)
+                        }
+                    }
+                    Text(approval.displayName ?? approval.toolName)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            if let path = approval.filePath, !path.isEmpty {
+                Text(path)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+            }
+
+            if let reason = approval.reason, !reason.isEmpty {
+                Text(reason)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let summary = approval.inputSummary, !summary.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(approval.isInputTruncated ? "Command preview (truncated)" : "Command / input")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        MacChatCopyButton(
+                            text: summary,
+                            label: NativeChatCopyFormatter.approvalInputLabel(isTruncated: approval.isInputTruncated),
+                            toastMessage: NativeChatCopyFormatter.approvalInputToast(isTruncated: approval.isInputTruncated),
+                            showsTitle: true,
+                            isParentHovered: isHovered,
+                            isDisabled: isLocked,
+                            accessibilityID: "macNativeChat.copyApproval.\(approval.id)",
+                            onToast: onToast
+                        )
+                    }
+
+                    let isMultilineOrLong = summary.count > 240 || summary.contains("\n")
+                    Group {
+                        if isMultilineOrLong {
+                            ScrollView(.vertical) {
+                                Text(summary)
+                                    .font(.caption.monospaced())
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                            .frame(minHeight: 44, maxHeight: 260)
+                        } else {
+                            Text(summary)
+                                .font(.caption.monospaced())
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(8)
+                    .background(
+                        Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.75)
+                    )
+                }
+            }
+
+            if approval.isInputTruncated {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color(nsColor: .systemOrange))
+                    let totalSuffix = approval.inputTotalChars.map { " (\($0) chars)" } ?? ""
+                    Text("Command input exceeds the inline preview limit\(totalSuffix) and is truncated here. Open Full Web to inspect the complete command before allowing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("macNativeChat.approval.truncatedNotice.\(approval.id)")
+            } else if !approval.isInputLoaded {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color(nsColor: .systemOrange))
+                    Text("Command input was not loaded. Open Full Web to inspect the complete command before allowing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityIdentifier("macNativeChat.approval.unloadedNotice.\(approval.id)")
+            }
+
+            HStack(spacing: 8) {
+                if approval.hasQuestions {
+                    Button("Answer in Full Web", action: onOpenFullWeb)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
+                        .disabled(isLocked)
+                        .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
+                } else {
+                    Button("Allow") {
+                        onResolve(.allowOnce)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .disabled(!canAllow)
+                    .help(allowDisabledHelp)
+                    .accessibilityIdentifier("macNativeChat.approval.allow.\(approval.id)")
+
+                    Button("Deny") {
+                        onResolve(.deny)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(isBusy || isLocked)
+                    .accessibilityIdentifier("macNativeChat.approval.deny.\(approval.id)")
+
+                    if !approval.allowsInlineApproval {
+                        Button("Open Full Web", action: onOpenFullWeb)
+                            .buttonStyle(.bordered)
+                            .controlSize(.regular)
+                            .disabled(isLocked)
+                            .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
+                    } else if isPlannerChat && !approval.rememberScopes.isEmpty {
+                        Menu("More") {
+                            if approval.rememberScopes.contains("workspace") {
+                                Button("Allow for this Agent") {
+                                    onResolve(.allowWorkspace)
+                                }
+                            }
+                            if approval.rememberScopes.contains("global") {
+                                Button("Allow Globally") {
+                                    onResolve(.allowGlobal)
+                                }
+                            }
+                        }
+                        .controlSize(.regular)
+                        .disabled(isBusy || isLocked)
+                        .accessibilityIdentifier("macNativeChat.approval.moreScopes.\(approval.id)")
+                    } else if isCodingSession && approval.canAllowForSession {
+                        Button("Always (Session)") {
+                            onResolve(.allowSession)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                        .disabled(isBusy || isLocked)
+                        .accessibilityIdentifier("macNativeChat.approval.allowSession.\(approval.id)")
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: shape)
+        .overlay(
+            shape.stroke(
+                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.70),
+                lineWidth: isIncreaseContrast ? 1.25 : 0.75
+            )
+        )
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("macNativeChat.approvalCard.\(approval.id)")
+    }
+}
+
 // MARK: - Transcript Geometry Preference Keys (PA-430)
 
 private struct TranscriptHeaderFrame: Equatable, Sendable {
@@ -2506,14 +2938,9 @@ private struct DockedHeaderHeightsKey: PreferenceKey {
     }
 }
 
-// MARK: - Reusable Copy Button (Matches CopyButton.tsx, PA-430)
+// MARK: - Hover-Revealed, Keyboard-Reachable Copy Button (PA-430 / PA-436)
 
 private struct MacChatCopyButton: View {
-    enum Tone {
-        case standard
-        case onDark
-    }
-
     private enum CopyState {
         case idle
         case copied
@@ -2521,12 +2948,13 @@ private struct MacChatCopyButton: View {
     }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var isFocused: Bool
 
     let textProvider: () -> String
     let label: String
     let toastMessage: String
     let showsTitle: Bool
-    let tone: Tone
+    let isParentHovered: Bool
     let isDisabled: Bool
     let accessibilityID: String
     let onToast: (NativeToastPayload) -> Void
@@ -2540,7 +2968,7 @@ private struct MacChatCopyButton: View {
         label: String,
         toastMessage: String,
         showsTitle: Bool = false,
-        tone: Tone = .standard,
+        isParentHovered: Bool = true,
         isDisabled: Bool = false,
         accessibilityID: String,
         onToast: @escaping (NativeToastPayload) -> Void
@@ -2549,7 +2977,7 @@ private struct MacChatCopyButton: View {
         self.label = label
         self.toastMessage = toastMessage
         self.showsTitle = showsTitle
-        self.tone = tone
+        self.isParentHovered = isParentHovered
         self.isDisabled = isDisabled
         self.accessibilityID = accessibilityID
         self.onToast = onToast
@@ -2560,7 +2988,7 @@ private struct MacChatCopyButton: View {
         label: String,
         toastMessage: String,
         showsTitle: Bool = false,
-        tone: Tone = .standard,
+        isParentHovered: Bool = true,
         isDisabled: Bool = false,
         accessibilityID: String,
         onToast: @escaping (NativeToastPayload) -> Void
@@ -2569,10 +2997,14 @@ private struct MacChatCopyButton: View {
         self.label = label
         self.toastMessage = toastMessage
         self.showsTitle = showsTitle
-        self.tone = tone
+        self.isParentHovered = isParentHovered
         self.isDisabled = isDisabled
         self.accessibilityID = accessibilityID
         self.onToast = onToast
+    }
+
+    private var isVisuallyRevealed: Bool {
+        isParentHovered || isHovered || isFocused || copyState != .idle
     }
 
     var body: some View {
@@ -2581,15 +3013,15 @@ private struct MacChatCopyButton: View {
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: iconName)
-                    .font(.system(size: 11.5, weight: copyState == .copied ? .semibold : .medium))
+                    .font(.caption.weight(copyState == .copied ? .semibold : .regular))
                 if showsTitle || copyState == .failed {
                     Text(titleText)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.caption)
                 }
             }
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, showsTitle || copyState == .failed ? 7 : 5)
-            .padding(.vertical, 3.5)
+            .padding(.horizontal, showsTitle || copyState == .failed ? 6 : 5)
+            .padding(.vertical, 3)
             .background(
                 hoverFill,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -2597,10 +3029,15 @@ private struct MacChatCopyButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focused($isFocused)
         .disabled(isDisabled)
         .onHover { hovering in
             isHovered = hovering
         }
+        // Keep in the view & focus hierarchy at near-zero opacity when idle so
+        // keyboard Tab navigation and VoiceOver can always reach and reveal it.
+        .opacity(isVisuallyRevealed ? 1 : 0.001)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: isVisuallyRevealed)
         .help(copyState == .failed ? "Could not copy — select the text instead" : label)
         .accessibilityLabel(label)
         .accessibilityIdentifier(accessibilityID)
@@ -2629,25 +3066,16 @@ private struct MacChatCopyButton: View {
     private var foregroundColor: Color {
         switch copyState {
         case .copied:
-            return .green
+            return .primary
         case .failed:
-            return .red
+            return Color(nsColor: .systemRed)
         case .idle:
-            switch tone {
-            case .standard:
-                return isHovered ? .primary : .secondary
-            case .onDark:
-                return isHovered ? .white : Color.white.opacity(0.78)
-            }
+            return isHovered || isFocused ? .primary : .secondary
         }
     }
 
     private var hoverFill: Color {
-        guard isHovered else { return .clear }
-        switch tone {
-        case .standard: return Color.primary.opacity(0.08)
-        case .onDark: return Color.white.opacity(0.12)
-        }
+        (isHovered || isFocused) ? Color.primary.opacity(0.08) : .clear
     }
 
     private func performCopy() {
@@ -2685,12 +3113,13 @@ private struct MacChatCopyButton: View {
     }
 }
 
-// MARK: - Turn Prompt Header Row (In-Flow & Docked, PA-430)
+// MARK: - Neutral User Prompt Bubble (In-Flow & Docked, PA-430 / PA-436)
 
 private struct MacPromptHeaderRow: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     let promptID: String
     let display: NativeChatPromptDisplay
@@ -2707,6 +3136,10 @@ private struct MacPromptHeaderRow: View {
     @State private var availableTextWidth: CGFloat = 0
     @State private var pushedPointingCursor = false
 
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
     private var canExpand: Bool {
         display.hasHiddenContent || isExpanded || isTruncated
     }
@@ -2716,13 +3149,9 @@ private struct MacPromptHeaderRow: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         HStack(alignment: isExpanded ? .top : .center, spacing: 6) {
             interactivePromptTextArea
-                .onHover { hovering in
-                    isHovered = hovering
-                    updateCursor(hovering: hovering, docked: canJumpToReply)
-                }
                 .help(canJumpToReply ? "Jump to top of reply" : "")
                 .accessibilityAddTraits(canJumpToReply ? .isButton : [])
                 .accessibilityLabel(promptAccessibilityLabel)
@@ -2733,6 +3162,7 @@ private struct MacPromptHeaderRow: View {
                         text: display.copyText,
                         label: "Copy prompt",
                         toastMessage: "Copied prompt",
+                        isParentHovered: isHovered,
                         isDisabled: isLocked,
                         accessibilityID: "macNativeChat.copyPrompt.\(promptID)\(isDocked ? ".docked" : "")",
                         onToast: onToast
@@ -2743,7 +3173,7 @@ private struct MacPromptHeaderRow: View {
                         onToggleExpand()
                     } label: {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 22, height: 22)
                             .contentShape(Rectangle())
@@ -2756,29 +3186,20 @@ private struct MacPromptHeaderRow: View {
             }
             .fixedSize()
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background {
-            pillBackground(shape: shape)
+            neutralBubbleBackground(shape: shape)
         }
         .overlay {
-            shape.stroke(borderColor, lineWidth: highlightIntensity > 0.01 ? 1.5 : 1)
+            shape.stroke(
+                borderColor,
+                lineWidth: highlightIntensity > 0.01 ? 1.5 : (isIncreaseContrast ? 1.25 : 0.75)
+            )
         }
-        .overlay(alignment: .top) {
-            if isDocked && !reduceTransparency {
-                shape
-                    .stroke(
-                        Color.white.opacity(colorScheme == .dark ? 0.14 : 0.65),
-                        lineWidth: 0.75
-                    )
-                    .mask(
-                        VStack(spacing: 0) {
-                            Rectangle().frame(height: 1.5)
-                            Spacer(minLength: 0)
-                        }
-                    )
-                    .allowsHitTesting(false)
-            }
+        .onHover { hovering in
+            isHovered = hovering
+            updateCursor(hovering: hovering, docked: canJumpToReply)
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: isHovered)
         .onChange(of: canJumpToReply) { _, newValue in
@@ -2817,7 +3238,7 @@ private struct MacPromptHeaderRow: View {
             if needsInnerScroll {
                 ScrollView(.vertical) {
                     Text(display.rawText)
-                        .font(.system(size: 14))
+                        .font(.body)
                         .lineSpacing(3.5)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2846,14 +3267,14 @@ private struct MacPromptHeaderRow: View {
     private var expandedTextView: some View {
         if isDocked {
             Text(display.rawText)
-                .font(.system(size: 14))
+                .font(.body)
                 .lineSpacing(3.5)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             Text(display.rawText)
-                .font(.system(size: 14))
+                .font(.body)
                 .lineSpacing(3.5)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2870,12 +3291,12 @@ private struct MacPromptHeaderRow: View {
                 // Lead gives way first on narrow windows so "— change" stays readable (PA-114).
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
                     Text(headline.lead)
-                        .font(.system(size: 14))
+                        .font(.body)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .layoutPriority(0)
                     Text("\(NativeChatPromptFormatter.headlineSeparator)\(change)")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.body.weight(.semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .layoutPriority(1)
@@ -2883,43 +3304,45 @@ private struct MacPromptHeaderRow: View {
                 .foregroundStyle(.primary)
             } else {
                 Text(headline.lead)
-                    .font(.system(size: 14))
+                    .font(.body)
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
         } else {
             Text(display.fallbackLabel)
-                .font(.system(size: 14))
+                .font(.body)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
     }
 
-    /// Lightweight translucent tint when docked (NO nested blur — the unified
-    /// `dockedGlassBackPanel` owns the sole Liquid Glass / material blur layer).
+    /// Neutral bubble fill in both in-flow and docked states (no accent tint in finished
+    /// turns; no nested blur on docked bubbles over `dockedMaterialBackPanel`).
     @ViewBuilder
-    private func pillBackground(shape: RoundedRectangle) -> some View {
+    private func neutralBubbleBackground(shape: RoundedRectangle) -> some View {
         ZStack {
             if isDocked {
-                if reduceTransparency {
+                if reduceTransparency || isIncreaseContrast {
                     shape.fill(Color(nsColor: .controlBackgroundColor))
-                    shape.fill(Color.accentColor.opacity(isHovered ? 0.16 : 0.10))
                 } else if colorScheme == .dark {
-                    shape.fill(Color.white.opacity(isHovered ? 0.10 : 0.06))
-                    shape.fill(Color.accentColor.opacity(isHovered ? 0.24 : 0.16))
+                    shape.fill(Color.white.opacity(isHovered ? 0.11 : 0.07))
                 } else {
-                    shape.fill(Color.white.opacity(isHovered ? 0.50 : 0.38))
-                    shape.fill(Color.accentColor.opacity(isHovered ? 0.18 : 0.11))
+                    shape.fill(Color.black.opacity(isHovered ? 0.065 : 0.04))
                 }
             } else {
-                shape.fill(Color(nsColor: .textBackgroundColor))
-                shape.fill(Color.accentColor.opacity(colorScheme == .dark ? 0.12 : 0.06))
+                if isIncreaseContrast {
+                    shape.fill(Color(nsColor: .controlBackgroundColor))
+                } else if colorScheme == .dark {
+                    shape.fill(Color.primary.opacity(0.08))
+                } else {
+                    shape.fill(Color.primary.opacity(0.05))
+                }
             }
 
             if highlightIntensity > 0.01 {
-                shape.fill(Color.accentColor.opacity(0.18 * highlightIntensity))
+                shape.fill(Color.accentColor.opacity(0.16 * highlightIntensity))
             }
         }
     }
@@ -2928,16 +3351,13 @@ private struct MacPromptHeaderRow: View {
         if highlightIntensity > 0.01 {
             return Color.accentColor.opacity(max(0.45, highlightIntensity))
         }
-        if isDocked {
-            if reduceTransparency {
-                return Color.accentColor.opacity(isHovered ? 0.55 : 0.38)
-            }
-            if colorScheme == .dark {
-                return Color.accentColor.opacity(isHovered ? 0.50 : 0.34)
-            }
-            return Color.accentColor.opacity(isHovered ? 0.42 : 0.26)
+        if isIncreaseContrast {
+            return Color(nsColor: .separatorColor).opacity(0.90)
         }
-        return Color.accentColor.opacity(colorScheme == .dark ? 0.32 : 0.25)
+        if isDocked {
+            return Color(nsColor: .separatorColor).opacity(isHovered ? 0.75 : 0.50)
+        }
+        return Color(nsColor: .separatorColor).opacity(colorScheme == .dark ? 0.45 : 0.40)
     }
 
     private var promptAccessibilityLabel: String {
@@ -2958,14 +3378,12 @@ private struct MacPromptHeaderRow: View {
             if isTruncated { isTruncated = false }
             return
         }
-        let regularAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 14, weight: .regular),
-        ]
+        let bodyFont = NSFont.preferredFont(forTextStyle: .body)
+        let regularAttrs: [NSAttributedString.Key: Any] = [.font: bodyFont]
         var totalWidth = (headline.lead as NSString).size(withAttributes: regularAttrs).width
         if let change = headline.change, !change.isEmpty {
-            let semiboldAttrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 14, weight: .semibold),
-            ]
+            let semiboldFont = NSFont.systemFont(ofSize: bodyFont.pointSize, weight: .semibold)
+            let semiboldAttrs: [NSAttributedString.Key: Any] = [.font: semiboldFont]
             totalWidth += ("\(NativeChatPromptFormatter.headlineSeparator)\(change)" as NSString)
                 .size(withAttributes: semiboldAttrs).width
         }

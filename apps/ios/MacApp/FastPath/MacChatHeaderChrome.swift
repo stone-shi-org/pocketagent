@@ -7,7 +7,7 @@ import SwiftUI
 // MARK: - Always-Visible Labelled Toolbar Attention Item (PA-433)
 
 /// Labelled toolbar button shown strictly while an attention-worthy condition is active:
-/// - Auto-approve / auto-approved edits (orange, text label; stays in toolbar until PA-436)
+/// - Auto-approve on terminal sessions (chat auto-approve / edits auto-approved live in the composer per PA-436)
 /// - Desktop control attached (orange, text label)
 /// - Provider notices (orange, text label)
 /// - Live microphone or active/paused meeting recording (red / orange, text label)
@@ -160,10 +160,11 @@ struct MacToolbarDisclosuresPopover: View {
     }
 }
 
-// MARK: - Single Status Line Above the Chat Message Box (PA-433)
+// MARK: - Single Status Line Above the Floating Chat Composer (PA-433 / PA-436)
 
-/// One quiet line directly above the message composer, shown strictly while
-/// disconnected/reconnecting, resuming, rate-limited, or displaying an error.
+/// One quiet line directly above the floating composer field, shown strictly while
+/// an error, connection problem, resume, rate limit, usage warning (>= 80%), or
+/// recovered unsent draft applies — always displaying the highest-priority notice first.
 struct MacComposerStatusLineView: View {
     let status: MacComposerStatusLine
     let isSchedulingContinue: Bool
@@ -172,10 +173,35 @@ struct MacComposerStatusLineView: View {
     let onStop: (() -> Void)?
     let onOpenFullWeb: () -> Void
     let onDismissDictationError: () -> Void
+    let onOpenInspectorInfo: (() -> Void)?
+    let onClearRecoveredDraft: (() -> Void)?
+    let onDismissRecoveredDraft: (() -> Void)?
 
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    init(
+        status: MacComposerStatusLine,
+        isSchedulingContinue: Bool,
+        isDisabled: Bool,
+        onScheduleContinue: @escaping () -> Void,
+        onStop: (() -> Void)? = nil,
+        onOpenFullWeb: @escaping () -> Void,
+        onDismissDictationError: @escaping () -> Void,
+        onOpenInspectorInfo: (() -> Void)? = nil,
+        onClearRecoveredDraft: (() -> Void)? = nil,
+        onDismissRecoveredDraft: (() -> Void)? = nil
+    ) {
+        self.status = status
+        self.isSchedulingContinue = isSchedulingContinue
+        self.isDisabled = isDisabled
+        self.onScheduleContinue = onScheduleContinue
+        self.onStop = onStop
+        self.onOpenFullWeb = onOpenFullWeb
+        self.onDismissDictationError = onDismissDictationError
+        self.onOpenInspectorInfo = onOpenInspectorInfo
+        self.onClearRecoveredDraft = onClearRecoveredDraft
+        self.onDismissRecoveredDraft = onDismissRecoveredDraft
+    }
 
-    private var tint: Color {
+    private var iconTint: Color {
         switch status.tone {
         case .orange: return Color(nsColor: .systemOrange)
         case .red: return Color(nsColor: .systemRed)
@@ -183,20 +209,28 @@ struct MacComposerStatusLineView: View {
         }
     }
 
+    private var textColor: Color {
+        switch status.tone {
+        case .red: return Color(nsColor: .systemRed)
+        case .orange: return .primary
+        case .secondary: return .secondary
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             if status.showProgress {
                 ProgressView()
                     .controlSize(.mini)
             } else {
                 Image(systemName: status.systemImage)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(tint)
+                    .font(.caption)
+                    .foregroundStyle(iconTint)
             }
 
             Text(status.text)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(status.tone == .secondary ? .secondary : .primary)
+                .font(.caption)
+                .foregroundStyle(textColor)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .help(status.text)
@@ -205,15 +239,15 @@ struct MacComposerStatusLineView: View {
 
             if status.showsScheduleContinue {
                 if status.isContinueScheduled {
-                    Label("Scheduled", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.medium))
+                    Label("Scheduled", systemImage: "checkmark")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
                     Button(isSchedulingContinue ? "Scheduling…" : "Continue after reset") {
                         onScheduleContinue()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .buttonStyle(.link)
+                    .font(.caption)
                     .disabled(isDisabled || isSchedulingContinue)
                     .accessibilityIdentifier("macNativeChat.rateLimit.scheduleButton")
                 }
@@ -221,35 +255,272 @@ struct MacComposerStatusLineView: View {
 
             if status.showsStopAction, let onStop {
                 Button("Stop", role: .destructive, action: onStop)
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(Color(nsColor: .systemRed))
                     .disabled(isDisabled)
                     .accessibilityIdentifier("macNativeChat.statusLine.stopButton")
             }
 
+            if status.showsOpenInspectorInfoAction, let onOpenInspectorInfo {
+                Button("Details", action: onOpenInspectorInfo)
+                    .buttonStyle(.link)
+                    .font(.caption)
+                    .disabled(isDisabled)
+                    .accessibilityIdentifier("macNativeChat.statusLine.infoButton")
+            }
+
+            if status.showsClearRecoveredDraftAction, let onClearRecoveredDraft {
+                Button("Clear", action: onClearRecoveredDraft)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(Color(nsColor: .systemRed))
+                    .disabled(isDisabled)
+                    .accessibilityIdentifier("macNativeChat.draftRecovered.clearButton")
+            }
+
+            if status.showsDismissRecoveredDraftAction, let onDismissRecoveredDraft {
+                Button {
+                    onDismissRecoveredDraft()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(isDisabled)
+                .help("Dismiss notice")
+                .accessibilityLabel("Dismiss recovered draft notice")
+                .accessibilityIdentifier("macNativeChat.draftRecovered.dismissButton")
+            }
+
             if status.showsDismissDictationError {
                 Button("Dismiss", action: onDismissDictationError)
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                     .accessibilityIdentifier("macNativeChat.statusLine.dismissButton")
             }
 
             if status.showsOpenFullWebAction {
                 Button("Open Full Web", action: onOpenFullWeb)
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .buttonStyle(.link)
+                    .font(.caption)
                     .disabled(isDisabled)
                     .accessibilityIdentifier("macNativeChat.statusLine.fullWebButton")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 6)
-        .background(tint.opacity(colorSchemeContrast == .increased ? 0.16 : 0.08))
-        .overlay(alignment: .top) {
-            Divider()
-        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("macNativeChat.composerStatusLine.\(status.id)")
+    }
+}
+
+// MARK: - Composer Always-Visible Approval Mode Indicator & Explanation Popover (PA-436)
+
+/// Always-visible approval mode control inside the floating chat composer (PA-436).
+/// Replaces the temporary toolbar Auto-approve / Edits auto-approved label on chat views.
+///
+/// - Normal: `"Ask first"` in calm secondary text with a shield icon.
+/// - Active auto-approve / edits auto-approved: orange label with warning shield icon.
+/// - Clicking opens an explanation popover (and explicit mode picker strictly where
+///   live backend mode switching is already supported). Never introduces a new bypass toggle.
+struct MacComposerApprovalModeButton: View {
+    let presentation: MacComposerApprovalModePresentation
+    let availableModes: [NativeAgentModeInfo]
+    let isDisabled: Bool
+    let onPickAgentMode: ((String) -> Void)?
+    let onOpenInspectorInfo: (() -> Void)?
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @State private var showingPopover = false
+    @State private var isHovered = false
+
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var foregroundColor: Color {
+        if presentation.isWarning {
+            return Color(nsColor: .systemOrange)
+        }
+        return isHovered ? .primary : .secondary
+    }
+
+    private var hoverFill: Color {
+        if presentation.isWarning {
+            if isHovered {
+                return Color(nsColor: .systemOrange).opacity(isIncreaseContrast ? 0.22 : 0.14)
+            }
+            return isIncreaseContrast ? Color(nsColor: .systemOrange).opacity(0.12) : .clear
+        }
+        return isHovered ? Color.primary.opacity(0.07) : .clear
+    }
+
+    var body: some View {
+        Button {
+            guard !isDisabled else { return }
+            showingPopover.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: presentation.systemImage)
+                    .font(.caption.weight(presentation.isWarning ? .semibold : .regular))
+                Text(presentation.label)
+                    .font(.callout.weight(presentation.isWarning ? .medium : .regular))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(foregroundColor)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(
+                hoverFill,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .overlay {
+                if presentation.isWarning && isIncreaseContrast {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Color(nsColor: .systemOrange).opacity(0.70), lineWidth: 1)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .popover(isPresented: $showingPopover, arrowEdge: .top) {
+            MacComposerApprovalModePopover(
+                presentation: presentation,
+                availableModes: availableModes,
+                onPickAgentMode: { modeID in
+                    showingPopover = false
+                    onPickAgentMode?(modeID)
+                },
+                onOpenInspectorInfo: onOpenInspectorInfo.map { openInfo in
+                    {
+                        showingPopover = false
+                        openInfo()
+                    }
+                }
+            )
+        }
+        .onChange(of: isDisabled) { _, disabled in
+            if disabled { showingPopover = false }
+        }
+        .help(presentation.explanation)
+        .accessibilityLabel(presentation.accessibilityLabel)
+        .accessibilityValue(presentation.accessibilityValue)
+        .accessibilityHint(presentation.accessibilityHint)
+        .accessibilityIdentifier("macNativeChat.approvalModeButton")
+    }
+}
+
+struct MacComposerApprovalModePopover: View {
+    let presentation: MacComposerApprovalModePresentation
+    let availableModes: [NativeAgentModeInfo]
+    let onPickAgentMode: ((String) -> Void)?
+    let onOpenInspectorInfo: (() -> Void)?
+
+    private var accentTint: Color {
+        presentation.isWarning ? Color(nsColor: .systemOrange) : .primary
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: presentation.systemImage)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(presentation.isWarning ? Color(nsColor: .systemOrange) : Color.secondary)
+                Text(presentation.headline)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(accentTint)
+                Spacer(minLength: 8)
+                if let onOpenInspectorInfo {
+                    Button("Open Info", action: onOpenInspectorInfo)
+                        .buttonStyle(.link)
+                        .font(.caption)
+                        .accessibilityIdentifier("macNativeChat.approvalPopover.openInfo")
+                }
+            }
+
+            Text(presentation.explanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+
+            if !presentation.additionalDetails.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(presentation.additionalDetails.enumerated()), id: \.offset) { _, detail in
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+
+            if presentation.supportsModeSelection,
+               !availableModes.isEmpty,
+               let onPickAgentMode {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Agent Mode")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    ForEach(availableModes) { mode in
+                        let isCurrent = mode.id == presentation.currentModeID
+                        Button {
+                            onPickAgentMode(mode.id)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(mode.name)
+                                        .font(.callout.weight(isCurrent ? .semibold : .regular))
+                                        .foregroundStyle(.primary)
+                                    if mode.isAutoApproving {
+                                        Text("Auto-approves")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(Color(nsColor: .systemOrange))
+                                    }
+                                    Spacer(minLength: 8)
+                                    if isCurrent {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                if !mode.description.isEmpty {
+                                    Text(mode.description)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .multilineTextAlignment(.leading)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                isCurrent ? Color.primary.opacity(0.06) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("macNativeChat.approvalPopover.mode.\(mode.id)")
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 320, alignment: .leading)
+        .accessibilityIdentifier("macNativeChat.approvalModePopover")
     }
 }
 
