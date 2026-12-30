@@ -1249,32 +1249,25 @@ public enum MacFastPathPolicy {
     }
 
     /// Computes the macOS window title when Native Fast-Path is visible, always redacting
-    /// to `"PocketAgent"` while locked via `AppLockPolicy`.
+    /// to `"PocketAgent"` while locked via `AppLockPolicy` and never using the app name
+    /// while unlocked (PA-433).
     public static func effectiveNativeWindowTitle(
         profileName: String?,
         selectedTarget: FastPathTargetSelection?,
         isLocked: Bool,
         isShowingMissionControl: Bool = false
     ) -> WindowTitlePayload {
-        guard !isLocked else { return .defaultTitle }
-        let raw: WindowTitlePayload
-        if isShowingMissionControl {
-            let subtitle = (profileName?.isEmpty == false) ? profileName : nil
-            raw = WindowTitlePayload(title: "Mission Control", subtitle: subtitle)
-        } else if let selectedTarget {
-            let subtitle: String?
-            if let profileName, !profileName.isEmpty {
-                subtitle = "\(profileName) · \(selectedTarget.subtitle)"
-            } else {
-                subtitle = selectedTarget.subtitle
-            }
-            raw = WindowTitlePayload(title: selectedTarget.displayTitle, subtitle: subtitle)
-        } else if let profileName, !profileName.isEmpty {
-            raw = WindowTitlePayload(title: WindowTitleConstants.defaultTitle, subtitle: profileName)
-        } else {
-            raw = .defaultTitle
-        }
-        return AppLockPolicy.effectiveWindowTitle(raw, isLocked: isLocked)
+        MacToolbarModel.resolveTitle(
+            isLocked: isLocked,
+            hasActiveProfile: true,
+            profileName: profileName,
+            profileHost: nil,
+            selectedHostLabel: nil,
+            isHub: false,
+            isShowingNativeFastPath: true,
+            isShowingMissionControl: isShowingMissionControl,
+            selectedTarget: selectedTarget
+        ).windowTitlePayload
     }
 
     /// True when handing off from Native Fast-Path to `WKWebView` on HTTP 401 should

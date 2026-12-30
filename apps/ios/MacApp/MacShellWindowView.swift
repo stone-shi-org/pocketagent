@@ -125,6 +125,22 @@ public final class MacShellWindowBridgeController: ObservableObject {
     /// Same-origin URL representing the currently selected native target (or inspected session)
     /// so `MacWorkspaceInspectorView`, toolbar badges, and Route Handoff QR stay synchronized.
     @Published public var nativeTargetURL: URL?
+    /// Latest window title/subtitle reported by `WKWebView` via `setWindowTitle`.
+    @Published public var webWindowTitle: WindowTitlePayload?
+    /// Current native PTY terminal font size (pt), synchronized for the window More menu.
+    @Published public var terminalFontSizePt: Int = MacTerminalFontZoom.defaultFontSizePt
+    /// Current Notes folder tree visibility, synchronized for the window More menu.
+    @Published public var notesShowsSidebar: Bool = true
+    /// True when the active embedded Note can enter Quick Edit.
+    @Published public var notesCanQuickEdit: Bool = false
+    /// True when the active embedded Note has wikilink back-history.
+    @Published public var notesCanNavigateBack: Bool = false
+    /// Number of annotations on the active embedded Note.
+    @Published public var notesAnnotationCount: Int = 0
+    /// True when the active embedded Note is showing its Annotations panel.
+    @Published public var notesShowsAnnotations: Bool = false
+    /// True when the active embedded Note is eligible for on-device summarization.
+    @Published public var notesCanSummarize: Bool = false
 
     var navigateHandler: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
     var dispatchDiffAskAgentHandler: (@MainActor (DiffViewerAskAgentPayload) -> Bool)?
@@ -134,7 +150,64 @@ public final class MacShellWindowBridgeController: ObservableObject {
     var pendingNavigation: PendingWebNavigation?
     var pendingChromeAction: NativeChromeActionPayload?
 
+    // Per-window surface action closures registered by the active embedded detail view
+    // so the single window toolbar's More menu acts on this exact window without duplicates.
+    var terminalZoomInHandler: (@MainActor () -> Void)?
+    var terminalZoomOutHandler: (@MainActor () -> Void)?
+    var terminalZoomResetHandler: (@MainActor () -> Void)?
+    var terminalShowLinksHandler: (@MainActor () -> Void)?
+    var terminalSummarizeHandler: (@MainActor () -> Void)?
+
+    var notesToggleSidebarHandler: (@MainActor () -> Void)?
+    var notesRefreshVaultHandler: (@MainActor () -> Void)?
+    var notesQuickEditHandler: (@MainActor () -> Void)?
+    var notesToggleAnnotationsHandler: (@MainActor () -> Void)?
+    var notesNavigateBackHandler: (@MainActor () -> Void)?
+    var notesReloadNoteHandler: (@MainActor () -> Void)?
+    var notesSummarizeNoteHandler: (@MainActor () -> Void)?
+
+    var docWorkspaceRefreshHandler: (@MainActor () -> Void)?
+
     public init() {}
+
+    public func clearTerminalSurfaceActions() {
+        terminalZoomInHandler = nil
+        terminalZoomOutHandler = nil
+        terminalZoomResetHandler = nil
+        terminalShowLinksHandler = nil
+        terminalSummarizeHandler = nil
+        terminalFontSizePt = MacTerminalFontZoom.defaultFontSizePt
+    }
+
+    public func clearNotesBrowserSurfaceActions() {
+        notesToggleSidebarHandler = nil
+        notesRefreshVaultHandler = nil
+        notesShowsSidebar = true
+    }
+
+    public func clearNoteReaderSurfaceActions() {
+        notesQuickEditHandler = nil
+        notesToggleAnnotationsHandler = nil
+        notesNavigateBackHandler = nil
+        notesReloadNoteHandler = nil
+        notesSummarizeNoteHandler = nil
+        notesCanQuickEdit = false
+        notesCanNavigateBack = false
+        notesAnnotationCount = 0
+        notesShowsAnnotations = false
+        notesCanSummarize = false
+    }
+
+    public func clearDocWorkspaceSurfaceActions() {
+        docWorkspaceRefreshHandler = nil
+    }
+
+    public func clearAllSurfaceActions() {
+        clearTerminalSurfaceActions()
+        clearNotesBrowserSurfaceActions()
+        clearNoteReaderSurfaceActions()
+        clearDocWorkspaceSurfaceActions()
+    }
 
     public var isKeyWindow: Bool {
         attachedWindow?.isKeyWindow == true
@@ -652,6 +725,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             bridgeController.dispatchChromeActionHandler = nil
             bridgeController.reloadHandler = nil
             bridgeController.currentURL = nil
+            bridgeController.webWindowTitle = nil
             if !bridgeController.isNativeFastPathActive {
                 bridgeController.loadedProfileID = nil
                 appState.updateShellWindow(id: shellWindowID, profileID: nil, isBreakout: isBreakout)
@@ -731,6 +805,7 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             webView.underPageBackgroundColor = .windowBackgroundColor
             bridgeController.loadedProfileID = profile.id
             bridgeController.currentURL = targetURL
+            bridgeController.webWindowTitle = nil
             appState.updateShellWindow(id: shellWindowID, profileID: profile.id, isBreakout: isBreakout)
 
             let ucc = webView.configuration.userContentController
@@ -895,10 +970,21 @@ struct MacWebViewRepresentable: NSViewRepresentable {
         }
 
         private func applyWindowTitle(_ payload: WindowTitlePayload) {
+            if appState.isLocked || !appState.isAuthenticated {
+                bridgeController.webWindowTitle = nil
+            } else {
+                bridgeController.webWindowTitle = payload
+            }
             if isHiddenForFastPath && !appState.isLocked {
                 return
             }
-            let effective = AppLockPolicy.effectiveWindowTitle(payload, isLocked: appState.isLocked)
+            let effective = MacToolbarModel.normalizeWebWindowTitle(
+                payload,
+                profileName: profile.name,
+                profileHost: profile.origin?.host,
+                handoffReason: nil,
+                isLocked: appState.isLocked
+            )
             let window = webView?.window ?? bridgeController.attachedWindow
             window?.title = effective.title
             window?.subtitle = effective.subtitle ?? ""
@@ -1567,6 +1653,7 @@ public struct MacShellWindowView: View {
     @State private var activeToast: NativeToastPayload?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var dragStartRatio: Double?
+    @State private var showingStopSessionConfirmation = false
 
     public init(appState: MacAppState, launchRequest: WindowLaunchRequest? = nil) {
         self.appState = appState
@@ -1689,11 +1776,134 @@ public struct MacShellWindowView: View {
             && fastPathRouter.shouldShowNativeSurface
     }
 
-    private var showReturnToNativeHomeBar: Bool {
-        activeProfile != nil
-            && !isShowingNativeFastPath
-            && !appState.isLocked
-            && fastPathRouter.canReturnToNativeHome
+    private var activeWebHandoffReason: WebViewHandoffReason? {
+        if case .webView(let reason) = fastPathRouter.activeSurface {
+            return reason
+        }
+        return nil
+    }
+
+    private var activeToolbarSurface: MacToolbarSurfaceKind {
+        MacToolbarModel.resolveSurface(
+            hasActiveProfile: activeProfile != nil,
+            isShowingNativeFastPath: isShowingNativeFastPath,
+            isShowingMissionControl: fastPathRouter.isShowingMissionControl,
+            selectedTarget: fastPathRouter.selectedTarget
+        )
+    }
+
+    private var resolvedToolbarTitle: MacToolbarTitlePresentation {
+        MacToolbarModel.resolveTitle(
+            isLocked: appState.isLocked,
+            hasActiveProfile: activeProfile != nil,
+            profileName: activeProfile?.name,
+            profileHost: activeProfile?.origin?.host,
+            selectedHostLabel: nativeHomeStore.selectedHostLabel,
+            isHub: activeProfile?.kind == .hub,
+            isShowingNativeFastPath: isShowingNativeFastPath,
+            isShowingMissionControl: fastPathRouter.isShowingMissionControl,
+            selectedTarget: fastPathRouter.selectedTarget,
+            sessionMetadata: nativeChatStore.sessionMetadata,
+            plannerMetadata: nativeChatStore.plannerMetadata,
+            attachedDocWorkspace: nativeChatStore.attachedDocWorkspace,
+            terminalSessionID: nativeTerminalStore.activeSessionID,
+            terminalTitle: nativeTerminalStore.title,
+            activeNoteVaultID: notesBrowserStore.activeDocument?.vaultID,
+            activeNoteHostID: notesBrowserStore.activeDocument?.hostID,
+            activeNoteTitle: notesBrowserStore.activeDocument?.title,
+            activeVaultName: notesBrowserStore.activeVault?.name,
+            activeVaultGitBranch: notesBrowserStore.activeVault?.gitBranch,
+            activeDocWorkspaceID: docWorkspacesStore.activeWorkspace?.workspaceID,
+            activeDocWorkspaceName: docWorkspacesStore.activeWorkspace?.name,
+            activeDocWorkspaceFolder: docWorkspacesStore.currentFolderPath,
+            projects: nativeHomeStore.projects,
+            webWindowTitle: bridgeController.webWindowTitle,
+            webHandoffReason: activeWebHandoffReason
+        )
+    }
+
+    private var resolvedToolbarHostID: String? {
+        if isShowingNativeFastPath {
+            return fastPathRouter.selectedTarget?.hostID ?? nativeHomeStore.selectedHostID
+        }
+        return MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
+    }
+
+    private var resolvedToolbarHostBadge: HostColorBadgeInfo? {
+        guard !appState.isLocked, let profile = activeProfile else { return nil }
+        return HostColorTagResolver.resolveBadge(for: profile, hostID: resolvedToolbarHostID)
+    }
+
+    private var toolbarAttentionItems: [MacToolbarAttentionItem] {
+        MacToolbarModel.buildAttentionItems(
+            isLocked: appState.isLocked,
+            surface: activeToolbarSurface,
+            selectedTarget: fastPathRouter.selectedTarget,
+            sessionMetadata: nativeChatStore.sessionMetadata,
+            effectiveModeID: nativeChatStore.effectiveModeID,
+            currentModeLabel: nativeChatStore.currentModeInfo?.name ?? nativeChatStore.effectiveModeID,
+            plannerMetadata: nativeChatStore.plannerMetadata,
+            attachedDocWorkspace: nativeChatStore.attachedDocWorkspace,
+            terminalSessionID: nativeTerminalStore.activeSessionID,
+            terminalSkipPermissionsEnabled: nativeTerminalStore.skipPermissionsEnabled,
+            hasActiveWebVoiceLease: appState.audioCoordinator.hasActiveWebVoiceLease,
+            activeMicOwner: appState.audioCoordinator.activeMicOwner,
+            isMeetingRecording: appState.meetingRecorder.isRecording,
+            isMeetingRecordingPaused: appState.meetingRecorder.isPaused,
+            meetingElapsedText: appState.meetingRecorder.formattedElapsedTotal
+        )
+    }
+
+    private var toolbarStandingNotices: [NativeDisclosureItem] {
+        guard !appState.isLocked else { return [] }
+        switch activeToolbarSurface {
+        case .codingSession:
+            guard case .codingSession(let sid, _, _, let fallbackAgent, _, _, let fallbackSkip) = fastPathRouter.selectedTarget else {
+                return []
+            }
+            let matchingMeta = (nativeChatStore.sessionMetadata?.id == sid) ? nativeChatStore.sessionMetadata : nil
+            return NativeDisclosureBuilder.buildCodingSessionDisclosures(
+                session: matchingMeta,
+                currentModeID: matchingMeta != nil ? nativeChatStore.effectiveModeID : nil,
+                currentModeLabel: matchingMeta != nil ? (nativeChatStore.currentModeInfo?.name ?? nativeChatStore.effectiveModeID) : nil,
+                fallbackSkipPermissions: fallbackSkip,
+                fallbackAgentDisplayName: fallbackAgent
+            )
+        case .plannerChat:
+            guard case .plannerChat(let cid, _, _, _, let fallbackSkip) = fastPathRouter.selectedTarget else {
+                return []
+            }
+            let matchingMeta = (nativeChatStore.plannerMetadata?.id == cid) ? nativeChatStore.plannerMetadata : nil
+            return NativeDisclosureBuilder.buildPlannerChatDisclosures(
+                chat: matchingMeta,
+                attachedDocWorkspace: matchingMeta != nil ? nativeChatStore.attachedDocWorkspace : nil,
+                fallbackSkipToolApprovals: fallbackSkip
+            )
+        default:
+            return []
+        }
+    }
+
+    private var toolbarCapabilities: MacToolbarCapabilities {
+        MacToolbarModel.resolveCapabilities(
+            isLocked: appState.isLocked,
+            hasActiveProfile: activeProfile != nil,
+            isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+            isShowingNativeFastPath: isShowingNativeFastPath,
+            canReturnToNativeHome: fastPathRouter.canReturnToNativeHome,
+            isShowingMissionControl: fastPathRouter.isShowingMissionControl,
+            selectedTarget: fastPathRouter.selectedTarget,
+            effectiveInspectorURL: bridgeController.effectiveInspectorURL,
+            sessionMetadata: nativeChatStore.sessionMetadata,
+            sessionIsLive: nativeChatStore.sessionIsLive,
+            plannerMetadata: nativeChatStore.plannerMetadata,
+            sharedBrowser: nativeChatStore.sharedBrowser,
+            artifactsSupported: nativeChatStore.artifactsSupported,
+            artifactsTotalCount: nativeChatStore.artifactsTotalCount,
+            primaryArtifactCount: nativeChatStore.primaryArtifactCount,
+            terminalSessionID: nativeTerminalStore.activeSessionID,
+            terminalIsAlive: nativeTerminalStore.isSessionAlive
+        )
     }
 
     private var targetURL: URL? {
@@ -1837,184 +2047,170 @@ public struct MacShellWindowView: View {
                     )
                     let primaryWidth = showDocked ? CGFloat(widths.primaryWidth) : proxy.size.width
                     HStack(spacing: 0) {
-                        VStack(spacing: 0) {
-                            if showReturnToNativeHomeBar {
-                                nativeReturnHeaderBar(for: profile)
+                        ZStack {
+                            if fastPathRouter.shouldMountWebView {
+                                MacWebViewRepresentable(
+                                    shellWindowID: shellWindowID,
+                                    isBreakout: isBreakoutWindow,
+                                    isHiddenForFastPath: isShowingNativeFastPath,
+                                    profile: profile,
+                                    initialURL: url,
+                                    appState: appState,
+                                    bridgeController: bridgeController,
+                                    voiceModeStore: voiceModeStore,
+                                    onOpenNewWindow: { newURL in
+                                        let req = WindowLaunchRequest(
+                                            profileID: profile.id,
+                                            urlString: newURL.absoluteString,
+                                            isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
+                                        )
+                                        openWindow(id: WindowLaunchRequest.sceneID, value: req)
+                                    },
+                                    onShowServerSwitcher: {
+                                        showServerSwitcher = true
+                                    },
+                                    onOpenAttentionInbox: { section in
+                                        presentAttentionInbox(section: section)
+                                    },
+                                    onOpenDiffViewer: { diffReq in
+                                        presentDiffViewer(diffReq)
+                                    },
+                                    onToast: { toast in
+                                        showToast(toast)
+                                    },
+                                    onLoadError: { err in
+                                        loadError = err
+                                    },
+                                    onDidFinishLoad: {
+                                        fastPathRouter.markWebViewReady()
+                                    },
+                                    onAuthenticationChanged: { authenticated in
+                                        if !authenticated {
+                                            handleFastPathSignedOut(shouldReloadWeb: false, profile: profile)
+                                        }
+                                    }
+                                )
+                                .opacity(isShowingNativeFastPath ? 0 : 1)
+                                .allowsHitTesting(!isShowingNativeFastPath)
+                                .accessibilityHidden(isShowingNativeFastPath)
                             }
 
-                            ZStack {
-                                if fastPathRouter.shouldMountWebView {
-                                    MacWebViewRepresentable(
-                                        shellWindowID: shellWindowID,
-                                        isBreakout: isBreakoutWindow,
-                                        isHiddenForFastPath: isShowingNativeFastPath,
-                                        profile: profile,
-                                        initialURL: url,
-                                        appState: appState,
-                                        bridgeController: bridgeController,
-                                        voiceModeStore: voiceModeStore,
-                                        onOpenNewWindow: { newURL in
-                                            let req = WindowLaunchRequest(
-                                                profileID: profile.id,
-                                                urlString: newURL.absoluteString,
-                                                isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
-                                            )
-                                            openWindow(id: WindowLaunchRequest.sceneID, value: req)
-                                        },
-                                        onShowServerSwitcher: {
-                                            showServerSwitcher = true
-                                        },
-                                        onOpenAttentionInbox: { section in
-                                            presentAttentionInbox(section: section)
-                                        },
-                                        onOpenDiffViewer: { diffReq in
-                                            presentDiffViewer(diffReq)
-                                        },
-                                        onToast: { toast in
-                                            showToast(toast)
-                                        },
-                                        onLoadError: { err in
-                                            loadError = err
-                                        },
-                                        onDidFinishLoad: {
-                                            fastPathRouter.markWebViewReady()
-                                        },
-                                        onAuthenticationChanged: { authenticated in
-                                            if !authenticated {
-                                                handleFastPathSignedOut(shouldReloadWeb: false, profile: profile)
-                                            }
+                            if isShowingNativeFastPath {
+                                MacNativeHomeView(
+                                    appState: appState,
+                                    router: fastPathRouter,
+                                    homeStore: nativeHomeStore,
+                                    chatStore: nativeChatStore,
+                                    terminalStore: nativeTerminalStore,
+                                    missionControlStore: missionControlStore,
+                                    usageStore: usageStore,
+                                    notesStore: notesBrowserStore,
+                                    noteEditorStore: noteEditorStore,
+                                    annotationsStore: noteAnnotationsStore,
+                                    docWorkspacesStore: docWorkspacesStore,
+                                    bridgeController: bridgeController,
+                                    profile: profile,
+                                    onOpenWebRoute: { hashRoute, reason in
+                                        handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
+                                    },
+                                    onOpenInNewWindow: { hashRoute in
+                                        openRouteInNewWindow(hashRoute, profile: profile)
+                                    },
+                                    onOpenDiffViewer: { diffReq, target in
+                                        if let target, fastPathRouter.selectedTarget != target {
+                                            fastPathRouter.selectNativeTarget(target)
                                         }
-                                    )
-                                    .opacity(isShowingNativeFastPath ? 0 : 1)
-                                    .allowsHitTesting(!isShowingNativeFastPath)
-                                    .accessibilityHidden(isShowingNativeFastPath)
-                                }
-
-                                if isShowingNativeFastPath {
-                                    MacNativeHomeView(
-                                        appState: appState,
-                                        router: fastPathRouter,
-                                        homeStore: nativeHomeStore,
-                                        chatStore: nativeChatStore,
-                                        terminalStore: nativeTerminalStore,
-                                        missionControlStore: missionControlStore,
-                                        usageStore: usageStore,
-                                        notesStore: notesBrowserStore,
-                                        noteEditorStore: noteEditorStore,
-                                        annotationsStore: noteAnnotationsStore,
-                                        docWorkspacesStore: docWorkspacesStore,
-                                        bridgeController: bridgeController,
-                                        profile: profile,
-                                        isInspectorOpen: inspectorStore.isInspectorOpen,
-                                        onOpenWebRoute: { hashRoute, reason in
-                                            handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
-                                        },
-                                        onOpenInNewWindow: { hashRoute in
-                                            openRouteInNewWindow(hashRoute, profile: profile)
-                                        },
-                                        onOpenDiffViewer: { diffReq, target in
-                                            if let target, fastPathRouter.selectedTarget != target {
-                                                fastPathRouter.selectNativeTarget(target)
-                                            }
-                                            presentDiffViewer(diffReq)
-                                        },
-                                        onOpenFileBrowser: { fileReq in
-                                            presentFileBrowser(fileReq)
-                                        },
-                                        onOpenBrowser: { browserReq in
-                                            presentSharedBrowser(browserReq)
-                                        },
-                                        onOpenBrowserPicker: { hostID in
-                                            presentSharedBrowser(nil, hostIDOverride: hostID)
-                                        },
-                                        onOpenVoiceMode: {
-                                            presentVoiceMode(MacVoiceModeOpenPayload(
-                                                mode: nil,
-                                                hostLabel: nativeHomeStore.selectedHostLabel ?? profile.name,
-                                                triggerWebStart: !voiceModeStore.voiceHUD.voice.active
-                                            ))
-                                        },
-                                        onOpenMeetingRecorder: { hostID in
-                                            presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
-                                        },
-                                        onOpenOpsConsole: { tab, hostID in
-                                            presentOpsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID))
-                                        },
-                                        onOpenMissionInspector: { card, tab in
-                                            openInspectorForMissionCard(card, tab: tab, profile: profile)
-                                        },
-                                        onOpenFilesInspector: {
-                                            guard !appState.isLocked else { return }
-                                            syncInspectorTargetURL(for: profile)
-                                            inspectorStore.openInspector(tab: .code, isLocked: appState.isLocked)
-                                        },
-                                        onToggleInspector: {
-                                            guard !appState.isLocked else { return }
-                                            syncInspectorTargetURL(for: profile)
-                                            inspectorStore.toggleInspector(isLocked: appState.isLocked)
-                                        },
-                                        onOpenWorktreeManager: { hostID in
-                                            worktreeManagerInitialHostID = hostID
-                                            showWorktreeManager = true
-                                        },
-                                        onOpenServerSwitcher: {
-                                            showServerSwitcher = true
-                                        },
-                                        onOpenGlobalSearch: {
-                                            guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else { return }
-                                            showGlobalSearch = true
-                                        },
-                                        onOpenAttentionInbox: { section in
-                                            presentAttentionInbox(section: section)
-                                        },
-                                        onOpenNewSession: { kind, hostID, prefillCwd in
-                                            presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: prefillCwd)
-                                        },
-                                        onAskVaultAI: { vaultID, promptText, hostID in
-                                            handleAskVaultAI(
-                                                vaultID: vaultID,
-                                                promptText: promptText,
-                                                hostID: hostID,
-                                                profile: profile
-                                            )
-                                        },
-                                        onStartFlashcardStudy: { req in
-                                            presentFlashcardStudy(req)
-                                        },
-                                        onOpenOfflineReader: {
-                                            presentOfflineReader()
-                                        },
-                                        onOpenImportTriage: { req in
-                                            presentImportTriage(req)
-                                        },
-                                        onShareRouteQR: { payload, serverName, badge in
-                                            guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
-                                            routeHandoffItem = MacRouteHandoffSheetItem(
-                                                payload: payload,
-                                                serverName: serverName,
-                                                colorBadge: badge
-                                            )
-                                        },
-                                        onToast: { toast in
-                                            showToast(toast)
-                                        },
-                                        onTurnCompleted: {
-                                            inspectorStore.notifyAdjacentTurnCompleted(isLocked: appState.isLocked)
-                                        }
-                                    )
-                                    .zIndex(1)
-                                    .task(id: "\(profile.id.uuidString):\(fastPathRouter.warmupState.rawValue)") {
-                                        // Silently pre-warm `WKWebView` off-screen strictly after the
-                                        // initial SwiftUI fast-path frame has rendered (PA-418).
-                                        guard fastPathRouter.shouldShowNativeSurface,
-                                              fastPathRouter.warmupState == .idle,
-                                              !appState.isLocked else { return }
-                                        try? await Task.sleep(nanoseconds: 120_000_000)
-                                        guard !Task.isCancelled,
-                                              !appState.isLocked,
-                                              fastPathRouter.shouldShowNativeSurface else { return }
-                                        fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile: true)
+                                        presentDiffViewer(diffReq)
+                                    },
+                                    onOpenFileBrowser: { fileReq in
+                                        presentFileBrowser(fileReq)
+                                    },
+                                    onOpenBrowser: { browserReq in
+                                        presentSharedBrowser(browserReq)
+                                    },
+                                    onOpenBrowserPicker: { hostID in
+                                        presentSharedBrowser(nil, hostIDOverride: hostID)
+                                    },
+                                    onOpenVoiceMode: {
+                                        presentVoiceMode(MacVoiceModeOpenPayload(
+                                            mode: nil,
+                                            hostLabel: nativeHomeStore.selectedHostLabel ?? profile.name,
+                                            triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+                                        ))
+                                    },
+                                    onOpenMeetingRecorder: { hostID in
+                                        presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
+                                    },
+                                    onOpenOpsConsole: { tab, hostID in
+                                        presentOpsConsole(MacOpsConsoleRequest(tab: tab, hostID: hostID))
+                                    },
+                                    onOpenMissionInspector: { card, tab in
+                                        openInspectorForMissionCard(card, tab: tab, profile: profile)
+                                    },
+                                    onRequestStopSession: {
+                                        requestStopActiveSession()
+                                    },
+                                    onOpenWorktreeManager: { hostID in
+                                        worktreeManagerInitialHostID = hostID
+                                        showWorktreeManager = true
+                                    },
+                                    onOpenServerSwitcher: {
+                                        showServerSwitcher = true
+                                    },
+                                    onOpenGlobalSearch: {
+                                        guard AppLockPolicy.allowsGlobalSearchPresentation(isLocked: appState.isLocked) else { return }
+                                        showGlobalSearch = true
+                                    },
+                                    onOpenAttentionInbox: { section in
+                                        presentAttentionInbox(section: section)
+                                    },
+                                    onOpenNewSession: { kind, hostID, prefillCwd in
+                                        presentNewSessionSheet(kind: kind, hostID: hostID, prefillCwd: prefillCwd)
+                                    },
+                                    onAskVaultAI: { vaultID, promptText, hostID in
+                                        handleAskVaultAI(
+                                            vaultID: vaultID,
+                                            promptText: promptText,
+                                            hostID: hostID,
+                                            profile: profile
+                                        )
+                                    },
+                                    onStartFlashcardStudy: { req in
+                                        presentFlashcardStudy(req)
+                                    },
+                                    onOpenOfflineReader: {
+                                        presentOfflineReader()
+                                    },
+                                    onOpenImportTriage: { req in
+                                        presentImportTriage(req)
+                                    },
+                                    onShareRouteQR: { payload, serverName, badge in
+                                        guard AppLockPolicy.allowsRouteHandoffQR(isLocked: appState.isLocked) else { return }
+                                        routeHandoffItem = MacRouteHandoffSheetItem(
+                                            payload: payload,
+                                            serverName: serverName,
+                                            colorBadge: badge
+                                        )
+                                    },
+                                    onToast: { toast in
+                                        showToast(toast)
+                                    },
+                                    onTurnCompleted: {
+                                        inspectorStore.notifyAdjacentTurnCompleted(isLocked: appState.isLocked)
                                     }
+                                )
+                                .zIndex(1)
+                                .task(id: "\(profile.id.uuidString):\(fastPathRouter.warmupState.rawValue)") {
+                                    // Silently pre-warm `WKWebView` off-screen strictly after the
+                                    // initial SwiftUI fast-path frame has rendered (PA-418).
+                                    guard fastPathRouter.shouldShowNativeSurface,
+                                          fastPathRouter.warmupState == .idle,
+                                          !appState.isLocked else { return }
+                                    try? await Task.sleep(nanoseconds: 120_000_000)
+                                    guard !Task.isCancelled,
+                                          !appState.isLocked,
+                                          fastPathRouter.shouldShowNativeSurface else { return }
+                                    fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile: true)
                                 }
                             }
                         }
@@ -2124,34 +2320,6 @@ public struct MacShellWindowView: View {
                         .transition(.move(edge: .top).combined(with: .opacity))
                     }
 
-                    if (appState.meetingRecorder.isRecording || appState.meetingRecorder.isPaused)
-                        && meetingRecorderRequest == nil {
-                        Button {
-                            presentMeetingRecorder(MacMeetingRecorderOpenRequest())
-                        } label: {
-                            HStack(spacing: 8) {
-                                Circle()
-                                    .fill(appState.meetingRecorder.isRecording ? Color.red : Color.orange)
-                                    .frame(width: 8, height: 8)
-                                Text(appState.meetingRecorder.isRecording ? "Meeting" : "Paused")
-                                    .font(.caption.weight(.semibold))
-                                Text(appState.meetingRecorder.formattedElapsedTotal)
-                                    .font(.caption.monospacedDigit())
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.75)
-                            )
-                            .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                        .accessibilityIdentifier("macShell.activeMeetingPill")
-                    }
-
                     if let toast = activeToast {
                         HStack(spacing: 6) {
                             Image(systemName: toastIcon(toast.kind))
@@ -2218,214 +2386,37 @@ public struct MacShellWindowView: View {
             }
         }
         .frame(minWidth: 720, minHeight: 480)
+        .navigationTitle(resolvedToolbarTitle.title)
+        .navigationSubtitle(resolvedToolbarTitle.subtitle ?? "")
         .toolbar {
-            ToolbarItemGroup(placement: .automatic) {
-                if !appState.isLocked, let profile = activeProfile {
-                    if let badge = HostColorTagResolver.resolveBadge(
-                        for: profile,
-                        hostID: MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
-                            ?? (isShowingNativeFastPath ? nativeHomeStore.selectedHostID : nil)
-                    ) {
-                        MacHostColorBadgePill(badge: badge, compact: true)
-                    }
-
-                    if fastPathRouter.isFastPathEnabled {
-                        Button {
-                            if isShowingNativeFastPath {
-                                let route = fastPathRouter.selectedTarget?.fullWebHashRoute
-                                    ?? FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
-                                handoffToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
-                            } else {
-                                fastPathRouter.returnToNativeHome()
-                            }
-                        } label: {
-                            Label(
-                                isShowingNativeFastPath ? "Full Web" : "Native Home",
-                                systemImage: isShowingNativeFastPath ? "safari" : "sidebar.left"
-                            )
-                        }
-                        .disabled(!isShowingNativeFastPath && !fastPathRouter.canReturnToNativeHome)
-                        .help(isShowingNativeFastPath ? "Switch to Full Web View" : "Return to Native Home")
-                        .accessibilityIdentifier("macShell.fastPathModeToggle")
-                    }
-
-                    Button {
-                        presentAttentionInbox(section: nil)
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: appState.attentionInboxStore.totalBadgeCount > 0 ? "tray.full.fill" : "tray.full")
-                                .foregroundStyle(
-                                    appState.attentionInboxStore.approvals.isEmpty ? Color.secondary : Color.red
-                                )
-                            if appState.attentionInboxStore.totalBadgeCount > 0 {
-                                Circle()
-                                    .fill(appState.attentionInboxStore.approvals.isEmpty ? Color.accentColor : Color.red)
-                                    .frame(width: 6, height: 6)
-                                    .offset(x: 2, y: -1)
-                            }
-                        }
-                    }
-                    .help("Attention Inbox (⌘⇧I)")
-                    .accessibilityLabel("Attention Inbox")
-                    .accessibilityIdentifier("macShell.attentionInboxButton")
-
-                    Button {
-                        let hostID = isShowingNativeFastPath
-                            ? nativeHomeStore.selectedHostID
-                            : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
-                        let failedCI = !appState.attentionInboxStore.ciFailures.isEmpty
-                        presentOpsConsole(MacOpsConsoleRequest(tab: failedCI ? .ciBuilds : .cron, hostID: hostID))
-                    } label: {
-                        Image(systemName: "clock.badge.checkmark")
-                            .foregroundStyle(appState.attentionInboxStore.ciFailures.isEmpty ? Color.secondary : Color.red)
-                    }
-                    .help("Ops Console — Cron, Webhooks & CI (⌘⌥O)")
-                    .accessibilityLabel("Ops Console")
-                    .accessibilityIdentifier("macShell.opsConsoleButton")
-
-                    Button {
-                        presentNotes(MacNotesOpenRequest())
-                    } label: {
-                        Image(systemName: "book.closed")
-                            .foregroundStyle(.secondary)
-                    }
-                    .help("Notes (⌘⇧B)")
-                    .accessibilityLabel("Notes")
-                    .accessibilityIdentifier("macShell.notesButton")
-
-                    Button {
-                        presentSharedBrowser(nil)
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "globe")
-                                .foregroundStyle(
-                                    appState.attentionInboxStore.browserHelps.isEmpty ? Color.secondary : Color.orange
-                                )
-                            if !appState.attentionInboxStore.browserHelps.isEmpty {
-                                Circle()
-                                    .fill(Color.orange)
-                                    .frame(width: 6, height: 6)
-                                    .offset(x: 2, y: -1)
-                            }
-                        }
-                    }
-                    .help("Shared Browser (⌘⌥B)")
-                    .accessibilityLabel("Shared Browser")
-                    .accessibilityIdentifier("macShell.browserButton")
-
-                    Menu {
-                        Button {
-                            presentVoiceMode(MacVoiceModeOpenPayload(
-                                mode: voiceModeStore.voiceHUD.voice.mode,
-                                hostLabel: profile.name,
-                                triggerWebStart: !voiceModeStore.voiceHUD.voice.active
-                            ))
-                        } label: {
-                            Label("Voice Mode…", systemImage: "waveform.circle")
-                        }
-                        Button {
-                            let hostID = isShowingNativeFastPath
-                                ? nativeHomeStore.selectedHostID
-                                : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID
-                            presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
-                        } label: {
-                            Label(
-                                appState.meetingRecorder.isRecording
-                                    ? "Meeting Recorder (\(appState.meetingRecorder.formattedElapsedTotal))…"
-                                    : "Meeting Recorder…",
-                                systemImage: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform.badge.mic"
-                            )
-                        }
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform")
-                                .foregroundStyle(
-                                    appState.meetingRecorder.isRecording
-                                        ? Color.red
-                                        : (appState.audioCoordinator.hasActiveWebVoiceLease ? Color.green : Color.secondary)
-                                )
-                            if appState.meetingRecorder.isRecording
-                                || appState.meetingRecorder.isPaused
-                                || appState.audioCoordinator.hasActiveWebVoiceLease {
-                                Circle()
-                                    .fill(
-                                        appState.meetingRecorder.isRecording
-                                            ? Color.red
-                                            : (appState.meetingRecorder.isPaused ? Color.orange : Color.green)
-                                    )
-                                    .frame(width: 6, height: 6)
-                                    .offset(x: 2, y: -1)
-                            }
-                        }
-                    }
-                    .help("Voice Mode (⌘⇧V) & Meeting Recorder (⌘⌥R)")
-                    .accessibilityLabel("Voice and Meeting Recorder")
-                    .accessibilityIdentifier("macShell.voiceMenu")
-
-                    Menu {
-                        Button {
-                            presentNewSessionSheet(
-                                kind: .codingSession,
-                                hostID: isShowingNativeFastPath ? nativeHomeStore.selectedHostID : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID,
-                                prefillCwd: nil
-                            )
-                        } label: {
-                            Label("New Coding Session…", systemImage: "terminal")
-                        }
-                        Button {
-                            presentNewSessionSheet(
-                                kind: .pocketAgent,
-                                hostID: isShowingNativeFastPath ? nativeHomeStore.selectedHostID : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID,
-                                prefillCwd: nil
-                            )
-                        } label: {
-                            Label("New Pocket Agent Chat…", systemImage: "sparkles")
-                        }
-                    } label: {
-                        Image(systemName: "plus.circle")
-                    }
-                    .help("New Session or Pocket Agent Chat (⌘⇧N)")
-                    .accessibilityLabel("New Session")
-                    .accessibilityIdentifier("macShell.newSessionMenu")
-
-                    Button {
-                        syncInspectorTargetURL(for: profile)
-                        inspectorStore.toggleInspector(isLocked: appState.isLocked)
-                    } label: {
-                        Image(systemName: inspectorStore.isInspectorOpen ? "sidebar.right" : "sidebar.trailing")
-                            .foregroundStyle(inspectorStore.isInspectorOpen ? Color.accentColor : .secondary)
-                    }
-                    .help(inspectorStore.isInspectorOpen ? "Hide Workspace Inspector (⌘⌥I)" : "Show Workspace Inspector (⌘⌥I)")
-                    .accessibilityLabel("Toggle Inspector")
-
-                    Button {
-                        presentRouteHandoffQR(for: profile)
-                    } label: {
-                        Image(systemName: "qrcode")
-                    }
-                    .help("Share View as QR (zero-secret)")
-                    .accessibilityLabel("Share View as QR")
-
-                    Button {
-                        appState.keepAwakeManager.setUserToggle(!appState.keepAwakeManager.isUserToggleEnabled)
-                    } label: {
-                        Image(systemName: appState.keepAwakeManager.isAssertionActive ? "sun.max.fill" : "sun.max")
-                            .foregroundStyle(appState.keepAwakeManager.isAssertionActive ? .orange : .secondary)
-                    }
-                    .help(appState.keepAwakeManager.isAssertionActive ? "Keep Display Awake (On)" : "Keep Display Awake")
-                    .disabled(!appState.keepAwakeManager.canEnable)
-                    .accessibilityLabel("Keep Display Awake")
-
-                    Button {
-                        guard AppLockPolicy.allowsDiagnosticsPresentation(isLocked: appState.isLocked) else { return }
-                        showDiagnostics = true
-                    } label: {
-                        Image(systemName: "stethoscope")
-                    }
-                    .help("Diagnostics")
-                    .accessibilityLabel("Diagnostics")
-                }
+            shellToolbarContent
+        }
+        .alert(
+            activeToolbarSurface == .terminal
+                ? "Stop terminal \"\(nativeTerminalStore.title)\"?"
+                : "Terminate this session?",
+            isPresented: Binding(
+                get: { showingStopSessionConfirmation && !appState.isLocked },
+                set: { showingStopSessionConfirmation = $0 }
+            )
+        ) {
+            Button(
+                activeToolbarSurface == .terminal ? "Stop Session" : "Terminate",
+                role: .destructive
+            ) {
+                showingStopSessionConfirmation = false
+                performConfirmedStopActiveSession()
             }
+            .accessibilityIdentifier("macShell.confirmStopSessionButton")
+            Button("Cancel", role: .cancel) {
+                showingStopSessionConfirmation = false
+            }
+        } message: {
+            Text(
+                activeToolbarSurface == .terminal
+                    ? "The running shell process will be terminated. Conversation history stays saved."
+                    : "The agent will be stopped."
+            )
         }
         .background(
             MacShellWindowRegistrar(
@@ -3164,6 +3155,23 @@ public struct MacShellWindowView: View {
                     showToast(NativeToastPayload(kind: .info, message: "Open a coding session to browse workspace files."))
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenArtifactsActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
+                      AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                if let req = toolbarCapabilities.artifactsRequest {
+                    presentDiffViewer(req)
+                } else {
+                    showToast(NativeToastPayload(kind: .info, message: "Open a session or Pocket Agent chat to view artifacts."))
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacStopSessionActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil else { return }
+                if toolbarCapabilities.canStopSession {
+                    requestStopActiveSession()
+                } else {
+                    showToast(NativeToastPayload(kind: .info, message: "Open a live coding or terminal session to stop it."))
+                }
+            }
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenOpsConsoleActiveWindow)) { _ in
                 guard bridgeController.isKeyWindow, !appState.isLocked, activeProfile != nil,
                       AppLockPolicy.allowsOpsConsolePresentation(isLocked: appState.isLocked) else { return }
@@ -3275,6 +3283,8 @@ public struct MacShellWindowView: View {
                 bridgeController.nativeDiffAskAgentHandler = nil
                 bridgeController.pendingNavigation = nil
                 bridgeController.pendingChromeAction = nil
+                bridgeController.webWindowTitle = nil
+                bridgeController.clearAllSurfaceActions()
             }
     }
 
@@ -3397,6 +3407,8 @@ public struct MacShellWindowView: View {
         dismissTransientOverlaysAndClearInspector()
         bridgeController.pendingNavigation = nil
         bridgeController.nativeTargetURL = nil
+        bridgeController.webWindowTitle = nil
+        bridgeController.clearAllSurfaceActions()
         if newID == nil {
             fastPathRouter.handleServerDeleted(remainingEmpty: appState.serverStore.profiles.isEmpty)
             handleAllWindowStoresServerDeleted()
@@ -3410,6 +3422,8 @@ public struct MacShellWindowView: View {
     private func handleActiveProfileURLChanged() {
         bridgeController.pendingNavigation = nil
         bridgeController.nativeTargetURL = nil
+        bridgeController.webWindowTitle = nil
+        bridgeController.clearAllSurfaceActions()
         inspectedMissionCardURL = nil
         handleAllWindowStoresServerSwitched()
         dismissTransientOverlaysAndClearInspector()
@@ -3454,6 +3468,8 @@ public struct MacShellWindowView: View {
         dismissTransientOverlaysAndClearInspector()
         bridgeController.pendingNavigation = nil
         bridgeController.nativeTargetURL = nil
+        bridgeController.webWindowTitle = nil
+        bridgeController.clearAllSurfaceActions()
         clearAllWindowStores()
         if appState.isLocked {
             setAllWindowStoresLocked(true)
@@ -3469,6 +3485,8 @@ public struct MacShellWindowView: View {
             dismissTransientOverlaysAndClearInspector()
             bridgeController.pendingNavigation = nil
             bridgeController.nativeTargetURL = nil
+            bridgeController.webWindowTitle = nil
+            bridgeController.clearAllSurfaceActions()
             activeToast = nil
             loadError = nil
         }
@@ -3587,46 +3605,553 @@ public struct MacShellWindowView: View {
         voiceModeStore.handleServerDeleted()
     }
 
-    // MARK: - Native Fast-Path Coordination
+    // MARK: - One-Row Native Toolbar (Option A, PA-433)
 
-    private func nativeReturnHeaderBar(for profile: ServerProfile) -> some View {
-        let reason: WebViewHandoffReason
-        if case .webView(let r) = fastPathRouter.activeSurface {
-            reason = r
-        } else {
-            reason = .fullWebView
-        }
-        return HStack(spacing: 10) {
-            Button {
-                fastPathRouter.returnToNativeHome()
-            } label: {
-                Label("Native Home", systemImage: "chevron.left")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .accessibilityIdentifier("macShell.returnToNativeHomeButton")
-
-            if let badge = HostColorTagResolver.resolveBadge(
-                for: profile,
-                hostID: MacInspectorRouteParser.parse(url: bridgeController.currentURL).hostID
-            ) {
-                MacHostColorBadgePill(badge: badge, compact: true)
+    @ToolbarContentBuilder
+    private var shellToolbarContent: some ToolbarContent {
+        if !appState.isLocked, let profile = activeProfile {
+            if toolbarCapabilities.canReturnToNativeHome {
+                ToolbarItem(placement: .navigation) {
+                    Button {
+                        fastPathRouter.returnToNativeHome()
+                    } label: {
+                        Label("Native Home", systemImage: "chevron.left")
+                    }
+                    .help("Return to Native Home")
+                    .accessibilityIdentifier("macShell.returnToNativeHomeButton")
+                }
             }
 
-            Text(MacFastPathPolicy.handoffReasonLabel(reason))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            Spacer()
+            if let badge = resolvedToolbarHostBadge {
+                ToolbarItem(placement: .automatic) {
+                    MacHostColorBadgePill(badge: badge, compact: true)
+                        .accessibilityIdentifier("macShell.hostColorBadge")
+                }
+            }
+
+            if !toolbarAttentionItems.isEmpty {
+                ToolbarItemGroup(placement: .automatic) {
+                    ForEach(toolbarAttentionItems) { item in
+                        MacToolbarAttentionButton(
+                            item: item,
+                            standingNotices: toolbarStandingNotices,
+                            isDisabled: appState.isLocked,
+                            onActivateAudio: {
+                                handleActivateToolbarAudioItem(item, profile: profile)
+                            },
+                            onOpenInspectorInfo: {
+                                syncInspectorTargetURL(for: profile)
+                                inspectorStore.openInspector(tab: .info, isLocked: appState.isLocked)
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Group 1 (Trailing, monochrome): New (Coding Session, Pocket Agent Chat, Voice Mode, Meeting Recorder)
+            ToolbarItem(placement: .primaryAction) {
+                newToolbarMenu(for: profile)
+            }
+
+            // Group 2 (Trailing, monochrome): Diff + More
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    if let diffReq = toolbarCapabilities.diffRequest {
+                        presentDiffViewer(diffReq)
+                    }
+                } label: {
+                    Label("Diff", systemImage: "doc.text.magnifyingglass")
+                }
+                .disabled(!toolbarCapabilities.canShowDiff)
+                .help(toolbarCapabilities.canShowDiff ? "View Git Diff (⌘⇧D)" : "Open a session to view its Git Diff")
+                .accessibilityIdentifier("macShell.diffButton")
+
+                moreToolbarMenu(for: profile)
+            }
+
+            // Group 3 (Trailing, monochrome): Inspector toggle
+            ToolbarItem(placement: .primaryAction) {
+                Toggle(
+                    isOn: Binding(
+                        get: { inspectorStore.isInspectorOpen },
+                        set: { shouldOpen in
+                            guard !appState.isLocked else { return }
+                            syncInspectorTargetURL(for: profile)
+                            if shouldOpen {
+                                inspectorStore.openInspector(isLocked: appState.isLocked)
+                            } else {
+                                inspectorStore.closeInspector()
+                            }
+                        }
+                    )
+                ) {
+                    Label(
+                        inspectorStore.isInspectorOpen ? "Hide Inspector" : "Show Inspector",
+                        systemImage: "sidebar.right"
+                    )
+                }
+                .toggleStyle(.button)
+                .help(inspectorStore.isInspectorOpen ? "Hide Workspace Inspector (⌘⌥I)" : "Show Workspace Inspector (⌘⌥I)")
+                .accessibilityIdentifier("macShell.toggleInspectorButton")
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .overlay(alignment: .bottom) {
-            Divider()
-        }
-        .accessibilityIdentifier("macShell.returnToNativeHomeBar")
     }
+
+    @ViewBuilder
+    private func newToolbarMenu(for profile: ServerProfile) -> some View {
+        let hostID = resolvedToolbarHostID
+        Menu {
+            Button {
+                presentNewSessionSheet(kind: .codingSession, hostID: hostID, prefillCwd: nil)
+            } label: {
+                Label("New Coding Session…", systemImage: "terminal")
+            }
+
+            Button {
+                presentNewSessionSheet(kind: .pocketAgent, hostID: hostID, prefillCwd: nil)
+            } label: {
+                Label("New Pocket Agent Chat…", systemImage: "sparkles")
+            }
+
+            Divider()
+
+            Button {
+                presentVoiceMode(MacVoiceModeOpenPayload(
+                    mode: voiceModeStore.voiceHUD.voice.mode,
+                    hostLabel: nativeHomeStore.selectedHostLabel ?? profile.name,
+                    triggerWebStart: !voiceModeStore.voiceHUD.voice.active
+                ))
+            } label: {
+                Label("Voice Mode…", systemImage: "waveform.circle")
+            }
+
+            Button {
+                presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: hostID))
+            } label: {
+                Label(
+                    appState.meetingRecorder.isRecording
+                        ? "Meeting Recorder (\(appState.meetingRecorder.formattedElapsedTotal))…"
+                        : "Meeting Recorder…",
+                    systemImage: appState.meetingRecorder.isRecording ? "record.circle.fill" : "waveform.badge.mic"
+                )
+            }
+        } label: {
+            Label("New", systemImage: "square.and.pencil")
+        }
+        .menuIndicator(.hidden)
+        .help("New Session, Chat, Voice Mode or Meeting Recorder (⌘⇧N)")
+        .accessibilityLabel("New")
+        .accessibilityIdentifier("macShell.newSessionMenu")
+    }
+
+    @ViewBuilder
+    private func moreToolbarMenu(for profile: ServerProfile) -> some View {
+        let caps = toolbarCapabilities
+        let surface = caps.surface
+        let hasModeSubmenu = surface == .codingSession
+            && nativeChatStore.sessionIsLive
+            && !nativeChatStore.availableModes.isEmpty
+        let hasViewSpecificItems = caps.canBrowseFiles
+            || caps.canShowArtifacts
+            || caps.sharedBrowser != nil
+            || caps.parentChatID != nil
+            || hasModeSubmenu
+            || surface == .terminal
+            || surface == .notes
+            || (surface == .docWorkspace && bridgeController.docWorkspaceRefreshHandler != nil)
+            || surface == .fullWeb
+
+        Menu {
+            // Current-chat / current-view actions
+            if let fileReq = caps.fileBrowserRequest {
+                Button {
+                    presentFileBrowser(fileReq)
+                } label: {
+                    Label("Browse Files…", systemImage: "folder")
+                }
+            }
+
+            if let artifactsReq = caps.artifactsRequest {
+                Button {
+                    presentDiffViewer(artifactsReq)
+                } label: {
+                    Label(
+                        caps.artifactsCount > 0 ? "View Artifacts (\(caps.artifactsCount))…" : "View Artifacts…",
+                        systemImage: "doc.richtext"
+                    )
+                }
+            }
+
+            if let browser = caps.sharedBrowser {
+                Button {
+                    let req = browser.openRequest(
+                        hostID: resolvedToolbarHostID,
+                        hostLabel: resolvedToolbarHostBadge?.label
+                    )
+                    presentSharedBrowser(req)
+                } label: {
+                    Label(
+                        browser.isRunning ? "Open Shared Browser (Running)" : "Open Shared Browser",
+                        systemImage: "globe"
+                    )
+                }
+            }
+
+            if let parentChatID = caps.parentChatID {
+                Button {
+                    let parentTarget = FastPathTargetSelection.plannerChat(
+                        chatID: parentChatID,
+                        hostID: fastPathRouter.selectedTarget?.hostID,
+                        title: "Parent Chat",
+                        workspaceName: nativeChatStore.plannerMetadata?.workspaceName
+                    )
+                    fastPathRouter.selectNativeTarget(parentTarget)
+                    syncFastPathBridgeAndTitle()
+                } label: {
+                    Label("Open Parent Chat", systemImage: "arrow.uturn.up")
+                }
+            }
+
+            if hasModeSubmenu {
+                let currentID = nativeChatStore.effectiveModeID
+                let isDisconnected = nativeChatStore.connectionBadgeState != .connected
+                Menu {
+                    ForEach(nativeChatStore.availableModes) { mode in
+                        Button {
+                            Task { @MainActor in
+                                await nativeChatStore.setAgentMode(mode.id, profile: profile)
+                            }
+                        } label: {
+                            if mode.id == currentID {
+                                Label(mode.name, systemImage: "checkmark")
+                            } else {
+                                Text(mode.name)
+                            }
+                        }
+                        .disabled(isDisconnected)
+                    }
+                } label: {
+                    Label("Agent Mode", systemImage: "slider.horizontal.3")
+                }
+            }
+
+            if surface == .terminal {
+                moreTerminalActions
+            } else if surface == .notes {
+                moreNotesActions(for: profile)
+            } else if surface == .docWorkspace {
+                if let refresh = bridgeController.docWorkspaceRefreshHandler {
+                    Button {
+                        refresh()
+                    } label: {
+                        Label("Refresh Documents", systemImage: "arrow.clockwise")
+                    }
+                }
+            } else if surface == .fullWeb {
+                Button {
+                    bridgeController.reloadWebView()
+                } label: {
+                    Label("Reload Page", systemImage: "arrow.clockwise")
+                }
+            }
+
+            if hasViewSpecificItems {
+                Divider()
+            }
+
+            if caps.canOpenFullWeb {
+                Button {
+                    let route = currentFullWebRoute(for: profile)
+                    let reason: WebViewHandoffReason = {
+                        switch surface {
+                        case .terminal: return .terminal
+                        case .notes: return .notes
+                        default: return .fullWebView
+                        }
+                    }()
+                    handoffToWebView(hashRoute: route, reason: reason, profile: profile)
+                } label: {
+                    Label(
+                        surface == .terminal ? "Open in Web Terminal" : "Open in Full Web",
+                        systemImage: "safari"
+                    )
+                }
+            } else if caps.canReturnToNativeHome {
+                Button {
+                    fastPathRouter.returnToNativeHome()
+                } label: {
+                    Label("Return to Native Home", systemImage: "sidebar.left")
+                }
+            }
+
+            if let targetRoute = currentNewWindowHashRoute {
+                Button {
+                    openRouteInNewWindow(targetRoute, profile: profile)
+                } label: {
+                    Label("Open in New Window", systemImage: "rectangle.badge.plus")
+                }
+            }
+
+            Button {
+                presentRouteHandoffQR(for: profile)
+            } label: {
+                Label("Share View as QR…", systemImage: "qrcode")
+            }
+
+            Button {
+                appState.keepAwakeManager.setUserToggle(!appState.keepAwakeManager.isUserToggleEnabled)
+            } label: {
+                Label(
+                    appState.keepAwakeManager.isAssertionActive ? "Keep Display Awake (On)" : "Keep Display Awake",
+                    systemImage: appState.keepAwakeManager.isAssertionActive ? "checkmark" : "sun.max"
+                )
+            }
+            .disabled(!appState.keepAwakeManager.canEnable)
+
+            Button {
+                guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
+                worktreeManagerInitialHostID = resolvedToolbarHostID
+                showWorktreeManager = true
+            } label: {
+                Label("Git Worktrees…", systemImage: "arrow.triangle.branch")
+            }
+
+            if caps.canStopSession {
+                Divider()
+                Button(role: .destructive) {
+                    requestStopActiveSession()
+                } label: {
+                    Label(caps.stopSessionLabel, systemImage: "stop.circle")
+                }
+                .disabled(nativeChatStore.isStoppingSession || nativeTerminalStore.isStopping)
+            }
+        } label: {
+            Label("More", systemImage: "ellipsis")
+        }
+        .menuIndicator(.hidden)
+        .help("More actions for this view")
+        .accessibilityLabel("More")
+        .accessibilityIdentifier("macShell.moreMenu")
+    }
+
+    @ViewBuilder
+    private var moreTerminalActions: some View {
+        Button {
+            appState.setTerminalOptionAsMeta(!appState.terminalOptionAsMeta)
+        } label: {
+            Label(
+                "Option (⌥) as Meta",
+                systemImage: appState.terminalOptionAsMeta ? "checkmark" : "option"
+            )
+        }
+
+        Menu {
+            Button("Zoom In (⌘+)") {
+                bridgeController.terminalZoomInHandler?()
+            }
+            .disabled(bridgeController.terminalFontSizePt >= MacTerminalFontZoom.maxFontSizePt)
+
+            Button("Zoom Out (⌘-)") {
+                bridgeController.terminalZoomOutHandler?()
+            }
+            .disabled(bridgeController.terminalFontSizePt <= MacTerminalFontZoom.minFontSizePt)
+
+            Button("Reset Zoom (⌘0)") {
+                bridgeController.terminalZoomResetHandler?()
+            }
+            .disabled(bridgeController.terminalFontSizePt == MacTerminalFontZoom.defaultFontSizePt)
+        } label: {
+            Label(
+                "Text Size (\(nativeTerminalStore.cols)×\(nativeTerminalStore.rows) · \(bridgeController.terminalFontSizePt)pt)",
+                systemImage: "textformat.size"
+            )
+        }
+
+        Button {
+            bridgeController.terminalShowLinksHandler?()
+        } label: {
+            Label("Detected Links & Commits…", systemImage: "link")
+        }
+
+        if appState.summaryManager.shouldShowAction(isLocked: appState.isLocked) {
+            Button {
+                bridgeController.terminalSummarizeHandler?()
+            } label: {
+                Label("Summarize Terminal Log…", systemImage: "sparkles")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func moreNotesActions(for profile: ServerProfile) -> some View {
+        if case .notesVault(let vaultID, let hostID, let vaultName, _) = fastPathRouter.selectedTarget {
+            let effectiveVaultName = notesBrowserStore.activeVault?.name ?? vaultName
+            let inkRoute = MacNotesPolicy.resolveInkBreakoutHashRoute(vaultID: vaultID, hostID: hostID)
+
+            Button {
+                bridgeController.notesToggleSidebarHandler?()
+            } label: {
+                Label(
+                    bridgeController.notesShowsSidebar ? "Hide Vault Sidebar" : "Show Vault Sidebar",
+                    systemImage: "sidebar.left"
+                )
+            }
+
+            if bridgeController.notesCanNavigateBack {
+                Button {
+                    bridgeController.notesNavigateBackHandler?()
+                } label: {
+                    Label("Back to Previous Note", systemImage: "chevron.left")
+                }
+            }
+
+            if bridgeController.notesCanQuickEdit {
+                Button {
+                    bridgeController.notesQuickEditHandler?()
+                } label: {
+                    Label("Quick Edit", systemImage: "square.and.pencil")
+                }
+            }
+
+            if notesBrowserStore.activeDocument != nil {
+                Button {
+                    bridgeController.notesToggleAnnotationsHandler?()
+                } label: {
+                    let count = bridgeController.notesAnnotationCount
+                    Label(
+                        count > 0 ? "Annotations (\(count))" : "Annotations",
+                        systemImage: bridgeController.notesShowsAnnotations ? "checkmark" : "highlighter"
+                    )
+                }
+            }
+
+            Button {
+                if notesBrowserStore.activeDocument?.isOfflineFallback == false,
+                   let reload = bridgeController.notesReloadNoteHandler {
+                    reload()
+                } else {
+                    bridgeController.notesRefreshVaultHandler?()
+                }
+            } label: {
+                Label("Refresh Vault", systemImage: "arrow.clockwise")
+            }
+
+            Divider()
+
+            Button {
+                presentFlashcardStudy(MacFlashcardStudyRequest(
+                    vaultID: vaultID,
+                    vaultName: effectiveVaultName,
+                    hostID: hostID,
+                    focusPath: notesBrowserStore.activeDocument?.path
+                ))
+            } label: {
+                Label("Flashcard Study…", systemImage: "rectangle.stack")
+            }
+
+            Button {
+                presentImportTriage(MacImportTriageRequest(
+                    vaultID: vaultID,
+                    vaultName: effectiveVaultName,
+                    hostID: hostID
+                ))
+            } label: {
+                Label("Import Triage…", systemImage: "tray.and.arrow.down")
+            }
+
+            Button {
+                handoffToWebView(hashRoute: inkRoute, reason: .notes, profile: profile)
+            } label: {
+                Label("Open Ink Breakout", systemImage: "pencil.and.scribble")
+            }
+
+            if bridgeController.notesCanSummarize {
+                Button {
+                    bridgeController.notesSummarizeNoteHandler?()
+                } label: {
+                    Label("Summarize Note…", systemImage: "sparkles")
+                }
+            }
+        }
+    }
+
+    private func currentFullWebRoute(for profile: ServerProfile) -> String {
+        if fastPathRouter.isShowingMissionControl {
+            return FastPathRouteBuilder.agentsHash(
+                serverKind: profile.kind,
+                hostID: missionControlStore.selectedHostFilterID
+            )
+        }
+        if case .notesVault(let vaultID, let hostID, _, _) = fastPathRouter.selectedTarget {
+            return MacNotesPolicy.resolveHandoffWebRoute(
+                vaultID: vaultID,
+                hostID: hostID,
+                notePath: notesBrowserStore.activeDocument?.path
+            )
+        }
+        return fastPathRouter.selectedTarget?.fullWebHashRoute
+            ?? FastPathRouteBuilder.homeHash(hostID: nativeHomeStore.selectedHostID)
+    }
+
+    private var currentNewWindowHashRoute: String? {
+        if case .notesVault(let vaultID, let hostID, _, _) = fastPathRouter.selectedTarget {
+            return MacNotesPolicy.resolveHandoffWebRoute(
+                vaultID: vaultID,
+                hostID: hostID,
+                notePath: notesBrowserStore.activeDocument?.path
+            )
+        }
+        return fastPathRouter.selectedTarget?.fullWebHashRoute
+    }
+
+    private func handleActivateToolbarAudioItem(_ item: MacToolbarAttentionItem, profile: ServerProfile) {
+        guard !appState.isLocked else { return }
+        switch item.kind {
+        case .meetingRecording, .meetingRecordingPaused:
+            presentMeetingRecorder(MacMeetingRecorderOpenRequest(hostID: resolvedToolbarHostID))
+        case .liveVoiceMic:
+            presentVoiceMode(MacVoiceModeOpenPayload(
+                mode: voiceModeStore.voiceHUD.voice.mode,
+                hostLabel: nativeHomeStore.selectedHostLabel ?? profile.name,
+                triggerWebStart: false
+            ))
+        case .autoApprove, .editsAutoApproved, .desktopControl, .providerNotice:
+            break
+        }
+    }
+
+    private func requestStopActiveSession() {
+        guard !appState.isLocked, toolbarCapabilities.canStopSession else { return }
+        showingStopSessionConfirmation = true
+    }
+
+    private func performConfirmedStopActiveSession() {
+        guard !appState.isLocked, let profile = activeProfile else { return }
+        switch activeToolbarSurface {
+        case .codingSession:
+            Task { @MainActor in
+                let stopped = await nativeChatStore.stopActiveCodingSession(profile: profile)
+                if stopped {
+                    showToast(NativeToastPayload(kind: .info, message: "Session stopped"))
+                    await nativeHomeStore.refresh(for: profile)
+                    await appState.refreshAll()
+                }
+            }
+        case .terminal:
+            Task { @MainActor in
+                let stopped = await nativeTerminalStore.stopActiveSession()
+                if stopped {
+                    showToast(NativeToastPayload(kind: .info, message: "Terminal stopped"))
+                    await nativeHomeStore.refresh(for: profile)
+                    await appState.refreshAll()
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    // MARK: - Native Fast-Path Coordination
 
     private func configureFastPathCallbacks() {
         nativeHomeStore.onUnauthorized = {
@@ -3690,6 +4215,8 @@ public struct MacShellWindowView: View {
     private func handleFastPathSignedOut(shouldReloadWeb: Bool, profile: ServerProfile?) {
         bridgeController.pendingNavigation = nil
         bridgeController.nativeTargetURL = nil
+        bridgeController.webWindowTitle = nil
+        bridgeController.clearAllSurfaceActions()
         inspectedMissionCardURL = nil
         nativeHomeStore.setAuthenticated(false)
         nativeChatStore.setAuthenticated(false)
@@ -4024,27 +4551,7 @@ public struct MacShellWindowView: View {
                 bridgeController.nativeTargetURL = nextURL
             }
             if let window = bridgeController.attachedWindow {
-                let effective: WindowTitlePayload
-                if !fastPathRouter.isShowingMissionControl,
-                   case .notesVault(let vaultID, let hostID, _, _) = fastPathRouter.selectedTarget,
-                   let doc = notesBrowserStore.activeDocument,
-                   doc.vaultID == vaultID,
-                   doc.hostID == hostID {
-                    effective = AppLockPolicy.effectiveWindowTitle(
-                        WindowTitlePayload(
-                            title: doc.title,
-                            subtitle: "\(profile.name) · \(fastPathRouter.selectedTarget?.displayTitle ?? "Notes")"
-                        ),
-                        isLocked: appState.isLocked
-                    )
-                } else {
-                    effective = MacFastPathPolicy.effectiveNativeWindowTitle(
-                        profileName: profile.name,
-                        selectedTarget: fastPathRouter.selectedTarget,
-                        isLocked: appState.isLocked,
-                        isShowingMissionControl: fastPathRouter.isShowingMissionControl
-                    )
-                }
+                let effective = resolvedToolbarTitle
                 window.title = effective.title
                 window.subtitle = effective.subtitle ?? ""
                 window.appearance = nil
@@ -4056,6 +4563,11 @@ public struct MacShellWindowView: View {
         } else if !showingNative {
             if bridgeController.nativeTargetURL != nil {
                 bridgeController.nativeTargetURL = nil
+            }
+            if let window = bridgeController.attachedWindow {
+                let effective = resolvedToolbarTitle
+                window.title = effective.title
+                window.subtitle = effective.subtitle ?? ""
             }
         }
         syncHandoffForKeyWindow()
@@ -4524,6 +5036,7 @@ public struct MacShellWindowView: View {
 
     private func dismissTransientOverlaysAndClearInspector() {
         inspectorStore.clearTransientState()
+        showingStopSessionConfirmation = false
         showServerSwitcher = false
         showWorktreeManager = false
         worktreeManagerInitialHostID = nil

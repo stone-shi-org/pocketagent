@@ -112,8 +112,10 @@ public struct MacNotesBrowserView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            vaultHeaderBar
-            Divider()
+            if isPresentedAsSheet {
+                vaultHeaderBar
+                Divider()
+            }
 
             if shouldShowHiddenUnsavedDraftBanner {
                 hiddenUnsavedDraftBanner
@@ -137,6 +139,7 @@ public struct MacNotesBrowserView: View {
                         bridgeController: bridgeController,
                         profile: profile,
                         isOnline: isOnline,
+                        isEmbeddedInShell: !isPresentedAsSheet,
                         onOpenFullEditor: onOpenFullWebView,
                         onOpenInNewWindow: onOpenInNewWindow,
                         onShareRouteQR: onShareRouteQR,
@@ -162,6 +165,19 @@ public struct MacNotesBrowserView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .accessibilityIdentifier("macNotes.browserView")
+        .onAppear {
+            registerBrowserToolbarActionsIfEmbedded()
+        }
+        .onChange(of: showTreeSidebar) { _, shown in
+            if !isPresentedAsSheet {
+                bridgeController.notesShowsSidebar = shown
+            }
+        }
+        .onDisappear {
+            if !isPresentedAsSheet {
+                bridgeController.clearNotesBrowserSurfaceActions()
+            }
+        }
         .task(id: "\(profile.id.uuidString):\(hostID ?? "local"):\(vaultID):\(initialNotePath ?? ""):\(notesStore.openNoteRequestNonce)") {
             guard !appState.isLocked,
                   AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) else {
@@ -188,7 +204,11 @@ public struct MacNotesBrowserView: View {
             notesStore.scheduleOnlineSearch(profile: profile, isOnline: isOnline)
         }
         .onChange(of: appState.isLocked) { _, locked in
-            if locked { clearTransientBrowserState() }
+            if locked {
+                clearTransientBrowserState()
+            } else {
+                registerBrowserToolbarActionsIfEmbedded()
+            }
         }
         .onChange(of: appState.memoryWipeSequence) { _, _ in
             clearTransientBrowserState()
@@ -258,11 +278,40 @@ public struct MacNotesBrowserView: View {
         }
     }
 
+    private func registerBrowserToolbarActionsIfEmbedded() {
+        guard !isPresentedAsSheet else { return }
+        bridgeController.notesShowsSidebar = showTreeSidebar
+        bridgeController.notesToggleSidebarHandler = { [self] in
+            withAnimation(.easeInOut(duration: 0.16)) {
+                showTreeSidebar.toggle()
+            }
+            bridgeController.notesShowsSidebar = showTreeSidebar
+        }
+        bridgeController.notesRefreshVaultHandler = { [self] in
+            guard !appState.isLocked else { return }
+            let online = appState.networkObserver.isOnline
+            Task { @MainActor in
+                await notesStore.openVault(
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: vaultName,
+                    hostID: hostID,
+                    initialNotePath: notesStore.activeDocument?.path,
+                    isOnline: online
+                )
+                autoExpandTopFolders()
+            }
+        }
+    }
+
     private func clearTransientBrowserState() {
         expandedFolderPaths.removeAll()
         pendingOpenFilePath = nil
         showingDiscardExternalDraftAlert = false
         showingDiscardOnDismissAlert = false
+        if !isPresentedAsSheet {
+            bridgeController.clearNotesBrowserSurfaceActions()
+        }
     }
 
     // MARK: - Top Vault Header

@@ -33,7 +33,6 @@ public struct MacNativeHomeView: View {
     @ObservedObject var bridgeController: MacShellWindowBridgeController
 
     public let profile: ServerProfile
-    public let isInspectorOpen: Bool
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void
@@ -44,8 +43,7 @@ public struct MacNativeHomeView: View {
     public let onOpenMeetingRecorder: (String?) -> Void
     public let onOpenOpsConsole: (MacOpsConsoleTab, String?) -> Void
     public let onOpenMissionInspector: (MissionControlCard, WorkspaceInspectorTab) -> Void
-    public let onOpenFilesInspector: () -> Void
-    public let onToggleInspector: () -> Void
+    public let onRequestStopSession: () -> Void
     public let onOpenWorktreeManager: (String?) -> Void
     public let onOpenServerSwitcher: () -> Void
     public let onOpenGlobalSearch: () -> Void
@@ -88,7 +86,6 @@ public struct MacNativeHomeView: View {
         docWorkspacesStore: NativeDocWorkspacesStore,
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
-        isInspectorOpen: Bool,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void,
@@ -99,8 +96,7 @@ public struct MacNativeHomeView: View {
         onOpenMeetingRecorder: @escaping (String?) -> Void,
         onOpenOpsConsole: @escaping (MacOpsConsoleTab, String?) -> Void,
         onOpenMissionInspector: @escaping (MissionControlCard, WorkspaceInspectorTab) -> Void,
-        onOpenFilesInspector: @escaping () -> Void,
-        onToggleInspector: @escaping () -> Void,
+        onRequestStopSession: @escaping () -> Void,
         onOpenWorktreeManager: @escaping (String?) -> Void,
         onOpenServerSwitcher: @escaping () -> Void,
         onOpenGlobalSearch: @escaping () -> Void,
@@ -127,7 +123,6 @@ public struct MacNativeHomeView: View {
         self.docWorkspacesStore = docWorkspacesStore
         self.bridgeController = bridgeController
         self.profile = profile
-        self.isInspectorOpen = isInspectorOpen
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
@@ -138,8 +133,7 @@ public struct MacNativeHomeView: View {
         self.onOpenMeetingRecorder = onOpenMeetingRecorder
         self.onOpenOpsConsole = onOpenOpsConsole
         self.onOpenMissionInspector = onOpenMissionInspector
-        self.onOpenFilesInspector = onOpenFilesInspector
-        self.onToggleInspector = onToggleInspector
+        self.onRequestStopSession = onRequestStopSession
         self.onOpenWorktreeManager = onOpenWorktreeManager
         self.onOpenServerSwitcher = onOpenServerSwitcher
         self.onOpenGlobalSearch = onOpenGlobalSearch
@@ -2338,52 +2332,13 @@ public struct MacNativeHomeView: View {
                     chatStore: chatStore,
                     profile: profile,
                     target: target,
-                    isInspectorOpen: isInspectorOpen,
-                    projects: homeStore.projects,
                     onOpenFullWebView: { hashRoute in
                         onOpenWebRoute(hashRoute, .fullWebView)
-                    },
-                    onOpenDiffViewer: { diffReq in
-                        onOpenDiffViewer(diffReq, target)
                     },
                     onOpenBrowser: { browserReq in
                         onOpenBrowser(browserReq)
                     },
-                    onOpenFilesInspector: {
-                        if let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: target) {
-                            onOpenFileBrowser(fileReq)
-                        } else {
-                            onOpenFilesInspector()
-                        }
-                    },
-                    onOpenFilePath: { relativePath in
-                        if let baseReq = MacOpsPolicy.resolveFileBrowserRequest(for: target) {
-                            onOpenFileBrowser(FileBrowserOpenRequest(
-                                source: baseReq.source,
-                                initialPath: relativePath
-                            ))
-                        } else {
-                            onOpenFilesInspector()
-                        }
-                    },
-                    onSelectTarget: { nextTarget in
-                        router.selectNativeTarget(nextTarget)
-                    },
-                    onOpenDocWorkspace: { wsID, wsName in
-                        router.selectNativeTarget(.docWorkspace(
-                            workspaceID: wsID,
-                            hostID: target.hostID,
-                            name: wsName
-                        ))
-                    },
-                    onOpenVoiceMode: onOpenVoiceMode,
-                    onSessionStopped: {
-                        Task { @MainActor in
-                            await homeStore.refresh(for: profile)
-                            await appState.refreshAll()
-                        }
-                    },
-                    onToggleInspector: onToggleInspector,
+                    onRequestStopSession: onRequestStopSession,
                     onToast: onToast,
                     onApprovalResolved: { approvalID in
                         notifyApprovalResolved(approvalID)
@@ -2418,28 +2373,11 @@ public struct MacNativeHomeView: View {
                     isLive: isLive,
                     adopted: adopted,
                     skipPermissionsEnabled: skipPermissionsEnabled,
-                    isInspectorOpen: isInspectorOpen,
+                    bridgeController: bridgeController,
                     onOpenWebFallback: { hashRoute in
                         onOpenWebRoute(hashRoute, .terminal)
                     },
-                    onOpenDiffViewer: { diffReq in
-                        onOpenDiffViewer(diffReq, target)
-                    },
-                    onOpenFilesInspector: {
-                        if let fileReq = MacOpsPolicy.resolveFileBrowserRequest(for: target) {
-                            onOpenFileBrowser(fileReq)
-                        } else {
-                            onOpenFilesInspector()
-                        }
-                    },
-                    onToggleInspector: onToggleInspector,
-                    onToast: onToast,
-                    onSessionStopped: {
-                        Task { @MainActor in
-                            await homeStore.refresh(for: profile)
-                            await appState.refreshAll()
-                        }
-                    }
+                    onToast: onToast
                 )
                 .id(target.id)
 
@@ -2485,6 +2423,7 @@ public struct MacNativeHomeView: View {
                     workspaceName: name,
                     hostID: hostID,
                     isPresentedAsSheet: false,
+                    bridgeController: bridgeController,
                     onOpenWebHome: {
                         onOpenWebRoute(target.fullWebHashRoute, .fullWebView)
                     }

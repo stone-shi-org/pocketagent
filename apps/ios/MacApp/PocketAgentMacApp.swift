@@ -101,8 +101,7 @@ struct PocketAgentMacApp: App {
                     handleParsedDeepLink(link)
                 }
         }
-        .windowStyle(.hiddenTitleBar)
-        .windowToolbarStyle(.unifiedCompact(showsTitle: true))
+        .windowToolbarStyle(.unified(showsTitle: true))
         .defaultSize(width: 1180, height: 780)
         .commands {
             MacMenuCommands(appState: appState)
@@ -467,6 +466,12 @@ struct MacMenuCommands: Commands {
             .keyboardShortcut("o", modifiers: [.command, .shift])
             .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
 
+            Button("View Artifacts…") {
+                guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacOpenArtifactsActiveWindow, object: nil)
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
             Button("Ops Console (Cron / Webhooks / CI)…") {
                 wireWindowOpenerIfNeeded()
                 appState.openOpsConsoleInWindow()
@@ -479,6 +484,12 @@ struct MacMenuCommands: Commands {
                 NotificationCenter.default.post(name: .pocketAgentMacOpenWorktreesActiveWindow, object: nil)
             }
             .disabled(appState.isLocked)
+
+            Button("Stop Session…") {
+                guard !appState.isLocked else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacStopSessionActiveWindow, object: nil)
+            }
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
 
             Divider()
 

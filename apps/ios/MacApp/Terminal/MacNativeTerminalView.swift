@@ -40,26 +40,19 @@ public struct MacNativeTerminalView: View {
     public let isLive: Bool
     public let adopted: Bool
     public let skipPermissionsEnabled: Bool
-    public let isInspectorOpen: Bool
+    public let bridgeController: MacShellWindowBridgeController?
     public let onOpenWebFallback: (String) -> Void
-    public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
-    public let onOpenFilesInspector: () -> Void
-    public let onToggleInspector: () -> Void
     public let onToast: (NativeToastPayload) -> Void
-    public let onSessionStopped: () -> Void
 
     @State private var fontSizePt: Int
     @State private var isScrolledUp: Bool = false
-    @State private var isWakeLeaseActive: Bool = false
-    @State private var wakeLeaseOwnerID = UUID()
     @State private var focusRequestToken: Int = 0
     @State private var scrollToBottomToken: Int = 0
     @State private var clearScrollbackToken: Int = 0
     @ObservedObject private var summaryManager = MacOnDeviceSummaryManager.shared
     @State private var showMacroEditor: Bool = false
-    @State private var showTokensPopover: Bool = false
+    @State private var showTokensSheet: Bool = false
     @State private var showOnDeviceSummary: Bool = false
-    @State private var confirmingStop: Bool = false
 
     private let fontPrefStore = NativeTerminalFontPreferenceStore()
 
@@ -76,13 +69,9 @@ public struct MacNativeTerminalView: View {
         isLive: Bool = true,
         adopted: Bool = false,
         skipPermissionsEnabled: Bool = false,
-        isInspectorOpen: Bool = false,
+        bridgeController: MacShellWindowBridgeController? = nil,
         onOpenWebFallback: @escaping (String) -> Void,
-        onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
-        onOpenFilesInspector: @escaping () -> Void,
-        onToggleInspector: @escaping () -> Void,
-        onToast: @escaping (NativeToastPayload) -> Void,
-        onSessionStopped: @escaping () -> Void = {}
+        onToast: @escaping (NativeToastPayload) -> Void
     ) {
         self.appState = appState
         self.terminalStore = terminalStore
@@ -96,13 +85,9 @@ public struct MacNativeTerminalView: View {
         self.isLive = isLive
         self.adopted = adopted
         self.skipPermissionsEnabled = skipPermissionsEnabled
-        self.isInspectorOpen = isInspectorOpen
+        self.bridgeController = bridgeController
         self.onOpenWebFallback = onOpenWebFallback
-        self.onOpenDiffViewer = onOpenDiffViewer
-        self.onOpenFilesInspector = onOpenFilesInspector
-        self.onToggleInspector = onToggleInspector
         self.onToast = onToast
-        self.onSessionStopped = onSessionStopped
         let loaded = NativeTerminalFontPreferenceStore().loadFontSize(isPad: false)
         _fontSizePt = State(initialValue: MacTerminalFontZoom.clamp(loaded))
     }
@@ -111,38 +96,8 @@ public struct MacNativeTerminalView: View {
         FastPathRouteBuilder.sessionHash(sessionID: sessionID, hostID: hostID)
     }
 
-    private var colorBadge: HostColorBadgeInfo? {
-        HostColorTagResolver.resolveBadge(for: profile, hostID: hostID)
-    }
-
-    private var diffViewerRequest: DiffViewerOpenRequest? {
-        guard NativeChromeValidator.isValidOpaqueID(sessionID) else { return nil }
-        let safeHost = hostID.flatMap { NativeChromeValidator.isValidOpaqueID($0) ? $0 : nil }
-        return DiffViewerOpenRequest(
-            sessionId: sessionID,
-            hostId: safeHost,
-            kind: .session,
-            initialTab: .diff,
-            transport: .terminal
-        )
-    }
-
     public var body: some View {
         VStack(spacing: 0) {
-            topToolbar
-
-            if terminalStore.skipPermissionsEnabled {
-                skipPermissionsBanner
-            }
-
-            if terminalStore.adopted && !terminalStore.takeOverAdoptedSize {
-                adoptedPaneBanner
-            }
-
-            if let notice = statusNoticeText {
-                statusNoticeBar(notice)
-            }
-
             ZStack(alignment: .bottomTrailing) {
                 MacCoreTextTerminalRepresentable(
                     store: terminalStore,
@@ -157,6 +112,7 @@ public struct MacNativeTerminalView: View {
                     autoFocusOnAttach: true,
                     onFontSizeChanged: { next in
                         fontPrefStore.saveFontSize(next)
+                        bridgeController?.terminalFontSizePt = next
                     },
                     onToggleOptionAsMeta: {
                         appState.setTerminalOptionAsMeta(!appState.terminalOptionAsMeta)
@@ -191,6 +147,14 @@ public struct MacNativeTerminalView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(MacTerminalTheme.background)
+
+            if terminalStore.adopted && !terminalStore.takeOverAdoptedSize {
+                adoptedPaneBanner
+            }
+
+            if let notice = statusNoticeText {
+                statusNoticeBar(notice)
+            }
 
             if !appState.isLocked {
                 MacTerminalMacroBarView(
@@ -227,6 +191,32 @@ public struct MacNativeTerminalView: View {
                 focusRequestToken &+= 1
             }
         }
+        .sheet(isPresented: $showTokensSheet) {
+            VStack(spacing: 0) {
+                MacTerminalTokensPopoverView(
+                    terminalStore: terminalStore,
+                    isLocked: appState.isLocked,
+                    onCopy: { value, message in
+                        guard AppLockPolicy.allowsNativeTerminalClipboardWrite(isLocked: appState.isLocked) else { return }
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(value, forType: .string)
+                        onToast(NativeToastPayload(kind: .clipboard, message: message))
+                        showTokensSheet = false
+                    }
+                )
+                Divider()
+                HStack {
+                    Spacer()
+                    Button("Done") {
+                        showTokensSheet = false
+                        focusRequestToken &+= 1
+                    }
+                    .keyboardShortcut(.escape, modifiers: [])
+                }
+                .padding(10)
+            }
+            .frame(minWidth: 360)
+        }
         .sheet(isPresented: $showOnDeviceSummary, onDismiss: {
             summaryManager.clearAll()
         }) {
@@ -235,55 +225,39 @@ public struct MacNativeTerminalView: View {
                 summaryManager.clearAll()
             }
         }
-        .confirmationDialog(
-            "Stop terminal \"\(terminalStore.title)\"?",
-            isPresented: $confirmingStop,
-            titleVisibility: .visible
-        ) {
-            Button("Stop Session", role: .destructive) {
-                Task { @MainActor in
-                    let stopped = await terminalStore.stopActiveSession()
-                    if stopped {
-                        onSessionStopped()
-                    }
-                }
-            }
-            .accessibilityIdentifier("macNativeTerminal.confirmStopButton")
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("The running shell process will be terminated. Conversation history stays saved.")
-        }
         .onAppear {
+            registerToolbarSurfaceActions()
             attachIfUnlocked()
         }
         .onChange(of: sessionID) { _, _ in
+            registerToolbarSurfaceActions()
             attachIfUnlocked()
         }
         .onChange(of: hostID) { _, _ in
             attachIfUnlocked()
         }
         .onChange(of: profile.id) { _, _ in
-            releaseWakeLease()
             dismissTransientUI()
             attachIfUnlocked()
         }
         .onChange(of: appState.isLocked) { _, locked in
             if locked {
-                releaseWakeLease()
                 dismissTransientUI()
+                bridgeController?.clearTerminalSurfaceActions()
                 terminalStore.disconnectAndWipe()
             } else {
+                registerToolbarSurfaceActions()
                 attachIfUnlocked()
             }
         }
         .onChange(of: appState.memoryWipeSequence) { _, _ in
-            releaseWakeLease()
             dismissTransientUI()
+            bridgeController?.clearTerminalSurfaceActions()
             terminalStore.disconnectAndWipe()
         }
         .onDisappear {
-            releaseWakeLease()
             dismissTransientUI()
+            bridgeController?.clearTerminalSurfaceActions()
             terminalStore.disconnectAndWipeIfMatching(
                 profileID: profile.id,
                 sessionID: sessionID,
@@ -294,272 +268,42 @@ public struct MacNativeTerminalView: View {
         .accessibilityIdentifier("macNativeTerminal.root")
     }
 
-    // MARK: - Toolbar
+    // MARK: - Window Toolbar Surface Actions (PA-433)
 
-    private var topToolbar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(MacTerminalChromeHelpers.statusColor(for: terminalStore))
-                    .frame(width: 8, height: 8)
-                    .help(terminalStore.connectionState.displayLabel)
-
-                Text(terminalStore.title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(MacTerminalTheme.foreground)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                if let badge = colorBadge {
-                    MacHostColorBadgePill(badge: badge, isDarkSurface: true, compact: true)
-                }
-
-                Menu {
-                    Button("Zoom In (⌘+)") {
-                        applyFontSize(MacTerminalFontZoom.zoomIn(from: fontSizePt))
-                    }
-                    .disabled(fontSizePt >= MacTerminalFontZoom.maxFontSizePt)
-                    Button("Zoom Out (⌘-)") {
-                        applyFontSize(MacTerminalFontZoom.zoomOut(from: fontSizePt))
-                    }
-                    .disabled(fontSizePt <= MacTerminalFontZoom.minFontSizePt)
-                    Button("Reset Zoom (⌘0)") {
-                        applyFontSize(MacTerminalFontZoom.reset())
-                    }
-                    .disabled(fontSizePt == MacTerminalFontZoom.defaultFontSizePt)
-                } label: {
-                    Text("\(terminalStore.cols)×\(terminalStore.rows) · \(fontSizePt)pt")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(MacTerminalTheme.textDim)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.white.opacity(0.07), in: Capsule())
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(appState.isLocked)
-                .help("Terminal grid size & font zoom (⌘+ / ⌘- / ⌘0)")
-                .accessibilityIdentifier("macNativeTerminal.gridSizeBadge")
+    private func registerToolbarSurfaceActions() {
+        guard let bridgeController else { return }
+        bridgeController.terminalFontSizePt = fontSizePt
+        bridgeController.terminalZoomInHandler = { [self] in
+            applyFontSize(MacTerminalFontZoom.zoomIn(from: fontSizePt))
+            focusRequestToken &+= 1
+        }
+        bridgeController.terminalZoomOutHandler = { [self] in
+            applyFontSize(MacTerminalFontZoom.zoomOut(from: fontSizePt))
+            focusRequestToken &+= 1
+        }
+        bridgeController.terminalZoomResetHandler = { [self] in
+            applyFontSize(MacTerminalFontZoom.reset())
+            focusRequestToken &+= 1
+        }
+        bridgeController.terminalShowLinksHandler = { [self] in
+            guard !appState.isLocked else { return }
+            showTokensSheet = true
+        }
+        bridgeController.terminalSummarizeHandler = { [self] in
+            guard !appState.isLocked,
+                  AppLockPolicy.allowsOnDeviceSummary(isLocked: appState.isLocked) else { return }
+            let recent = terminalStore.engine.exportRecentPlainText(maxLines: 500, maxChars: 64 * 1024)
+            if summaryManager.summarize(
+                rawText: recent,
+                kind: .terminalErrorLog,
+                sourceTitle: terminalStore.title,
+                isLocked: appState.isLocked
+            ) {
+                showOnDeviceSummary = true
+            } else if let msg = summaryManager.errorMessage {
+                onToast(NativeToastPayload(kind: .info, message: msg))
             }
-
-            Spacer(minLength: 6)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    toolbarPill(
-                        title: "⌥ Meta",
-                    systemImage: nil,
-                    isActive: appState.terminalOptionAsMeta,
-                    tint: MacTerminalTheme.accent,
-                    help: appState.terminalOptionAsMeta
-                        ? "Option acts as Meta (ESC prefix). Click for macOS accents."
-                        : "Option produces macOS accents. Click to send Meta (ESC prefix).",
-                    identifier: "macNativeTerminal.optionAsMetaButton"
-                ) {
-                    appState.setTerminalOptionAsMeta(!appState.terminalOptionAsMeta)
-                    focusRequestToken &+= 1
-                }
-
-                toolbarPill(
-                    title: "Links",
-                    systemImage: "link",
-                    isActive: showTokensPopover,
-                    tint: MacTerminalTheme.accent,
-                    help: "Copy detected URLs and commit hashes (or ⌘-click in terminal)",
-                    identifier: "macNativeTerminal.linksButton"
-                ) {
-                    showTokensPopover.toggle()
-                }
-                .popover(isPresented: $showTokensPopover, arrowEdge: .bottom) {
-                    MacTerminalTokensPopoverView(
-                        terminalStore: terminalStore,
-                        isLocked: appState.isLocked,
-                        onCopy: { value, message in
-                            guard AppLockPolicy.allowsNativeTerminalClipboardWrite(isLocked: appState.isLocked) else { return }
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(value, forType: .string)
-                            onToast(NativeToastPayload(kind: .clipboard, message: message))
-                            showTokensPopover = false
-                        }
-                    )
-                }
-
-                if summaryManager.shouldShowAction(isLocked: appState.isLocked) {
-                    toolbarPill(
-                        title: "Summarize",
-                        systemImage: "sparkles",
-                        isActive: showOnDeviceSummary,
-                        tint: MacTerminalTheme.accent,
-                        help: "Summarize recent terminal log strictly on-device (Apple Intelligence)",
-                        identifier: "macNativeTerminal.summarizeButton"
-                    ) {
-                        guard AppLockPolicy.allowsOnDeviceSummary(isLocked: appState.isLocked) else { return }
-                        let recent = terminalStore.engine.exportRecentPlainText(maxLines: 500, maxChars: 64 * 1024)
-                        if summaryManager.summarize(
-                            rawText: recent,
-                            kind: .terminalErrorLog,
-                            sourceTitle: terminalStore.title,
-                            isLocked: appState.isLocked
-                        ) {
-                            showOnDeviceSummary = true
-                        } else if let msg = summaryManager.errorMessage {
-                            onToast(NativeToastPayload(kind: .info, message: msg))
-                        }
-                    }
-                }
-
-                if let diffReq = diffViewerRequest {
-                    toolbarPill(
-                        title: "Diff",
-                        systemImage: "doc.text.magnifyingglass",
-                        isActive: false,
-                        tint: .white,
-                        help: "Open full Git diff viewer (⌘⇧D)",
-                        identifier: "macNativeTerminal.diffButton"
-                    ) {
-                        guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appState.isLocked) else { return }
-                        onOpenDiffViewer(diffReq)
-                    }
-                }
-
-                toolbarPill(
-                    title: "Files",
-                    systemImage: "folder",
-                    isActive: false,
-                    tint: .white,
-                    help: "Browse workspace files and Code Reader (⌘⇧O)",
-                    identifier: "macNativeTerminal.filesButton"
-                ) {
-                    guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appState.isLocked) else { return }
-                    onOpenFilesInspector()
-                }
-
-                toolbarPill(
-                    title: "Inspector",
-                    systemImage: isInspectorOpen ? "sidebar.right" : "sidebar.trailing",
-                    isActive: isInspectorOpen,
-                    tint: MacTerminalTheme.accent,
-                    help: isInspectorOpen ? "Hide Workspace Inspector (⌘⌥I)" : "Show Workspace Inspector (⌘⌥I)",
-                    identifier: "macNativeTerminal.inspectorButton"
-                ) {
-                    guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appState.isLocked) else { return }
-                    onToggleInspector()
-                }
-
-                toolbarPill(
-                    title: "Wake",
-                    systemImage: isWakeLeaseActive ? "sun.max.fill" : "sun.max",
-                    isActive: isWakeLeaseActive,
-                    tint: Color(red: 0xE3 / 255.0, green: 0xB3 / 255.0, blue: 0x41 / 255.0),
-                    help: isWakeLeaseActive ? "Display will stay awake while this terminal is open" : "Keep display awake for this terminal",
-                    identifier: "macNativeTerminal.wakeButton"
-                ) {
-                    guard !appState.isLocked else { return }
-                    isWakeLeaseActive.toggle()
-                    appState.keepAwakeManager.setNativeLease(isWakeLeaseActive, for: wakeLeaseOwnerID)
-                    onToast(NativeToastPayload(
-                        kind: .info,
-                        message: isWakeLeaseActive ? "Display will stay awake" : "Keep Awake off"
-                    ))
-                }
-
-                toolbarPill(
-                    title: "Web",
-                    systemImage: "safari",
-                    isActive: false,
-                    tint: .white,
-                    help: "Switch to xterm.js in full Web View",
-                    identifier: "macNativeTerminal.webFallbackButton"
-                ) {
-                    guard !appState.isLocked else { return }
-                    onOpenWebFallback(sessionHashRoute)
-                }
-
-                if terminalStore.isSessionAlive {
-                    Button {
-                        guard !appState.isLocked else { return }
-                        confirmingStop = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("Stop")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        .foregroundStyle(Color(red: 0xFF / 255.0, green: 0x7B / 255.0, blue: 0x72 / 255.0))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color(red: 0xFF / 255.0, green: 0x7B / 255.0, blue: 0x72 / 255.0).opacity(0.16), in: Capsule())
-                        .overlay(
-                            Capsule().stroke(Color(red: 0xFF / 255.0, green: 0x7B / 255.0, blue: 0x72 / 255.0).opacity(0.35), lineWidth: 0.5)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(appState.isLocked || terminalStore.isStopping)
-                    .help("Stop terminal session…")
-                    .accessibilityIdentifier("macNativeTerminal.stopButton")
-                }
-                }
-                .padding(.vertical, 2)
-            }
-            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 12)
-        .frame(height: 40)
-        .background(MacTerminalTheme.surfaceElevated)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(MacTerminalTheme.border).frame(height: 0.5)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("macNativeTerminal.toolbar")
-    }
-
-    private func toolbarPill(
-        title: String,
-        systemImage: String?,
-        isActive: Bool,
-        tint: Color,
-        help: String,
-        identifier: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 10.5, weight: .semibold))
-                }
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .lineLimit(1)
-            }
-            .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.88))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(isActive ? tint.opacity(0.82) : Color.white.opacity(0.09), in: Capsule())
-            .overlay(
-                Capsule().stroke(isActive ? tint : Color.white.opacity(0.14), lineWidth: 0.5)
-            )
-        }
-        .buttonStyle(.plain)
-        .disabled(appState.isLocked)
-        .help(help)
-        .accessibilityIdentifier(identifier)
-    }
-
-    private var skipPermissionsBanner: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.caption2)
-            Text("Approvals are bypassed for this session.")
-                .font(.caption2.weight(.medium))
-            Spacer()
-        }
-        .foregroundStyle(Color(red: 0xE3 / 255.0, green: 0xB3 / 255.0, blue: 0x41 / 255.0))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .background(Color(red: 0x26 / 255.0, green: 0x1E / 255.0, blue: 0x0C / 255.0))
-        .accessibilityIdentifier("macNativeTerminal.skipPermissionsBanner")
     }
 
     private var adoptedPaneBanner: some View {
@@ -637,6 +381,7 @@ public struct MacNativeTerminalView: View {
         let clamped = MacTerminalFontZoom.clamp(next)
         fontSizePt = clamped
         fontPrefStore.saveFontSize(clamped)
+        bridgeController?.terminalFontSizePt = clamped
     }
 
     private func attachIfUnlocked() {
@@ -668,17 +413,9 @@ public struct MacNativeTerminalView: View {
         )
     }
 
-    private func releaseWakeLease() {
-        if isWakeLeaseActive {
-            isWakeLeaseActive = false
-            appState.keepAwakeManager.setNativeLease(false, for: wakeLeaseOwnerID)
-        }
-    }
-
     private func dismissTransientUI() {
-        confirmingStop = false
         showMacroEditor = false
-        showTokensPopover = false
+        showTokensSheet = false
         showOnDeviceSummary = false
         summaryManager.clearAll()
     }

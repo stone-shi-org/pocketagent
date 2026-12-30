@@ -607,6 +607,30 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     - The former "Overview" list is an icon strip plus a "More tools" menu. Voice Mode and Meeting Recorder move into the
       strip while the microphone is in use, so an open mic is never hidden in a menu.
     - The list setting its selection to nil (selected row collapsed or filtered out) must not close the open chat.
+  - **macOS layout (Option A — PA-432, PA-433, PA-434):** Replaces stacked chat headers and chip strips with a single
+    native macOS window toolbar (`.windowToolbarStyle(.unified(showsTitle: true))`, pure rules in
+    `Sources/PocketAgentCore/MacToolbarModel.swift`) paired with the Workspace Inspector **Info** tab
+    (`MacWorkspaceInspectorInfoView` / `WorkspaceInspectorInfo.swift`, docked or sheet in narrow windows):
+    - **One-row toolbar across all views:** `MacShellWindowView` sets `.navigationTitle` to the active chat/terminal/note/view
+      title and `.navigationSubtitle` to project and branch (or workspace/vault context) — never the app name while unlocked,
+      while still redacting strictly to `"PocketAgent"` with an empty subtitle under App Lock. `MacNativeChatView` drops
+      `chatHeaderBar` and `agentStripBar`; embedded `MacNativeTerminalView`, `MacNotesBrowserView`/`MacNoteReaderView`,
+      `MacDocWorkspacesView`, and Full Web (`WKWebView`, dropping `nativeReturnHeaderBar`) share the same window toolbar
+      without duplicate headers or buttons, relying on macOS system overflow at the 720 pt minimum window width.
+    - **At most three monochrome trailing groups when quiet:** `New` (Coding Session, Pocket Agent Chat, Voice Mode, Meeting
+      Recorder), `Diff` + `More` (`…`, hosting current-view actions: Files, Artifacts, Shared Browser, Parent Chat, Agent Mode,
+      Terminal Meta/Zoom/Links/Summarize, Notes Sidebar/Quick Edit/Annotations/Study/Imports/Ink, Full Web / Return to Native
+      Home, Open in New Window, Share View as QR, Keep Display Awake, Git Worktrees, and destructive Stop Session with
+      confirmation), and the `Inspector` toggle (`⌘⌥I`). Every moved and toolbar action exists in `MacMenuCommands` keeping its
+      existing shortcut (plus `View Artifacts…` and `Stop Session…`).
+    - **Always-visible rules (never hidden solely in the inspector or a menu):**
+      - *Auto-approve / auto-approved edits:* orange labelled toolbar item with popover + Info tab details (stays in toolbar
+        until PA-436 moves it into the composer).
+      - *Desktop control attached, provider notices, and live microphone or active/paused meeting recording:* labelled toolbar
+        items (orange for notices/paused, red for live mic/recording), shown strictly while active.
+      - *Disconnected/reconnecting, resuming, and rate limits:* one quiet line directly above the chat composer (or above the
+        terminal macro bar), shown strictly while they apply.
+      - *Host color tag:* shown in the toolbar whenever configured by the user.
   - **M1C Mission Control, New Session Launcher, Attention Inbox & Usage Rings (PA-419):** Mirrors iOS Batch 7A
     (PA-393) and Batch 5B (PA-357) with zero new backend endpoints by reusing Foundation-only `AttentionInboxStore`,
     `NativeMissionControlStore`, `NativeSessionLauncherStore` / `NativeSessionLauncherClient`, and

@@ -26,6 +26,7 @@ public struct MacDocWorkspacesView: View {
     public let initialWorkspaceName: String?
     public let hostID: String?
     public let isPresentedAsSheet: Bool
+    public let bridgeController: MacShellWindowBridgeController?
     public let onOpenWebHome: (() -> Void)?
     public let onDismissSheet: (() -> Void)?
 
@@ -42,6 +43,7 @@ public struct MacDocWorkspacesView: View {
         workspaceName: String? = nil,
         hostID: String? = nil,
         isPresentedAsSheet: Bool = false,
+        bridgeController: MacShellWindowBridgeController? = nil,
         onOpenWebHome: (() -> Void)? = nil,
         onDismissSheet: (() -> Void)? = nil
     ) {
@@ -52,6 +54,7 @@ public struct MacDocWorkspacesView: View {
         self.initialWorkspaceName = workspaceName
         self.hostID = hostID
         self.isPresentedAsSheet = isPresentedAsSheet
+        self.bridgeController = bridgeController
         self.onOpenWebHome = onOpenWebHome
         self.onDismissSheet = onDismissSheet
     }
@@ -81,8 +84,10 @@ public struct MacDocWorkspacesView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            headerBar
-            Divider()
+            if isPresentedAsSheet {
+                headerBar
+                Divider()
+            }
 
             if appState.isLocked {
                 lockedPlaceholder
@@ -179,17 +184,28 @@ public struct MacDocWorkspacesView: View {
             guard !appState.isLocked else { return }
             docsStore.scheduleSearch(profile: profile)
         }
+        .onAppear {
+            registerDocWorkspaceToolbarActionsIfEmbedded()
+        }
         .onChange(of: appState.isLocked) { _, locked in
             if locked {
                 cancelActiveQuickLook(reason: .locked)
                 quickLookError = nil
                 docsStore.setLocked(true)
+                if !isPresentedAsSheet {
+                    bridgeController?.clearDocWorkspaceSurfaceActions()
+                }
                 if isPresentedAsSheet { onDismissSheet?() }
+            } else {
+                registerDocWorkspaceToolbarActionsIfEmbedded()
             }
         }
         .onChange(of: appState.memoryWipeSequence) { _, _ in
             cancelActiveQuickLook(reason: .dismissed)
             quickLookError = nil
+            if !isPresentedAsSheet {
+                bridgeController?.clearDocWorkspaceSurfaceActions()
+            }
             if appState.isLocked && isPresentedAsSheet {
                 onDismissSheet?()
             }
@@ -197,10 +213,16 @@ public struct MacDocWorkspacesView: View {
         .onChange(of: appState.authLogoutSequence) { _, _ in
             cancelActiveQuickLook(reason: .dismissed)
             quickLookError = nil
+            if !isPresentedAsSheet {
+                bridgeController?.clearDocWorkspaceSurfaceActions()
+            }
             if isPresentedAsSheet { onDismissSheet?() }
         }
         .onDisappear {
             cancelActiveQuickLook(reason: .dismissed)
+            if !isPresentedAsSheet {
+                bridgeController?.clearDocWorkspaceSurfaceActions()
+            }
         }
         .sheet(isPresented: Binding(
             get: { docsStore.activeInlinePreview != nil && !appState.isLocked },
@@ -208,6 +230,25 @@ public struct MacDocWorkspacesView: View {
         )) {
             if let preview = docsStore.activeInlinePreview {
                 inlinePreviewSheet(preview)
+            }
+        }
+    }
+
+    private func registerDocWorkspaceToolbarActionsIfEmbedded() {
+        guard !isPresentedAsSheet, let bridgeController else { return }
+        bridgeController.docWorkspaceRefreshHandler = { [self] in
+            guard !appState.isLocked else { return }
+            Task { @MainActor in
+                if let wsID = effectiveWorkspaceID {
+                    await docsStore.openWorkspace(
+                        profile: profile,
+                        workspaceID: wsID,
+                        workspaceName: effectiveWorkspaceName,
+                        hostID: effectiveHostID
+                    )
+                } else {
+                    await docsStore.refreshWorkspaces(profile: profile, hostID: hostID)
+                }
             }
         }
     }

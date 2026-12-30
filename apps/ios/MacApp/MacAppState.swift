@@ -83,6 +83,8 @@ extension Notification.Name {
     static let pocketAgentMacOpenFullWebActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openFullWeb")
     static let pocketAgentMacOpenDiffActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openDiff")
     static let pocketAgentMacOpenFilesActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openFiles")
+    static let pocketAgentMacOpenArtifactsActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openArtifacts")
+    static let pocketAgentMacStopSessionActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.stopSession")
     static let pocketAgentMacOpenOpsConsoleActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openOpsConsole")
     static let pocketAgentMacOpenNotesActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openNotes")
     static let pocketAgentMacQuickCaptureCommitted = Notification.Name("com.shifamily.pocketagent.macos.quickCaptureCommitted")

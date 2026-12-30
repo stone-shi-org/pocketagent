@@ -216,15 +216,15 @@ final class MacFastPathTests: XCTestCase {
             isLocked: false
         )
         XCTAssertEqual(unlockedTarget.title, "Secret Production Fix")
-        XCTAssertTrue(unlockedTarget.subtitle?.contains("Prod Hub") == true)
+        XCTAssertEqual(unlockedTarget.subtitle, "prod")
 
         let unlockedHome = MacFastPathPolicy.effectiveNativeWindowTitle(
             profileName: "Prod Hub",
             selectedTarget: nil,
             isLocked: false
         )
-        XCTAssertEqual(unlockedHome.title, WindowTitleConstants.defaultTitle)
-        XCTAssertEqual(unlockedHome.subtitle, "Prod Hub")
+        XCTAssertEqual(unlockedHome.title, "Prod Hub")
+        XCTAssertNil(unlockedHome.subtitle)
     }
 
     func testWebLoadErrorAndUnauthorizedReloadPolicies() {

@@ -649,6 +649,7 @@ public struct MacNoteReaderView: View {
 
     public let profile: ServerProfile
     public let isOnline: Bool
+    public let isEmbeddedInShell: Bool
     public let onOpenFullEditor: (String) -> Void
     public let onOpenInNewWindow: ((String) -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
@@ -669,6 +670,7 @@ public struct MacNoteReaderView: View {
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
         isOnline: Bool,
+        isEmbeddedInShell: Bool = false,
         onOpenFullEditor: @escaping (String) -> Void,
         onOpenInNewWindow: ((String) -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
@@ -686,6 +688,7 @@ public struct MacNoteReaderView: View {
         )
         self.profile = profile
         self.isOnline = isOnline
+        self.isEmbeddedInShell = isEmbeddedInShell
         self.onOpenFullEditor = onOpenFullEditor
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onShareRouteQR = onShareRouteQR
@@ -769,6 +772,22 @@ public struct MacNoteReaderView: View {
                     dictated: recognized
                 )
             }
+            syncReaderToolbarActionsIfEmbedded()
+        }
+        .onChange(of: notesStore.activeDocument?.id) { _, _ in
+            syncReaderToolbarActionsIfEmbedded()
+        }
+        .onChange(of: notesStore.canNavigateBack) { _, _ in
+            syncReaderToolbarActionsIfEmbedded()
+        }
+        .onChange(of: annotationsStore.annotations.count) { _, _ in
+            syncReaderToolbarActionsIfEmbedded()
+        }
+        .onChange(of: showAnnotationsPanel) { _, _ in
+            syncReaderToolbarActionsIfEmbedded()
+        }
+        .onChange(of: editorStore.isEditing) { _, _ in
+            syncReaderToolbarActionsIfEmbedded()
         }
         .sheet(isPresented: $showOnDeviceSummary, onDismiss: {
             summaryManager.clearAll()
@@ -801,6 +820,9 @@ public struct MacNoteReaderView: View {
             dictation.cancel()
             voiceRecorder.discardRecording()
             dictationBaseText = ""
+            if isEmbeddedInShell {
+                bridgeController.clearNoteReaderSurfaceActions()
+            }
         }
         .alert(
             "On-Device Dictation Unavailable",
@@ -845,6 +867,72 @@ public struct MacNoteReaderView: View {
         }
     }
 
+    private func syncReaderToolbarActionsIfEmbedded() {
+        guard isEmbeddedInShell else { return }
+        guard let doc = notesStore.activeDocument, !appState.isLocked else {
+            bridgeController.clearNoteReaderSurfaceActions()
+            return
+        }
+        let canEdit = MacNotesPolicy.canOpenQuickEdit(
+            document: doc,
+            isLocked: appState.isLocked,
+            isAuthenticated: appState.isAuthenticated
+        )
+        let canSummarize = summaryManager.shouldShowAction(isLocked: appState.isLocked)
+            && doc.content.trimmingCharacters(in: .whitespacesAndNewlines).count >= OnDeviceSummaryConfig.minInputChars
+
+        bridgeController.notesCanQuickEdit = canEdit && !editorStore.matches(document: doc)
+        bridgeController.notesCanNavigateBack = notesStore.canNavigateBack
+        bridgeController.notesAnnotationCount = annotationsStore.annotations.count
+        bridgeController.notesShowsAnnotations = showAnnotationsPanel
+        bridgeController.notesCanSummarize = canSummarize
+
+        bridgeController.notesQuickEditHandler = { [self] in
+            guard !appState.isLocked, let activeDoc = notesStore.activeDocument else { return }
+            if editorStore.isEditing && !editorStore.matches(document: activeDoc) && editorStore.hasUnsavedChanges {
+                pendingQuickEditDocument = activeDoc
+            } else {
+                _ = editorStore.beginEditing(document: activeDoc)
+            }
+        }
+        bridgeController.notesToggleAnnotationsHandler = { [self] in
+            guard !appState.isLocked else { return }
+            showAnnotationsPanel.toggle()
+        }
+        bridgeController.notesNavigateBackHandler = { [self] in
+            guard !appState.isLocked, notesStore.canNavigateBack else { return }
+            let online = appState.networkObserver.isOnline
+            Task { @MainActor in
+                await notesStore.navigateBack(profile: profile, isOnline: online)
+            }
+        }
+        bridgeController.notesReloadNoteHandler = { [self] in
+            guard !appState.isLocked, let activeDoc = notesStore.activeDocument, !activeDoc.isOfflineFallback else { return }
+            let online = appState.networkObserver.isOnline
+            Task { @MainActor in
+                await notesStore.openNote(
+                    profile: profile,
+                    path: activeDoc.path,
+                    pushHistory: false,
+                    isOnline: online
+                )
+            }
+        }
+        bridgeController.notesSummarizeNoteHandler = { [self] in
+            guard !appState.isLocked,
+                  let activeDoc = notesStore.activeDocument,
+                  AppLockPolicy.allowsOnDeviceSummary(isLocked: appState.isLocked) else { return }
+            if summaryManager.summarize(
+                rawText: activeDoc.content,
+                kind: .voiceNote,
+                sourceTitle: activeDoc.title,
+                isLocked: appState.isLocked
+            ) {
+                showOnDeviceSummary = true
+            }
+        }
+    }
+
     private func clearTransientReaderState() {
         dictation.cancel()
         voiceRecorder.discardRecording()
@@ -853,14 +941,24 @@ public struct MacNoteReaderView: View {
         showAnnotationsPanel = false
         showOnDeviceSummary = false
         summaryManager.clearAll()
+        if isEmbeddedInShell {
+            bridgeController.clearNoteReaderSurfaceActions()
+        }
     }
 
     // MARK: - Reader Layout
 
     private func readerContent(for doc: NativeNoteDocument) -> some View {
-        VStack(spacing: 0) {
-            documentHeaderBar(doc)
-            Divider()
+        let canEdit = MacNotesPolicy.canOpenQuickEdit(
+            document: doc,
+            isLocked: appState.isLocked,
+            isAuthenticated: appState.isAuthenticated
+        )
+        return VStack(spacing: 0) {
+            if !isEmbeddedInShell {
+                documentHeaderBar(doc)
+                Divider()
+            }
 
             GeometryReader { proxy in
                 let dockAnnotationsSide = showAnnotationsPanel && proxy.size.width >= 760
@@ -888,6 +986,11 @@ public struct MacNoteReaderView: View {
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
                                                 .truncationMode(.middle)
+                                            if doc.isOfflineFallback && isEmbeddedInShell {
+                                                Label("Offline Cache", systemImage: "wifi.slash")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(Color(nsColor: .systemOrange))
+                                            }
                                             if let mastery = doc.mastery {
                                                 Label(
                                                     "L\(mastery) \(OfflineCachedNote.masteryDisplayName(for: mastery))",
@@ -898,6 +1001,51 @@ public struct MacNoteReaderView: View {
                                                 .padding(.horizontal, 7)
                                                 .padding(.vertical, 2)
                                                 .background(Color.secondary.opacity(0.10), in: Capsule())
+                                            }
+                                            if isEmbeddedInShell {
+                                                Spacer(minLength: 4)
+                                                if notesStore.canNavigateBack {
+                                                    Button("Back") {
+                                                        guard !appState.isLocked else { return }
+                                                        Task { @MainActor in
+                                                            await notesStore.navigateBack(profile: profile, isOnline: isOnline)
+                                                        }
+                                                    }
+                                                    .buttonStyle(.borderless)
+                                                    .font(.caption.weight(.medium))
+                                                    .foregroundStyle(.secondary)
+                                                    .help("Back to previous note (⌘[)")
+                                                    .accessibilityIdentifier("macNotes.backButton")
+                                                }
+                                                if canEdit {
+                                                    Button("Quick Edit") {
+                                                        guard !appState.isLocked else { return }
+                                                        if editorStore.isEditing && !editorStore.matches(document: doc) && editorStore.hasUnsavedChanges {
+                                                            pendingQuickEditDocument = doc
+                                                        } else {
+                                                            _ = editorStore.beginEditing(document: doc)
+                                                        }
+                                                    }
+                                                    .buttonStyle(.borderless)
+                                                    .font(.caption.weight(.medium))
+                                                    .foregroundStyle(.secondary)
+                                                    .keyboardShortcut("e", modifiers: [.command])
+                                                    .help("Edit this Markdown note natively (⌘E)")
+                                                    .accessibilityIdentifier("macNotes.quickEditButton")
+                                                }
+                                                Button {
+                                                    showAnnotationsPanel.toggle()
+                                                } label: {
+                                                    Text(annotationsStore.annotations.isEmpty
+                                                        ? "Annotations"
+                                                        : "Annotations (\(annotationsStore.annotations.count))")
+                                                        .font(.caption.weight(.medium))
+                                                        .foregroundStyle(showAnnotationsPanel ? Color.accentColor : .secondary)
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .keyboardShortcut("a", modifiers: [.command, .shift])
+                                                .help("Toggle Annotations panel (⌘⇧A)")
+                                                .accessibilityIdentifier("macNotes.toggleAnnotationsButton")
                                             }
                                         }
                                     }

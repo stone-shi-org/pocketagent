@@ -272,25 +272,27 @@ public struct MacMissionControlView: View {
             )
             .accessibilityIdentifier("macMissionControl.searchField")
 
-            Menu {
-                Button {
-                    onOpenNewSession(.codingSession, missionStore.selectedHostFilterID)
+            if isPresentedAsSheet {
+                Menu {
+                    Button {
+                        onOpenNewSession(.codingSession, missionStore.selectedHostFilterID)
+                    } label: {
+                        Label("New Coding Session…", systemImage: "terminal")
+                    }
+                    Button {
+                        onOpenNewSession(.pocketAgent, missionStore.selectedHostFilterID)
+                    } label: {
+                        Label("New Pocket Agent Chat…", systemImage: "sparkles")
+                    }
                 } label: {
-                    Label("New Coding Session…", systemImage: "terminal")
+                    Label("New", systemImage: "plus")
+                        .font(.caption.weight(.semibold))
                 }
-                Button {
-                    onOpenNewSession(.pocketAgent, missionStore.selectedHostFilterID)
-                } label: {
-                    Label("New Pocket Agent Chat…", systemImage: "sparkles")
-                }
-            } label: {
-                Label("New", systemImage: "plus")
-                    .font(.caption.weight(.semibold))
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("macMissionControl.newSessionMenu")
             }
-            .menuStyle(.borderedButton)
-            .controlSize(.small)
-            .disabled(appState.isLocked)
-            .accessibilityIdentifier("macMissionControl.newSessionMenu")
 
             Button {
                 guard !appState.isLocked else { return }
@@ -311,17 +313,19 @@ public struct MacMissionControlView: View {
             .accessibilityLabel("Refresh Mission Control")
             .accessibilityIdentifier("macMissionControl.refreshButton")
 
-            Button {
-                onOpenWebRoute(fullWebAgentsRoute, .fullWebView)
-            } label: {
-                Label("Full Web", systemImage: "safari")
-                    .font(.caption.weight(.semibold))
+            if isPresentedAsSheet {
+                Button {
+                    onOpenWebRoute(fullWebAgentsRoute, .fullWebView)
+                } label: {
+                    Label("Full Web", systemImage: "safari")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked)
+                .help("Switch to the full web Agents view")
+                .accessibilityIdentifier("macMissionControl.fullWebButton")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(appState.isLocked)
-            .help("Switch to the full web Agents view")
-            .accessibilityIdentifier("macMissionControl.fullWebButton")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
