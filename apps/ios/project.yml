@@ -378,9 +378,15 @@ targets:
           - PrivacyInfo.xcprivacy
           - Assets.xcassets
           - Assets.xcassets/**
+          - Resources/RichRenderers
+          - Resources/RichRenderers/**
           - "**/.gitkeep"
           - "**/README.md"
       - path: MacApp/Assets.xcassets
+      - path: MacApp/Resources/RichRenderers
+        type: folder
+        buildPhase: resources
+        optional: true
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
@@ -549,9 +555,15 @@ targets:
           - PrivacyInfo.xcprivacy
           - Assets.xcassets
           - Assets.xcassets/**
+          - Resources/RichRenderers
+          - Resources/RichRenderers/**
           - "**/.gitkeep"
           - "**/README.md"
       - path: MacApp/Assets.xcassets
+      - path: MacApp/Resources/RichRenderers
+        type: folder
+        buildPhase: resources
+        optional: true
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
       - path: MacApp/PrivacyInfo.xcprivacy
         buildPhase: resources

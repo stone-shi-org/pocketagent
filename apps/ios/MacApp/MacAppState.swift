@@ -684,6 +684,7 @@ public final class MacAppState: ObservableObject {
             reloadWidgets()
             redactAllWindowTitles()
             MacChatImageCache.shared.wipeAll()
+            MacSandboxedRichRenderer.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .locked)
             onDidLockDismissPanels?()
         } else {
@@ -861,6 +862,7 @@ public final class MacAppState: ObservableObject {
             pendingShellPresentation = nil
             stagedMovedTabPayloads.removeAll()
             MacChatImageCache.shared.wipeAll()
+            MacSandboxedRichRenderer.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             spokenCues.setAuthenticated(false)
             spokenCueEventDetector.reset()
@@ -989,6 +991,7 @@ public final class MacAppState: ObservableObject {
             keyWindowTabCapabilities = .empty
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
+            MacSandboxedRichRenderer.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         }
         guard let profile else { return }
@@ -1074,6 +1077,7 @@ public final class MacAppState: ObservableObject {
             keyWindowTabCapabilities = .empty
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
+            MacSandboxedRichRenderer.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             isAuthenticated = true
             spokenCues.handleServerSwitched()
@@ -1142,6 +1146,7 @@ public final class MacAppState: ObservableObject {
             keyWindowTabCapabilities = .empty
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
+            MacSandboxedRichRenderer.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             let remaining = serverStore.profiles
             if plan.revokeMTLSIdentity {
@@ -1232,6 +1237,7 @@ public final class MacAppState: ObservableObject {
         keyWindowTabCapabilities = .empty
         keyWindowToolbarMenuCapabilities = .empty
         MacChatImageCache.shared.wipeAll()
+            MacSandboxedRichRenderer.shared.wipeAll()
         MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         let fallbackCookie = oldOrigin.flatMap { keychain.load(for: $0)?.cookieHeader }
         remotePushManager.unregister(from: profile, fallbackCookieHeader: fallbackCookie)
@@ -1933,6 +1939,7 @@ public final class MacAppState: ObservableObject {
         if registeredShellWindows.isEmpty {
             handoffManager.invalidate()
             MacChatImageCache.shared.wipeAll()
+            MacSandboxedRichRenderer.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         }
         recomputeKeyWindowCapabilities()
@@ -2370,6 +2377,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             keyWindowTabCapabilities = .empty
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
+            MacSandboxedRichRenderer.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerDeleted(remainingEmpty: remainingProfiles.isEmpty)
             hubHosts = []
@@ -2460,6 +2468,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             keyWindowTabCapabilities = .empty
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
+            MacSandboxedRichRenderer.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerSwitched()
             hubHosts = []

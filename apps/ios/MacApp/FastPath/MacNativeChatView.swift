@@ -3214,26 +3214,22 @@ private struct MacAssistantMessageBlockView: View {
     @State private var isHovered = false
 
     var body: some View {
-        let blocks = NativeNoteMarkdownParser.parse(
-            text,
-            parseFrontmatter: false,
-            parseObsidianInline: false
-        ).blocks
+        let segments = NativeChatRichMarkdownSplitter.parseBlocks(text, isStreaming: isStreaming)
         let baseFont: Font = isInterim ? .callout : .body
         let baseCodeFont: Font = isInterim ? .caption.monospaced() : .callout.monospaced()
         let baseColor: Color = isInterim ? .secondary : .primary
 
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
-                let prev = idx > 0 ? blocks[idx - 1] : nil
-                chatMarkdownBlockView(
+            ForEach(Array(segments.enumerated()), id: \.offset) { idx, segment in
+                let prev = idx > 0 ? segments[idx - 1] : nil
+                richBlockView(
                     blockIndex: idx,
-                    block: block,
+                    segment: segment,
                     baseFont: baseFont,
                     baseCodeFont: baseCodeFont,
                     baseColor: baseColor
                 )
-                .padding(.top, chatBlockTopSpacing(for: block, previous: prev, isFirst: idx == 0))
+                .padding(.top, richBlockTopSpacing(for: segment, previous: prev, isFirst: idx == 0))
             }
 
             if isStreaming {
@@ -3284,6 +3280,60 @@ private struct MacAssistantMessageBlockView: View {
         switch block {
         case .bulletItem, .numberedItem, .checklistItem: return true
         default: return false
+        }
+    }
+
+    private func richBlockTopSpacing(
+        for segment: NativeRichBlockSegment,
+        previous: NativeRichBlockSegment?,
+        isFirst: Bool
+    ) -> CGFloat {
+        guard !isFirst, let previous else { return 0 }
+        switch segment {
+        case .mermaidDiagram, .mathBlock:
+            return 10
+        case .markdown(let block):
+            if case .markdown(let prevBlock) = previous {
+                return chatBlockTopSpacing(for: block, previous: prevBlock, isFirst: false)
+            }
+            return 10
+        }
+    }
+
+    @ViewBuilder
+    private func richBlockView(
+        blockIndex: Int,
+        segment: NativeRichBlockSegment,
+        baseFont: Font,
+        baseCodeFont: Font,
+        baseColor: Color
+    ) -> some View {
+        switch segment {
+        case .markdown(let block):
+            chatMarkdownBlockView(
+                blockIndex: blockIndex,
+                block: block,
+                baseFont: baseFont,
+                baseCodeFont: baseCodeFont,
+                baseColor: baseColor
+            )
+        case .mermaidDiagram(let source, let isComplete):
+            MacMermaidDiagramCardView(
+                blockID: "\(id):m\(blockIndex)",
+                source: source,
+                isComplete: isComplete,
+                isStreaming: isStreaming,
+                isLocked: isLocked,
+                onCopySource: onCopyRaw
+            )
+        case .mathBlock(let tex):
+            MacMathBlockCardView(
+                blockID: "\(id):k\(blockIndex)",
+                tex: tex,
+                isStreaming: isStreaming,
+                isLocked: isLocked,
+                onCopySource: onCopyRaw
+            )
         }
     }
 
@@ -3546,7 +3596,7 @@ private struct MacAssistantMessageBlockView: View {
     ) -> some View {
         let tokens = NativeChatImageRefParser.splitMarkdownProseAndImages(raw)
         if tokens.count == 1, case .text(let onlyText) = tokens[0] {
-            styledInlineMarkdown(
+            inlineMarkdownOrMathView(
                 onlyText,
                 font: font,
                 codeFont: codeFont,
@@ -3554,9 +3604,6 @@ private struct MacAssistantMessageBlockView: View {
                 italic: italic,
                 strikethrough: strikethrough
             )
-            .lineSpacing(4.5)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(tokens.enumerated()), id: \.offset) { _, token in
@@ -3564,7 +3611,7 @@ private struct MacAssistantMessageBlockView: View {
                     case .text(let segment):
                         let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
-                            styledInlineMarkdown(
+                            inlineMarkdownOrMathView(
                                 trimmed,
                                 font: font,
                                 codeFont: codeFont,
@@ -3572,9 +3619,6 @@ private struct MacAssistantMessageBlockView: View {
                                 italic: italic,
                                 strikethrough: strikethrough
                             )
-                            .lineSpacing(4.5)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     case .image(let alt, let href):
@@ -3592,6 +3636,59 @@ private struct MacAssistantMessageBlockView: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func inlineMarkdownOrMathView(
+        _ raw: String,
+        font: Font,
+        codeFont: Font,
+        color: Color,
+        italic: Bool,
+        strikethrough: Bool
+    ) -> some View {
+        let mathTokens: [NativeInlineMathToken] = isStreaming
+            ? [.text(raw)]
+            : NativeChatMathParser.splitInlineMath(raw)
+        let hasInlineMath = mathTokens.contains { token in
+            if case .math = token { return true }
+            return false
+        }
+        if hasInlineMath {
+            MacInlineMathProseView(
+                tokens: mathTokens,
+                font: font,
+                codeFont: codeFont,
+                color: color,
+                italic: italic,
+                strikethrough: strikethrough,
+                isStreaming: isStreaming,
+                isLocked: isLocked,
+                renderInlineMarkdown: { segment in
+                    styledInlineMarkdown(
+                        segment,
+                        font: font,
+                        codeFont: codeFont,
+                        color: color,
+                        italic: italic,
+                        strikethrough: strikethrough
+                    )
+                },
+                onCopySource: onCopyRaw
+            )
+        } else {
+            styledInlineMarkdown(
+                raw,
+                font: font,
+                codeFont: codeFont,
+                color: color,
+                italic: italic,
+                strikethrough: strikethrough
+            )
+            .lineSpacing(4.5)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
         }
     }
 

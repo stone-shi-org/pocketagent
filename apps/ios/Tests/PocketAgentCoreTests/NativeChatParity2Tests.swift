@@ -567,6 +567,200 @@ final class NativeChatParity2Tests: XCTestCase {
         XCTAssertTrue(macStore.mentionableWorkspaceFiles.isEmpty)
         XCTAssertFalse(macStore.isLoadingMentionFiles)
     }
+
+    // MARK: - Part 3: Mermaid Diagrams & LaTeX Math Parsing, Gating & Sandbox Policy
+
+    func testMermaidDetectionAndStreamingAndLockGating() {
+        XCTAssertTrue(NativeChatMermaidDetector.isMermaidLanguage("mermaid"))
+        XCTAssertTrue(NativeChatMermaidDetector.isMermaidLanguage("MERMAID"))
+        XCTAssertFalse(NativeChatMermaidDetector.isMermaidLanguage("swift"))
+        XCTAssertFalse(NativeChatMermaidDetector.isMermaidLanguage(nil))
+
+        // Only finished, closed, unlocked, bounded diagrams render.
+        XCTAssertTrue(NativeChatMermaidDetector.shouldRenderMermaid(
+            source: "graph TD\n  A --> B",
+            isStreaming: false,
+            isFenceClosed: true,
+            isLocked: false
+        ))
+        XCTAssertFalse(NativeChatMermaidDetector.shouldRenderMermaid(
+            source: "graph TD\n  A --> B",
+            isStreaming: true,
+            isFenceClosed: true,
+            isLocked: false
+        ))
+        XCTAssertFalse(NativeChatMermaidDetector.shouldRenderMermaid(
+            source: "graph TD\n  A --> B",
+            isStreaming: false,
+            isFenceClosed: false,
+            isLocked: false
+        ))
+        XCTAssertFalse(NativeChatMermaidDetector.shouldRenderMermaid(
+            source: "graph TD\n  A --> B",
+            isStreaming: false,
+            isFenceClosed: true,
+            isLocked: true
+        ))
+        XCTAssertFalse(NativeChatMermaidDetector.shouldRenderMermaid(
+            source: String(repeating: "A", count: NativeRichContentLimits.maxMermaidSourceChars + 1),
+            isStreaming: false,
+            isFenceClosed: true,
+            isLocked: false
+        ))
+
+        // Fast-path hint check avoids scanning ordinary prose.
+        XCTAssertFalse(NativeChatMermaidDetector.hasRichContentHints(in: "Just plain text with `code` and **bold**."))
+        XCTAssertTrue(NativeChatMermaidDetector.hasRichContentHints(in: "Energy is $E=mc^2$."))
+        XCTAssertTrue(NativeChatMermaidDetector.hasRichContentHints(in: "```mermaid\ngraph LR\nA-->B\n```"))
+        XCTAssertTrue(NativeChatMermaidDetector.hasRichContentHints(in: "Equation \\(a^2 + b^2 = c^2\\)."))
+    }
+
+    func testInlineMathParserMatchesWebCurrencyAndCodeSpanRules() {
+        // Basic `$...$`, `$$...$$`, `\(...\)`, `\[...\]`.
+        let tokens = NativeChatMathParser.splitInlineMath("Let $x^2 + 1$ and \\(y = 2\\) hold.")
+        XCTAssertEqual(tokens, [
+            .text("Let "),
+            .math(tex: "x^2 + 1", displayMode: false, raw: "$x^2 + 1$"),
+            .text(" and "),
+            .math(tex: "y = 2", displayMode: false, raw: "\\(y = 2\\)"),
+            .text(" hold."),
+        ])
+
+        // Currency amounts must NOT be treated as math.
+        XCTAssertEqual(
+            NativeChatMathParser.splitInlineMath("Costs $5 and $10 today."),
+            [.text("Costs $5 and $10 today.")]
+        )
+        XCTAssertEqual(
+            NativeChatMathParser.splitInlineMath("Price is 100$ or foo$bar$."),
+            [.text("Price is 100$ or foo$bar$.")]
+        )
+        // Escaped dollar signs stay literal text.
+        XCTAssertEqual(
+            NativeChatMathParser.splitInlineMath("Literal \\$x\\$ here."),
+            [.text("Literal \\$x\\$ here.")]
+        )
+        // Inline code spans protect `$...$` from rendering as math.
+        XCTAssertEqual(
+            NativeChatMathParser.splitInlineMath("Run `$HOME` and `$PATH` in bash."),
+            [.text("Run `$HOME` and `$PATH` in bash.")]
+        )
+        // Inline display math `$$...$$` works while `$$$` is rejected.
+        XCTAssertEqual(
+            NativeChatMathParser.splitInlineMath("Inline $$\\alpha + \\beta$$ ok"),
+            [
+                .text("Inline "),
+                .math(tex: "\\alpha + \\beta", displayMode: true, raw: "$$\\alpha + \\beta$$"),
+                .text(" ok"),
+            ]
+        )
+        XCTAssertEqual(
+            NativeChatMathParser.splitInlineMath("Triple $$$ not math"),
+            [.text("Triple $$$ not math")]
+        )
+    }
+
+    func testRichMarkdownSplitterHandlesFinishedAndStreamingMermaidAndBlockMath() {
+        let md = """
+        Intro paragraph.
+
+        ```mermaid
+        flowchart LR
+          A --> B
+        ```
+
+        $$
+        \\int_0^1 x^2 \\, dx = \\frac{1}{3}
+        $$
+
+        \\[
+        a^2 + b^2 = c^2
+        \\]
+
+        ```swift
+        let price = "$10"
+        ```
+        """
+
+        // While streaming, splitter skips Mermaid/math extraction completely (fast path).
+        let streamingSegments = NativeChatRichMarkdownSplitter.parseBlocks(md, isStreaming: true)
+        XCTAssertFalse(streamingSegments.contains(where: {
+            if case .mermaidDiagram = $0 { return true }
+            if case .mathBlock = $0 { return true }
+            return false
+        }))
+
+        // When finished, splits Mermaid, `$$...$$`, and `\[...\]` while leaving Swift code intact.
+        let finished = NativeChatRichMarkdownSplitter.parseBlocks(md, isStreaming: false)
+        XCTAssertEqual(finished.count, 5)
+        if case .markdown(.paragraph) = finished[0] {} else { XCTFail("Expected intro paragraph") }
+        XCTAssertEqual(finished[1], .mermaidDiagram(source: "flowchart LR\n  A --> B", isComplete: true))
+        XCTAssertEqual(finished[2], .mathBlock(tex: "\\int_0^1 x^2 \\, dx = \\frac{1}{3}"))
+        XCTAssertEqual(finished[3], .mathBlock(tex: "a^2 + b^2 = c^2"))
+        if case .markdown(.codeBlock(let lang, _)) = finished[4] {
+            XCTAssertEqual(lang, "swift")
+        } else {
+            XCTFail("Expected Swift code block preserved")
+        }
+
+        // Unclosed mermaid fence marks `isComplete == false` so it stays as source.
+        let unclosed = NativeChatRichMarkdownSplitter.parseBlocks("```mermaid\ngraph TD\n  A-->B", isStreaming: false)
+        XCTAssertEqual(unclosed, [.mermaidDiagram(source: "graph TD\n  A-->B", isComplete: false)])
+    }
+
+    func testSandboxedRichRendererSecurityPolicy() throws {
+        // Content blocker JSON must parse cleanly and block network + file schemes.
+        let ruleData = Data(NativeRichRendererSecurityPolicy.contentBlockingRuleListJSON.utf8)
+        let parsedRules = try XCTUnwrap(JSONSerialization.jsonObject(with: ruleData) as? [[String: Any]])
+        XCTAssertEqual(parsedRules.count, 1)
+
+        // CSP locks down default-src, connect-src, frame-src, object-src, form-action, base-uri, and uses nonce.
+        let csp = NativeRichRendererSecurityPolicy.buildCSPHeader(nonce: "abc123def456")
+        XCTAssertTrue(csp.contains("default-src 'none'"))
+        XCTAssertTrue(csp.contains("script-src 'nonce-abc123def456'"))
+        XCTAssertTrue(csp.contains("connect-src 'none'"))
+        XCTAssertFalse(csp.contains("unsafe-eval"))
+
+        // Navigation delegate allows ONLY initial `about:blank`, cancelling everything else.
+        XCTAssertTrue(NativeRichRendererSecurityPolicy.isAllowedNavigation(
+            url: URL(string: "about:blank"),
+            hasLoadedInitialShell: false
+        ))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isAllowedNavigation(
+            url: URL(string: "about:blank"),
+            hasLoadedInitialShell: true
+        ))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isAllowedNavigation(
+            url: URL(string: "https://evil.example/steal"),
+            hasLoadedInitialShell: false
+        ))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isAllowedNavigation(
+            url: URL(string: "file:///etc/passwd"),
+            hasLoadedInitialShell: false
+        ))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isAllowedNavigation(
+            url: URL(string: "javascript:alert(1)"),
+            hasLoadedInitialShell: false
+        ))
+
+        // Cache keys distinguish light vs dark and standard vs Increase Contrast.
+        let lightKey = NativeRichRendererSecurityPolicy.cacheKey(
+            kind: .mermaid,
+            source: "graph TD\nA-->B",
+            isDark: false,
+            isIncreaseContrast: false,
+            maxWidthBucket: 640
+        )
+        let darkKey = NativeRichRendererSecurityPolicy.cacheKey(
+            kind: .mermaid,
+            source: "graph TD\nA-->B",
+            isDark: true,
+            isIncreaseContrast: false,
+            maxWidthBucket: 640
+        )
+        XCTAssertNotEqual(lightKey, darkKey)
+        XCTAssertEqual(lightKey.count, 64) // SHA-256 hex
+    }
 }
 
 // MARK: - Test Double

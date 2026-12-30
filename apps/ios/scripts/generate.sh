@@ -12,6 +12,10 @@ if ! command -v xcodegen >/dev/null 2>&1; then
   exit 1
 fi
 
+if [[ -x "${SCRIPT_DIR}/stage-macos-renderers.sh" ]]; then
+  "${SCRIPT_DIR}/stage-macos-renderers.sh" --if-available
+fi
+
 cd "${IOS_DIR}"
 xcodegen generate --spec "${IOS_DIR}/project.yml" --project "${IOS_DIR}"
 

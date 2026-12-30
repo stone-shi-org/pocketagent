@@ -12,3 +12,4 @@ xcuserdata/
 .swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
 .netrc
 Local.xcconfig
+MacApp/Resources/RichRenderers/
