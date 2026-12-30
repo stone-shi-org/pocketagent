@@ -14,8 +14,11 @@ import UniformTypeIdentifiers
 ///   (consecutive completed calls summarized and expandable; failures stay red with
 ///   a text label; zero tinted capsules in finished turns).
 /// - Preserves PA-430 3-slot sticky pinned prompts, turn layout, and copy actions
-///   (pinned back panel restyled with a standard material; copy buttons appear on
-///   hover and remain keyboard-reachable).
+///   (pinned back panel uses Liquid Glass on macOS 26 as an explicit user-approved
+///   exception to the Option A "glass only on controls" rule (PA-438), `.regularMaterial`
+///   on macOS 14/15, an opaque surface under Reduce Transparency, and a single glass
+///   layer with no glass on the prompt bubbles inside; copy buttons appear on hover
+///   and remain keyboard-reachable).
 /// - One rounded floating composer (Liquid Glass on macOS 26, standard material on
 ///   macOS 14/15, solid fill under Reduce Transparency) holding attach, always-visible
 ///   approval mode, dictate, and send/stop, with at most one priority-ordered status
@@ -914,25 +917,64 @@ public struct MacNativeChatView: View {
         .accessibilityIdentifier("macNativeChat.dockedPromptPanel")
     }
 
-    /// Standard material back panel behind the currently docked pinned prompts (PA-436).
-    /// Glass is reserved strictly for controls floating over content, never on content
-    /// panels; Reduce Transparency falls back to an opaque window surface.
+    /// Single-layer back panel behind the currently docked pinned prompts (PA-438).
+    ///
+    /// Intentional exception to the Option A "glass only on controls" rule: the user
+    /// explicitly chose Liquid Glass on macOS 26 (`#available(macOS 26, *)`) for the
+    /// pinned-prompts back panel (recorded in `docs/architecture/ios-app.md` under
+    /// "macOS layout (Option A)"). Do NOT revert this back to `.regularMaterial` on
+    /// macOS 26.
+    ///
+    /// Invariants:
+    /// - One glass layer only: docked `MacPromptHeaderRow` bubbles inside this panel
+    ///   use plain neutral tints and never apply `.glassEffect` or materials.
+    /// - macOS 14 and 15 keep `.regularMaterial`.
+    /// - Reduce Transparency renders an opaque `windowBackgroundColor` surface, and
+    ///   Increase Contrast strengthens both readability scrim and bottom edge.
     @ViewBuilder
     private var dockedMaterialBackPanel: some View {
         if reduceTransparency {
             Color(nsColor: .windowBackgroundColor)
                 .overlay(alignment: .bottom) {
-                    Divider()
+                    Rectangle()
+                        .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.95 : 0.65))
+                        .frame(height: isIncreaseContrast ? 1.25 : 0.75)
                 }
         } else {
-            Rectangle()
-                .fill(.regularMaterial)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.55))
-                        .frame(height: isIncreaseContrast ? 1.0 : 0.75)
-                }
+            #if compiler(>=6.2) && os(macOS)
+            if #available(macOS 26, *) {
+                Color.clear
+                    .glassEffect(.regular, in: Rectangle())
+                    .overlay(
+                        Color(nsColor: .textBackgroundColor)
+                            .opacity(
+                                isIncreaseContrast
+                                    ? (colorScheme == .dark ? 0.42 : 0.52)
+                                    : (colorScheme == .dark ? 0.16 : 0.22)
+                            )
+                    )
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.95 : 0.55))
+                            .frame(height: isIncreaseContrast ? 1.25 : 0.75)
+                    }
+            } else {
+                standardDockedMaterialBackPanel
+            }
+            #else
+            standardDockedMaterialBackPanel
+            #endif
         }
+    }
+
+    private var standardDockedMaterialBackPanel: some View {
+        Rectangle()
+            .fill(.regularMaterial)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.95 : 0.55))
+                    .frame(height: isIncreaseContrast ? 1.25 : 0.75)
+            }
     }
 
     @ViewBuilder
@@ -4118,7 +4160,8 @@ private struct MacPromptHeaderRow: View {
     }
 
     /// Neutral bubble fill in both in-flow and docked states (no accent tint in finished
-    /// turns; no nested blur on docked bubbles over `dockedMaterialBackPanel`).
+    /// turns; strictly one glass layer total — zero glass or material on docked bubbles
+    /// sitting inside `dockedMaterialBackPanel`, PA-438).
     @ViewBuilder
     private func neutralBubbleBackground(shape: RoundedRectangle) -> some View {
         ZStack {

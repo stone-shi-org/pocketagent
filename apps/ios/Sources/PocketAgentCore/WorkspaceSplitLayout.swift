@@ -107,6 +107,13 @@ public enum WorkspaceSplitLayoutCalculator {
     public static let minPrimaryRatio: Double = 0.35
     public static let maxPrimaryRatio: Double = 0.72
     public static let defaultDividerWidth: Double = 10
+    /// Layout width for the macOS docked inspector hairline separator (PA-438);
+    /// the interactive drag/hover target overlays around this 1 pt seam without
+    /// introducing a visible gutter.
+    public static let macDividerWidth: Double = 1
+    /// Default horizontal width increment/decrement (in points) for VoiceOver
+    /// adjustable actions on the split divider (PA-438).
+    public static let defaultAccessibilityStepWidth: Double = 40
     /// Minimum width for the primary (Chat / Terminal) pane when docked.
     public static let minPrimaryPaneWidth: Double = 280
     /// Minimum width for the inspector (Diff / Files / Terminal / Artifacts) pane when docked.
@@ -200,7 +207,24 @@ public enum WorkspaceSplitLayoutCalculator {
         )
     }
 
+    /// Direction for discrete inspector-width adjustments (e.g. VoiceOver adjustable actions).
+    public enum InspectorWidthAdjustmentDirection: Equatable, Hashable, Sendable {
+        /// Widens the right-hand inspector pane (moves the split divider left).
+        case widenInspector
+        /// Narrows the right-hand inspector pane (moves the split divider right).
+        case narrowInspector
+    }
+
+    /// Returns the default primary-pane ratio used to reset the split divider
+    /// (e.g. double-clicking the divider).
+    public static func resetPrimaryRatio() -> Double {
+        defaultPrimaryRatio
+    }
+
     /// Computes a newly clamped primary ratio after dragging the split divider horizontally.
+    ///
+    /// Starts from the currently rendered (min-width-clamped) primary width so dragging
+    /// away from a minimum-width stop responds immediately without a dead zone.
     public static func updatedRatio(
         startingRatio: Double,
         dragTranslationX: Double,
@@ -213,12 +237,40 @@ public enum WorkspaceSplitLayoutCalculator {
         let available = totalWidth - safeDivider
         guard available > 0 else { return base }
 
-        let currentPrimary = available * base
+        var currentPrimary = available * base
+        if available >= minPrimaryPaneWidth + minInspectorPaneWidth {
+            currentPrimary = min(max(currentPrimary, minPrimaryPaneWidth), available - minInspectorPaneWidth)
+        }
         var nextPrimary = currentPrimary + dragTranslationX
         if available >= minPrimaryPaneWidth + minInspectorPaneWidth {
             nextPrimary = min(max(nextPrimary, minPrimaryPaneWidth), available - minInspectorPaneWidth)
         }
         return clampRatio(nextPrimary / available)
+    }
+
+    /// Computes a newly clamped primary ratio after stepping the inspector wider or
+    /// narrower by `stepWidth` points (used for VoiceOver adjustable actions).
+    public static func steppedRatio(
+        currentRatio: Double,
+        direction: InspectorWidthAdjustmentDirection,
+        stepWidth: Double = defaultAccessibilityStepWidth,
+        totalWidth: Double,
+        dividerWidth: Double = defaultDividerWidth
+    ) -> Double {
+        guard stepWidth.isFinite, stepWidth > 0 else { return clampRatio(currentRatio) }
+        let deltaX: Double
+        switch direction {
+        case .widenInspector:
+            deltaX = -stepWidth
+        case .narrowInspector:
+            deltaX = stepWidth
+        }
+        return updatedRatio(
+            startingRatio: currentRatio,
+            dragTranslationX: deltaX,
+            totalWidth: totalWidth,
+            dividerWidth: dividerWidth
+        )
     }
 
     /// Returns the ordered inspector tabs supported for a given primary view context.
@@ -358,10 +410,14 @@ public final class WorkspaceInspectorStore: ObservableObject {
     private let preferences: WorkspaceSplitPreferencesStore
     private var isLocked: Bool = false
 
-    public init(preferences: WorkspaceSplitPreferencesStore = WorkspaceSplitPreferencesStore()) {
+    public init(
+        preferences: WorkspaceSplitPreferencesStore = WorkspaceSplitPreferencesStore(),
+        initialDeviceClass: WorkspaceDeviceClass = .ipadLandscape
+    ) {
         self.preferences = preferences
-        self.selectedTab = preferences.loadTab(for: activeDeviceClass)
-        self.primaryRatio = preferences.loadPrimaryRatio(for: activeDeviceClass)
+        self.activeDeviceClass = initialDeviceClass
+        self.selectedTab = preferences.loadTab(for: initialDeviceClass)
+        self.primaryRatio = preferences.loadPrimaryRatio(for: initialDeviceClass)
     }
 
     public func updateDeviceClass(_ deviceClass: WorkspaceDeviceClass) {
@@ -414,6 +470,31 @@ public final class WorkspaceInspectorStore: ObservableObject {
         if persist {
             preferences.savePrimaryRatio(clamped, for: activeDeviceClass)
         }
+    }
+
+    /// Resets the split divider to `WorkspaceSplitLayoutCalculator.defaultPrimaryRatio`
+    /// (e.g. double-clicking the divider on macOS) and optionally persists it.
+    public func resetPrimaryRatio(persist: Bool = true) {
+        setPrimaryRatio(WorkspaceSplitLayoutCalculator.resetPrimaryRatio(), persist: persist)
+    }
+
+    /// Adjusts the inspector pane wider or narrower by one step (e.g. VoiceOver
+    /// adjustable increment/decrement) while honoring ratio bounds and minimum pane widths.
+    public func adjustInspectorWidth(
+        _ direction: WorkspaceSplitLayoutCalculator.InspectorWidthAdjustmentDirection,
+        stepWidth: Double = WorkspaceSplitLayoutCalculator.defaultAccessibilityStepWidth,
+        totalWidth: Double,
+        dividerWidth: Double = WorkspaceSplitLayoutCalculator.defaultDividerWidth,
+        persist: Bool = true
+    ) {
+        let next = WorkspaceSplitLayoutCalculator.steppedRatio(
+            currentRatio: primaryRatio,
+            direction: direction,
+            stepWidth: stepWidth,
+            totalWidth: totalWidth,
+            dividerWidth: dividerWidth
+        )
+        setPrimaryRatio(next, persist: persist)
     }
 
     /// Called when the adjacent `NativeChatView` completes a turn (`isStreaming`: `true -> false`).

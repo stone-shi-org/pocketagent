@@ -1180,4 +1180,165 @@ final class WorkspaceSplitAndWorktreeTests: XCTestCase {
         XCTAssertFalse(state.isContentTokenCurrent(firstTabToken, activeProfileID: profile.id))
         XCTAssertTrue(state.isContentTokenCurrent(secondTabToken, activeProfileID: profile.id))
     }
+
+    // MARK: - PA-438: macOS Resizable Inspector Divider Clamping, Reset, Stepping & Restart Persistence
+
+    func testMacDividerUpdatedRatioEliminatesMinWidthDeadZoneAndClampsCleanly() {
+        // 880pt macOS window with 1pt hairline divider -> available = 879pt.
+        // Saved ratio 0.72 wants primary = 632.88pt, which resolvePaneWidths clamps
+        // to 879 - 260 = 619pt to honor minInspectorPaneWidth (260pt).
+        let clampedWidths = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
+            totalWidth: 880,
+            primaryRatio: WorkspaceSplitLayoutCalculator.maxPrimaryRatio,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+        )
+        XCTAssertEqual(clampedWidths.dividerWidth, 1, accuracy: 0.001)
+        XCTAssertEqual(clampedWidths.inspectorWidth, WorkspaceSplitLayoutCalculator.minInspectorPaneWidth, accuracy: 0.001)
+        XCTAssertEqual(clampedWidths.totalWidth, 880, accuracy: 0.001)
+
+        // Dragging 20pt left immediately widens the inspector by ~20pt (zero dead zone).
+        let afterLeftDrag = WorkspaceSplitLayoutCalculator.updatedRatio(
+            startingRatio: WorkspaceSplitLayoutCalculator.maxPrimaryRatio,
+            dragTranslationX: -20,
+            totalWidth: 880,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+        )
+        let widenedWidths = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
+            totalWidth: 880,
+            primaryRatio: afterLeftDrag,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+        )
+        XCTAssertEqual(widenedWidths.inspectorWidth, WorkspaceSplitLayoutCalculator.minInspectorPaneWidth + 20, accuracy: 1.0)
+
+        // Dragging further right stays clamped at minInspectorPaneWidth.
+        let afterRightDrag = WorkspaceSplitLayoutCalculator.updatedRatio(
+            startingRatio: WorkspaceSplitLayoutCalculator.maxPrimaryRatio,
+            dragTranslationX: 50,
+            totalWidth: 880,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+        )
+        let stillClamped = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
+            totalWidth: 880,
+            primaryRatio: afterRightDrag,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+        )
+        XCTAssertEqual(stillClamped.inspectorWidth, WorkspaceSplitLayoutCalculator.minInspectorPaneWidth, accuracy: 0.001)
+
+        // Non-finite translation returns the clamped base ratio safely.
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.updatedRatio(
+                startingRatio: 0.60,
+                dragTranslationX: .nan,
+                totalWidth: 1200,
+                dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+            ),
+            0.60,
+            accuracy: 0.0001
+        )
+    }
+
+    func testSteppedRatioWidensNarrowsClampsAndIgnoresInvalidSteps() {
+        let total: Double = 1001 // available = 1000 with 1pt mac divider
+        let start = WorkspaceSplitLayoutCalculator.defaultPrimaryRatio // 0.54 -> primary 540, inspector 460
+
+        // Increment widens the right-hand inspector (decreases primaryRatio by 40/1000 = 0.04).
+        let wider = WorkspaceSplitLayoutCalculator.steppedRatio(
+            currentRatio: start,
+            direction: .widenInspector,
+            stepWidth: 40,
+            totalWidth: total,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+        )
+        XCTAssertEqual(wider, 0.50, accuracy: 0.0001)
+
+        // Decrement narrows the right-hand inspector (increases primaryRatio by 40/1000 = 0.04).
+        let narrower = WorkspaceSplitLayoutCalculator.steppedRatio(
+            currentRatio: start,
+            direction: .narrowInspector,
+            stepWidth: 40,
+            totalWidth: total,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+        )
+        XCTAssertEqual(narrower, 0.58, accuracy: 0.0001)
+
+        // Clamps cleanly at minPrimaryRatio and maxPrimaryRatio.
+        let clampedWide = WorkspaceSplitLayoutCalculator.steppedRatio(
+            currentRatio: WorkspaceSplitLayoutCalculator.minPrimaryRatio,
+            direction: .widenInspector,
+            stepWidth: 40,
+            totalWidth: total,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+        )
+        XCTAssertEqual(clampedWide, WorkspaceSplitLayoutCalculator.minPrimaryRatio, accuracy: 0.0001)
+
+        let clampedNarrow = WorkspaceSplitLayoutCalculator.steppedRatio(
+            currentRatio: WorkspaceSplitLayoutCalculator.maxPrimaryRatio,
+            direction: .narrowInspector,
+            stepWidth: 40,
+            totalWidth: total,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+        )
+        XCTAssertEqual(clampedNarrow, WorkspaceSplitLayoutCalculator.maxPrimaryRatio, accuracy: 0.0001)
+
+        // Invalid step sizes (0, negative, NaN, infinity) return clamped current ratio.
+        for badStep in [0.0, -20.0, .nan, .infinity] {
+            XCTAssertEqual(
+                WorkspaceSplitLayoutCalculator.steppedRatio(
+                    currentRatio: 0.60,
+                    direction: .widenInspector,
+                    stepWidth: badStep,
+                    totalWidth: total,
+                    dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+                ),
+                0.60,
+                accuracy: 0.0001
+            )
+        }
+
+        XCTAssertEqual(
+            WorkspaceSplitLayoutCalculator.resetPrimaryRatio(),
+            WorkspaceSplitLayoutCalculator.defaultPrimaryRatio,
+            accuracy: 0.0001
+        )
+    }
+
+    @MainActor
+    func testMacInspectorStoreResizesResetsStepsAndSurvivesRestartWithoutAffectingIPad() {
+        let suiteName = "com.shifamily.pocketagent.tests.macResize.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = WorkspaceSplitPreferencesStore(defaults: defaults)
+        prefs.savePrimaryRatio(0.65, for: .ipadLandscape)
+
+        // Initialized directly for .mac: loads mac defaults (Info tab, defaultPrimaryRatio).
+        let store1 = WorkspaceInspectorStore(preferences: prefs, initialDeviceClass: .mac)
+        XCTAssertEqual(store1.activeDeviceClass, .mac)
+        XCTAssertEqual(store1.selectedTab, .info)
+        XCTAssertEqual(store1.primaryRatio, WorkspaceSplitLayoutCalculator.defaultPrimaryRatio, accuracy: 0.0001)
+
+        // Adjust wider via VoiceOver step and verify persistence across a simulated restart.
+        store1.adjustInspectorWidth(
+            .widenInspector,
+            stepWidth: 60,
+            totalWidth: 1001,
+            dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth,
+            persist: true
+        )
+        XCTAssertEqual(store1.primaryRatio, 0.48, accuracy: 0.0001)
+
+        // App Lock transient wipe preserves the non-secret persisted ratio.
+        store1.setLocked(true)
+        let restarted = WorkspaceInspectorStore(preferences: prefs, initialDeviceClass: .mac)
+        XCTAssertEqual(restarted.primaryRatio, 0.48, accuracy: 0.0001)
+
+        // Double-click reset restores defaultPrimaryRatio and persists across restart.
+        restarted.resetPrimaryRatio(persist: true)
+        XCTAssertEqual(restarted.primaryRatio, WorkspaceSplitLayoutCalculator.defaultPrimaryRatio, accuracy: 0.0001)
+        let afterResetRestart = WorkspaceInspectorStore(preferences: prefs, initialDeviceClass: .mac)
+        XCTAssertEqual(afterResetRestart.primaryRatio, WorkspaceSplitLayoutCalculator.defaultPrimaryRatio, accuracy: 0.0001)
+
+        // iPad preference remains completely untouched.
+        XCTAssertEqual(prefs.loadPrimaryRatio(for: .ipadLandscape), 0.65, accuracy: 0.0001)
+    }
 }

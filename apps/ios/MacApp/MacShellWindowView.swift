@@ -1674,10 +1674,12 @@ public struct MacShellWindowView: View {
     @ObservedObject var appState: MacAppState
     let launchRequest: WindowLaunchRequest?
 
+    private static let workspaceSplitCoordSpace = "macShell.workspaceSplit"
+
     @Environment(\.openWindow) private var openWindow
     @State private var shellWindowID = UUID()
     @StateObject private var bridgeController = MacShellWindowBridgeController()
-    @StateObject private var inspectorStore = WorkspaceInspectorStore()
+    @StateObject private var inspectorStore = WorkspaceInspectorStore(initialDeviceClass: .mac)
     @StateObject private var fastPathRouter: FastPathRouter
     @StateObject private var nativeHomeStore: NativeHomeStore
     @StateObject private var tabStore: MacSessionTabStore
@@ -1720,6 +1722,7 @@ public struct MacShellWindowView: View {
     @State private var activeToast: NativeToastPayload?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var dragStartRatio: Double?
+    @State private var isDraggingInspectorDivider = false
     @State private var showingStopSessionConfirmation = false
     @State private var pendingTabClosePrompt: MacPendingTabClosePrompt?
     @State private var isSavingNoteBeforeTabClose = false
@@ -2082,6 +2085,68 @@ public struct MacShellWindowView: View {
     }
 
     @ViewBuilder
+    private func makeInspectorResizeDivider(
+        widths: WorkspaceSplitPaneWidths,
+        primaryWidth: CGFloat,
+        totalWidth: Double,
+        containerHeight: CGFloat
+    ) -> some View {
+        let hitWidth = MacInspectorResizeDivider.hitTargetWidth
+        let dividerOffsetX = max(
+            0,
+            min(
+                CGFloat(totalWidth) - hitWidth,
+                primaryWidth + CGFloat(widths.dividerWidth) / 2.0 - hitWidth / 2.0
+            )
+        )
+        MacInspectorResizeDivider(
+            coordinateSpaceName: Self.workspaceSplitCoordSpace,
+            inspectorWidth: widths.inspectorWidth,
+            isDragging: $isDraggingInspectorDivider,
+            onDragChanged: { translationX in
+                let start = dragStartRatio ?? inspectorStore.primaryRatio
+                if dragStartRatio == nil {
+                    dragStartRatio = start
+                }
+                let next = WorkspaceSplitLayoutCalculator.updatedRatio(
+                    startingRatio: start,
+                    dragTranslationX: translationX,
+                    totalWidth: totalWidth,
+                    dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+                )
+                inspectorStore.setPrimaryRatio(next, persist: false)
+            },
+            onDragEnded: { translationX in
+                let start = dragStartRatio ?? inspectorStore.primaryRatio
+                let finalRatio = WorkspaceSplitLayoutCalculator.updatedRatio(
+                    startingRatio: start,
+                    dragTranslationX: translationX,
+                    totalWidth: totalWidth,
+                    dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
+                )
+                dragStartRatio = nil
+                inspectorStore.setPrimaryRatio(finalRatio, persist: true)
+            },
+            onResetDefault: {
+                dragStartRatio = nil
+                inspectorStore.resetPrimaryRatio(persist: true)
+            },
+            onStepAdjust: { direction in
+                dragStartRatio = nil
+                inspectorStore.adjustInspectorWidth(
+                    direction,
+                    totalWidth: totalWidth,
+                    dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth,
+                    persist: true
+                )
+            }
+        )
+        .frame(width: hitWidth, height: containerHeight)
+        .offset(x: dividerOffsetX, y: 0)
+        .zIndex(15)
+    }
+
+    @ViewBuilder
     private var rootShellBody: some View {
         ZStack(alignment: .top) {
             ZStack(alignment: .top) {
@@ -2096,57 +2161,60 @@ public struct MacShellWindowView: View {
                         && presentationMode == .dockedSideBySide
                     let widths = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
                         totalWidth: Double(proxy.size.width),
-                        primaryRatio: inspectorStore.primaryRatio
+                        primaryRatio: inspectorStore.primaryRatio,
+                        dividerWidth: WorkspaceSplitLayoutCalculator.macDividerWidth
                     )
                     let primaryWidth = showDocked ? CGFloat(widths.primaryWidth) : proxy.size.width
-                    HStack(spacing: 0) {
-                        ZStack {
-                            if fastPathRouter.shouldMountWebView {
-                                MacWebViewRepresentable(
-                                    shellWindowID: shellWindowID,
-                                    isBreakout: isBreakoutWindow,
-                                    isHiddenForFastPath: isShowingNativeFastPath,
-                                    profile: profile,
-                                    initialURL: url,
-                                    appState: appState,
-                                    bridgeController: bridgeController,
-                                    voiceModeStore: voiceModeStore,
-                                    onOpenNewWindow: { newURL in
-                                        let req = WindowLaunchRequest(
-                                            profileID: profile.id,
-                                            urlString: newURL.absoluteString,
-                                            isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
-                                        )
-                                        openWindow(id: WindowLaunchRequest.sceneID, value: req)
-                                    },
-                                    onShowServerSwitcher: {
-                                        showServerSwitcher = true
-                                    },
-                                    onOpenAttentionInbox: { section in
-                                        presentAttentionInbox(section: section)
-                                    },
-                                    onOpenDiffViewer: { diffReq in
-                                        presentDiffViewer(diffReq)
-                                    },
-                                    onToast: { toast in
-                                        showToast(toast)
-                                    },
-                                    onLoadError: { err in
-                                        loadError = err
-                                    },
-                                    onDidFinishLoad: {
-                                        fastPathRouter.markWebViewReady()
-                                    },
-                                    onAuthenticationChanged: { authenticated in
-                                        if !authenticated {
-                                            handleFastPathSignedOut(shouldReloadWeb: false, profile: profile)
+                    let totalWidth = Double(proxy.size.width)
+                    ZStack(alignment: .topLeading) {
+                        HStack(spacing: 0) {
+                            ZStack {
+                                if fastPathRouter.shouldMountWebView {
+                                    MacWebViewRepresentable(
+                                        shellWindowID: shellWindowID,
+                                        isBreakout: isBreakoutWindow,
+                                        isHiddenForFastPath: isShowingNativeFastPath,
+                                        profile: profile,
+                                        initialURL: url,
+                                        appState: appState,
+                                        bridgeController: bridgeController,
+                                        voiceModeStore: voiceModeStore,
+                                        onOpenNewWindow: { newURL in
+                                            let req = WindowLaunchRequest(
+                                                profileID: profile.id,
+                                                urlString: newURL.absoluteString,
+                                                isBreakout: URLRoutingPolicy.isBreakoutOrMultiWindowURL(newURL)
+                                            )
+                                            openWindow(id: WindowLaunchRequest.sceneID, value: req)
+                                        },
+                                        onShowServerSwitcher: {
+                                            showServerSwitcher = true
+                                        },
+                                        onOpenAttentionInbox: { section in
+                                            presentAttentionInbox(section: section)
+                                        },
+                                        onOpenDiffViewer: { diffReq in
+                                            presentDiffViewer(diffReq)
+                                        },
+                                        onToast: { toast in
+                                            showToast(toast)
+                                        },
+                                        onLoadError: { err in
+                                            loadError = err
+                                        },
+                                        onDidFinishLoad: {
+                                            fastPathRouter.markWebViewReady()
+                                        },
+                                        onAuthenticationChanged: { authenticated in
+                                            if !authenticated {
+                                                handleFastPathSignedOut(shouldReloadWeb: false, profile: profile)
+                                            }
                                         }
-                                    }
-                                )
-                                .opacity(isShowingNativeFastPath ? 0 : 1)
-                                .allowsHitTesting(!isShowingNativeFastPath)
-                                .accessibilityHidden(isShowingNativeFastPath)
-                            }
+                                    )
+                                    .opacity(isShowingNativeFastPath ? 0 : 1)
+                                    .allowsHitTesting(!isShowingNativeFastPath && !isDraggingInspectorDivider)
+                                    .accessibilityHidden(isShowingNativeFastPath)
+                                }
 
                             if isShowingNativeFastPath {
                                 MacNativeHomeView(
@@ -2306,39 +2374,41 @@ public struct MacShellWindowView: View {
                             }
                         }
                         .frame(width: primaryWidth, height: proxy.size.height)
+                        .clipped()
 
                         if showDocked {
-                            Rectangle()
-                                .fill(Color(nsColor: .separatorColor))
+                            // 1 pt seam; the interactive 9 pt divider handle overlays
+                            // centered on this exact seam so there is no chunky gutter.
+                            Color.clear
                                 .frame(width: CGFloat(widths.dividerWidth), height: proxy.size.height)
-                                .gesture(
-                                    DragGesture(minimumDistance: 2)
-                                        .onChanged { value in
-                                            let start = dragStartRatio ?? inspectorStore.primaryRatio
-                                            if dragStartRatio == nil { dragStartRatio = start }
-                                            let next = WorkspaceSplitLayoutCalculator.updatedRatio(
-                                                startingRatio: start,
-                                                dragTranslationX: Double(value.translation.width),
-                                                totalWidth: Double(proxy.size.width)
-                                            )
-                                            inspectorStore.setPrimaryRatio(next, persist: false)
-                                        }
-                                        .onEnded { value in
-                                            let start = dragStartRatio ?? inspectorStore.primaryRatio
-                                            let finalRatio = WorkspaceSplitLayoutCalculator.updatedRatio(
-                                                startingRatio: start,
-                                                dragTranslationX: Double(value.translation.width),
-                                                totalWidth: Double(proxy.size.width)
-                                            )
-                                            dragStartRatio = nil
-                                            inspectorStore.setPrimaryRatio(finalRatio, persist: true)
-                                        }
-                                )
 
                             makeWorkspaceInspectorView(for: profile, isSheet: false)
                                 .frame(width: CGFloat(widths.inspectorWidth), height: proxy.size.height)
+                                .clipped()
                         }
                     }
+
+                    if showDocked && isDraggingInspectorDivider {
+                        // Full-bounds transparent AppKit shield during drag so WKWebView
+                        // and child AppKit views cannot steal events or reset the cursor.
+                        MacDividerDragShieldView {
+                            isDraggingInspectorDivider = false
+                            dragStartRatio = nil
+                        }
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .zIndex(12)
+                    }
+
+                    if showDocked {
+                        makeInspectorResizeDivider(
+                            widths: widths,
+                            primaryWidth: primaryWidth,
+                            totalWidth: totalWidth,
+                            containerHeight: proxy.size.height
+                        )
+                    }
+                    }
+                    .coordinateSpace(name: Self.workspaceSplitCoordSpace)
                     .onAppear {
                         shellContainerWidth = Double(proxy.size.width)
                         inspectorStore.updateDeviceClass(.mac)
@@ -2348,6 +2418,21 @@ public struct MacShellWindowView: View {
                         if abs(updated - shellContainerWidth) > 1 {
                             shellContainerWidth = updated
                         }
+                    }
+                    .onChange(of: showDocked) { _, docked in
+                        if !docked {
+                            isDraggingInspectorDivider = false
+                            dragStartRatio = nil
+                        }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { notification in
+                        guard isDraggingInspectorDivider,
+                              let resigned = notification.object as? NSWindow,
+                              resigned === bridgeController.attachedWindow else {
+                            return
+                        }
+                        isDraggingInspectorDivider = false
+                        dragStartRatio = nil
                     }
                 }
             } else {
@@ -3490,6 +3575,10 @@ public struct MacShellWindowView: View {
                 handleMemoryWipeSequenceChanged()
             }
             .onChange(of: appState.isLocked) { _, locked in
+                if locked {
+                    isDraggingInspectorDivider = false
+                    dragStartRatio = nil
+                }
                 handleLockStateChanged(locked)
             }
             .onChange(of: appState.isAuthenticated) { _, authenticated in
@@ -6031,6 +6120,204 @@ private struct MacServerSwitcherSheet: View {
                 editingProfile = nil
                 isPresented = false
             }
+        }
+    }
+}
+
+// MARK: - Resizable Docked Inspector Divider & Drag Shield (PA-438)
+
+/// Quiet, HIG-aligned resizable divider between the primary workspace pane and the
+/// docked macOS Workspace Inspector (PA-438).
+///
+/// Measures drags in the stationary outer split container's named coordinate space so
+/// moving the divider never collapses or oscillates `DragGesture.translation`.
+private struct MacInspectorResizeDivider: View {
+    static let hitTargetWidth: CGFloat = 9
+
+    let coordinateSpaceName: String
+    let inspectorWidth: Double
+    @Binding var isDragging: Bool
+    let onDragChanged: (Double) -> Void
+    let onDragEnded: (Double) -> Void
+    let onResetDefault: () -> Void
+    let onStepAdjust: (WorkspaceSplitLayoutCalculator.InspectorWidthAdjustmentDirection) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var isHovered = false
+    @State private var isPushedResizeCursor = false
+
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var isActive: Bool {
+        isHovered || isDragging
+    }
+
+    private var separatorColor: Color {
+        if isDragging {
+            return Color.accentColor.opacity(isIncreaseContrast ? 0.90 : 0.65)
+        }
+        if isHovered {
+            return Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 1.0 : 0.85)
+        }
+        return Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.95 : 0.60)
+    }
+
+    private var gripColor: Color {
+        if isDragging {
+            return Color.accentColor.opacity(isIncreaseContrast ? 0.95 : 0.85)
+        }
+        if isHovered {
+            return Color(nsColor: .secondaryLabelColor).opacity(isIncreaseContrast ? 0.95 : 0.72)
+        }
+        return Color(nsColor: .tertiaryLabelColor).opacity(
+            isIncreaseContrast ? 0.85 : (colorScheme == .dark ? 0.65 : 0.55)
+        )
+    }
+
+    private var gripWidth: CGFloat {
+        isActive ? 3.5 : 3.0
+    }
+
+    private var gripHeight: CGFloat {
+        isActive ? 32 : 24
+    }
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(separatorColor)
+                .frame(width: isIncreaseContrast ? 1.25 : 1.0)
+
+            Capsule(style: .continuous)
+                .fill(gripColor)
+                .frame(width: gripWidth, height: gripHeight)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.12), value: isActive)
+        .onHover { hovering in
+            isHovered = hovering
+            syncResizeCursor(active: hovering || isDragging)
+        }
+        .onChange(of: isDragging) { _, dragging in
+            syncResizeCursor(active: isHovered || dragging)
+        }
+        .onDisappear {
+            isHovered = false
+            if isDragging {
+                isDragging = false
+            }
+            syncResizeCursor(active: false)
+        }
+        .gesture(
+            DragGesture(minimumDistance: 2, coordinateSpace: .named(coordinateSpaceName))
+                .onChanged { value in
+                    if !isDragging {
+                        isDragging = true
+                    }
+                    onDragChanged(Double(value.translation.width))
+                }
+                .onEnded { value in
+                    isDragging = false
+                    onDragEnded(Double(value.translation.width))
+                }
+        )
+        .simultaneousGesture(
+            TapGesture(count: 2)
+                .onEnded {
+                    isDragging = false
+                    if reduceMotion {
+                        onResetDefault()
+                    } else {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            onResetDefault()
+                        }
+                    }
+                }
+        )
+        .help("Drag to resize inspector · Double-click to reset width")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Inspector width")
+        .accessibilityValue("\(Int(inspectorWidth.rounded())) points")
+        .accessibilityHint("Adjust to resize the inspector, or double-click to reset to default width")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                onStepAdjust(.widenInspector)
+            case .decrement:
+                onStepAdjust(.narrowInspector)
+            @unknown default:
+                break
+            }
+        }
+        .accessibilityIdentifier("macShell.inspectorResizeDivider")
+    }
+
+    private func syncResizeCursor(active: Bool) {
+        if active && !isPushedResizeCursor {
+            NSCursor.resizeLeftRight.push()
+            isPushedResizeCursor = true
+        } else if !active && isPushedResizeCursor {
+            NSCursor.pop()
+            isPushedResizeCursor = false
+        }
+    }
+}
+
+/// Full-bounds transparent AppKit overlay mounted strictly while dragging the
+/// inspector divider (PA-438). Covers `WKWebView` and AppKit text/terminal views so
+/// their cursor rects and tracking areas cannot interrupt dragging or reset the cursor.
+private struct MacDividerDragShieldView: NSViewRepresentable {
+    let onCancelStaleDrag: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> ShieldNSView {
+        let view = ShieldNSView()
+        view.onCancelStaleDrag = onCancelStaleDrag
+        return view
+    }
+
+    func updateNSView(_ nsView: ShieldNSView, context: Context) {
+        nsView.onCancelStaleDrag = onCancelStaleDrag
+        nsView.window?.invalidateCursorRects(for: nsView)
+    }
+
+    @MainActor
+    final class ShieldNSView: NSView {
+        var onCancelStaleDrag: (@MainActor () -> Void)?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.backgroundColor = NSColor.clear.cgColor
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            addCursorRect(bounds, cursor: .resizeLeftRight)
+        }
+
+        override func cursorUpdate(with event: NSEvent) {
+            NSCursor.resizeLeftRight.set()
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            onCancelStaleDrag?()
+            super.mouseDown(with: event)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            onCancelStaleDrag?()
+            super.mouseUp(with: event)
         }
     }
 }

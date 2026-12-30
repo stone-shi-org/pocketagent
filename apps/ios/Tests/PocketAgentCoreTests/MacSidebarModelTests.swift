@@ -806,4 +806,90 @@ final class MacSidebarModelTests: XCTestCase {
         XCTAssertEqual(cost.totalTokenText, "45.0k tokens")
         XCTAssertEqual(MacSidebarUsageLineBuilder.formatUsd(0.0042), "$0.0042")
     }
+
+    // MARK: - PA-438: Iconless Coding Chat Row VoiceOver Labels
+
+    func testIconlessCodingChatRowAccessibilityLabelsStayDescriptive() {
+        let busyApproval = FleetSessionItem(
+            sessionID: "s-vo-1",
+            title: "Fix sidebar selection",
+            agent: "claude",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/pocketagent",
+            workspaceLabel: "pocketagent",
+            transport: .structured,
+            status: "running",
+            isLive: true,
+            isBusy: true,
+            awaitingApproval: true,
+            pinned: true,
+            skipPermissionsEnabled: true
+        )
+        let label1 = MacSidebarRowFormatter.codingSessionAccessibilityLabel(
+            for: busyApproval,
+            showAutoApproveShield: true,
+            dot: MacSidebarTrailingDot.forSession(busyApproval)
+        )
+        XCTAssertEqual(
+            label1,
+            "Fix sidebar selection, Claude Code chat, Pinned, Auto-approve enabled, Needs your approval"
+        )
+
+        // Blank agent display name falls back cleanly to "Coding chat".
+        let idleNoAgent = FleetSessionItem(
+            sessionID: "s-vo-2",
+            title: "Release notes draft",
+            agent: "custom",
+            agentDisplayName: "   ",
+            cwd: "/src/pocketagent",
+            workspaceLabel: "pocketagent",
+            transport: .structured,
+            status: "exited",
+            isLive: false,
+            isBusy: false
+        )
+        let label2 = MacSidebarRowFormatter.codingSessionAccessibilityLabel(
+            for: idleNoAgent,
+            showAutoApproveShield: false,
+            dot: MacSidebarTrailingDot.forSession(idleNoAgent)
+        )
+        XCTAssertEqual(label2, "Release notes draft, Coding chat")
+
+        // Project chat references cover both iconless coding chats and terminal chats.
+        let codingRef = FleetProjectChatRef(
+            id: "r-1",
+            conversationID: "conv-1",
+            title: "Renew certificates",
+            agentDisplayName: "Codex",
+            isLive: false,
+            unread: true,
+            pinned: true,
+            cwd: "/src/home-infra"
+        )
+        XCTAssertEqual(
+            MacSidebarRowFormatter.projectChatAccessibilityLabel(
+                for: codingRef,
+                dot: MacSidebarTrailingDot.forProjectChat(codingRef)
+            ),
+            "Renew certificates, Codex chat, Pinned, Unread"
+        )
+
+        let terminalRef = FleetProjectChatRef(
+            id: "r-2",
+            sessionID: "sess-term",
+            title: "Build runner",
+            agentDisplayName: "Shell",
+            transport: .terminal,
+            isLive: true,
+            isBusy: true,
+            cwd: "/src/pocketagent"
+        )
+        XCTAssertEqual(
+            MacSidebarRowFormatter.projectChatAccessibilityLabel(
+                for: terminalRef,
+                dot: MacSidebarTrailingDot.forProjectChat(terminalRef)
+            ),
+            "Build runner, Shell terminal, Running"
+        )
+    }
 }

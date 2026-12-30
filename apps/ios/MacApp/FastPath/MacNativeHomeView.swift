@@ -454,9 +454,13 @@ public struct MacNativeHomeView: View {
             && effectiveVaults.isEmpty
             && lines.isEmpty
 
-        return VStack(spacing: 0) {
-            hostSwitcherRow(summary: summary)
-            sidebarSearchField
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 9) {
+                hostSwitcherRow(summary: summary)
+                sidebarSearchField
+            }
+            .padding(.top, 6)
+            .padding(.bottom, 6)
 
             List(selection: selectionBinding) {
                 topNavigationSection(summary: summary)
@@ -717,12 +721,16 @@ public struct MacNativeHomeView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
         .disabled(appState.isLocked)
         .help(
             summary.otherHubHostApprovalsTooltip
@@ -773,8 +781,6 @@ public struct MacNativeHomeView: View {
                 )
         )
         .padding(.horizontal, 10)
-        .padding(.top, 2)
-        .padding(.bottom, 6)
     }
 
     // MARK: - Top Navigation Rows (Inbox, Activity, Conditional Attention Rows)
@@ -1076,7 +1082,7 @@ public struct MacNativeHomeView: View {
         nowMs: Int64
     ) -> some View {
         let target = chat.nativeChatTarget
-        let isSelected = router.selectedTarget == target
+        let isSelected = (tabStore.activeTarget ?? router.selectedTarget) == target
         let dot = MacSidebarTrailingDot.forPlannerChat(
             chat,
             hasPendingApprovalOverride: hasPendingApprovalOverride
@@ -1089,8 +1095,8 @@ public struct MacNativeHomeView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } icon: {
-                    Image(systemName: "sparkles")
-                        .foregroundStyle(Color.accentColor)
+                    MacWebSidebarIcon(.pocketAgent)
+                        .foregroundStyle(.tint)
                 }
                 Spacer(minLength: 4)
                 if chat.pinned {
@@ -1195,22 +1201,37 @@ public struct MacNativeHomeView: View {
     private func codingSessionRow(
         _ session: FleetSessionItem,
         showAutoApproveShield: Bool,
-        indent: CGFloat = 0,
+        depth: Int = 0,
         nowMs: Int64
     ) -> some View {
         if let target = session.nativeChatTarget {
-            let isSelected = router.selectedTarget == target
+            let isSelected = (tabStore.activeTarget ?? router.selectedTarget) == target
             let dot = MacSidebarTrailingDot.forSession(session)
+            let rowA11yLabel = MacSidebarRowFormatter.codingSessionAccessibilityLabel(
+                for: session,
+                showAutoApproveShield: showAutoApproveShield,
+                dot: dot
+            )
 
             NavigationLink(value: target) {
                 HStack(spacing: 6) {
-                    Label {
+                    if depth > 0 {
+                        // Coding chat rows omit the bubble icon (PA-438) while reserving
+                        // the exact sidebar icon column width so titles stay aligned
+                        // under their project or worktree title across all sidebar icon sizes.
+                        Label {
+                            Text(session.displayTitle)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        } icon: {
+                            Image(systemName: "folder")
+                                .hidden()
+                                .accessibilityHidden(true)
+                        }
+                    } else {
                         Text(session.displayTitle)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                    } icon: {
-                        Image(systemName: "bubble.left")
-                            .foregroundStyle(Color.accentColor)
                     }
                     Spacer(minLength: 4)
                     if session.pinned {
@@ -1221,8 +1242,10 @@ public struct MacNativeHomeView: View {
                     }
                     sidebarDotView(dot, isSelected: isSelected)
                 }
-                .padding(.leading, indent)
+                .padding(.leading, depth > 0 ? CGFloat(depth - 1) * 14 : 0)
                 .contentShape(Rectangle())
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(rowA11yLabel)
             }
             .simultaneousGesture(TapGesture(count: 2).onEnded {
                 onOpenPermanentTarget(target)
@@ -1304,7 +1327,7 @@ public struct MacNativeHomeView: View {
             terminalShellRow(
                 session,
                 showAutoApproveShield: showAutoApproveShield,
-                indent: indent,
+                indent: CGFloat(depth) * 14,
                 nowMs: nowMs
             )
         }
@@ -1319,7 +1342,7 @@ public struct MacNativeHomeView: View {
     ) -> some View {
         let nativeTarget = shell.nativeTerminalTarget
         let useNative = router.shouldUseNativeTerminal && nativeTarget != nil
-        let isSelected = useNative && nativeTarget != nil && router.selectedTarget == nativeTarget
+        let isSelected = useNative && nativeTarget != nil && (tabStore.activeTarget ?? router.selectedTarget) == nativeTarget
         let dot = MacSidebarTrailingDot.forSession(shell)
 
         let rowContent = HStack(spacing: 6) {
@@ -1705,7 +1728,7 @@ public struct MacNativeHomeView: View {
             codingSessionRow(
                 session,
                 showAutoApproveShield: autoApproveMode == .perRow && session.skipPermissionsEnabled,
-                indent: CGFloat(depth) * 14,
+                depth: depth,
                 nowMs: nowMs
             )
         case .chat(.reference(let ref), let depth):
@@ -1728,14 +1751,20 @@ public struct MacNativeHomeView: View {
 
     private func moreRow(_ title: String, depth: Int, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+            Label {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } icon: {
+                Image(systemName: "folder")
+                    .hidden()
+                    .accessibilityHidden(true)
+            }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .padding(.leading, CGFloat(depth) * 14 + 20)
+        .padding(.leading, depth > 0 ? CGFloat(depth - 1) * 14 : 0)
     }
 
     private func projectRow(
@@ -1768,8 +1797,13 @@ public struct MacNativeHomeView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 } icon: {
-                    Image(systemName: depth > 0 ? "arrow.triangle.branch" : "folder")
-                        .foregroundStyle(Color.accentColor)
+                    if depth > 0 {
+                        MacWebSidebarIcon(.branch)
+                            .foregroundStyle(.tint)
+                    } else {
+                        Image(systemName: "folder")
+                            .foregroundStyle(.tint)
+                    }
                 }
                 Spacer(minLength: 4)
                 sidebarDotView(collapsedDot)
@@ -1840,16 +1874,35 @@ public struct MacNativeHomeView: View {
         let dot = MacSidebarTrailingDot.forProjectChat(ref)
         let selectedTarget: FastPathTargetSelection? = ref.nativeChatTarget
             ?? (router.shouldUseNativeTerminal ? ref.nativeTerminalTarget : nil)
-        let isSelected = selectedTarget != nil && router.selectedTarget == selectedTarget
+        let isSelected = selectedTarget != nil && (tabStore.activeTarget ?? router.selectedTarget) == selectedTarget
+        let rowA11yLabel = MacSidebarRowFormatter.projectChatAccessibilityLabel(for: ref, dot: dot)
 
         let content = HStack(spacing: 6) {
-            Label {
+            if ref.isTerminal {
+                Label {
+                    Text(ref.title)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } icon: {
+                    Image(systemName: "terminal")
+                        .foregroundStyle(.tint)
+                }
+            } else if depth > 0 {
+                // Omit the bubble icon on coding chat rows (PA-438) while keeping the
+                // title aligned under its project or worktree title.
+                Label {
+                    Text(ref.title)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } icon: {
+                    Image(systemName: "folder")
+                        .hidden()
+                        .accessibilityHidden(true)
+                }
+            } else {
                 Text(ref.title)
                     .lineLimit(1)
                     .truncationMode(.tail)
-            } icon: {
-                Image(systemName: ref.isTerminal ? "terminal" : "bubble.left")
-                    .foregroundStyle(Color.accentColor)
             }
             Spacer(minLength: 4)
             if ref.pinned {
@@ -1857,8 +1910,10 @@ public struct MacNativeHomeView: View {
             }
             sidebarDotView(dot, isSelected: isSelected)
         }
-        .padding(.leading, CGFloat(depth) * 14)
+        .padding(.leading, ref.isTerminal ? CGFloat(depth) * 14 : (depth > 0 ? CGFloat(depth - 1) * 14 : 0))
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(rowA11yLabel)
 
         if let target = ref.nativeChatTarget {
             NavigationLink(value: target) {
@@ -2228,6 +2283,128 @@ public struct MacNativeHomeView: View {
                 }
                 .accessibilityLabel(label)
         }
+    }
+}
+
+// MARK: - Web-Matched Sidebar Template Icons (PA-438)
+
+/// Renders the web app's `branch` and `agent-generic` (Pocket Agent) icons from
+/// `apps/web/src/components/Icon.tsx` as resolution-independent template `NSImage`s
+/// so they follow accent color, selection emphasis, light/dark mode, and macOS's
+/// Sidebar icon size setting identically to SF Symbols.
+private struct MacWebSidebarIcon: View {
+    enum Kind {
+        case branch
+        case pocketAgent
+    }
+
+    let kind: Kind
+
+    init(_ kind: Kind) {
+        self.kind = kind
+    }
+
+    var body: some View {
+        Image(systemName: "folder")
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay {
+                Image(nsImage: MacWebSidebarIconRenderer.templateImage(for: kind))
+                    .renderingMode(.template)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(1, contentMode: .fit)
+            }
+    }
+}
+
+@MainActor
+private enum MacWebSidebarIconRenderer {
+    static let branch: NSImage = makeBranchTemplateImage()
+    static let pocketAgent: NSImage = makePocketAgentTemplateImage()
+
+    static func templateImage(for kind: MacWebSidebarIcon.Kind) -> NSImage {
+        switch kind {
+        case .branch: return branch
+        case .pocketAgent: return pocketAgent
+        }
+    }
+
+    /// Exact 24 px grid `branch` path from `apps/web/src/components/Icon.tsx`
+    /// (`strokeWidth: 1.7`, round caps and joins).
+    private static func makeBranchTemplateImage() -> NSImage {
+        let image = NSImage(size: NSSize(width: 24, height: 24), flipped: true) { rect in
+            guard rect.width > 0, rect.height > 0,
+                  let cgContext = NSGraphicsContext.current?.cgContext else {
+                return false
+            }
+            cgContext.saveGState()
+            defer { cgContext.restoreGState() }
+            cgContext.translateBy(x: rect.minX, y: rect.minY)
+            cgContext.scaleBy(x: rect.width / 24.0, y: rect.height / 24.0)
+
+            NSColor.black.setStroke()
+
+            let stroke = NSBezierPath()
+            stroke.lineWidth = 1.7
+            stroke.lineCapStyle = .round
+            stroke.lineJoinStyle = .round
+            stroke.appendOval(in: NSRect(x: 7.0 - 2.2, y: 6.0 - 2.2, width: 4.4, height: 4.4))
+            stroke.appendOval(in: NSRect(x: 7.0 - 2.2, y: 18.0 - 2.2, width: 4.4, height: 4.4))
+            stroke.appendOval(in: NSRect(x: 17.0 - 2.2, y: 9.0 - 2.2, width: 4.4, height: 4.4))
+            stroke.move(to: NSPoint(x: 7.0, y: 8.2))
+            stroke.line(to: NSPoint(x: 7.0, y: 15.8))
+            stroke.move(to: NSPoint(x: 17.0, y: 11.2))
+            stroke.curve(
+                to: NSPoint(x: 12.0, y: 15.8),
+                controlPoint1: NSPoint(x: 17.0, y: 14.2),
+                controlPoint2: NSPoint(x: 14.6, y: 15.5)
+            )
+            stroke.stroke()
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    /// Exact 24 px grid `agent-generic` (Pocket Agent robot face) path from
+    /// `apps/web/src/components/Icon.tsx` (`strokeWidth: 1.7`, round caps and joins).
+    private static func makePocketAgentTemplateImage() -> NSImage {
+        let image = NSImage(size: NSSize(width: 24, height: 24), flipped: true) { rect in
+            guard rect.width > 0, rect.height > 0,
+                  let cgContext = NSGraphicsContext.current?.cgContext else {
+                return false
+            }
+            cgContext.saveGState()
+            defer { cgContext.restoreGState() }
+            cgContext.translateBy(x: rect.minX, y: rect.minY)
+            cgContext.scaleBy(x: rect.width / 24.0, y: rect.height / 24.0)
+
+            NSColor.black.setStroke()
+            NSColor.black.setFill()
+
+            let stroke = NSBezierPath()
+            stroke.lineWidth = 1.7
+            stroke.lineCapStyle = .round
+            stroke.lineJoinStyle = .round
+            stroke.appendRoundedRect(
+                NSRect(x: 5.0, y: 6.0, width: 14.0, height: 12.0),
+                xRadius: 3.0,
+                yRadius: 3.0
+            )
+            stroke.move(to: NSPoint(x: 12.0, y: 3.0))
+            stroke.line(to: NSPoint(x: 12.0, y: 6.0))
+            stroke.stroke()
+
+            let fills = NSBezierPath()
+            fills.appendOval(in: NSRect(x: 9.5 - 1.2, y: 12.0 - 1.2, width: 2.4, height: 2.4))
+            fills.appendOval(in: NSRect(x: 14.5 - 1.2, y: 12.0 - 1.2, width: 2.4, height: 2.4))
+            fills.appendOval(in: NSRect(x: 12.0 - 0.9, y: 2.4 - 0.9, width: 1.8, height: 1.8))
+            fills.fill()
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 }
 #endif

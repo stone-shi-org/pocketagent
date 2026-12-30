@@ -582,6 +582,58 @@ public enum MacSidebarRowFormatter {
         return vault.name
     }
 
+    /// Clear VoiceOver label for a coding session row in the sidebar (which renders
+    /// without a chat bubble icon under PA-438 so title, agent/kind, pin, auto-approve,
+    /// and status dot stay unambiguous to VoiceOver users).
+    public static func codingSessionAccessibilityLabel(
+        for session: FleetSessionItem,
+        showAutoApproveShield: Bool,
+        dot: MacSidebarTrailingDot
+    ) -> String {
+        var parts: [String] = [session.displayTitle]
+        if let agent = trimmed(session.agentDisplayName) {
+            parts.append("\(agent) chat")
+        } else {
+            parts.append("Coding chat")
+        }
+        if session.pinned {
+            parts.append("Pinned")
+        }
+        if showAutoApproveShield {
+            parts.append("Auto-approve enabled")
+        }
+        if let dotLabel = dot.accessibilityLabel {
+            parts.append(dotLabel)
+        }
+        return parts.joined(separator: ", ")
+    }
+
+    /// Clear VoiceOver label for a project chat reference row in the sidebar (PA-438).
+    public static func projectChatAccessibilityLabel(
+        for ref: FleetProjectChatRef,
+        dot: MacSidebarTrailingDot
+    ) -> String {
+        var parts: [String] = [ref.title]
+        if ref.isTerminal {
+            if let agent = trimmed(ref.agentDisplayName) {
+                parts.append("\(agent) terminal")
+            } else {
+                parts.append("Terminal")
+            }
+        } else if let agent = trimmed(ref.agentDisplayName) {
+            parts.append("\(agent) chat")
+        } else {
+            parts.append("Coding chat")
+        }
+        if ref.pinned {
+            parts.append("Pinned")
+        }
+        if let dotLabel = dot.accessibilityLabel {
+            parts.append(dotLabel)
+        }
+        return parts.joined(separator: ", ")
+    }
+
     private static func trimmed(_ raw: String?) -> String? {
         guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
               !value.isEmpty else {
