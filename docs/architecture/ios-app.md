@@ -819,7 +819,9 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         retaining strictly in RAM: (a) tab order/metadata, (b) `MacTabScrollState` (`scrollOffsetY`, `isPinnedToBottom`,
         active note path, vault sidebar state via `MacScrollViewPositionTracker` & `MacCoreTextTerminalContainerView`),
         (c) unsent chat drafts and staged composer attachments (`NativeChatComposerAttachment`, pure in-memory bytes with
-        zero disk writes) in the window's shared `NativePromptQueueStore`, and (d) live running, unread, and needs-you
+        zero disk writes; opt-in via `NativeChatStore.preservesStagedAttachmentsInMemory = true` set by macOS
+        `MacSessionTabStore` / `MacNativeChatView` so iPhone/iPad keep their unchanged default of clearing staged
+        attachments on chat switch) in the window's shared `NativePromptQueueStore`, and (d) live running, unread, and needs-you
         status dots computed from `NativeHomeStore` + `AttentionInboxStore` via `MacSessionTabStatusResolver` (strictly
         reusing `MacSidebarTrailingDot`'s orange-before-blue priority and VoiceOver copy). Re-selecting an evicted tab
         reconnects seamlessly and restores its draft, staged attachments, and scroll position; **Move to New Window**

@@ -320,6 +320,7 @@ public struct MacNativeChatView: View {
                 )
             }
             chatStore.supportsInPlaceResume = true
+            chatStore.preservesStagedAttachmentsInMemory = true
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }

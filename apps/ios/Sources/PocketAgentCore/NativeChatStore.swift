@@ -585,6 +585,11 @@ public final class NativeChatStore: ObservableObject {
     /// targets directly from the composer (PA-439). Defaults to `false` so iPhone/iPad
     /// (`PocketAgentUI`) preserve their exact read-only ended-session behavior.
     public var supportsInPlaceResume: Bool = false
+    /// Opt-in flag enabling strictly in-memory persistence and restoration of staged
+    /// composer attachments via `promptQueueStore` across macOS tab LRU eviction/reconnect
+    /// and Move to New Window (PA-437). Defaults to `false` so iPhone/iPad (`PocketAgentUI`)
+    /// preserve their exact single-store behavior and clear staged attachments on chat switch.
+    public var preservesStagedAttachmentsInMemory: Bool = false
     @Published public private(set) var contextUsage: NativeContextUsage?
     @Published public private(set) var rateLimit: NativeRateLimitInfo?
     @Published public private(set) var touchedFiles: [String] = []
@@ -712,7 +717,7 @@ public final class NativeChatStore: ObservableObject {
     }
 
     private func persistActiveStagedAttachmentsInMemory() {
-        guard !isLocked, let key = activeSessionKey else { return }
+        guard preservesStagedAttachmentsInMemory, !isLocked, let key = activeSessionKey else { return }
         promptQueueStore.saveStagedAttachments(stagedAttachments, for: key)
     }
 
@@ -1616,7 +1621,9 @@ public final class NativeChatStore: ObservableObject {
         let restoredDraft = promptQueueStore.draft(for: sessionKey)
         setDraftTextWithoutPersisting(restoredDraft)
         draftRecoveredBanner = !restoredDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        stagedAttachments = promptQueueStore.stagedAttachments(for: sessionKey)
+        stagedAttachments = preservesStagedAttachmentsInMemory
+            ? promptQueueStore.stagedAttachments(for: sessionKey)
+            : []
         if switchingChat {
             sentPromptHistory = []
             pendingUploadedAttachmentIDs = []
@@ -1863,7 +1870,7 @@ public final class NativeChatStore: ObservableObject {
         if stagedAttachments.isEmpty && !attachments.isEmpty {
             stagedAttachments = attachments
         }
-        if let sessionKey, !stagedAttachments.isEmpty {
+        if preservesStagedAttachmentsInMemory, let sessionKey, !stagedAttachments.isEmpty {
             promptQueueStore.saveStagedAttachments(stagedAttachments, for: sessionKey)
         }
         if !uploadedAttachmentIDs.isEmpty {
@@ -1938,7 +1945,9 @@ public final class NativeChatStore: ObservableObject {
         profileID: UUID,
         targetID: String
     ) {
-        guard !isLocked, AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked) else { return }
+        guard preservesStagedAttachmentsInMemory,
+              !isLocked,
+              AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked) else { return }
         guard !attachments.isEmpty else { return }
         let key = NativePromptSessionKey(profileID: profileID, targetID: targetID)
         if activeSessionKey == key {

@@ -798,6 +798,7 @@ final class MacSessionTabTests: XCTestCase {
         // Open t1 (draft + attachment) and t2 (attachment-only, empty draft).
         tabState.openPermanent(t1)
         let store1 = NativeChatStore(service: service, promptQueueStore: promptQueueStore)
+        store1.preservesStagedAttachmentsInMemory = true
         await store1.open(target: t1, profile: profile)
         store1.draftText = "Check this screenshot"
         store1.addAttachment(shot)
@@ -808,6 +809,7 @@ final class MacSessionTabTests: XCTestCase {
 
         tabState.openPermanent(t2)
         let store2 = NativeChatStore(service: service, promptQueueStore: promptQueueStore)
+        store2.preservesStagedAttachmentsInMemory = true
         await store2.open(target: t2, profile: profile)
         store2.addAttachment(spec)
         XCTAssertEqual(store2.draftText, "")
@@ -830,6 +832,7 @@ final class MacSessionTabTests: XCTestCase {
         XCTAssertEqual(promptQueueStore.stagedAttachments(for: key2), [spec])
 
         let reconnected1 = NativeChatStore(service: service, promptQueueStore: promptQueueStore)
+        reconnected1.preservesStagedAttachmentsInMemory = true
         await reconnected1.open(target: t1, profile: profile)
         XCTAssertEqual(reconnected1.draftText, "Check this screenshot")
         XCTAssertEqual(reconnected1.stagedAttachments, [shot])
@@ -837,6 +840,7 @@ final class MacSessionTabTests: XCTestCase {
         // Reconnecting attachment-only t2 restores its staged attachment without draft text.
         _ = tabState.selectTab(id: t2.id)
         let reconnected2 = NativeChatStore(service: service, promptQueueStore: promptQueueStore)
+        reconnected2.preservesStagedAttachmentsInMemory = true
         await reconnected2.open(target: t2, profile: profile)
         XCTAssertEqual(reconnected2.draftText, "")
         XCTAssertEqual(reconnected2.stagedAttachments, [spec])
@@ -845,6 +849,7 @@ final class MacSessionTabTests: XCTestCase {
         // clear the source window's entry without touching sibling tab t2.
         let destinationQueueStore = NativePromptQueueStore()
         let destinationStore = NativeChatStore(service: service, promptQueueStore: destinationQueueStore)
+        destinationStore.preservesStagedAttachmentsInMemory = true
         destinationStore.prefillDraftInMemory("Check this screenshot", profileID: profile.id, targetID: t1.id)
         destinationStore.prefillStagedAttachmentsInMemory([shot], profileID: profile.id, targetID: t1.id)
         await destinationStore.open(target: t1, profile: profile)
@@ -878,6 +883,59 @@ final class MacSessionTabTests: XCTestCase {
         promptQueueStore.saveStagedAttachments([shot], for: key1)
         promptQueueStore.handleServerDeleted()
         XCTAssertTrue(promptQueueStore.stagedAttachments(for: key1).isEmpty)
+    }
+
+    @MainActor
+    func testDefaultNativeChatStoreClearsStagedAttachmentsWhenSwitchingChats() async throws {
+        let profile = try ServerProfile(
+            name: "QA",
+            urlString: "https://server.example.com",
+            kind: .standalone
+        )
+        let service = MockTabChatService()
+        let promptQueueStore = NativePromptQueueStore()
+        let store = NativeChatStore(service: service, promptQueueStore: promptQueueStore)
+
+        // Default (`preservesStagedAttachmentsInMemory == false`) keeps iPhone/iPad
+        // single-store behavior unchanged: switching chats clears staged attachments
+        // and never retains attachment bytes in `promptQueueStore`.
+        XCTAssertFalse(store.preservesStagedAttachmentsInMemory)
+
+        let t1 = codingTarget("ios-s1")
+        let t2 = codingTarget("ios-s2")
+        let key1 = NativePromptSessionKey(profileID: profile.id, targetID: t1.id)
+        let key2 = NativePromptSessionKey(profileID: profile.id, targetID: t2.id)
+        let shot = NativeChatComposerAttachment(
+            fileName: "photo.png",
+            mimeType: "image/png",
+            data: Data([0x89, 0x50, 0x4E, 0x47]),
+            systemImage: "photo"
+        )
+
+        await store.open(target: t1, profile: profile)
+        store.draftText = "Keep draft only"
+        store.addAttachment(shot)
+        XCTAssertEqual(store.stagedAttachments, [shot])
+        XCTAssertEqual(promptQueueStore.stagedAttachmentSessionCount, 0)
+        XCTAssertTrue(promptQueueStore.stagedAttachments(for: key1).isEmpty)
+
+        // Switching to t2 clears staged attachments without persisting them in RAM.
+        await store.open(target: t2, profile: profile)
+        XCTAssertTrue(store.stagedAttachments.isEmpty)
+        XCTAssertEqual(promptQueueStore.stagedAttachmentSessionCount, 0)
+
+        // Returning to t1 recovers the draft text as before, while staged attachments stay empty.
+        await store.open(target: t1, profile: profile)
+        XCTAssertEqual(store.draftText, "Keep draft only")
+        XCTAssertTrue(store.stagedAttachments.isEmpty)
+        XCTAssertEqual(promptQueueStore.stagedAttachmentSessionCount, 0)
+
+        // Prefill is a no-op and pre-existing queue entries are not restored when flag is false.
+        store.prefillStagedAttachmentsInMemory([shot], profileID: profile.id, targetID: t2.id)
+        XCTAssertTrue(promptQueueStore.stagedAttachments(for: key2).isEmpty)
+        promptQueueStore.saveStagedAttachments([shot], for: key2)
+        await store.open(target: t2, profile: profile)
+        XCTAssertTrue(store.stagedAttachments.isEmpty)
     }
 
     func testDragReorderMidpointGeometryMatchesWebBehavior() {
