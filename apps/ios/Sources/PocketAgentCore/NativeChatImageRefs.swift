@@ -373,10 +373,11 @@ public enum NativeChatImageRefParser {
 
         // 3. Already-routed same-origin `/api/...` or `/h/...` image URLs on the active server.
         if (trimmedHref.hasPrefix("/api/") || trimmedHref.hasPrefix("/h/")),
-           !trimmedHref.contains(".."),
-           !lower.contains("%2e%2e"),
-           !trimmedHref.contains("\\"),
-           !containsControlScalar(trimmedHref),
+           // Checked after decoding: `.%2e` and `%2e.` are dot segments too.
+           let decodedHref = strictPercentDecode(trimmedHref),
+           !decodedHref.contains(".."),
+           !decodedHref.contains("\\"),
+           !containsControlScalar(decodedHref),
            let url = URL(string: "\(normalized)\(trimmedHref)"),
            originGuard.isSameOriginNavigation(url: url) {
             let inferredName = inferFilenameFromRoute(url: url) ?? "image.png"

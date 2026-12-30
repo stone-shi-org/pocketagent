@@ -1039,6 +1039,19 @@ final class NativeChatParityTests: XCTestCase {
             baseURLString: "https://hub.example.com"
         )
         XCTAssertEqual(badRes, .unavailable(name: "key.png", altText: "Nope"))
+
+        // Already-routed hrefs refuse dot segments however they are percent-encoded.
+        for dots in ["..", "%2e%2e", ".%2e", "%2E.", "%2F..%2F"] {
+            let routed = NativeChatImageRefParser.resolveMarkdownImage(
+                alt: "Nope",
+                href: "/api/sessions/s1/\(dots)/key.png",
+                target: hubSession,
+                baseURLString: "https://hub.example.com"
+            )
+            guard case .unavailable = routed else {
+                return XCTFail("\(dots) must be refused, got \(routed)")
+            }
+        }
     }
 
     func testSplitMarkdownProseAndImagesIgnoresInlineCode() {
@@ -1295,6 +1308,29 @@ final class NativeChatParityTests: XCTestCase {
         let restored = nav.stepNext(history: history)
         XCTAssertEqual(restored, NativePromptHistoryStepResult(consumed: true, nextDraft: "  "))
         XCTAssertNil(nav.index)
+    }
+
+    func testLocalCommandsAreHeldBackWhileTheAgentIsUnknown() {
+        func intercept(_ text: String) -> NativeSlashCommandInterceptResult {
+            NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: text,
+                hasAttachments: false,
+                agentID: nil,
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            )
+        }
+        for input in ["/resume", "/add-dir /tmp/extra", "/status", "/model opus"] {
+            guard case .blocked = intercept(input) else {
+                XCTFail("Expected .blocked for \(input), got \(intercept(input))")
+                continue
+            }
+        }
+        XCTAssertEqual(intercept("/my-project-skill"), .passThrough)
+        XCTAssertEqual(intercept("fix the /resume handler"), .passThrough)
     }
 
     @MainActor

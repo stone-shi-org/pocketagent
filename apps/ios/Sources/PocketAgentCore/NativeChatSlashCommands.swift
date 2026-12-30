@@ -1062,6 +1062,19 @@ public enum NativeSlashCommandEngine {
             }
         }
 
+        // Until session metadata loads (or if that fetch fails) the agent is unknown, so no
+        // agent-specific descriptor matched above. Hold back anything that is a PocketAgent
+        // local command for some agent: passing it through would send it to the agent as text.
+        if canonicalAgentFamily(agentID).isEmpty,
+           NativeSlashCommandCatalog.allCodingLocalDescriptors.contains(where: {
+               matchesDescriptor($0, tokenLower: parsed.name)
+           }) {
+            return .blocked(
+                command: parsed.name,
+                reason: "Session details are still loading — try /\(parsed.name) again in a moment."
+            )
+        }
+
         // Any other server-advertised `source: .pocketagent` command routes via WS `local_command`.
         if let serverCmd = effectiveCommands.first(where: {
             $0.source == .pocketagent && !$0.isTerminalOnly && matchesInfo($0, tokenLower: parsed.name)
