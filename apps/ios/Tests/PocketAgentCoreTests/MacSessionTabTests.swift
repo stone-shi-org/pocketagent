@@ -1,3 +1,4 @@
+import Foundation
 @testable import PocketAgentCore
 import XCTest
 
@@ -702,6 +703,183 @@ final class MacSessionTabTests: XCTestCase {
         XCTAssertEqual(sheetOpen, .empty)
     }
 
+    func testMenuCapabilitiesDisabledWhileShowingMissionControl() {
+        var state = MacSessionTabState()
+        state.openPermanent(codingTarget("s1"))
+        state.openPreview(terminalTarget("t1"))
+
+        // While Activity (Mission Control) covers the tabs, every tab action is disabled
+        // so Cmd+W, Close Other Tabs, Keep Tab Open, Move Tab to New Window, and tab
+        // cycling never operate on invisible background tabs.
+        let hiddenWhileActivity = MacWindowTabMenuCapabilities.build(
+            isLocked: false,
+            isNativeFastPathActive: true,
+            isShowingMissionControl: true,
+            hasAttachedSheet: false,
+            state: state,
+            activeTabHasUnsavedNote: false
+        )
+        XCTAssertEqual(hiddenWhileActivity, .empty)
+        XCTAssertFalse(hiddenWhileActivity.canCloseTab)
+        XCTAssertFalse(hiddenWhileActivity.canCycleTabs)
+        XCTAssertFalse(hiddenWhileActivity.canCloseOtherTabs)
+        XCTAssertFalse(hiddenWhileActivity.canMoveTabToNewWindow)
+        XCTAssertFalse(hiddenWhileActivity.canPinActivePreviewTab)
+        XCTAssertEqual(hiddenWhileActivity.tabCount, 0)
+        XCTAssertNil(
+            MacSessionTabShortcutMatcher.matchControlTabEvent(
+                keyCode: MacSessionTabShortcutMatcher.keyCodeTab,
+                modifiers: [.control],
+                isLocked: false,
+                tabCount: hiddenWhileActivity.tabCount
+            )
+        )
+
+        // Even a single dirty note tab stays protected from Cmd+W while Activity is covering it.
+        var singleDirtyState = MacSessionTabState()
+        singleDirtyState.openPermanent(notesTarget("v1", notePath: "Draft.md"))
+        let dirtyHiddenWhileActivity = MacWindowTabMenuCapabilities.build(
+            isLocked: false,
+            isNativeFastPathActive: true,
+            isShowingMissionControl: true,
+            hasAttachedSheet: false,
+            state: singleDirtyState,
+            activeTabHasUnsavedNote: true
+        )
+        XCTAssertEqual(dirtyHiddenWhileActivity, .empty)
+
+        // Leaving Activity immediately restores all applicable tab menu capabilities.
+        let restored = MacWindowTabMenuCapabilities.build(
+            isLocked: false,
+            isNativeFastPathActive: true,
+            isShowingMissionControl: false,
+            hasAttachedSheet: false,
+            state: state,
+            activeTabHasUnsavedNote: false
+        )
+        XCTAssertTrue(restored.canCloseTab)
+        XCTAssertTrue(restored.canCycleTabs)
+        XCTAssertTrue(restored.canCloseOtherTabs)
+        XCTAssertTrue(restored.canMoveTabToNewWindow)
+        XCTAssertTrue(restored.canPinActivePreviewTab)
+        XCTAssertEqual(restored.tabCount, 2)
+    }
+
+    @MainActor
+    func testStagedAttachmentsSurviveLRUEvictionAndMoveAndWipeOnSecurityBoundaries() async throws {
+        let profile = try ServerProfile(
+            name: "QA",
+            urlString: "https://server.example.com",
+            kind: .standalone
+        )
+        let service = MockTabChatService()
+        let promptQueueStore = NativePromptQueueStore()
+        var tabState = MacSessionTabState(maxConnectedTabs: 2)
+
+        let t1 = codingTarget("s1")
+        let t2 = codingTarget("s2")
+        let t3 = codingTarget("s3")
+        let key1 = NativePromptSessionKey(profileID: profile.id, targetID: t1.id)
+        let key2 = NativePromptSessionKey(profileID: profile.id, targetID: t2.id)
+
+        let shot = NativeChatComposerAttachment(
+            fileName: "screenshot.png",
+            mimeType: "image/png",
+            data: Data([0x89, 0x50, 0x4E, 0x47]),
+            systemImage: "photo"
+        )
+        let spec = NativeChatComposerAttachment(
+            fileName: "spec.pdf",
+            mimeType: "application/pdf",
+            data: Data("pdf-bytes".utf8),
+            systemImage: "doc.fill"
+        )
+
+        // Open t1 (draft + attachment) and t2 (attachment-only, empty draft).
+        tabState.openPermanent(t1)
+        let store1 = NativeChatStore(service: service, promptQueueStore: promptQueueStore)
+        await store1.open(target: t1, profile: profile)
+        store1.draftText = "Check this screenshot"
+        store1.addAttachment(shot)
+        store1.addAttachment(spec)
+        store1.removeAttachment(id: spec.id)
+        XCTAssertEqual(store1.stagedAttachments, [shot])
+        XCTAssertEqual(promptQueueStore.stagedAttachments(for: key1), [shot])
+
+        tabState.openPermanent(t2)
+        let store2 = NativeChatStore(service: service, promptQueueStore: promptQueueStore)
+        await store2.open(target: t2, profile: profile)
+        store2.addAttachment(spec)
+        XCTAssertEqual(store2.draftText, "")
+        XCTAssertEqual(store2.stagedAttachments, [spec])
+        XCTAssertEqual(promptQueueStore.stagedAttachments(for: key2), [spec])
+
+        // Opening t3 exceeds maxConnectedTabs (2) and LRU-evicts t1.
+        let evict1 = tabState.openPermanent(t3)
+        XCTAssertEqual(evict1.evictedTabIDs, [t1.id])
+        store1.disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: true)
+        XCTAssertTrue(store1.stagedAttachments.isEmpty)
+        XCTAssertEqual(promptQueueStore.draft(for: key1), "Check this screenshot")
+        XCTAssertEqual(promptQueueStore.stagedAttachments(for: key1), [shot])
+
+        // Re-selecting t1 evicts t2 (attachment-only) and reconnects t1 in a fresh store.
+        let evict2 = tabState.selectTab(id: t1.id)
+        XCTAssertEqual(evict2.evictedTabIDs, [t2.id])
+        store2.disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: true)
+        XCTAssertTrue(store2.stagedAttachments.isEmpty)
+        XCTAssertEqual(promptQueueStore.stagedAttachments(for: key2), [spec])
+
+        let reconnected1 = NativeChatStore(service: service, promptQueueStore: promptQueueStore)
+        await reconnected1.open(target: t1, profile: profile)
+        XCTAssertEqual(reconnected1.draftText, "Check this screenshot")
+        XCTAssertEqual(reconnected1.stagedAttachments, [shot])
+
+        // Reconnecting attachment-only t2 restores its staged attachment without draft text.
+        _ = tabState.selectTab(id: t2.id)
+        let reconnected2 = NativeChatStore(service: service, promptQueueStore: promptQueueStore)
+        await reconnected2.open(target: t2, profile: profile)
+        XCTAssertEqual(reconnected2.draftText, "")
+        XCTAssertEqual(reconnected2.stagedAttachments, [spec])
+
+        // Move to New Window handoff: prefill into a brand-new window's queue store and
+        // clear the source window's entry without touching sibling tab t2.
+        let destinationQueueStore = NativePromptQueueStore()
+        let destinationStore = NativeChatStore(service: service, promptQueueStore: destinationQueueStore)
+        destinationStore.prefillDraftInMemory("Check this screenshot", profileID: profile.id, targetID: t1.id)
+        destinationStore.prefillStagedAttachmentsInMemory([shot], profileID: profile.id, targetID: t1.id)
+        await destinationStore.open(target: t1, profile: profile)
+        XCTAssertEqual(destinationStore.draftText, "Check this screenshot")
+        XCTAssertEqual(destinationStore.stagedAttachments, [shot])
+
+        promptQueueStore.clearDraft(for: key1)
+        promptQueueStore.clearStagedAttachments(for: key1)
+        XCTAssertTrue(promptQueueStore.stagedAttachments(for: key1).isEmpty)
+        XCTAssertEqual(promptQueueStore.stagedAttachments(for: key2), [spec])
+
+        // Security wipes: App Lock immediately wipes and refuses writes while locked.
+        promptQueueStore.setLocked(true)
+        XCTAssertTrue(promptQueueStore.stagedAttachments(for: key2).isEmpty)
+        XCTAssertEqual(promptQueueStore.stagedAttachmentSessionCount, 0)
+        promptQueueStore.saveStagedAttachments([spec], for: key2)
+        XCTAssertEqual(promptQueueStore.stagedAttachmentSessionCount, 0)
+        promptQueueStore.setLocked(false)
+        XCTAssertTrue(promptQueueStore.stagedAttachments(for: key2).isEmpty)
+
+        // Logout, server switch, and server delete each wipe all staged attachments immediately.
+        promptQueueStore.saveStagedAttachments([shot], for: key1)
+        XCTAssertEqual(promptQueueStore.stagedAttachments(for: key1), [shot])
+        promptQueueStore.setAuthenticated(false)
+        XCTAssertTrue(promptQueueStore.stagedAttachments(for: key1).isEmpty)
+
+        promptQueueStore.saveStagedAttachments([shot], for: key1)
+        promptQueueStore.handleServerSwitched()
+        XCTAssertTrue(promptQueueStore.stagedAttachments(for: key1).isEmpty)
+
+        promptQueueStore.saveStagedAttachments([shot], for: key1)
+        promptQueueStore.handleServerDeleted()
+        XCTAssertTrue(promptQueueStore.stagedAttachments(for: key1).isEmpty)
+    }
+
     func testDragReorderMidpointGeometryMatchesWebBehavior() {
         let frames = [
             MacTabFrameBounds(minX: 0, width: 100),   // mid = 50
@@ -715,4 +893,95 @@ final class MacSessionTabTests: XCTestCase {
         // Crossing tab 2's midpoint moves right to index 2.
         XCTAssertEqual(MacSessionTabDragLayout.targetIndex(pointerX: 265, fromIndex: 1, tabFrames: frames), 2)
     }
+}
+
+private final class MockTabStructuredSocket: NativeStructuredSessionSocket {
+    func sendPrompt(text: String, attachmentIDs: [String]) async throws {}
+    func sendInterrupt() async throws {}
+    func close() {}
+}
+
+private struct MockTabChatService: NativeChatService {
+    func fetchHistory(
+        profile: ServerProfile,
+        target: FastPathTargetSelection
+    ) async throws -> [NativeChatEvent] {
+        []
+    }
+
+    func subscribePlannerEvents(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+    ) async throws {}
+
+    func sendPlannerMessage(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String],
+        onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+    ) async throws {}
+
+    func queuePlannerMessage(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        content: String,
+        attachmentIDs: [String]
+    ) async throws -> Int {
+        0
+    }
+
+    func resolvePlannerApproval(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?,
+        approvalID: String,
+        choice: NativeChatApprovalChoice,
+        onEvent: @escaping @Sendable (NativeChatEvent) -> Void
+    ) async throws {}
+
+    func interruptPlannerChat(
+        profile: ServerProfile,
+        chatID: String,
+        hostID: String?
+    ) async throws {}
+
+    func resolveSessionPermission(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        requestID: String,
+        choice: NativeChatApprovalChoice
+    ) async throws {}
+
+    func connectStructuredSession(
+        profile: ServerProfile,
+        sessionID: String,
+        hostID: String?,
+        afterSeq: Int?,
+        epoch: String?,
+        onFrame: @escaping @Sendable (NativeStructuredWSFrame) -> Void,
+        onClosed: @escaping @Sendable (NativeChatError?) -> Void
+    ) async throws -> NativeStructuredSessionSocket {
+        MockTabStructuredSocket()
+    }
+
+    func uploadAttachment(
+        profile: ServerProfile,
+        hostID: String?,
+        fileName: String,
+        mimeType: String,
+        data: Data
+    ) async throws -> String {
+        "att-mock"
+    }
+
+    func markRead(
+        profile: ServerProfile,
+        target: FastPathTargetSelection
+    ) async {}
 }

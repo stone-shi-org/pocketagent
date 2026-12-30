@@ -1098,11 +1098,12 @@ public struct MacWindowTabMenuCapabilities: Equatable, Hashable, Sendable {
     public static func build(
         isLocked: Bool,
         isNativeFastPathActive: Bool,
+        isShowingMissionControl: Bool = false,
         hasAttachedSheet: Bool,
         state: MacSessionTabState,
         activeTabHasUnsavedNote: Bool
     ) -> MacWindowTabMenuCapabilities {
-        guard !isLocked, isNativeFastPathActive, !hasAttachedSheet else {
+        guard !isLocked, isNativeFastPathActive, !isShowingMissionControl, !hasAttachedSheet else {
             return .empty
         }
         let count = state.tabs.count

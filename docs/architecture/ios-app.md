@@ -793,10 +793,13 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         `disconnectAndWipe()`), freeing its WebSocket/SSE stream, timeline, and 5,000-line terminal scrollback while
         retaining strictly in RAM: (a) tab order/metadata, (b) `MacTabScrollState` (`scrollOffsetY`, `isPinnedToBottom`,
         active note path, vault sidebar state via `MacScrollViewPositionTracker` & `MacCoreTextTerminalContainerView`),
-        (c) unsent chat drafts in the window's shared `NativePromptQueueStore`, and (d) live running, unread, and needs-you
+        (c) unsent chat drafts and staged composer attachments (`NativeChatComposerAttachment`, pure in-memory bytes with
+        zero disk writes) in the window's shared `NativePromptQueueStore`, and (d) live running, unread, and needs-you
         status dots computed from `NativeHomeStore` + `AttentionInboxStore` via `MacSessionTabStatusResolver` (strictly
         reusing `MacSidebarTrailingDot`'s orange-before-blue priority and VoiceOver copy). Re-selecting an evicted tab
-        reconnects seamlessly and restores its draft and scroll position.
+        reconnects seamlessly and restores its draft, staged attachments, and scroll position; **Move to New Window**
+        carries the draft, staged attachments, and scroll state in `MacMovedTabWindowPayload` (strictly in RAM) and clears
+        the source window's copy immediately.
       - *Web parity, interactions & unsaved-note close guard:* Tabs hold chats (Pocket Agent, coding sessions, transcripts),
         PTY terminals, Notes vaults, and Document Workspaces, deduplicated by host-qualified `FastPathTargetSelection.id`
         (host labels appear on tabs strictly when open tabs span multiple Hub hosts). Single-clicking a sidebar row reuses
@@ -815,17 +818,21 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         - `⌘T` — **File → New Tab** (no main-window conflict; modal Shared Browser sheet keeps its own `⌘T` isolated while
           its surface is first responder).
         - `⌘W` — **File → Close Tab** (enabled strictly via `MacWindowTabMenuCapabilities.canCloseTab` when the key shell
-          window has `>= 2` tabs or a single dirty note tab and no attached sheet, letting AppKit's native `File → Close`
-          handle `⌘W` for Settings, Quick Capture, modal sheets, and single clean windows) paired with `⌘⇧W` (**Close Window**).
+          window has `>= 2` tabs or a single dirty note tab, is not showing Activity/Mission Control, and has no attached
+          sheet, letting AppKit's native `File → Close` handle `⌘W` for Activity, Settings, Quick Capture, modal sheets, and
+          single clean windows) paired with `⌘⇧W` (**Close Window**). While Activity (`isShowingMissionControl`) covers the
+          tab area, all tab commands (`Close Tab`, `Close Other Tabs`, `Keep Tab Open`, `Move Tab to New Window`, `⌘⇧[`/`⌘⇧]`,
+          and `⌃Tab`/`⌃⇧Tab`) disable via `MacWindowTabMenuCapabilities` and re-sync when leaving Activity.
         - `⌘⇧[` / `⌘⇧]` — **Window → Show Previous Tab / Show Next Tab** (zero conflict; leaves `⌘[` intact as Back),
           alongside `Keep Tab Open`, `Close Other Tabs`, and `Move Tab to New Window` in the native **Window** menu.
         - `⌃Tab` / `⌃⇧Tab` — secondary tab cycling in `MacShellWindowRegistrar`'s local key monitor via
           `MacSessionTabShortcutMatcher` strictly when the shell window is key, unlocked, has no attached sheet, and has
           `>= 2` open tabs (passing through untouched otherwise).
-      - *Privacy, App Lock & `mbp` 10-tab verification protocol:* Open tabs, scroll positions, drafts, and staged
-        Move-to-New-Window payloads live strictly in memory (zero disk or `UserDefaults` writes). Engaging App Lock hides
-        and wipes all tabs and pooled stores immediately; logout, HTTP 401, server switch, origin edit, and server deletion
-        close and wipe all tabs immediately. Because this container is Linux without macOS/Xcode, 10-tab resource numbers
+      - *Privacy, App Lock & `mbp` 10-tab verification protocol:* Open tabs, scroll positions, drafts, staged composer
+        attachments, and staged Move-to-New-Window payloads live strictly in memory (zero disk or `UserDefaults` writes).
+        Engaging App Lock hides and wipes all tabs, pooled stores, drafts, and staged attachments immediately; logout, HTTP
+        401, server switch, origin edit, and server deletion close and wipe all tabs, drafts, and staged attachments
+        immediately. Because this container is Linux without macOS/Xcode, 10-tab resource numbers
         must be recorded on `mbp`: build via `apps/ios/scripts/test-macos.sh` & `build-macos.sh --ad-hoc`, open 10 mixed
         tabs (e.g. 5 coding/Pocket Agent chats, 3 PTY terminals, 2 Notes vaults), capture Activity Monitor / `vmmap` /
         `top` RSS memory and idle + streaming CPU% before and after cycling through all 10 tabs (confirming live

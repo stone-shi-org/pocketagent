@@ -27,6 +27,19 @@ public struct NativePromptDraft: Equatable, Hashable, Sendable {
     }
 }
 
+/// Unsent composer attachments held strictly in memory while unlocked so tab switches,
+/// LRU eviction/reconnection, and Move to New Window never drop staged files (PA-437).
+/// Never written to disk, `UserDefaults`, App Group, iCloud, Spotlight, or logs.
+public struct NativePromptStagedAttachments: Equatable, Sendable {
+    public let attachments: [NativeChatComposerAttachment]
+    public let updatedAt: Date
+
+    public init(attachments: [NativeChatComposerAttachment], updatedAt: Date = Date()) {
+        self.attachments = attachments
+        self.updatedAt = updatedAt
+    }
+}
+
 /// Wire mirror of `QueuedPromptSummary` (`packages/protocol/src/agent-events.ts`)
 /// returned by Pocket Agent `POST /api/planner/chats/:id/queue`, `GET /api/planner/chats/:id`,
 /// and SSE `prompt_queue` events.
@@ -209,6 +222,7 @@ public final class NativePromptQueueStore: ObservableObject {
     public static let maxLocalFollowUpsPerSession = 10
 
     @Published public private(set) var draftsBySession: [NativePromptSessionKey: NativePromptDraft] = [:]
+    @Published public private(set) var stagedAttachmentsBySession: [NativePromptSessionKey: NativePromptStagedAttachments] = [:]
     @Published public private(set) var queuesBySession: [NativePromptSessionKey: [NativeQueuedPromptItem]] = [:]
     @Published public private(set) var isLocked: Bool = false
     @Published public private(set) var isMutatingQueue: Bool = false
@@ -243,6 +257,7 @@ public final class NativePromptQueueStore: ObservableObject {
         lastWipeReason = reason
         stateGeneration &+= 1
         draftsBySession.removeAll()
+        stagedAttachmentsBySession.removeAll()
         queuesBySession.removeAll()
         isMutatingQueue = false
         lastQueueError = nil
@@ -308,6 +323,61 @@ public final class NativePromptQueueStore: ObservableObject {
 
     public var draftCount: Int {
         isLocked ? 0 : draftsBySession.count
+    }
+
+    // MARK: - Per-Session In-Memory Staged Attachment Recovery (PA-437)
+
+    /// Retains unsent composer attachments strictly in memory while unlocked so
+    /// switching tabs, LRU eviction/reconnection, and Move to New Window never drop
+    /// staged files. Bounded to `maxStoredDraftSessions` sessions and
+    /// `SharePayloadExtractor.maxAttachments` per session; zero disk persistence.
+    public func saveStagedAttachments(
+        _ attachments: [NativeChatComposerAttachment],
+        for key: NativePromptSessionKey,
+        now: Date = Date()
+    ) {
+        guard AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked) else {
+            return
+        }
+        let valid = Array(
+            attachments
+                .filter { $0.data.count <= SharePayloadExtractor.maxAttachmentBytes }
+                .prefix(SharePayloadExtractor.maxAttachments)
+        )
+        if valid.isEmpty {
+            stagedAttachmentsBySession.removeValue(forKey: key)
+            return
+        }
+        stagedAttachmentsBySession[key] = NativePromptStagedAttachments(
+            attachments: valid,
+            updatedAt: now
+        )
+        if stagedAttachmentsBySession.count > Self.maxStoredDraftSessions {
+            let sorted = stagedAttachmentsBySession.sorted { $0.value.updatedAt < $1.value.updatedAt }
+            let excess = stagedAttachmentsBySession.count - Self.maxStoredDraftSessions
+            for (oldestKey, _) in sorted.prefix(excess) {
+                stagedAttachmentsBySession.removeValue(forKey: oldestKey)
+            }
+        }
+    }
+
+    /// Returns the in-memory staged attachments for `key`, or `[]` when locked or absent.
+    public func stagedAttachments(for key: NativePromptSessionKey) -> [NativeChatComposerAttachment] {
+        guard !isLocked else { return [] }
+        return stagedAttachmentsBySession[key]?.attachments ?? []
+    }
+
+    public func hasStagedAttachments(for key: NativePromptSessionKey) -> Bool {
+        guard !isLocked else { return false }
+        return !(stagedAttachmentsBySession[key]?.attachments.isEmpty ?? true)
+    }
+
+    public func clearStagedAttachments(for key: NativePromptSessionKey) {
+        stagedAttachmentsBySession.removeValue(forKey: key)
+    }
+
+    public var stagedAttachmentSessionCount: Int {
+        isLocked ? 0 : stagedAttachmentsBySession.count
     }
 
     // MARK: - Queue Inspection

@@ -29,8 +29,9 @@ struct MacPendingTabClosePrompt: Identifiable, Equatable {
 ///   live-connected simultaneously (active + up to 3 most-recently-used background
 ///   tabs). Evicted tabs disconnect their live WS/SSE streams and wipe heavy
 ///   buffers while retaining lightweight metadata, scroll position (`MacTabScrollState`),
-///   in-memory chat drafts (via the shared `promptQueueStore`), and live sidebar
-///   status dots (`MacSidebarTrailingDot`), reconnecting automatically when selected.
+///   in-memory chat drafts and staged attachments (via the shared `promptQueueStore`),
+///   and live sidebar status dots (`MacSidebarTrailingDot`), reconnecting automatically
+///   when selected.
 /// - **Closing a tab never stops the server session**: only local clients/sockets
 ///   are torn down.
 /// - **Strictly memory-only**: zero disk or `UserDefaults` persistence. App Lock
@@ -468,6 +469,36 @@ public final class MacSessionTabStore: ObservableObject {
         return stored.isEmpty ? nil : stored
     }
 
+    public func prefillStagedAttachmentsInMemory(
+        _ attachments: [NativeChatComposerAttachment],
+        profileID: UUID,
+        targetID: String
+    ) {
+        guard !state.isLocked, !attachments.isEmpty else { return }
+        if let existing = chatStores[targetID] {
+            existing.prefillStagedAttachmentsInMemory(attachments, profileID: profileID, targetID: targetID)
+        } else {
+            let key = NativePromptSessionKey(profileID: profileID, targetID: targetID)
+            var merged = promptQueueStore.stagedAttachments(for: key)
+            for attachment in attachments where !merged.contains(where: { $0.id == attachment.id }) {
+                merged.append(attachment)
+            }
+            promptQueueStore.saveStagedAttachments(merged, for: key)
+        }
+    }
+
+    public func stagedAttachments(
+        forProfileID profileID: UUID,
+        targetID: String
+    ) -> [NativeChatComposerAttachment] {
+        guard !state.isLocked else { return [] }
+        let key = NativePromptSessionKey(profileID: profileID, targetID: targetID)
+        if let existing = chatStores[targetID], existing.activeSessionKey == key {
+            return existing.stagedAttachments
+        }
+        return promptQueueStore.stagedAttachments(for: key)
+    }
+
     public func requestJumpToTurn(
         profileID: UUID,
         targetID: String,
@@ -712,7 +743,9 @@ public final class MacSessionTabStore: ObservableObject {
             chat.disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: preserveDraft)
         }
         if !preserveDraft, let profileID = profileIDForDraftCleanup {
-            promptQueueStore.clearDraft(for: NativePromptSessionKey(profileID: profileID, targetID: id))
+            let key = NativePromptSessionKey(profileID: profileID, targetID: id)
+            promptQueueStore.clearDraft(for: key)
+            promptQueueStore.clearStagedAttachments(for: key)
         }
         if let terminal = terminalStores.removeValue(forKey: id) {
             terminal.disconnectAndWipe()

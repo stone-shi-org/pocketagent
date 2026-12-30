@@ -1868,6 +1868,12 @@ public struct MacShellWindowView: View {
             && fastPathRouter.shouldShowNativeSurface
     }
 
+    /// True only when the session tab area is actively visible (not covered by
+    /// Activity / Mission Control, Full Web, or App Lock).
+    private var isShowingSessionTabSurface: Bool {
+        isShowingNativeFastPath && !fastPathRouter.isShowingMissionControl
+    }
+
     private var activeWebHandoffReason: WebViewHandoffReason? {
         if case .webView(let reason) = fastPathRouter.activeSurface {
             return reason
@@ -3477,7 +3483,7 @@ public struct MacShellWindowView: View {
                 guard bridgeController.isKeyWindow,
                       bridgeController.attachedWindow?.attachedSheet == nil,
                       !appState.isLocked,
-                      isShowingNativeFastPath,
+                      isShowingSessionTabSurface,
                       let activeTabID = tabStore.state.activeTabID else { return }
                 requestCloseSessionTab(id: activeTabID)
             }
@@ -3485,7 +3491,7 @@ public struct MacShellWindowView: View {
                 guard bridgeController.isKeyWindow,
                       bridgeController.attachedWindow?.attachedSheet == nil,
                       !appState.isLocked,
-                      isShowingNativeFastPath,
+                      isShowingSessionTabSurface,
                       let activeTabID = tabStore.state.activeTabID else { return }
                 requestCloseOtherSessionTabs(keeping: activeTabID)
             }
@@ -3493,21 +3499,21 @@ public struct MacShellWindowView: View {
                 guard bridgeController.isKeyWindow,
                       bridgeController.attachedWindow?.attachedSheet == nil,
                       !appState.isLocked,
-                      isShowingNativeFastPath else { return }
+                      isShowingSessionTabSurface else { return }
                 _ = handleControlTabCycle(.nextTab)
             }
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacPreviousTabActiveWindow)) { _ in
                 guard bridgeController.isKeyWindow,
                       bridgeController.attachedWindow?.attachedSheet == nil,
                       !appState.isLocked,
-                      isShowingNativeFastPath else { return }
+                      isShowingSessionTabSurface else { return }
                 _ = handleControlTabCycle(.previousTab)
             }
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacMoveTabToNewWindowActiveWindow)) { _ in
                 guard bridgeController.isKeyWindow,
                       bridgeController.attachedWindow?.attachedSheet == nil,
                       !appState.isLocked,
-                      isShowingNativeFastPath,
+                      isShowingSessionTabSurface,
                       let activeTabID = tabStore.state.activeTabID else { return }
                 requestMoveSessionTabToNewWindow(id: activeTabID)
             }
@@ -3515,7 +3521,7 @@ public struct MacShellWindowView: View {
                 guard bridgeController.isKeyWindow,
                       bridgeController.attachedWindow?.attachedSheet == nil,
                       !appState.isLocked,
-                      isShowingNativeFastPath,
+                      isShowingSessionTabSurface,
                       let activeTabID = tabStore.state.activeTabID else { return }
                 pinPreviewSessionTab(id: activeTabID)
             }
@@ -3683,6 +3689,7 @@ public struct MacShellWindowView: View {
                     inspectedMissionCardURL = nil
                 }
                 syncFastPathBridgeAndTitle()
+                syncTabMenuCapabilities()
             }
             .onChange(of: inspectorStore.isInspectorOpen) { _, open in
                 if !open {
@@ -5666,7 +5673,7 @@ public struct MacShellWindowView: View {
 
     private func handleControlTabCycle(_ action: MacSessionTabShortcutAction) -> Bool {
         guard !appState.isLocked,
-              isShowingNativeFastPath,
+              isShowingSessionTabSurface,
               tabStore.state.tabs.count >= 2 else {
             return false
         }
@@ -5762,6 +5769,7 @@ public struct MacShellWindowView: View {
             return
         }
         let draft = tabStore.draftText(forProfileID: profile.id, targetID: tab.id)
+        let attachments = tabStore.stagedAttachments(forProfileID: profile.id, targetID: tab.id)
         let launchID = UUID()
         appState.stageMovedTabForNewWindow(
             requestID: launchID,
@@ -5769,6 +5777,7 @@ public struct MacShellWindowView: View {
                 profileID: profile.id,
                 target: tab.target,
                 draftText: draft,
+                stagedAttachments: attachments,
                 scrollState: tabStore.scrollState(for: tab.id)
             )
         )
@@ -5779,7 +5788,7 @@ public struct MacShellWindowView: View {
             isBreakout: false
         )
         openWindow(id: WindowLaunchRequest.sceneID, value: req)
-        _ = tabStore.closeTab(id: id, profileID: profile.id, clearDraft: false)
+        _ = tabStore.closeTab(id: id, profileID: profile.id, clearDraft: true)
         fastPathRouter.selectNativeTarget(tabStore.activeTarget)
         syncFastPathBridgeAndTitle()
         syncTabMenuCapabilities()
@@ -5801,6 +5810,13 @@ public struct MacShellWindowView: View {
         }
         if let draft = payload.draftText, !draft.isEmpty {
             tabStore.prefillDraftInMemory(draft, profileID: profile.id, targetID: payload.target.id)
+        }
+        if !payload.stagedAttachments.isEmpty {
+            tabStore.prefillStagedAttachmentsInMemory(
+                payload.stagedAttachments,
+                profileID: profile.id,
+                targetID: payload.target.id
+            )
         }
         openPermanentTab(payload.target, initialScrollState: payload.scrollState)
     }
@@ -6041,6 +6057,7 @@ public struct MacShellWindowView: View {
         let caps = MacWindowTabMenuCapabilities.build(
             isLocked: appState.isLocked,
             isNativeFastPathActive: isShowingNativeFastPath,
+            isShowingMissionControl: fastPathRouter.isShowingMissionControl,
             hasAttachedSheet: hasSheet,
             state: tabStore.state,
             activeTabHasUnsavedNote: activeTabHasUnsavedNote

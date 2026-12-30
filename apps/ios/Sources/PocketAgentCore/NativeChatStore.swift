@@ -704,6 +704,11 @@ public final class NativeChatStore: ObservableObject {
         promptQueueStore.saveDraft(draftText, for: key)
     }
 
+    private func persistActiveStagedAttachmentsInMemory() {
+        guard !isLocked, let key = activeSessionKey else { return }
+        promptQueueStore.saveStagedAttachments(stagedAttachments, for: key)
+    }
+
     private func syncPublishedQueueFromStore() {
         guard !isLocked, let key = activeSessionKey else {
             queuedPrompts = []
@@ -1233,14 +1238,15 @@ public final class NativeChatStore: ObservableObject {
 
     /// Disconnects live streams and wipes this store's timeline/metadata from RAM
     /// without clearing `promptQueueStore` (used when evicting or closing a single
-    /// macOS session tab in PA-437 while preserving sibling tabs' drafts or the
-    /// evicted tab's own draft; App Lock, logout, and server switch still clear
-    /// `promptQueueStore`).
+    /// macOS session tab in PA-437 while preserving sibling tabs' drafts/attachments or
+    /// the evicted tab's own draft and staged attachments; App Lock, logout, and server
+    /// switch still clear `promptQueueStore`).
     public func disconnectAndWipePreservingSharedDraftStore(
         saveActiveDraftFirst: Bool
     ) {
         if saveActiveDraftFirst && !isLocked {
             persistActiveDraftInMemory()
+            persistActiveStagedAttachmentsInMemory()
         }
         clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
     }
@@ -1252,6 +1258,7 @@ public final class NativeChatStore: ObservableObject {
         guard target?.id == targetID else { return }
         if !isLocked {
             persistActiveDraftInMemory()
+            persistActiveStagedAttachmentsInMemory()
         }
         isViewAttached = false
         highlightedTimelineItemID = nil
@@ -1458,6 +1465,7 @@ public final class NativeChatStore: ObservableObject {
         guard target?.id == targetID else { return }
         if !isLocked {
             persistActiveDraftInMemory()
+            persistActiveStagedAttachmentsInMemory()
         }
         isViewAttached = false
         highlightedTimelineItemID = nil
@@ -1577,10 +1585,11 @@ public final class NativeChatStore: ObservableObject {
             return
         }
 
-        // Retain the previous session's unsent draft strictly in memory before
-        // switching to `newTarget` (if unlocked and on the same server profile).
+        // Retain the previous session's unsent draft & staged attachments strictly in
+        // memory before switching to `newTarget` (if unlocked and on the same server profile).
         if !isLocked, let prevProfile = activeProfile, prevProfile.id == profile.id {
             persistActiveDraftInMemory()
+            persistActiveStagedAttachmentsInMemory()
         } else if let prevProfile = activeProfile, prevProfile.id != profile.id {
             promptQueueStore.handleServerSwitched()
         }
@@ -1597,7 +1606,7 @@ public final class NativeChatStore: ObservableObject {
         let restoredDraft = promptQueueStore.draft(for: sessionKey)
         setDraftTextWithoutPersisting(restoredDraft)
         draftRecoveredBanner = !restoredDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        stagedAttachments = []
+        stagedAttachments = promptQueueStore.stagedAttachments(for: sessionKey)
         lastSubmittedCodingPromptText = nil
         timeline = []
         promptHasImageIDs.removeAll()
@@ -1799,6 +1808,7 @@ public final class NativeChatStore: ObservableObject {
     ) {
         if let sessionKey {
             promptQueueStore.clearDraft(for: sessionKey)
+            promptQueueStore.clearStagedAttachments(for: sessionKey)
         }
         if draftText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
             setDraftTextWithoutPersisting("")
@@ -1831,6 +1841,9 @@ public final class NativeChatStore: ObservableObject {
         if stagedAttachments.isEmpty && !attachments.isEmpty {
             stagedAttachments = attachments
         }
+        if let sessionKey, !stagedAttachments.isEmpty {
+            promptQueueStore.saveStagedAttachments(stagedAttachments, for: sessionKey)
+        }
     }
 
     // MARK: - Composer Attachments
@@ -1846,10 +1859,12 @@ public final class NativeChatStore: ObservableObject {
             return
         }
         stagedAttachments.append(attachment)
+        persistActiveStagedAttachmentsInMemory()
     }
 
     public func removeAttachment(id: UUID) {
         stagedAttachments.removeAll { $0.id == id }
+        persistActiveStagedAttachmentsInMemory()
     }
 
     public func appendCapturedText(_ text: String) {
@@ -1884,6 +1899,31 @@ public final class NativeChatStore: ObservableObject {
             ? trimmed
             : "\(existing)\n\(trimmed)"
         promptQueueStore.saveDraft(merged, for: key)
+    }
+
+    /// Pre-fills unsent composer attachments strictly in memory for a specific session
+    /// target (e.g., Move to New Window in PA-437). Never auto-sends, never touches
+    /// disk, and is immediately wiped on App Lock, logout, server switch, or delete.
+    public func prefillStagedAttachmentsInMemory(
+        _ attachments: [NativeChatComposerAttachment],
+        profileID: UUID,
+        targetID: String
+    ) {
+        guard !isLocked, AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked) else { return }
+        guard !attachments.isEmpty else { return }
+        let key = NativePromptSessionKey(profileID: profileID, targetID: targetID)
+        if activeSessionKey == key {
+            for attachment in attachments {
+                guard !stagedAttachments.contains(where: { $0.id == attachment.id }) else { continue }
+                addAttachment(attachment)
+            }
+            return
+        }
+        var merged = promptQueueStore.stagedAttachments(for: key)
+        for attachment in attachments where !merged.contains(where: { $0.id == attachment.id }) {
+            merged.append(attachment)
+        }
+        promptQueueStore.saveStagedAttachments(merged, for: key)
     }
 
     private func recordSentPromptHistory(_ text: String) {
