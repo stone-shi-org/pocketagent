@@ -513,7 +513,9 @@ struct MacComposerKeyEventMonitor: NSViewRepresentable {
     let isLocked: Bool
     let isComposerFocused: Bool
     let isSlashPickerOpen: Bool
+    let isMentionPickerOpen: Bool
     let onSlashKey: @MainActor (SlashKeyAction) -> Bool
+    let onMentionKey: @MainActor (SlashKeyAction) -> Bool
     let onHistoryKey: @MainActor (HistoryKeyAction) -> Bool
 
     enum SlashKeyAction {
@@ -637,6 +639,21 @@ struct MacComposerKeyEventMonitor: NSViewRepresentable {
                     return parent.onSlashKey(.confirm)
                 case 53: // Escape
                     return parent.onSlashKey(.dismiss)
+                default:
+                    return false
+                }
+            }
+
+            if parent.isMentionPickerOpen {
+                switch keyCode {
+                case 126: // Up arrow
+                    return parent.onMentionKey(.moveUp)
+                case 125: // Down arrow
+                    return parent.onMentionKey(.moveDown)
+                case 36, 76, 48: // Return, Keypad Enter, Tab
+                    return parent.onMentionKey(.confirm)
+                case 53: // Escape
+                    return parent.onMentionKey(.dismiss)
                 default:
                     return false
                 }

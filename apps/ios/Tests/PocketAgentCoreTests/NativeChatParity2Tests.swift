@@ -424,6 +424,149 @@ final class NativeChatParity2Tests: XCTestCase {
         XCTAssertNil(store.pendingDiffFilePath)
         XCTAssertEqual(store.pendingDiffFileSelectionToken, 0)
     }
+
+    // MARK: - Part 2: `@` File Mentions
+
+    func testFileMentionTriggerFormattingAndApplyParityWithWeb() {
+        // Trigger detection matches `/(?:^|\s)@"?([^\s@"]*)$/`.
+        XCTAssertEqual(NativeFileMentionEngine.mentionFragment(in: "@"), "")
+        XCTAssertEqual(NativeFileMentionEngine.mentionFragment(in: "@src/ap"), "src/ap")
+        XCTAssertEqual(NativeFileMentionEngine.mentionFragment(in: "Please inspect @README"), "README")
+        XCTAssertEqual(NativeFileMentionEngine.mentionFragment(in: "Check @\"Meeting"), "Meeting")
+        XCTAssertEqual(NativeFileMentionEngine.mentionFragment(in: "Line 1\n@foo"), "foo")
+
+        // Must NOT trigger inside email addresses or after trailing whitespace.
+        XCTAssertNil(NativeFileMentionEngine.mentionFragment(in: "alice@example.com"))
+        XCTAssertNil(NativeFileMentionEngine.mentionFragment(in: "Check @README.md "))
+        XCTAssertNil(NativeFileMentionEngine.mentionFragment(in: "Check @\"a b\""))
+        XCTAssertNil(NativeFileMentionEngine.mentionFragment(in: ""))
+
+        // Insertion formatting matches `formatMentionInsertion` (bare vs quoted with trailing space).
+        XCTAssertEqual(
+            NativeFileMentionEngine.formatMentionInsertion(filePath: "Sources/App.swift"),
+            "@Sources/App.swift "
+        )
+        XCTAssertEqual(
+            NativeFileMentionEngine.formatMentionInsertion(filePath: "Meeting Notes/Q4 Plan.md"),
+            "@\"Meeting Notes/Q4 Plan.md\" "
+        )
+
+        // Apply replacement preserves leading text and whitespace.
+        XCTAssertEqual(
+            NativeFileMentionEngine.applyMentionPick(composerText: "@app", filePath: "Sources/App.swift"),
+            "@Sources/App.swift "
+        )
+        XCTAssertEqual(
+            NativeFileMentionEngine.applyMentionPick(
+                composerText: "Review @\"Meet",
+                filePath: "Meeting Notes/Q4 Plan.md"
+            ),
+            "Review @\"Meeting Notes/Q4 Plan.md\" "
+        )
+        // Non-trigger text is left untouched.
+        XCTAssertEqual(
+            NativeFileMentionEngine.applyMentionPick(composerText: "email alice@example.com", filePath: "a.txt"),
+            "email alice@example.com"
+        )
+    }
+
+    func testFileMentionFilteringAndContainmentSanitization() {
+        let files = [
+            "docs/architecture/ios-app.md",
+            "apps/ios/App.swift",
+            "Sources/PocketAgentCore/AppLockPolicy.swift",
+            "README.md",
+            "src/my_app_helper.ts",
+            "a1.txt", "a2.txt", "a3.txt", "a4.txt", "a5.txt",
+        ]
+
+        // Empty fragment returns first 8 (`MAX_MENTION_RESULTS = 8`).
+        XCTAssertEqual(NativeFileMentionEngine.filterWorkspaceFiles(files, fragment: "").count, 8)
+
+        // Full-path or basename prefix matches sort ahead of substring matches.
+        let matched = NativeFileMentionEngine.filterWorkspaceFiles(files, fragment: "app")
+        XCTAssertEqual(
+            matched,
+            [
+                "apps/ios/App.swift",
+                "Sources/PocketAgentCore/AppLockPolicy.swift",
+                "docs/architecture/ios-app.md",
+                "src/my_app_helper.ts",
+            ]
+        )
+
+        // Sanitization keeps files only and rejects traversal / absolute / control / backslash paths.
+        let dtoEntries: [WorkspaceFileEntryDTO] = [
+            WorkspaceFileEntryDTO(path: "Sources", name: "Sources", kind: .dir),
+            WorkspaceFileEntryDTO(path: "Sources/App.swift", name: "App.swift", kind: .file),
+            WorkspaceFileEntryDTO(path: "Sources/App.swift", name: "App.swift", kind: .file),
+            WorkspaceFileEntryDTO(path: "../etc/passwd", name: "passwd", kind: .file),
+            WorkspaceFileEntryDTO(path: "/abs/path.txt", name: "path.txt", kind: .file),
+            WorkspaceFileEntryDTO(path: "bad\\path.txt", name: "path.txt", kind: .file),
+        ]
+        XCTAssertEqual(
+            NativeFileMentionEngine.sanitizeWorkspaceFileList(dtoEntries),
+            ["Sources/App.swift"]
+        )
+
+        let docRaw: [[String: Any]] = [
+            ["path": "Folder", "isDir": true],
+            ["path": "Notes/Plan.md", "isDir": false],
+            ["path": ".obsidian/workspace.json", "isDir": false],
+            ["path": "../escape.md", "isDir": false],
+        ]
+        XCTAssertEqual(
+            NativeFileMentionEngine.sanitizeDocWorkspaceFilePaths(docRaw),
+            ["Notes/Plan.md"]
+        )
+    }
+
+    @MainActor
+    func testStoreFileMentionsOptInLazyLoadAndMemoryWipe() async throws {
+        let profile = try makeProfile()
+        let service = Parity2MockChatService()
+        service.mentionFiles = ["Sources/App.swift", "README.md"]
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "s-1",
+            hostID: nil,
+            title: "Build",
+            agentDisplayName: "Claude",
+            cwd: "/repo",
+            isLive: true
+        )
+
+        // Default `supportsFileMentions == false` (iPhone/iPad stay unchanged).
+        let iosStore = NativeChatStore(service: service)
+        XCTAssertFalse(iosStore.supportsFileMentions)
+        await iosStore.open(target: target, profile: profile)
+        iosStore.ensureMentionFilesLoaded(profile: profile)
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        XCTAssertEqual(service.mentionFetchCalls, 0)
+        XCTAssertTrue(iosStore.mentionableWorkspaceFiles.isEmpty)
+
+        // Opt-in enabled (macOS): fetches lazily once and wipes on App Lock.
+        let macStore = NativeChatStore(service: service)
+        macStore.supportsFileMentions = true
+        await macStore.open(target: target, profile: profile)
+        XCTAssertEqual(service.mentionFetchCalls, 0) // Not fetched eagerly on open!
+        macStore.ensureMentionFilesLoaded(profile: profile)
+        for _ in 0..<40 {
+            if !macStore.mentionableWorkspaceFiles.isEmpty { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(service.mentionFetchCalls, 1)
+        XCTAssertEqual(macStore.mentionableWorkspaceFiles, ["Sources/App.swift", "README.md"])
+
+        // Second call hits cache (no duplicate fetch).
+        macStore.ensureMentionFilesLoaded(profile: profile)
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertEqual(service.mentionFetchCalls, 1)
+
+        // App Lock wipes workspace file list from RAM.
+        macStore.setLocked(true)
+        XCTAssertTrue(macStore.mentionableWorkspaceFiles.isEmpty)
+        XCTAssertFalse(macStore.isLoadingMentionFiles)
+    }
 }
 
 // MARK: - Test Double
@@ -431,6 +574,8 @@ final class NativeChatParity2Tests: XCTestCase {
 private final class Parity2MockChatService: NativeChatService, @unchecked Sendable {
     private let lock = NSLock()
     var historyEvents: [NativeChatEvent] = []
+    var mentionFiles: [String] = []
+    private(set) var mentionFetchCalls: Int = 0
     var undoDelayNanoseconds: UInt64 = 0
     var nextUndoResult: Result<NativeTurnUndoResponse, Error> = .success(
         NativeTurnUndoResponse(ok: true, turnID: "", restoredPaths: [], skippedConflicts: [])
@@ -505,6 +650,18 @@ private final class Parity2MockChatService: NativeChatService, @unchecked Sendab
     ) async throws -> String { "att-1" }
 
     func markRead(profile: ServerProfile, target: FastPathTargetSelection) async {}
+
+    func fetchMentionableWorkspaceFiles(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        cwd: String?,
+        docWorkspaceID: String?
+    ) async throws -> [String] {
+        lock.withLock {
+            mentionFetchCalls += 1
+            return mentionFiles
+        }
+    }
 
     func undoPlannerTurn(
         profile: ServerProfile,

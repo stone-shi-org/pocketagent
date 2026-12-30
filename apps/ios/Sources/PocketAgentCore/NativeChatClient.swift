@@ -2144,6 +2144,13 @@ public protocol NativeChatService: Sendable {
         turnID: String,
         confirm: Bool
     ) async throws -> NativeTurnUndoResponse
+
+    func fetchMentionableWorkspaceFiles(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        cwd: String?,
+        docWorkspaceID: String?
+    ) async throws -> [String]
 }
 
 public extension NativeChatService {
@@ -2345,6 +2352,15 @@ public extension NativeChatService {
         confirm: Bool
     ) async throws -> NativeTurnUndoResponse {
         throw NativeChatError.notConfigured
+    }
+
+    func fetchMentionableWorkspaceFiles(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        cwd: String?,
+        docWorkspaceID: String?
+    ) async throws -> [String] {
+        []
     }
     func fetchPlannerQueuedPrompts(
         profile: ServerProfile,
@@ -3413,6 +3429,118 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
         }
         let (data, _) = try await performData(req, originGuard: originGuard)
         return try NativeTurnUndoResponse.parse(data: data)
+    }
+
+    public func fetchMentionableWorkspaceFiles(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        cwd: String?,
+        docWorkspaceID: String?
+    ) async throws -> [String] {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        let limit = NativeFileMentionLimits.maxWorkspaceFilesFetched
+
+        switch target {
+        case .codingSession(let sessionID, let hostID, _, _, let targetCwd, _, _):
+            let resolvedCwd = nonEmptyTrimmed(cwd) ?? nonEmptyTrimmed(targetCwd)
+            if let req = NativeFileBrowserRequestBuilder.listFilesRequest(
+                baseURLString: normalized,
+                source: .session(
+                    sessionID: sessionID,
+                    hostID: hostID,
+                    title: "",
+                    cwd: resolvedCwd,
+                    transport: .structured
+                ),
+                dirPath: "",
+                recursive: true,
+                limit: limit,
+                cookieHeader: cookieHeader
+            ) {
+                do {
+                    let (data, _) = try await performData(req, originGuard: originGuard)
+                    let dto = try JSONDecoder().decode(WorkspaceFileListResponseDTO.self, from: data)
+                    return NativeFileMentionEngine.sanitizeWorkspaceFileList(dto.entries, limit: limit)
+                } catch NativeChatError.notFound {
+                    // Ended sessions removed from live session map fall through to `/api/workspaces/files`.
+                } catch let err as NativeChatError {
+                    if err == .unauthorized || err == .crossOriginRedirectRefused {
+                        throw err
+                    }
+                } catch {
+                    // Fall through to `/api/workspaces/files` when cwd is available.
+                }
+            }
+            guard let resolvedCwd,
+                  let wsReq = NativeFileBrowserRequestBuilder.listFilesRequest(
+                      baseURLString: normalized,
+                      source: .workspace(
+                          cwd: resolvedCwd,
+                          hostID: hostID,
+                          name: "",
+                          askAgentSessionID: nil,
+                          askAgentTransport: nil
+                      ),
+                      dirPath: "",
+                      recursive: true,
+                      limit: limit,
+                      cookieHeader: cookieHeader
+                  ) else {
+                return []
+            }
+            let (data, _) = try await performData(wsReq, originGuard: originGuard)
+            let dto = try JSONDecoder().decode(WorkspaceFileListResponseDTO.self, from: data)
+            return NativeFileMentionEngine.sanitizeWorkspaceFileList(dto.entries, limit: limit)
+
+        case .conversation(_, let hostID, _, _, let targetCwd):
+            guard let resolvedCwd = nonEmptyTrimmed(cwd) ?? nonEmptyTrimmed(targetCwd),
+                  let wsReq = NativeFileBrowserRequestBuilder.listFilesRequest(
+                      baseURLString: normalized,
+                      source: .workspace(
+                          cwd: resolvedCwd,
+                          hostID: hostID,
+                          name: "",
+                          askAgentSessionID: nil,
+                          askAgentTransport: nil
+                      ),
+                      dirPath: "",
+                      recursive: true,
+                      limit: limit,
+                      cookieHeader: cookieHeader
+                  ) else {
+                return []
+            }
+            let (data, _) = try await performData(wsReq, originGuard: originGuard)
+            let dto = try JSONDecoder().decode(WorkspaceFileListResponseDTO.self, from: data)
+            return NativeFileMentionEngine.sanitizeWorkspaceFileList(dto.entries, limit: limit)
+
+        case .plannerChat(_, let hostID, _, _, _):
+            guard let wsID = nonEmptyTrimmed(docWorkspaceID),
+                  let req = NativeDocWorkspacesRequestBuilder.listFilesRequest(
+                      baseURLString: normalized,
+                      hostID: hostID,
+                      workspaceID: wsID,
+                      cookieHeader: cookieHeader
+                  ) else {
+                return []
+            }
+            let (data, _) = try await performData(req, originGuard: originGuard)
+            guard let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+                  let entries = raw["entries"] as? [[String: Any]] else {
+                return []
+            }
+            return NativeFileMentionEngine.sanitizeDocWorkspaceFilePaths(entries, limit: limit)
+
+        case .terminalSession, .notesVault, .docWorkspace:
+            return []
+        }
+    }
+
+    private func nonEmptyTrimmed(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     // MARK: - Internal Networking

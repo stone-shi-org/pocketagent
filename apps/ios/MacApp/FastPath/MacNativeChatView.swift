@@ -98,6 +98,8 @@ public struct MacNativeChatView: View {
     @State private var approvalModePopoverOpenTrigger: UInt64 = 0
     @State private var slashPickerSelectedIndex: Int = 0
     @State private var slashPickerDismissedFragment: String?
+    @State private var mentionPickerSelectedIndex: Int = 0
+    @State private var mentionPickerDismissedFragment: String?
     @State private var historyNavigator = NativeChatPromptHistoryNavigator()
     @FocusState private var isComposerInputFocused: Bool
 
@@ -274,6 +276,28 @@ public struct MacNativeChatView: View {
         return !filteredSlashCommands.isEmpty
     }
 
+    private var activeMentionFragment: String? {
+        guard canAcceptComposerMedia, !isSlashPickerVisible else { return nil }
+        return NativeFileMentionEngine.mentionFragment(in: chatStore.draftText)
+    }
+
+    private var filteredMentionFiles: [String] {
+        guard let fragment = activeMentionFragment else { return [] }
+        return NativeFileMentionEngine.filterWorkspaceFiles(
+            chatStore.mentionableWorkspaceFiles,
+            fragment: fragment
+        )
+    }
+
+    private var isMentionPickerVisible: Bool {
+        guard let fragment = activeMentionFragment,
+              fragment != mentionPickerDismissedFragment,
+              !isSlashPickerVisible else {
+            return false
+        }
+        return !filteredMentionFiles.isEmpty || chatStore.isLoadingMentionFiles
+    }
+
     private var shouldShowModelPicker: Bool {
         guard !appState.isLocked else { return false }
         guard target.isPlannerChat || target.isCodingSession || target.isConversation else {
@@ -329,6 +353,7 @@ public struct MacNativeChatView: View {
             chatStore.preservesStagedAttachmentsInMemory = true
             chatStore.validatesSlashCommandsOnQueuedEdit = true
             chatStore.tracksTurnChangedFiles = true
+            chatStore.supportsFileMentions = true
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }
@@ -355,6 +380,15 @@ public struct MacNativeChatView: View {
                 NativeSlashCommandEngine.filterCommands(slashCommandResolution.commands, fragment: $0)
             } ?? []
             slashPickerSelectedIndex = commands.firstIndex(where: { !$0.isTerminalOnly }) ?? 0
+
+            let currentMentionFragment = NativeFileMentionEngine.mentionFragment(in: newDraft)
+            if currentMentionFragment != mentionPickerDismissedFragment {
+                mentionPickerDismissedFragment = nil
+            }
+            mentionPickerSelectedIndex = 0
+            if currentMentionFragment != nil, currentFragment == nil, !appState.isLocked {
+                chatStore.ensureMentionFilesLoaded(profile: profile)
+            }
         }
         .onChange(of: chatStore.isStreaming) { wasStreaming, isNowStreaming in
             if wasStreaming && !isNowStreaming && !appState.isLocked {
@@ -492,6 +526,8 @@ public struct MacNativeChatView: View {
         dictationBaseText = ""
         slashPickerSelectedIndex = 0
         slashPickerDismissedFragment = nil
+        mentionPickerSelectedIndex = 0
+        mentionPickerDismissedFragment = nil
         historyNavigator.reset()
         isComposerInputFocused = false
     }
@@ -771,6 +807,18 @@ public struct MacNativeChatView: View {
                     },
                     onPickCommand: { cmd in
                         pickSlashCommand(cmd)
+                    }
+                )
+            } else if isMentionPickerVisible {
+                MacFileMentionPickerView(
+                    files: filteredMentionFiles,
+                    selectedIndex: mentionPickerSelectedIndex,
+                    isLoading: chatStore.isLoadingMentionFiles,
+                    onSelectIndex: { idx in
+                        mentionPickerSelectedIndex = idx
+                    },
+                    onPickFile: { filePath in
+                        pickMentionFile(filePath)
                     }
                 )
             }
@@ -2226,8 +2274,12 @@ public struct MacNativeChatView: View {
                     isLocked: appState.isLocked || !supportsComposerInput,
                     isComposerFocused: isComposerInputFocused,
                     isSlashPickerOpen: isSlashPickerVisible,
+                    isMentionPickerOpen: isMentionPickerVisible && !filteredMentionFiles.isEmpty,
                     onSlashKey: { action in
                         handleSlashPickerKey(action)
+                    },
+                    onMentionKey: { action in
+                        handleMentionPickerKey(action)
                     },
                     onHistoryKey: { action in
                         handlePromptHistoryKey(action)
@@ -2380,6 +2432,13 @@ public struct MacNativeChatView: View {
                 }
             }
         }
+        if isMentionPickerVisible {
+            let files = filteredMentionFiles
+            if mentionPickerSelectedIndex >= 0 && mentionPickerSelectedIndex < files.count {
+                pickMentionFile(files[mentionPickerSelectedIndex])
+                return
+            }
+        }
         guard chatStore.canSendCurrentDraft else { return }
         dictation.stop()
         if handleSlashCommandIfIntercepted() {
@@ -2439,6 +2498,38 @@ public struct MacNativeChatView: View {
             let chosen = cmds[slashPickerSelectedIndex]
             guard !chosen.isTerminalOnly else { return true }
             pickSlashCommand(chosen)
+            return true
+        }
+    }
+
+    private func pickMentionFile(_ filePath: String) {
+        mentionPickerDismissedFragment = nil
+        mentionPickerSelectedIndex = 0
+        chatStore.draftText = NativeFileMentionEngine.applyMentionPick(
+            composerText: chatStore.draftText,
+            filePath: filePath
+        )
+    }
+
+    private func handleMentionPickerKey(_ action: MacComposerKeyEventMonitor.SlashKeyAction) -> Bool {
+        let files = filteredMentionFiles
+        guard !files.isEmpty else { return false }
+
+        switch action {
+        case .dismiss:
+            mentionPickerDismissedFragment = activeMentionFragment
+            return true
+        case .moveUp:
+            mentionPickerSelectedIndex = (mentionPickerSelectedIndex - 1 + files.count) % files.count
+            return true
+        case .moveDown:
+            mentionPickerSelectedIndex = (mentionPickerSelectedIndex + 1) % files.count
+            return true
+        case .confirm:
+            guard mentionPickerSelectedIndex >= 0 && mentionPickerSelectedIndex < files.count else {
+                return false
+            }
+            pickMentionFile(files[mentionPickerSelectedIndex])
             return true
         }
     }

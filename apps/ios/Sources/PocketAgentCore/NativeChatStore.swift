@@ -602,6 +602,12 @@ public final class NativeChatStore: ObservableObject {
     /// Opt-in flag enabling per-turn changed files tracking and Pocket Agent turn undo
     /// (PA-441 Part 1). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) stay unchanged.
     public var tracksTurnChangedFiles: Bool = false
+    /// Opt-in flag enabling lazy `@` workspace file-mention autocomplete in the composer
+    /// (PA-441 Part 2). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) stay unchanged.
+    public var supportsFileMentions: Bool = false
+    /// Strictly memory-only workspace file paths loaded lazily when the user types `@` (PA-441 Part 2).
+    @Published public private(set) var mentionableWorkspaceFiles: [String] = []
+    @Published public private(set) var isLoadingMentionFiles: Bool = false
     /// Strictly memory-only per-turn changed-file records from `turn_complete.changedFiles`,
     /// keyed by `turnFooter` raw ID (PA-441 Part 1).
     @Published public private(set) var turnChangedFilesByFooterID: [String: NativeTurnChangedFileRecord] = [:]
@@ -671,6 +677,8 @@ public final class NativeChatStore: ObservableObject {
     private var activeTurnTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var metadataRefreshTask: Task<Void, Never>?
+    private var mentionFilesTask: Task<Void, Never>?
+    private var hasLoadedMentionFiles: Bool = false
     private var inFlightLaunchOpenTask: Task<Void, Never>?
     private var inFlightLaunchOpenID: UInt64 = 0
     private var inFlightLaunchOpenTarget: (profileID: UUID, targetID: String)?
@@ -786,6 +794,7 @@ public final class NativeChatStore: ObservableObject {
         observerTask?.cancel()
         activeTurnTask?.cancel()
         metadataRefreshTask?.cancel()
+        mentionFilesTask?.cancel()
         inFlightLaunchOpenTask?.cancel()
         structuredSocket?.close()
         deferredCloseAfterLockRestoreSocket?.close()
@@ -1528,6 +1537,11 @@ public final class NativeChatStore: ObservableObject {
     private func clearHeaderMetadataState() {
         metadataRefreshTask?.cancel()
         metadataRefreshTask = nil
+        mentionFilesTask?.cancel()
+        mentionFilesTask = nil
+        mentionableWorkspaceFiles = []
+        isLoadingMentionFiles = false
+        hasLoadedMentionFiles = false
         sessionMetadata = nil
         plannerMetadata = nil
         conversationMetadata = nil
@@ -1625,6 +1639,11 @@ public final class NativeChatStore: ObservableObject {
         pendingIdleFlushConnectionID = nil
         metadataRefreshTask?.cancel()
         metadataRefreshTask = nil
+        mentionFilesTask?.cancel()
+        mentionFilesTask = nil
+        mentionableWorkspaceFiles = []
+        isLoadingMentionFiles = false
+        hasLoadedMentionFiles = false
         reconnectTask?.cancel()
         reconnectTask = nil
         observerTask?.cancel()
@@ -3454,6 +3473,11 @@ public final class NativeChatStore: ObservableObject {
             pendingUndoConflict = nil
             undoErrorByTurnID.removeAll()
             undoFlightGuard.finish()
+            mentionFilesTask?.cancel()
+            mentionFilesTask = nil
+            mentionableWorkspaceFiles = []
+            isLoadingMentionFiles = false
+            hasLoadedMentionFiles = false
             seenEventKeys.removeAll()
             latestTurnSuggestions = []
             promptSuggestion = nil
@@ -3839,6 +3863,75 @@ public final class NativeChatStore: ObservableObject {
         }
     }
 
+    /// Lazily loads workspace files for `@` composer mentions using the existing
+    /// session/workspace/doc-workspace file listing endpoint (PA-441 Part 2).
+    /// Strictly memory-only; wiped on App Lock, logout, server switch, or target change.
+    public func ensureMentionFilesLoaded(profile: ServerProfile?, forceRefresh: Bool = false) {
+        guard supportsFileMentions,
+              !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile = profile ?? activeProfile,
+              let currentTarget = target else {
+            return
+        }
+        if !forceRefresh && (hasLoadedMentionFiles || isLoadingMentionFiles) {
+            return
+        }
+        mentionFilesTask?.cancel()
+        let capturedGen = stateGeneration
+        let resolvedCwd = sessionMetadata?.cwd
+            ?? conversationMetadata?.cwd
+            ?? transcriptCwd
+            ?? cwdFromTarget(currentTarget)
+        let resolvedDocWSID = plannerMetadata?.docWorkspaceId
+        isLoadingMentionFiles = true
+
+        mentionFilesTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.stateGeneration == capturedGen {
+                    self.isLoadingMentionFiles = false
+                    self.mentionFilesTask = nil
+                }
+            }
+            do {
+                let files = try await self.service.fetchMentionableWorkspaceFiles(
+                    profile: profile,
+                    target: currentTarget,
+                    cwd: resolvedCwd,
+                    docWorkspaceID: resolvedDocWSID
+                )
+                guard !Task.isCancelled, !self.isLocked, self.stateGeneration == capturedGen else {
+                    return
+                }
+                self.mentionableWorkspaceFiles = files
+                self.hasLoadedMentionFiles = true
+            } catch let err as NativeChatError {
+                guard !Task.isCancelled, !self.isLocked, self.stateGeneration == capturedGen else {
+                    return
+                }
+                if err == .unauthorized {
+                    self.requiresWebLogin = true
+                    self.onUnauthorized?()
+                }
+                // Mark loaded on non-transient failures so typing doesn't spam retries on every keystroke.
+                self.hasLoadedMentionFiles = true
+            } catch {
+                guard !Task.isCancelled, !self.isLocked, self.stateGeneration == capturedGen else {
+                    return
+                }
+                self.hasLoadedMentionFiles = true
+            }
+        }
+    }
+
+    public func invalidateMentionFilesCache() {
+        mentionFilesTask?.cancel()
+        mentionFilesTask = nil
+        isLoadingMentionFiles = false
+        hasLoadedMentionFiles = false
+    }
+
     public func dismissPendingUndoConflict() {
         pendingUndoConflict = nil
     }
@@ -4030,6 +4123,8 @@ public final class NativeChatStore: ObservableObject {
             if let updated {
                 plannerMetadata = updated
             }
+            mentionableWorkspaceFiles = []
+            invalidateMentionFilesCache()
             if let wsID = docWorkspaceID, !wsID.isEmpty {
                 if let filesInfo = try? await service.fetchDocWorkspaceFileCount(
                     profile: profile,
@@ -4541,6 +4636,10 @@ public final class NativeChatStore: ObservableObject {
                 timeline.append(.turnFooter(id: footerID, stats: stats))
             }
             if !isReplayOrHistory {
+                if hasTrackedDocFiles || !toolMutationsByToolID.isEmpty {
+                    // Refresh workspace file list lazily on the next `@` after files change.
+                    hasLoadedMentionFiles = false
+                }
                 onApprovalHaptic?(isError ? .error : .success)
                 if !isError {
                     flushNextLocalFollowUpIfReady()
@@ -4681,6 +4780,11 @@ public final class NativeChatStore: ObservableObject {
             pendingUndoConflict = nil
             undoErrorByTurnID.removeAll()
             undoFlightGuard.finish()
+            mentionFilesTask?.cancel()
+            mentionFilesTask = nil
+            mentionableWorkspaceFiles = []
+            isLoadingMentionFiles = false
+            hasLoadedMentionFiles = false
             pendingApprovals = []
             seenEventKeys = []
             touchedFiles = []
@@ -5020,6 +5124,11 @@ public final class NativeChatStore: ObservableObject {
             pendingUndoConflict = nil
             undoErrorByTurnID.removeAll()
             undoFlightGuard.finish()
+            mentionFilesTask?.cancel()
+            mentionFilesTask = nil
+            mentionableWorkspaceFiles = []
+            isLoadingMentionFiles = false
+            hasLoadedMentionFiles = false
             pendingApprovals = []
             seenEventKeys = []
             touchedFiles = []
@@ -5276,6 +5385,11 @@ public final class NativeChatStore: ObservableObject {
         activeTurnTask = nil
         metadataRefreshTask?.cancel()
         metadataRefreshTask = nil
+        mentionFilesTask?.cancel()
+        mentionFilesTask = nil
+        mentionableWorkspaceFiles = []
+        isLoadingMentionFiles = false
+        hasLoadedMentionFiles = false
         if deferSessionEditSocketClose,
            let currentSocket = structuredSocket,
            let editSocket = inFlightSessionServerEditSocket,

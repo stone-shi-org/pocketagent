@@ -224,4 +224,122 @@ struct MacTurnChangedFilesRow: View {
         .accessibilityIdentifier("macNativeChat.changedFile.\(file.relPath)")
     }
 }
+
+// MARK: - `@` Workspace File Mention Picker Popover (PA-441 Part 2)
+
+/// Floating file list rendered directly above the composer when typing `@` (PA-441 Part 2).
+/// Matches `MacSlashCommandPickerView` styling and keyboard/mouse behavior, reusing
+/// `MacComposerKeyEventMonitor`'s IME-safe (`hasMarkedText()`) handling.
+struct MacFileMentionPickerView: View {
+    let files: [String]
+    let selectedIndex: Int
+    let isLoading: Bool
+    let onSelectIndex: (Int) -> Void
+    let onPickFile: (String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            if isLoading && files.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Loading workspace files…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(files.enumerated()), id: \.element) { index, filePath in
+                                mentionRow(filePath, index: index, isSelected: index == selectedIndex)
+                                    .id(filePath)
+                            }
+                        }
+                        .padding(6)
+                    }
+                    .frame(maxHeight: 220)
+                    .onChange(of: selectedIndex) { _, newIdx in
+                        guard newIdx >= 0, newIdx < files.count else { return }
+                        proxy.scrollTo(files[newIdx])
+                    }
+                }
+            }
+        }
+        .background {
+            if reduceTransparency {
+                shape.fill(Color(nsColor: .controlBackgroundColor))
+            } else {
+                shape.fill(.regularMaterial)
+            }
+        }
+        .overlay(
+            shape.stroke(
+                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.60),
+                lineWidth: isIncreaseContrast ? 1.25 : 0.75
+            )
+        )
+        .shadow(
+            color: .black.opacity(colorScheme == .dark ? 0.30 : 0.10),
+            radius: 10,
+            x: 0,
+            y: 4
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Workspace files")
+        .accessibilityIdentifier("macNativeChat.mentionPicker")
+    }
+
+    private func mentionRow(
+        _ filePath: String,
+        index: Int,
+        isSelected: Bool
+    ) -> some View {
+        Button {
+            onPickFile(filePath)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.text")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("@\(filePath)")
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected
+                    ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14)
+                    : Color.clear,
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            if hovering {
+                onSelectIndex(index)
+            }
+        }
+        .accessibilityLabel("Mention file \(filePath)")
+        .accessibilityIdentifier("macNativeChat.mentionOption.\(index)")
+    }
+}
 #endif
