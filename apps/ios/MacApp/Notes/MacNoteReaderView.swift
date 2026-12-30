@@ -710,7 +710,8 @@ public struct MacNoteReaderView: View {
         )
     }
 
-    public var body: some View {
+    // Split so the Swift type checker can solve each modifier chain; application order is unchanged.
+    private var readerStateObservers: some View {
         VStack(spacing: 0) {
             if let doc = notesStore.activeDocument, !appState.isLocked {
                 if editorStore.matches(document: doc) {
@@ -798,6 +799,10 @@ public struct MacNoteReaderView: View {
         .onChange(of: summaryManager.isEnabled) { _, _ in
             syncReaderToolbarActionsIfEmbedded()
         }
+    }
+
+    public var body: some View {
+        readerStateObservers
         .sheet(isPresented: $showOnDeviceSummary, onDismiss: {
             summaryManager.clearAll()
         }) {

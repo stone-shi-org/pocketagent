@@ -990,8 +990,16 @@ public enum NativeSlashCommandEngine {
             switch matched.execution {
             case .fullWebOnly:
                 // Claude `/add-dir` with empty args shows current dirs via WS `local_command` when live.
-                if matched.name == "add-dir" && parsed.args.isEmpty && sessionAlive && !bootResuming {
-                    return .serverLocalCommand(name: "add-dir", args: "")
+                if matched.name == "add-dir" && parsed.args.isEmpty {
+                    if sessionAlive && !bootResuming {
+                        return .serverLocalCommand(name: "add-dir", args: "")
+                    }
+                    return .blocked(
+                        command: matched.name,
+                        reason: bootResuming
+                            ? "Session is still resuming — run /add-dir once it is live."
+                            : "Start or resume the session before running /add-dir."
+                    )
                 }
                 let reason = matched.fullWebReason ?? "/\(matched.name) is Full Web only."
                 return .fullWebOnly(command: matched.name, reason: reason)

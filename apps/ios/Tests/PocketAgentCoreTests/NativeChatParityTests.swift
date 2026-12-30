@@ -1306,6 +1306,9 @@ final class NativeChatParityTests: XCTestCase {
             agent: "claude",
             agentDisplayName: "Claude Code",
             cwd: "/src/repo",
+            // The store trusts the fetched detail over the target; the initializer's
+            // default is "running", which would make this "ended" session live.
+            status: "exited",
             transport: "structured",
             agentSessionId: "ag-resume-99",
             skipPermissionsEnabled: false

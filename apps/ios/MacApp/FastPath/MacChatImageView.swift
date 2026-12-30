@@ -47,7 +47,7 @@ public final class MacChatImageCache {
 
     private static let maxEntries = 40
     private static let maxTotalBytes = 64 * 1024 * 1024
-    private static let maxDecodedPixelDimension: CGFloat = 2560
+    private nonisolated static let maxDecodedPixelDimension: CGFloat = 2560
 
     private var entries: [String: CachedImage] = [:]
     private var lruOrder: [String] = []
