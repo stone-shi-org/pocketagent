@@ -41,6 +41,11 @@ public struct MacNativeTerminalView: View {
     public let adopted: Bool
     public let skipPermissionsEnabled: Bool
     public let bridgeController: MacShellWindowBridgeController?
+    public let isManagedByTabPool: Bool
+    public let initialScrollState: MacTabScrollState?
+    public let onScrollStateChanged: ((MacTabScrollState) -> Void)?
+    public let onTitleChanged: ((String) -> Void)?
+    public let onUserInteracted: (() -> Void)?
     public let onOpenWebFallback: (String) -> Void
     public let onToast: (NativeToastPayload) -> Void
 
@@ -70,6 +75,11 @@ public struct MacNativeTerminalView: View {
         adopted: Bool = false,
         skipPermissionsEnabled: Bool = false,
         bridgeController: MacShellWindowBridgeController? = nil,
+        isManagedByTabPool: Bool = false,
+        initialScrollState: MacTabScrollState? = nil,
+        onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
+        onTitleChanged: ((String) -> Void)? = nil,
+        onUserInteracted: (() -> Void)? = nil,
         onOpenWebFallback: @escaping (String) -> Void,
         onToast: @escaping (NativeToastPayload) -> Void
     ) {
@@ -86,6 +96,11 @@ public struct MacNativeTerminalView: View {
         self.adopted = adopted
         self.skipPermissionsEnabled = skipPermissionsEnabled
         self.bridgeController = bridgeController
+        self.isManagedByTabPool = isManagedByTabPool
+        self.initialScrollState = initialScrollState
+        self.onScrollStateChanged = onScrollStateChanged
+        self.onTitleChanged = onTitleChanged
+        self.onUserInteracted = onUserInteracted
         self.onOpenWebFallback = onOpenWebFallback
         self.onToast = onToast
         let loaded = NativeTerminalFontPreferenceStore().loadFontSize(isPad: false)
@@ -110,6 +125,9 @@ public struct MacNativeTerminalView: View {
                     scrollToBottomToken: scrollToBottomToken,
                     clearScrollbackToken: clearScrollbackToken,
                     autoFocusOnAttach: true,
+                    initialScrollState: initialScrollState,
+                    onScrollStateChanged: onScrollStateChanged,
+                    onUserInput: onUserInteracted,
                     onFontSizeChanged: { next in
                         fontPrefStore.saveFontSize(next)
                         bridgeController?.terminalFontSizePt = next
@@ -164,14 +182,17 @@ public struct MacNativeTerminalView: View {
                     compact: false,
                     onTriggerMacro: { macro in
                         _ = terminalStore.sendInput(macro.effectiveSequence)
+                        onUserInteracted?()
                         focusRequestToken &+= 1
                     },
                     onSendInterrupt: {
                         terminalStore.sendSignal(.sigint)
+                        onUserInteracted?()
                         focusRequestToken &+= 1
                     },
                     onSendEscape: {
                         _ = terminalStore.sendInput("\u{1B}")
+                        onUserInteracted?()
                         focusRequestToken &+= 1
                     },
                     onClearScrollback: {
@@ -255,14 +276,21 @@ public struct MacNativeTerminalView: View {
             bridgeController?.clearTerminalSurfaceActions()
             terminalStore.disconnectAndWipe()
         }
+        .onChange(of: terminalStore.title) { _, newTitle in
+            if !appState.isLocked {
+                onTitleChanged?(newTitle)
+            }
+        }
         .onDisappear {
             dismissTransientUI()
             bridgeController?.clearTerminalSurfaceActions()
-            terminalStore.disconnectAndWipeIfMatching(
-                profileID: profile.id,
-                sessionID: sessionID,
-                hostID: hostID
-            )
+            if !isManagedByTabPool {
+                terminalStore.disconnectAndWipeIfMatching(
+                    profileID: profile.id,
+                    sessionID: sessionID,
+                    hostID: hostID
+                )
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("macNativeTerminal.root")

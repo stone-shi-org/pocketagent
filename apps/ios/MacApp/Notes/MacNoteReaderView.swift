@@ -650,6 +650,8 @@ public struct MacNoteReaderView: View {
     public let profile: ServerProfile
     public let isOnline: Bool
     public let isEmbeddedInShell: Bool
+    public let initialScrollState: MacTabScrollState?
+    public let onScrollStateChanged: ((MacTabScrollState) -> Void)?
     public let onOpenFullEditor: (String) -> Void
     public let onOpenInNewWindow: ((String) -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
@@ -671,6 +673,8 @@ public struct MacNoteReaderView: View {
         profile: ServerProfile,
         isOnline: Bool,
         isEmbeddedInShell: Bool = false,
+        initialScrollState: MacTabScrollState? = nil,
+        onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
         onOpenFullEditor: @escaping (String) -> Void,
         onOpenInNewWindow: ((String) -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
@@ -689,6 +693,8 @@ public struct MacNoteReaderView: View {
         self.profile = profile
         self.isOnline = isOnline
         self.isEmbeddedInShell = isEmbeddedInShell
+        self.initialScrollState = initialScrollState
+        self.onScrollStateChanged = onScrollStateChanged
         self.onOpenFullEditor = onOpenFullEditor
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onShareRouteQR = onShareRouteQR
@@ -1084,6 +1090,20 @@ public struct MacNoteReaderView: View {
                                 .padding(20)
                                 .frame(maxWidth: 860, alignment: .leading)
                                 .frame(maxWidth: .infinity)
+                                .background {
+                                    if onScrollStateChanged != nil || initialScrollState != nil {
+                                        MacScrollViewPositionTracker(
+                                            tabID: "note:\(doc.vaultID):\(doc.hostID ?? "local"):\(doc.path)",
+                                            initialScrollState: initialScrollState,
+                                            isContentReady: !notesStore.isLoadingNote,
+                                            hasActiveJumpTarget: notesStore.activeHeadingAnchor != nil,
+                                            onScrollStateChanged: { next in
+                                                onScrollStateChanged?(next)
+                                            }
+                                        )
+                                        .allowsHitTesting(false)
+                                    }
+                                }
                             }
                             .background(Color(nsColor: .windowBackgroundColor))
                             .onChange(of: notesStore.activeHeadingAnchor) { _, newAnchor in

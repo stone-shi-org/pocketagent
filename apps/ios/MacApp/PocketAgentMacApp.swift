@@ -262,7 +262,7 @@ struct PocketAgentMacApp: App {
     }
 }
 
-/// Native macOS menu bar commands (`⌘N`, `⌘K`, `⌘R`, `⌘⇧S`, `⌘[`, Quick Capture).
+/// Native macOS menu bar commands (`⌘N`, `⌘T`, `⌘W`, `⌘⇧W`, `⌘⇧[`, `⌘⇧]`, `⌘K`, `⌘R`, `⌘⇧S`, `⌘[`, Quick Capture).
 struct MacMenuCommands: Commands {
     @ObservedObject var appState: MacAppState
     @Environment(\.openWindow) private var openWindow
@@ -287,6 +287,18 @@ struct MacMenuCommands: Commands {
             .keyboardShortcut("n", modifiers: [.command])
             .disabled(appState.isLocked)
 
+            Button("New Tab") {
+                guard !appState.isLocked else { return }
+                wireWindowOpenerIfNeeded()
+                if NSApp.keyWindow != nil {
+                    NotificationCenter.default.post(name: .pocketAgentMacNewTabActiveWindow, object: nil)
+                } else {
+                    appState.openNewSessionInWindow(kind: .codingSession)
+                }
+            }
+            .keyboardShortcut("t", modifiers: [.command])
+            .disabled(appState.isLocked || appState.serverStore.activeProfile == nil)
+
             Divider()
 
             Button("New Session…") {
@@ -305,6 +317,20 @@ struct MacMenuCommands: Commands {
 
             Divider()
 
+            Button("Close Tab") {
+                guard !appState.isLocked else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacCloseTabActiveWindow, object: nil)
+            }
+            .keyboardShortcut("w", modifiers: [.command])
+            .disabled(!appState.keyWindowTabCapabilities.canCloseTab)
+
+            Button("Close Window") {
+                NSApp.keyWindow?.performClose(nil)
+            }
+            .keyboardShortcut("w", modifiers: [.command, .shift])
+
+            Divider()
+
             Button("Quick Capture") {
                 appState.openQuickCaptureAction?()
             }
@@ -318,6 +344,42 @@ struct MacMenuCommands: Commands {
             }
             .keyboardShortcut("l", modifiers: [.command, .control])
             .disabled(!appState.appLock.isEnabled || appState.isLocked)
+        }
+
+        CommandGroup(before: .windowList) {
+            Button("Show Previous Tab") {
+                guard !appState.isLocked else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacPreviousTabActiveWindow, object: nil)
+            }
+            .keyboardShortcut("[", modifiers: [.command, .shift])
+            .disabled(!appState.keyWindowTabCapabilities.canCycleTabs)
+
+            Button("Show Next Tab") {
+                guard !appState.isLocked else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacNextTabActiveWindow, object: nil)
+            }
+            .keyboardShortcut("]", modifiers: [.command, .shift])
+            .disabled(!appState.keyWindowTabCapabilities.canCycleTabs)
+
+            Button("Keep Tab Open") {
+                guard !appState.isLocked else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacPinActivePreviewTabActiveWindow, object: nil)
+            }
+            .disabled(!appState.keyWindowTabCapabilities.canPinActivePreviewTab)
+
+            Button("Close Other Tabs") {
+                guard !appState.isLocked else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacCloseOtherTabsActiveWindow, object: nil)
+            }
+            .disabled(!appState.keyWindowTabCapabilities.canCloseOtherTabs)
+
+            Button("Move Tab to New Window") {
+                guard !appState.isLocked else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacMoveTabToNewWindowActiveWindow, object: nil)
+            }
+            .disabled(!appState.keyWindowTabCapabilities.canMoveTabToNewWindow)
+
+            Divider()
         }
 
         CommandMenu("Navigation") {

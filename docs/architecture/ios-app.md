@@ -604,12 +604,13 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       every session is listed.
     - Five chats per project and five projects before "Show more", like the web. Active rows never count as hidden.
     - The list setting its selection to nil (selected row collapsed or filtered out) must not close the open chat.
-  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-435, PA-436):** Replaces stacked chat headers and chip strips with a single
+  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-435, PA-436, PA-437):** Replaces stacked chat headers and chip strips with a single
     native macOS window toolbar (`.windowToolbarStyle(.unified(showsTitle: true))`, pure rules in
     `Sources/PocketAgentCore/MacToolbarModel.swift`) paired with a quiet HIG-aligned source-list sidebar + bottom usage
     line (`MacNativeHomeView.swift`, `MacUsageView.swift`, `MacSidebarModel.swift`), the Workspace Inspector **Info** tab
-    (`MacWorkspaceInspectorInfoView` / `WorkspaceInspectorInfo.swift`, docked or sheet in narrow windows), and a calmer
-    centered transcript + floating composer (`MacNativeChatView.swift` + `MacTranscriptActivityModel.swift`):
+    (`MacWorkspaceInspectorInfoView` / `WorkspaceInspectorInfo.swift`, docked or sheet in narrow windows), a calmer
+    centered transcript + floating composer (`MacNativeChatView.swift` + `MacTranscriptActivityModel.swift`), and a quiet
+    main-area session tab strip (`MacSessionTabModel.swift`, `MacSessionTabStore.swift`, `MacSessionTabBarView.swift`):
     - **One-row toolbar across all views:** `MacShellWindowView` sets `.navigationTitle` to the active chat/terminal/note/view
       title and `.navigationSubtitle` to project and branch (or workspace/vault context) — never the app name while unlocked,
       while still redacting strictly to `"PocketAgent"` with an empty subtitle under App Lock. `MacNativeChatView` drops
@@ -685,6 +686,63 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         strict priority order: errors > disconnected/reconnecting > resuming > rate limit > usage >= 80% > recovered draft;
         terminal sessions keep their status line above the macro bar).
       - *Host color tag:* shown in the toolbar whenever configured by the user (and on approval/browser-help cards).
+    - **Session tabs in the main area (PA-437):**
+      - *Design decision 1 — Custom quiet tab bar inside the main detail area (chosen) vs. native macOS window tabs (`NSWindow.tabbingMode`):*
+        Each native `NSWindow` tab would instantiate a full `MacShellWindowView` scene — duplicating the sidebar,
+        `NativeHomeStore` fleet poller, usage/mission stores, inspector, and off-screen `WKWebView` across every open tab
+        (10× redundant polling and WebContent memory at 10 tabs) while preventing single-click preview-tab replacement and
+        custom `MacSidebarTrailingDot` indicators. Placing a quiet custom tab strip (`MacSessionTabBarView`) at the top of
+        `MacNativeHomeView`'s detail column keeps one shared sidebar, toolbar, inspector, and pre-warmed `WKWebView` per
+        window, stays 100% hidden when fewer than two items are open (`MacSessionTabState.shouldShowTabBar`), uses system
+        text styles with zero glass (glass stays on floating controls only), and preserves full macOS multi-window support
+        via **Move to New Window** (`WindowLaunchRequest` + strictly in-memory `MacMovedTabWindowPayload`).
+      - *Design decision 2 — Bounded per-window connected-tab LRU pool (`MacSessionTabLimits.defaultMaxConnectedTabs = 4`):*
+        `MacSessionTabStore` keeps at most **4** tabs live-connected per window (the active tab plus the 3 most-recently-used
+        background tabs) with warm `NativeChatStore` (via `resumeOrOpen` / `detachViewKeepingStreamWarm`), `NativeTerminalStore`
+        (disconnecting only `CADisplayLink` while off-screen so background GPU rendering is zero while PTY output stays
+        buffered), `NativeNotesBrowserStore`, and `NativeDocWorkspacesStore` instances. Opening or selecting a 5th tab evicts
+        the least-recently-used non-active tab's live store (`disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: true)` /
+        `disconnectAndWipe()`), freeing its WebSocket/SSE stream, timeline, and 5,000-line terminal scrollback while
+        retaining strictly in RAM: (a) tab order/metadata, (b) `MacTabScrollState` (`scrollOffsetY`, `isPinnedToBottom`,
+        active note path, vault sidebar state via `MacScrollViewPositionTracker` & `MacCoreTextTerminalContainerView`),
+        (c) unsent chat drafts in the window's shared `NativePromptQueueStore`, and (d) live running, unread, and needs-you
+        status dots computed from `NativeHomeStore` + `AttentionInboxStore` via `MacSessionTabStatusResolver` (strictly
+        reusing `MacSidebarTrailingDot`'s orange-before-blue priority and VoiceOver copy). Re-selecting an evicted tab
+        reconnects seamlessly and restores its draft and scroll position.
+      - *Web parity, interactions & unsaved-note close guard:* Tabs hold chats (Pocket Agent, coding sessions, transcripts),
+        PTY terminals, Notes vaults, and Document Workspaces, deduplicated by host-qualified `FastPathTargetSelection.id`
+        (host labels appear on tabs strictly when open tabs span multiple Hub hosts). Single-clicking a sidebar row reuses
+        the single italicized preview slot in place (never overwriting a preview tab holding unsaved note edits); double-clicking
+        a sidebar row or preview tab promotes/pins it permanently in place (typing a draft, sending terminal input, entering
+        note Quick Edit, or opening via New Session / Mission Control / Context Menu / Global Search also opens or promotes
+        permanently). Drag-to-reorder uses `MacSessionTabDragLayout` midpoint crossing (matching `TabBar.tsx`, with zero
+        external drag/pasteboard payload exposure). Tab context menus provide **Keep Tab Open** (preview only), **Close**,
+        **Close Others**, and **Move to New Window**, plus a leading overflow chevron menu listing all open tabs. Closing a
+        tab never stops its server session; closing or moving a Notes tab with unsaved edits or a parked HTTP 409 conflict
+        (`MacSessionTabClosePlanner`) focuses that tab and prompts **Save & Close/Move** (when `canSave`), **Discard &
+        Close/Move**, or **Cancel**.
+      - *Mac tab shortcuts & conflict check (`PocketAgentMacApp.swift` + `MacSessionTabShortcutMatcher`):* Audited every
+        existing menu and view binding (`⌘N`, `⌘⇧N`, `⌘⌥N`, `⌘K`, `⌘⇧F`, `⌘R`, `⌘⇧S`, `⌘[` Back, `⌘E` Quick Edit, `⌘⇧A`
+        Annotations, `MacTerminalKeyMapper`, `MacBrowserPolicy`, global hotkeys):
+        - `⌘T` — **File → New Tab** (no main-window conflict; modal Shared Browser sheet keeps its own `⌘T` isolated while
+          its surface is first responder).
+        - `⌘W` — **File → Close Tab** (enabled strictly via `MacWindowTabMenuCapabilities.canCloseTab` when the key shell
+          window has `>= 2` tabs or a single dirty note tab and no attached sheet, letting AppKit's native `File → Close`
+          handle `⌘W` for Settings, Quick Capture, modal sheets, and single clean windows) paired with `⌘⇧W` (**Close Window**).
+        - `⌘⇧[` / `⌘⇧]` — **Window → Show Previous Tab / Show Next Tab** (zero conflict; leaves `⌘[` intact as Back),
+          alongside `Keep Tab Open`, `Close Other Tabs`, and `Move Tab to New Window` in the native **Window** menu.
+        - `⌃Tab` / `⌃⇧Tab` — secondary tab cycling in `MacShellWindowRegistrar`'s local key monitor via
+          `MacSessionTabShortcutMatcher` strictly when the shell window is key, unlocked, has no attached sheet, and has
+          `>= 2` open tabs (passing through untouched otherwise).
+      - *Privacy, App Lock & `mbp` 10-tab verification protocol:* Open tabs, scroll positions, drafts, and staged
+        Move-to-New-Window payloads live strictly in memory (zero disk or `UserDefaults` writes). Engaging App Lock hides
+        and wipes all tabs and pooled stores immediately; logout, HTTP 401, server switch, origin edit, and server deletion
+        close and wipe all tabs immediately. Because this container is Linux without macOS/Xcode, 10-tab resource numbers
+        must be recorded on `mbp`: build via `apps/ios/scripts/test-macos.sh` & `build-macos.sh --ad-hoc`, open 10 mixed
+        tabs (e.g. 5 coding/Pocket Agent chats, 3 PTY terminals, 2 Notes vaults), capture Activity Monitor / `vmmap` /
+        `top` RSS memory and idle + streaming CPU% before and after cycling through all 10 tabs (confirming live
+        connections remain capped at `<= 4` and background terminals consume ~0% render CPU), and attach Light + Dark
+        screenshots showing single-tab quiet mode vs. 2+ tab strip with status dots.
   - **M1C Mission Control, New Session Launcher, Attention Inbox & Usage Rings (PA-419):** Mirrors iOS Batch 7A
     (PA-393) and Batch 5B (PA-357) with zero new backend endpoints by reusing Foundation-only `AttentionInboxStore`,
     `NativeMissionControlStore`, `NativeSessionLauncherStore` / `NativeSessionLauncherClient`, and

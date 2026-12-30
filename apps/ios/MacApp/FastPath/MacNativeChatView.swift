@@ -40,6 +40,10 @@ public struct MacNativeChatView: View {
 
     public let profile: ServerProfile
     public let target: FastPathTargetSelection
+    public let isManagedByTabPool: Bool
+    public let initialScrollState: MacTabScrollState?
+    public let onScrollStateChanged: ((MacTabScrollState) -> Void)?
+    public let onDraftDidBecomeNonEmpty: (() -> Void)?
     public let onOpenFullWebView: (String) -> Void
     public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onRequestStopSession: (() -> Void)?
@@ -71,6 +75,7 @@ public struct MacNativeChatView: View {
     @State private var headerHeights: [String: Double] = [:]
     @State private var stickyOverlay: NativeChatStickyOverlayState = .empty
     @State private var lastScrollGeometry: TranscriptScrollGeometry = .empty
+    @State private var isTranscriptPinnedToBottom: Bool
     @State private var jumpHighlightedTurnID: String?
     @State private var jumpHighlightIntensity: Double = 0
     @State private var jumpHighlightTask: Task<Void, Never>?
@@ -85,6 +90,10 @@ public struct MacNativeChatView: View {
         usageStore: NativeUsageStore,
         profile: ServerProfile,
         target: FastPathTargetSelection,
+        isManagedByTabPool: Bool = false,
+        initialScrollState: MacTabScrollState? = nil,
+        onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
+        onDraftDidBecomeNonEmpty: (() -> Void)? = nil,
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onRequestStopSession: (() -> Void)? = nil,
@@ -98,6 +107,10 @@ public struct MacNativeChatView: View {
         self.usageStore = usageStore
         self.profile = profile
         self.target = target
+        self.isManagedByTabPool = isManagedByTabPool
+        self.initialScrollState = initialScrollState
+        self.onScrollStateChanged = onScrollStateChanged
+        self.onDraftDidBecomeNonEmpty = onDraftDidBecomeNonEmpty
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenBrowser = onOpenBrowser
         self.onRequestStopSession = onRequestStopSession
@@ -105,6 +118,7 @@ public struct MacNativeChatView: View {
         self.onToast = onToast
         self.onApprovalResolved = onApprovalResolved
         self.onTurnCompleted = onTurnCompleted
+        _isTranscriptPinnedToBottom = State(initialValue: initialScrollState?.isPinnedToBottom ?? true)
     }
 
     private var isIncreaseContrast: Bool {
@@ -222,7 +236,16 @@ public struct MacNativeChatView: View {
                 onOpenFullWebView(route)
             }
             resetTransientUIState()
-            await chatStore.open(target: target, profile: profile)
+            if isManagedByTabPool {
+                await chatStore.resumeOrOpen(target: target, profile: profile)
+            } else {
+                await chatStore.open(target: target, profile: profile)
+            }
+        }
+        .onChange(of: chatStore.draftText) { _, newDraft in
+            if !newDraft.isEmpty && !appState.isLocked {
+                onDraftDidBecomeNonEmpty?()
+            }
         }
         .onChange(of: chatStore.isStreaming) { wasStreaming, isNowStreaming in
             if wasStreaming && !isNowStreaming && !appState.isLocked {
@@ -246,7 +269,11 @@ public struct MacNativeChatView: View {
         .onDisappear {
             dictation.cancel()
             resetTransientUIState()
-            chatStore.disconnectStreamsForDisappear(targetID: target.id)
+            if isManagedByTabPool {
+                chatStore.detachViewKeepingStreamWarm(targetID: target.id)
+            } else {
+                chatStore.disconnectStreamsForDisappear(targetID: target.id)
+            }
         }
         .sheet(item: $editingQueuedItem) { item in
             editQueuedPromptSheet(item)
@@ -290,6 +317,7 @@ public struct MacNativeChatView: View {
         headerHeights.removeAll()
         stickyOverlay = .empty
         lastScrollGeometry = .empty
+        isTranscriptPinnedToBottom = initialScrollState?.isPinnedToBottom ?? true
         editingQueuedItem = nil
         editingQueuedDraftText = ""
         dictationBaseText = ""
@@ -361,15 +389,30 @@ public struct MacNativeChatView: View {
                     .frame(maxWidth: columnContainerMaxWidth, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .background {
-                        GeometryReader { contentGeo in
-                            let frame = contentGeo.frame(in: .named(Self.transcriptCoordSpace))
-                            Color.clear.preference(
-                                key: TranscriptScrollGeometryKey.self,
-                                value: TranscriptScrollGeometry(
-                                    contentMinY: Double(frame.minY),
-                                    contentWidth: Double(frame.width)
+                        ZStack {
+                            GeometryReader { contentGeo in
+                                let frame = contentGeo.frame(in: .named(Self.transcriptCoordSpace))
+                                Color.clear.preference(
+                                    key: TranscriptScrollGeometryKey.self,
+                                    value: TranscriptScrollGeometry(
+                                        contentMinY: Double(frame.minY),
+                                        contentWidth: Double(frame.width)
+                                    )
                                 )
-                            )
+                            }
+                            if onScrollStateChanged != nil || initialScrollState != nil {
+                                MacScrollViewPositionTracker(
+                                    tabID: target.id,
+                                    initialScrollState: initialScrollState,
+                                    isContentReady: !chatStore.isLoadingHistory && !chatStore.timeline.isEmpty,
+                                    hasActiveJumpTarget: chatStore.highlightedTimelineItemID != nil || jumpHighlightedTurnID != nil,
+                                    onScrollStateChanged: { next in
+                                        isTranscriptPinnedToBottom = next.isPinnedToBottom
+                                        onScrollStateChanged?(next)
+                                    }
+                                )
+                                .allowsHitTesting(false)
+                            }
                         }
                     }
                 }
@@ -429,7 +472,8 @@ public struct MacNativeChatView: View {
                     recomputeStickyOverlay(promptTurnIDs: updatedIDs, geometry: lastScrollGeometry)
                 }
                 .onChange(of: chatStore.streamTick) { _, _ in
-                    guard chatStore.highlightedTimelineItemID == nil,
+                    guard isTranscriptPinnedToBottom,
+                          chatStore.highlightedTimelineItemID == nil,
                           jumpHighlightedTurnID == nil else { return }
                     if reduceMotion {
                         proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
@@ -1728,6 +1772,7 @@ public struct MacNativeChatView: View {
 
     private func submitDraftIfPossible() {
         guard chatStore.canSendCurrentDraft, !appState.isLocked else { return }
+        isTranscriptPinnedToBottom = true
         dictation.stop()
         Task { @MainActor in
             await chatStore.sendDraft(profile: profile)

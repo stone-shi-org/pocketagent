@@ -267,6 +267,7 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
     let onShowServerSwitcher: @MainActor () -> Void
     let onPresentShell: @MainActor (MacPendingShellPresentation) -> Void
     let onWindowAttached: @MainActor () -> Void
+    let onCycleTab: @MainActor (MacSessionTabShortcutAction) -> Bool
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
@@ -277,7 +278,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             onNavigate: onNavigate,
             onShowServerSwitcher: onShowServerSwitcher,
             onPresentShell: onPresentShell,
-            onWindowAttached: onWindowAttached
+            onWindowAttached: onWindowAttached,
+            onCycleTab: onCycleTab
         )
     }
 
@@ -296,7 +298,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             onNavigate: onNavigate,
             onShowServerSwitcher: onShowServerSwitcher,
             onPresentShell: onPresentShell,
-            onWindowAttached: onWindowAttached
+            onWindowAttached: onWindowAttached,
+            onCycleTab: onCycleTab
         )
         if let window = nsView.window {
             context.coordinator.attach(to: window)
@@ -328,9 +331,11 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
         var onShowServerSwitcher: @MainActor () -> Void
         var onPresentShell: @MainActor (MacPendingShellPresentation) -> Void
         var onWindowAttached: @MainActor () -> Void
+        var onCycleTab: @MainActor (MacSessionTabShortcutAction) -> Bool
 
         private weak var attachedWindow: NSWindow?
         nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+        nonisolated(unsafe) private var keyMonitor: Any?
 
         init(
             windowID: UUID,
@@ -340,7 +345,8 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
             onShowServerSwitcher: @escaping @MainActor () -> Void,
             onPresentShell: @escaping @MainActor (MacPendingShellPresentation) -> Void,
-            onWindowAttached: @escaping @MainActor () -> Void
+            onWindowAttached: @escaping @MainActor () -> Void,
+            onCycleTab: @escaping @MainActor (MacSessionTabShortcutAction) -> Bool
         ) {
             self.windowID = windowID
             self.bridgeController = bridgeController
@@ -350,11 +356,15 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             self.onShowServerSwitcher = onShowServerSwitcher
             self.onPresentShell = onPresentShell
             self.onWindowAttached = onWindowAttached
+            self.onCycleTab = onCycleTab
         }
 
         deinit {
             for token in observers {
                 NotificationCenter.default.removeObserver(token)
+            }
+            if let monitor = keyMonitor {
+                NSEvent.removeMonitor(monitor)
             }
         }
 
@@ -363,13 +373,15 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
             onNavigate: @escaping @MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void,
             onShowServerSwitcher: @escaping @MainActor () -> Void,
             onPresentShell: @escaping @MainActor (MacPendingShellPresentation) -> Void,
-            onWindowAttached: @escaping @MainActor () -> Void
+            onWindowAttached: @escaping @MainActor () -> Void,
+            onCycleTab: @escaping @MainActor (MacSessionTabShortcutAction) -> Bool
         ) {
             self.isBreakout = isBreakout
             self.onNavigate = onNavigate
             self.onShowServerSwitcher = onShowServerSwitcher
             self.onPresentShell = onPresentShell
             self.onWindowAttached = onWindowAttached
+            self.onCycleTab = onCycleTab
             let profileID = bridgeController.loadedProfileID
             if let window = attachedWindow {
                 appState.registerShellWindow(
@@ -434,6 +446,33 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
                 }
             })
             observers.append(nc.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.appState.markShellWindowFocusChanged()
+                }
+            })
+            observers.append(nc.addObserver(
+                forName: NSWindow.willBeginSheetNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.appState.markShellWindowFocusChanged()
+                }
+            })
+            observers.append(nc.addObserver(
+                forName: NSWindow.didEndSheetNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.appState.markShellWindowFocusChanged()
+                }
+            })
+            observers.append(nc.addObserver(
                 forName: NSWindow.willCloseNotification,
                 object: window,
                 queue: .main
@@ -442,6 +481,32 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
                     self?.detach()
                 }
             })
+
+            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let win = self.attachedWindow,
+                          win.isKeyWindow,
+                          win.attachedSheet == nil,
+                          !self.appState.isLocked else {
+                        return event
+                    }
+                    var mods: MacTerminalKeyModifiers = []
+                    if event.modifierFlags.contains(.shift) { mods.insert(.shift) }
+                    if event.modifierFlags.contains(.control) { mods.insert(.control) }
+                    if event.modifierFlags.contains(.option) { mods.insert(.option) }
+                    if event.modifierFlags.contains(.command) { mods.insert(.command) }
+                    guard let action = MacSessionTabShortcutMatcher.matchControlTabEvent(
+                        keyCode: event.keyCode,
+                        modifiers: mods,
+                        isLocked: self.appState.isLocked,
+                        tabCount: self.appState.keyWindowTabCapabilities.tabCount
+                    ) else {
+                        return event
+                    }
+                    return self.onCycleTab(action) ? nil : event
+                }
+            }
         }
 
         func detach() {
@@ -456,6 +521,10 @@ private struct MacShellWindowRegistrar: NSViewRepresentable {
                 NotificationCenter.default.removeObserver(token)
             }
             observers.removeAll()
+            if let monitor = keyMonitor {
+                NSEvent.removeMonitor(monitor)
+                keyMonitor = nil
+            }
         }
     }
 }
@@ -1609,8 +1678,7 @@ public struct MacShellWindowView: View {
     @StateObject private var inspectorStore = WorkspaceInspectorStore()
     @StateObject private var fastPathRouter: FastPathRouter
     @StateObject private var nativeHomeStore: NativeHomeStore
-    @StateObject private var nativeChatStore: NativeChatStore
-    @StateObject private var nativeTerminalStore: NativeTerminalStore
+    @StateObject private var tabStore: MacSessionTabStore
     @StateObject private var missionControlStore: NativeMissionControlStore
     @StateObject private var sessionLauncherStore: NativeSessionLauncherStore
     @StateObject private var usageStore: NativeUsageStore
@@ -1618,12 +1686,9 @@ public struct MacShellWindowView: View {
     @StateObject private var fileBrowserStore: NativeFileBrowserStore
     @StateObject private var ciLogStore: NativeCiLogStore
     @StateObject private var opsConsoleStore: NativeOpsConsoleStore
-    @StateObject private var notesBrowserStore: NativeNotesBrowserStore
     @StateObject private var noteEditorStore: NativeNoteEditorStore
-    @StateObject private var noteAnnotationsStore: NativeAnnotationsStore
     @StateObject private var studyDeckStore: NativeStudyDeckStore
     @StateObject private var importTriageStore: NativeImportTriageStore
-    @StateObject private var docWorkspacesStore: NativeDocWorkspacesStore
     @StateObject private var nativeBrowserStore: NativeBrowserStore
     @StateObject private var voiceModeStore: MacVoiceModeStore
     @State private var showServerSwitcher = false
@@ -1654,6 +1719,9 @@ public struct MacShellWindowView: View {
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var dragStartRatio: Double?
     @State private var showingStopSessionConfirmation = false
+    @State private var pendingTabClosePrompt: MacPendingTabClosePrompt?
+    @State private var isSavingNoteBeforeTabClose = false
+    @State private var hasConsumedMovedTabLaunch = false
 
     public init(appState: MacAppState, launchRequest: WindowLaunchRequest? = nil) {
         self.appState = appState
@@ -1668,18 +1736,13 @@ public struct MacShellWindowView: View {
         router.setLocked(appState.isLocked)
         let home = NativeHomeStore(service: NativeFleetClient(cookieProvider: appState.cookieProvider))
         home.setLocked(appState.isLocked)
-        let chat = NativeChatStore(
-            service: NativeChatClient(cookieProvider: appState.cookieProvider),
-            promptQueueStore: NativePromptQueueStore()
-        )
-        chat.setLocked(appState.isLocked)
         let netObserver = appState.networkObserver
-        chat.configureNetworkOnlineProvider { netObserver.isOnline }
-        let terminal = NativeTerminalStore(
-            service: NativeTerminalClient(cookieProvider: appState.cookieProvider)
+        let tabs = MacSessionTabStore(
+            cookieProvider: appState.cookieProvider,
+            offlineNotesCache: appState.offlineNotesCache,
+            isLocked: appState.isLocked,
+            networkOnlineProvider: { netObserver.isOnline }
         )
-        terminal.setLocked(appState.isLocked)
-        terminal.configureNetworkOnlineProvider { netObserver.isOnline }
         let mission = NativeMissionControlStore(
             service: NativeMissionControlClient(cookieProvider: appState.cookieProvider)
         )
@@ -1705,19 +1768,10 @@ public struct MacShellWindowView: View {
         ciLogs.setLocked(appState.isLocked)
         let opsConsole = NativeOpsConsoleStore(service: opsClient)
         opsConsole.setLocked(appState.isLocked)
-        let notesBrowser = NativeNotesBrowserStore(
-            service: NativeNotesClient(cookieProvider: appState.cookieProvider),
-            offlineCache: appState.offlineNotesCache
-        )
-        notesBrowser.setLocked(appState.isLocked)
         let noteEditor = NativeNoteEditorStore(
             service: NativeNoteEditorClient(cookieProvider: appState.cookieProvider)
         )
         noteEditor.setLocked(appState.isLocked)
-        let noteAnnotations = NativeAnnotationsStore(
-            service: NativeAnnotationsClient(cookieProvider: appState.cookieProvider)
-        )
-        noteAnnotations.setLocked(appState.isLocked)
         let studyDeck = NativeStudyDeckStore(
             service: NativeStudyDeckClient(cookieProvider: appState.cookieProvider),
             offlineCache: appState.offlineNotesCache,
@@ -1729,10 +1783,6 @@ public struct MacShellWindowView: View {
             service: NativeImportTriageClient(cookieProvider: appState.cookieProvider)
         )
         importTriage.setLocked(appState.isLocked)
-        let docWorkspaces = NativeDocWorkspacesStore(
-            service: NativeDocWorkspacesClient(cookieProvider: appState.cookieProvider)
-        )
-        docWorkspaces.setLocked(appState.isLocked)
         let browser = NativeBrowserStore(
             service: NativeBrowserClient(cookieProvider: appState.cookieProvider)
         )
@@ -1743,8 +1793,7 @@ public struct MacShellWindowView: View {
         )
         _fastPathRouter = StateObject(wrappedValue: router)
         _nativeHomeStore = StateObject(wrappedValue: home)
-        _nativeChatStore = StateObject(wrappedValue: chat)
-        _nativeTerminalStore = StateObject(wrappedValue: terminal)
+        _tabStore = StateObject(wrappedValue: tabs)
         _missionControlStore = StateObject(wrappedValue: mission)
         _sessionLauncherStore = StateObject(wrappedValue: launcher)
         _usageStore = StateObject(wrappedValue: usage)
@@ -1752,15 +1801,18 @@ public struct MacShellWindowView: View {
         _fileBrowserStore = StateObject(wrappedValue: fileBrowser)
         _ciLogStore = StateObject(wrappedValue: ciLogs)
         _opsConsoleStore = StateObject(wrappedValue: opsConsole)
-        _notesBrowserStore = StateObject(wrappedValue: notesBrowser)
         _noteEditorStore = StateObject(wrappedValue: noteEditor)
-        _noteAnnotationsStore = StateObject(wrappedValue: noteAnnotations)
         _studyDeckStore = StateObject(wrappedValue: studyDeck)
         _importTriageStore = StateObject(wrappedValue: importTriage)
-        _docWorkspacesStore = StateObject(wrappedValue: docWorkspaces)
         _nativeBrowserStore = StateObject(wrappedValue: browser)
         _voiceModeStore = StateObject(wrappedValue: voiceStore)
     }
+
+    private var nativeChatStore: NativeChatStore { tabStore.activeChatStore }
+    private var nativeTerminalStore: NativeTerminalStore { tabStore.activeTerminalStore }
+    private var notesBrowserStore: NativeNotesBrowserStore { tabStore.activeNotesStore }
+    private var noteAnnotationsStore: NativeAnnotationsStore { tabStore.activeAnnotationsStore }
+    private var docWorkspacesStore: NativeDocWorkspacesStore { tabStore.activeDocWorkspacesStore }
 
     private var activeProfile: ServerProfile? {
         if let profileID = launchRequest?.profileID,
@@ -1998,8 +2050,7 @@ public struct MacShellWindowView: View {
             },
             onSelectTarget: { nextTarget in
                 if isShowingNativeFastPath {
-                    fastPathRouter.selectNativeTarget(nextTarget)
-                    syncFastPathBridgeAndTitle()
+                    openPermanentTab(nextTarget)
                 } else {
                     handoffToWebView(hashRoute: nextTarget.fullWebHashRoute, reason: .fullWebView, profile: profile)
                 }
@@ -2100,16 +2151,36 @@ public struct MacShellWindowView: View {
                                     appState: appState,
                                     router: fastPathRouter,
                                     homeStore: nativeHomeStore,
-                                    chatStore: nativeChatStore,
-                                    terminalStore: nativeTerminalStore,
+                                    tabStore: tabStore,
                                     missionControlStore: missionControlStore,
                                     usageStore: usageStore,
-                                    notesStore: notesBrowserStore,
                                     noteEditorStore: noteEditorStore,
-                                    annotationsStore: noteAnnotationsStore,
-                                    docWorkspacesStore: docWorkspacesStore,
                                     bridgeController: bridgeController,
                                     profile: profile,
+                                    onOpenPreviewTarget: { target in
+                                        openPreviewTab(target)
+                                    },
+                                    onOpenPermanentTarget: { target in
+                                        openPermanentTab(target)
+                                    },
+                                    onSelectTab: { tabID in
+                                        selectSessionTab(id: tabID)
+                                    },
+                                    onPinPreviewTab: { tabID in
+                                        pinPreviewSessionTab(id: tabID)
+                                    },
+                                    onRequestCloseTab: { tabID in
+                                        requestCloseSessionTab(id: tabID)
+                                    },
+                                    onRequestCloseOtherTabs: { keepID in
+                                        requestCloseOtherSessionTabs(keeping: keepID)
+                                    },
+                                    onRequestMoveTabToNewWindow: { tabID in
+                                        requestMoveSessionTabToNewWindow(id: tabID)
+                                    },
+                                    onMoveTab: { tabID, destIdx in
+                                        moveSessionTab(id: tabID, toIndex: destIdx)
+                                    },
                                     onOpenWebRoute: { hashRoute, reason in
                                         handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
                                     },
@@ -2118,7 +2189,7 @@ public struct MacShellWindowView: View {
                                     },
                                     onOpenDiffViewer: { diffReq, target in
                                         if let target, fastPathRouter.selectedTarget != target {
-                                            fastPathRouter.selectNativeTarget(target)
+                                            openPermanentTab(target)
                                         }
                                         presentDiffViewer(diffReq)
                                     },
@@ -2422,6 +2493,41 @@ public struct MacShellWindowView: View {
                     : "The agent will be stopped."
             )
         }
+        .alert(
+            pendingTabClosePrompt?.unsavedNote.hasConflict == true
+                ? "Unresolved Note Conflict"
+                : "Unsaved Edits in Note",
+            isPresented: Binding(
+                get: { pendingTabClosePrompt != nil && !appState.isLocked },
+                set: { if !$0 { pendingTabClosePrompt = nil } }
+            )
+        ) {
+            if let prompt = pendingTabClosePrompt {
+                let verb = (prompt.mode == .moveToNewWindow) ? "Move" : "Close"
+                if prompt.unsavedNote.canSave {
+                    Button("Save & \(verb)") {
+                        performSaveAndContinuePendingTabPrompt(prompt)
+                    }
+                    .disabled(isSavingNoteBeforeTabClose)
+                }
+                Button("Discard & \(verb)", role: .destructive) {
+                    performDiscardAndContinuePendingTabPrompt(prompt)
+                }
+                .disabled(isSavingNoteBeforeTabClose)
+                Button("Cancel", role: .cancel) {
+                    pendingTabClosePrompt = nil
+                }
+            }
+        } message: {
+            if let prompt = pendingTabClosePrompt {
+                let actionDesc = (prompt.mode == .moveToNewWindow) ? "moving this tab to a new window" : "closing this tab"
+                if prompt.unsavedNote.hasConflict {
+                    Text("\"\(prompt.unsavedNote.summary)\" has an unresolved save conflict. Discard your draft before \(actionDesc)?")
+                } else {
+                    Text("\"\(prompt.unsavedNote.summary)\" has unsaved edits. Save or discard them before \(actionDesc)?")
+                }
+            }
+        }
         .background(
             MacShellWindowRegistrar(
                 windowID: shellWindowID,
@@ -2443,6 +2549,10 @@ public struct MacShellWindowView: View {
                 },
                 onWindowAttached: {
                     syncFastPathBridgeAndTitle()
+                    syncTabMenuCapabilities()
+                },
+                onCycleTab: { action in
+                    handleControlTabCycle(action)
                 }
             )
             .frame(width: 0, height: 0)
@@ -2464,7 +2574,9 @@ public struct MacShellWindowView: View {
             }
             inspectorStore.setLocked(appState.isLocked)
             configureFastPathCallbacks()
+            consumeMovedTabLaunchIfNeeded()
             syncFastPathBridgeAndTitle()
+            syncTabMenuCapabilities()
         }
         .sheet(isPresented: $showServerSwitcher) {
             MacServerSwitcherSheet(appState: appState, isPresented: $showServerSwitcher)
@@ -2654,7 +2766,7 @@ public struct MacShellWindowView: View {
                     },
                     onOpenNativeTarget: { target in
                         showMissionControlSheet = false
-                        fastPathRouter.selectNativeTarget(target)
+                        openPermanentTab(target)
                     },
                     onOpenWebRoute: { hashRoute, reason in
                         showMissionControlSheet = false
@@ -2818,17 +2930,17 @@ public struct MacShellWindowView: View {
         }
         .sheet(item: $notesBrowserSheetRequest, onDismiss: {
             if !fastPathRouter.isFastPathEnabled || fastPathRouter.selectedTarget?.isNotesVault != true {
-                notesBrowserStore.clearAll()
+                tabStore.fallbackNotesStore.clearAll()
                 noteEditorStore.clearAll()
-                noteAnnotationsStore.clearAll()
+                tabStore.fallbackAnnotationsStore.clearAll()
             }
         }) { req in
             if let profile = activeProfile, let vaultID = req.vaultID {
                 MacNotesBrowserView(
                     appState: appState,
-                    notesStore: notesBrowserStore,
+                    notesStore: tabStore.fallbackNotesStore,
                     editorStore: noteEditorStore,
-                    annotationsStore: noteAnnotationsStore,
+                    annotationsStore: tabStore.fallbackAnnotationsStore,
                     bridgeController: bridgeController,
                     profile: profile,
                     vaultID: vaultID,
@@ -2866,7 +2978,7 @@ public struct MacShellWindowView: View {
                         }
                     },
                     onResumeUnsavedDraft: { draftVaultID, draftHostID, draftVaultName, draftNotePath in
-                        notesBrowserStore.bumpOpenNoteRequestNonce()
+                        tabStore.fallbackNotesStore.bumpOpenNoteRequestNonce()
                         notesBrowserSheetRequest = MacNotesOpenRequest(
                             vaultID: draftVaultID,
                             hostID: draftHostID,
@@ -2989,13 +3101,13 @@ public struct MacShellWindowView: View {
             }
             .sheet(item: $docWorkspacesSheetRequest, onDismiss: {
                 if !fastPathRouter.isFastPathEnabled || fastPathRouter.selectedTarget?.isDocWorkspace != true {
-                    docWorkspacesStore.clearAll()
+                    tabStore.fallbackDocWorkspacesStore.clearAll()
                 }
             }) { req in
                 if let profile = activeProfile {
                     MacDocWorkspacesView(
                         appState: appState,
-                        docsStore: docWorkspacesStore,
+                        docsStore: tabStore.fallbackDocWorkspacesStore,
                         profile: profile,
                         workspaceID: req.workspaceID,
                         workspaceName: req.workspaceName,
@@ -3041,7 +3153,7 @@ public struct MacShellWindowView: View {
                             openRouteInNewWindow(hashRoute, profile: profile)
                         },
                         onHelpResolved: { helpID, outcome in
-                            nativeChatStore.markBrowserHelpResolvedLocally(helpID: helpID, outcome: outcome)
+                            tabStore.markBrowserHelpResolvedLocally(helpID: helpID, outcome: outcome)
                             Task { @MainActor in
                                 await appState.refreshAll()
                                 if isShowingNativeFastPath {
@@ -3101,7 +3213,7 @@ public struct MacShellWindowView: View {
                 handleWindowNetworkDidChange()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-                nativeChatStore.handleSceneDidEnterBackground()
+                tabStore.handleSceneDidEnterBackground()
                 if appState.isLocked {
                     browserSheetPresentation = nil
                     nativeBrowserStore.handleSceneBackgrounded(isLocked: true)
@@ -3109,8 +3221,61 @@ public struct MacShellWindowView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
-                    nativeChatStore.handleSceneDidBecomeActive(profile: profile)
+                    tabStore.handleSceneDidBecomeActive(profile: profile)
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacNewTabActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow,
+                      bridgeController.attachedWindow?.attachedSheet == nil,
+                      !appState.isLocked,
+                      activeProfile != nil else { return }
+                presentNewSessionSheet(kind: .codingSession, hostID: resolvedToolbarHostID, prefillCwd: nil)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacCloseTabActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow,
+                      bridgeController.attachedWindow?.attachedSheet == nil,
+                      !appState.isLocked,
+                      isShowingNativeFastPath,
+                      let activeTabID = tabStore.state.activeTabID else { return }
+                requestCloseSessionTab(id: activeTabID)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacCloseOtherTabsActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow,
+                      bridgeController.attachedWindow?.attachedSheet == nil,
+                      !appState.isLocked,
+                      isShowingNativeFastPath,
+                      let activeTabID = tabStore.state.activeTabID else { return }
+                requestCloseOtherSessionTabs(keeping: activeTabID)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacNextTabActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow,
+                      bridgeController.attachedWindow?.attachedSheet == nil,
+                      !appState.isLocked,
+                      isShowingNativeFastPath else { return }
+                _ = handleControlTabCycle(.nextTab)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacPreviousTabActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow,
+                      bridgeController.attachedWindow?.attachedSheet == nil,
+                      !appState.isLocked,
+                      isShowingNativeFastPath else { return }
+                _ = handleControlTabCycle(.previousTab)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacMoveTabToNewWindowActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow,
+                      bridgeController.attachedWindow?.attachedSheet == nil,
+                      !appState.isLocked,
+                      isShowingNativeFastPath,
+                      let activeTabID = tabStore.state.activeTabID else { return }
+                requestMoveSessionTabToNewWindow(id: activeTabID)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacPinActivePreviewTabActiveWindow)) { _ in
+                guard bridgeController.isKeyWindow,
+                      bridgeController.attachedWindow?.attachedSheet == nil,
+                      !appState.isLocked,
+                      isShowingNativeFastPath,
+                      let activeTabID = tabStore.state.activeTabID else { return }
+                pinPreviewSessionTab(id: activeTabID)
             }
             .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacOpenWorktreesActiveWindow)) { _ in
                 guard bridgeController.isKeyWindow, !appState.isLocked,
@@ -3234,16 +3399,29 @@ public struct MacShellWindowView: View {
             .onChange(of: appState.fastPathRouter.isNativeTerminalEnabled) { _, enabled in
                 fastPathRouter.setNativeTerminalEnabled(enabled)
                 if !enabled {
-                    nativeTerminalStore.disconnectAndWipe()
+                    _ = tabStore.closeTerminalTabs()
+                    fastPathRouter.selectNativeTarget(tabStore.activeTarget)
                 }
                 syncFastPathBridgeAndTitle()
+                syncTabMenuCapabilities()
             }
             .onChange(of: fastPathRouter.activeSurface) { _, _ in
                 syncFastPathBridgeAndTitle()
+                syncTabMenuCapabilities()
             }
             .onChange(of: fastPathRouter.selectedTarget) { _, _ in
                 inspectedMissionCardURL = nil
                 syncFastPathBridgeAndTitle()
+                syncTabMenuCapabilities()
+            }
+            .onChange(of: tabStore.state.tabs.count) { _, _ in
+                syncTabMenuCapabilities()
+            }
+            .onChange(of: tabStore.state.activeTabID) { _, _ in
+                syncTabMenuCapabilities()
+            }
+            .onChange(of: noteEditorStore.hasUnsavedChanges) { _, _ in
+                syncTabMenuCapabilities()
             }
             .onChange(of: notesBrowserStore.activeDocument?.path) { _, _ in
                 syncFastPathBridgeAndTitle()
@@ -3330,8 +3508,7 @@ public struct MacShellWindowView: View {
             nativeBrowserStore.handleNetworkPathRecovered()
         }
         if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
-            nativeChatStore.handleNetworkPathChanged(isOnline: online, profile: profile)
-            nativeTerminalStore.handleNetworkPathChanged(isOnline: online, profile: profile)
+            tabStore.handleNetworkPathChanged(isOnline: online, profile: profile)
             if online {
                 Task { @MainActor in
                     await nativeHomeStore.refresh(for: profile)
@@ -3341,23 +3518,14 @@ public struct MacShellWindowView: View {
                     if fastPathRouter.isShowingMissionControl || showMissionControlSheet {
                         await missionControlStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
                     }
-                    if notesBrowserStore.isOfflineMode,
-                       let vault = notesBrowserStore.activeVault,
-                       !noteEditorStore.hasUnsavedChanges {
-                        await notesBrowserStore.openVault(
-                            profile: profile,
-                            vaultID: vault.vaultID,
-                            vaultName: vault.name,
-                            hostID: vault.hostID,
-                            initialNotePath: notesBrowserStore.activeDocument?.path,
-                            isOnline: true
-                        )
-                    }
+                    await tabStore.refreshOfflineNotesTabsIfOnline(
+                        profile: profile,
+                        noteEditorStore: noteEditorStore
+                    )
                 }
             }
         } else {
-            nativeChatStore.recordNetworkReachability(isOnline: online)
-            nativeTerminalStore.recordNetworkReachability(isOnline: online)
+            tabStore.recordNetworkReachability(isOnline: online)
         }
     }
 
@@ -3384,25 +3552,13 @@ public struct MacShellWindowView: View {
     private func handleQuickCaptureCommittedNotification(_ note: Notification) {
         guard let event = note.object as? MacQuickCaptureCommittedEvent,
               let profile = activeProfile,
-              let vault = notesBrowserStore.activeVault,
-              MacNotesPolicy.shouldRefreshAfterQuickCapture(
-                  committedProfileID: event.profileID,
-                  committedHostID: event.hostID,
-                  committedVaultID: event.vaultID,
-                  destination: event.destination,
-                  activeProfileID: profile.id,
-                  activeVault: vault,
-                  isLocked: appState.isLocked
-              ) else { return }
-        let reopenPath = noteEditorStore.isEditing ? nil : notesBrowserStore.activeDocument?.path
+              !appState.isLocked else { return }
         Task { @MainActor in
-            await notesBrowserStore.openVault(
+            await tabStore.refreshMatchingNotesTabsAfterQuickCapture(
+                event: event,
                 profile: profile,
-                vaultID: vault.vaultID,
-                vaultName: vault.name,
-                hostID: vault.hostID,
-                initialNotePath: reopenPath,
-                isOnline: appState.networkObserver.isOnline
+                isOnline: appState.networkObserver.isOnline,
+                noteEditorStore: noteEditorStore
             )
         }
     }
@@ -3437,24 +3593,21 @@ public struct MacShellWindowView: View {
     private func handleFastPathEnabledChanged(_ enabled: Bool) {
         fastPathRouter.setFastPathEnabled(enabled)
         if !enabled {
+            pendingTabClosePrompt = nil
             nativeHomeStore.clearAll()
-            nativeChatStore.clearAll()
-            nativeChatStore.promptQueueStore.clearAll()
-            nativeTerminalStore.disconnectAndWipe()
+            tabStore.clearAll()
             missionControlStore.clearAll()
             usageStore.clearAll()
-            notesBrowserStore.clearAll()
             noteEditorStore.clearAll()
-            noteAnnotationsStore.clearAll()
             studyDeckStore.clearAll()
             importTriageStore.clearAll()
-            docWorkspacesStore.clearAll()
             nativeBrowserStore.disconnectAndWipe()
             browserSheetPresentation = nil
             bridgeController.nativeTargetURL = nil
             inspectedMissionCardURL = nil
         }
         syncFastPathBridgeAndTitle()
+        syncTabMenuCapabilities()
     }
 
     private func handleAuthLoginSequenceChanged() {
@@ -3498,10 +3651,9 @@ public struct MacShellWindowView: View {
     }
 
     private func clearAllWindowStores() {
+        pendingTabClosePrompt = nil
         nativeHomeStore.clearAll()
-        nativeChatStore.clearAll()
-        nativeChatStore.promptQueueStore.clearAll()
-        nativeTerminalStore.disconnectAndWipe()
+        tabStore.clearAll()
         missionControlStore.clearAll()
         sessionLauncherStore.clearAll()
         usageStore.clearAll()
@@ -3509,12 +3661,9 @@ public struct MacShellWindowView: View {
         fileBrowserStore.clearAll()
         ciLogStore.clearAll()
         opsConsoleStore.clearAll()
-        notesBrowserStore.clearAll()
         noteEditorStore.clearAll()
-        noteAnnotationsStore.clearAll()
         studyDeckStore.clearAll()
         importTriageStore.clearAll()
-        docWorkspacesStore.clearAll()
         nativeBrowserStore.disconnectAndWipe()
         if appState.isLocked {
             voiceModeStore.setLocked(true)
@@ -3522,12 +3671,15 @@ public struct MacShellWindowView: View {
             MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
             voiceModeStore.handleLogout()
         }
+        syncTabMenuCapabilities()
     }
 
     private func setAllWindowStoresLocked(_ locked: Bool) {
+        if locked {
+            pendingTabClosePrompt = nil
+        }
         nativeHomeStore.setLocked(locked)
-        nativeChatStore.setLocked(locked)
-        nativeTerminalStore.setLocked(locked)
+        tabStore.setLocked(locked)
         missionControlStore.setLocked(locked)
         sessionLauncherStore.setLocked(locked)
         usageStore.setLocked(locked)
@@ -3535,20 +3687,20 @@ public struct MacShellWindowView: View {
         fileBrowserStore.setLocked(locked)
         ciLogStore.setLocked(locked)
         opsConsoleStore.setLocked(locked)
-        notesBrowserStore.setLocked(locked)
         noteEditorStore.setLocked(locked)
-        noteAnnotationsStore.setLocked(locked)
         studyDeckStore.setLocked(locked)
         importTriageStore.setLocked(locked)
-        docWorkspacesStore.setLocked(locked)
         nativeBrowserStore.setLocked(locked)
         voiceModeStore.setLocked(locked)
+        syncTabMenuCapabilities()
     }
 
     private func setAllWindowStoresAuthenticated(_ authenticated: Bool) {
+        if !authenticated {
+            pendingTabClosePrompt = nil
+        }
         nativeHomeStore.setAuthenticated(authenticated)
-        nativeChatStore.setAuthenticated(authenticated)
-        nativeTerminalStore.setAuthenticated(authenticated)
+        tabStore.setAuthenticated(authenticated)
         missionControlStore.setAuthenticated(authenticated)
         sessionLauncherStore.setAuthenticated(authenticated)
         usageStore.setAuthenticated(authenticated)
@@ -3556,19 +3708,17 @@ public struct MacShellWindowView: View {
         fileBrowserStore.setAuthenticated(authenticated)
         ciLogStore.setAuthenticated(authenticated)
         opsConsoleStore.setAuthenticated(authenticated)
-        notesBrowserStore.setAuthenticated(authenticated)
         noteEditorStore.setAuthenticated(authenticated)
-        noteAnnotationsStore.setAuthenticated(authenticated)
         studyDeckStore.setAuthenticated(authenticated)
         importTriageStore.setAuthenticated(authenticated)
-        docWorkspacesStore.setAuthenticated(authenticated)
         nativeBrowserStore.setAuthenticated(authenticated)
+        syncTabMenuCapabilities()
     }
 
     private func handleAllWindowStoresServerSwitched() {
+        pendingTabClosePrompt = nil
         nativeHomeStore.handleServerSwitched()
-        nativeChatStore.handleServerSwitched()
-        nativeTerminalStore.handleServerSwitched()
+        tabStore.handleServerSwitched()
         missionControlStore.handleServerSwitched()
         sessionLauncherStore.handleServerSwitched()
         usageStore.handleServerSwitched()
@@ -3576,21 +3726,19 @@ public struct MacShellWindowView: View {
         fileBrowserStore.handleServerSwitched()
         ciLogStore.handleServerSwitched()
         opsConsoleStore.handleServerSwitched()
-        notesBrowserStore.handleServerSwitched()
         noteEditorStore.handleServerSwitched()
-        noteAnnotationsStore.handleServerSwitched()
         studyDeckStore.handleServerSwitched()
         importTriageStore.handleServerSwitched()
-        docWorkspacesStore.handleServerSwitched()
         nativeBrowserStore.handleServerSwitched()
         MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
         voiceModeStore.handleServerSwitched()
+        syncTabMenuCapabilities()
     }
 
     private func handleAllWindowStoresServerDeleted() {
+        pendingTabClosePrompt = nil
         nativeHomeStore.handleServerDeleted()
-        nativeChatStore.handleServerDeleted()
-        nativeTerminalStore.handleServerDeleted()
+        tabStore.handleServerDeleted()
         missionControlStore.handleServerDeleted()
         sessionLauncherStore.handleServerDeleted()
         usageStore.handleServerDeleted()
@@ -3598,15 +3746,13 @@ public struct MacShellWindowView: View {
         fileBrowserStore.handleServerDeleted()
         ciLogStore.handleServerDeleted()
         opsConsoleStore.handleServerDeleted()
-        notesBrowserStore.handleServerDeleted()
         noteEditorStore.handleServerDeleted()
-        noteAnnotationsStore.handleServerDeleted()
         studyDeckStore.handleServerDeleted()
         importTriageStore.handleServerDeleted()
-        docWorkspacesStore.handleServerDeleted()
         nativeBrowserStore.handleServerDeleted()
         MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
         voiceModeStore.handleServerDeleted()
+        syncTabMenuCapabilities()
     }
 
     // MARK: - One-Row Native Toolbar (Option A, PA-433)
@@ -3809,8 +3955,7 @@ public struct MacShellWindowView: View {
                         title: "Parent Chat",
                         workspaceName: nativeChatStore.plannerMetadata?.workspaceName
                     )
-                    fastPathRouter.selectNativeTarget(parentTarget)
-                    syncFastPathBridgeAndTitle()
+                    openPermanentTab(parentTarget)
                 } label: {
                     Label("Open Parent Chat", systemImage: "arrow.uturn.up")
                 }
@@ -4161,10 +4306,7 @@ public struct MacShellWindowView: View {
         nativeHomeStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
-        nativeChatStore.onUnauthorized = {
-            handleFastPathUnauthorized(for: activeProfile)
-        }
-        nativeTerminalStore.onUnauthorized = {
+        tabStore.configureUnauthorizedHandler {
             handleFastPathUnauthorized(for: activeProfile)
         }
         missionControlStore.onUnauthorized = {
@@ -4176,22 +4318,13 @@ public struct MacShellWindowView: View {
         usageStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
-        notesBrowserStore.onUnauthorized = {
-            handleFastPathUnauthorized(for: activeProfile)
-        }
         noteEditorStore.onUnauthorized = {
-            handleFastPathUnauthorized(for: activeProfile)
-        }
-        noteAnnotationsStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
         studyDeckStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
         importTriageStore.onUnauthorized = {
-            handleFastPathUnauthorized(for: activeProfile)
-        }
-        docWorkspacesStore.onUnauthorized = {
             handleFastPathUnauthorized(for: activeProfile)
         }
         nativeBrowserStore.onUnauthorized = {
@@ -4217,14 +4350,14 @@ public struct MacShellWindowView: View {
     }
 
     private func handleFastPathSignedOut(shouldReloadWeb: Bool, profile: ServerProfile?) {
+        pendingTabClosePrompt = nil
         bridgeController.pendingNavigation = nil
         bridgeController.nativeTargetURL = nil
         bridgeController.webWindowTitle = nil
         bridgeController.clearAllSurfaceActions()
         inspectedMissionCardURL = nil
         nativeHomeStore.setAuthenticated(false)
-        nativeChatStore.setAuthenticated(false)
-        nativeTerminalStore.setAuthenticated(false)
+        tabStore.setAuthenticated(false)
         missionControlStore.setAuthenticated(false)
         sessionLauncherStore.setAuthenticated(false)
         usageStore.setAuthenticated(false)
@@ -4232,12 +4365,9 @@ public struct MacShellWindowView: View {
         fileBrowserStore.setAuthenticated(false)
         ciLogStore.setAuthenticated(false)
         opsConsoleStore.setAuthenticated(false)
-        notesBrowserStore.setAuthenticated(false)
         noteEditorStore.setAuthenticated(false)
-        noteAnnotationsStore.setAuthenticated(false)
         studyDeckStore.setAuthenticated(false)
         importTriageStore.setAuthenticated(false)
-        docWorkspacesStore.setAuthenticated(false)
         nativeBrowserStore.setAuthenticated(false)
         browserSheetPresentation = nil
         MacAudioCoordinator.shared.setWebVoiceActive(false, for: shellWindowID)
@@ -4249,6 +4379,7 @@ public struct MacShellWindowView: View {
             }
         }
         syncFastPathBridgeAndTitle()
+        syncTabMenuCapabilities()
     }
 
     private func handoffToWebView(
@@ -4435,16 +4566,16 @@ public struct MacShellWindowView: View {
                     await nativeHomeStore.selectHost(resolvedHostID, profile: profile)
                 }
             }
-            notesBrowserStore.bumpOpenNoteRequestNonce()
-            fastPathRouter.selectNativeTarget(.notesVault(
+            let vaultTarget = FastPathTargetSelection.notesVault(
                 vaultID: resolvedVaultID,
                 hostID: resolvedHostID,
                 name: resolvedVaultName,
                 initialNotePath: request.notePath
-            ))
-            syncFastPathBridgeAndTitle()
+            )
+            tabStore.notesStore(for: vaultTarget.id).bumpOpenNoteRequestNonce()
+            openPermanentTab(vaultTarget)
         } else {
-            notesBrowserStore.bumpOpenNoteRequestNonce()
+            tabStore.fallbackNotesStore.bumpOpenNoteRequestNonce()
             notesBrowserSheetRequest = MacNotesOpenRequest(
                 vaultID: resolvedVaultID,
                 hostID: resolvedHostID,
@@ -4469,12 +4600,12 @@ public struct MacShellWindowView: View {
                isLocked: appState.isLocked
            ) {
             let target = planner.nativeChatTarget
-            nativeChatStore.prefillDraftInMemory(
+            tabStore.prefillDraftInMemory(
                 promptText,
                 profileID: profile.id,
                 targetID: target.id
             )
-            fastPathRouter.selectNativeTarget(target)
+            openPermanentTab(target)
             showToast(NativeToastPayload(kind: .success, message: "Pre-filled Vault AI composer (not sent)"))
         } else {
             NSPasteboard.general.clearContents()
@@ -4638,12 +4769,12 @@ public struct MacShellWindowView: View {
             nativeChatStore.appendCapturedText(payload.promptText)
             return true
         case .prefillAndSelect(let target):
-            nativeChatStore.prefillDraftInMemory(
+            tabStore.prefillDraftInMemory(
                 payload.promptText,
                 profileID: profile.id,
                 targetID: target.id
             )
-            fastPathRouter.selectNativeTarget(target)
+            openPermanentTab(target)
             return true
         case .fallbackCopyOrWeb:
             return false
@@ -4773,12 +4904,11 @@ public struct MacShellWindowView: View {
             ? nativeHomeStore.selectedHostID
             : MacInspectorRouteParser.parse(url: bridgeController.effectiveInspectorURL).hostID)
         if fastPathRouter.isFastPathEnabled, let wsID = request?.workspaceID {
-            fastPathRouter.selectNativeTarget(.docWorkspace(
+            openPermanentTab(.docWorkspace(
                 workspaceID: wsID,
                 hostID: hostID,
                 name: request?.workspaceName ?? wsID
             ))
-            syncFastPathBridgeAndTitle()
         } else {
             docWorkspacesSheetRequest = MacDocWorkspaceOpenRequest(
                 workspaceID: request?.workspaceID,
@@ -4995,15 +5125,15 @@ public struct MacShellWindowView: View {
         switch destination {
         case .nativeChat(let target, let initialPrompt):
             if let initialPrompt, !initialPrompt.isEmpty {
-                nativeChatStore.queueInitialPromptForLaunch(
+                tabStore.queueInitialPromptForLaunch(
                     initialPrompt,
                     profileID: profile.id,
                     targetID: target.id
                 )
             }
-            fastPathRouter.selectNativeTarget(target)
+            openPermanentTab(target)
         case .nativeTerminal(let target):
-            fastPathRouter.selectNativeTarget(target)
+            openPermanentTab(target)
         case .webView(let hashRoute, let reason):
             handoffToWebView(hashRoute: hashRoute, reason: reason, profile: profile)
         }
@@ -5041,6 +5171,7 @@ public struct MacShellWindowView: View {
     private func dismissTransientOverlaysAndClearInspector() {
         inspectorStore.clearTransientState()
         showingStopSessionConfirmation = false
+        pendingTabClosePrompt = nil
         showServerSwitcher = false
         showWorktreeManager = false
         worktreeManagerInitialHostID = nil
@@ -5102,6 +5233,302 @@ public struct MacShellWindowView: View {
                 activeToast = nil
             }
         }
+    }
+
+    // MARK: - Session Tabs & Unsaved Note Close Guard (PA-437)
+
+    private var currentUnsavedNoteSnapshot: MacTabUnsavedNoteSnapshot? {
+        guard !appState.isLocked,
+              noteEditorStore.hasUnsavedChanges,
+              let vaultID = noteEditorStore.vaultID else {
+            return nil
+        }
+        return MacTabUnsavedNoteSnapshot(
+            vaultID: vaultID,
+            hostID: noteEditorStore.hostID,
+            summary: noteEditorStore.unsavedDraftSummary ?? "unsaved note",
+            canSave: noteEditorStore.canSave,
+            hasConflict: noteEditorStore.parkedConflict != nil
+        )
+    }
+
+    private var protectedDirtyPreviewTabIDs: Set<String> {
+        guard let unsaved = currentUnsavedNoteSnapshot else { return [] }
+        return Set(
+            tabStore.state.tabs
+                .filter { $0.isPreview && MacSessionTabClosePlanner.tabMatchesUnsavedNote($0, unsavedNote: unsaved) }
+                .map(\.id)
+        )
+    }
+
+    private func openPreviewTab(_ target: FastPathTargetSelection) {
+        guard !appState.isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        _ = tabStore.openPreview(target, protectedPreviewIDs: protectedDirtyPreviewTabIDs)
+        fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+        syncFastPathBridgeAndTitle()
+        syncTabMenuCapabilities()
+    }
+
+    private func openPermanentTab(
+        _ target: FastPathTargetSelection,
+        initialScrollState: MacTabScrollState? = nil
+    ) {
+        guard !appState.isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: appState.isLocked) else {
+            return
+        }
+        _ = tabStore.openPermanent(target, initialScrollState: initialScrollState)
+        fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+        syncFastPathBridgeAndTitle()
+        syncTabMenuCapabilities()
+    }
+
+    private func selectSessionTab(id: String) {
+        guard !appState.isLocked else { return }
+        _ = tabStore.selectTab(id: id)
+        fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+        syncFastPathBridgeAndTitle()
+        syncTabMenuCapabilities()
+    }
+
+    private func pinPreviewSessionTab(id: String) {
+        guard !appState.isLocked else { return }
+        _ = tabStore.pinPreviewTab(id: id)
+        syncTabMenuCapabilities()
+    }
+
+    private func moveSessionTab(id: String, toIndex destinationIndex: Int) {
+        guard !appState.isLocked else { return }
+        _ = tabStore.moveTab(id: id, toIndex: destinationIndex)
+    }
+
+    private func handleControlTabCycle(_ action: MacSessionTabShortcutAction) -> Bool {
+        guard !appState.isLocked,
+              isShowingNativeFastPath,
+              tabStore.state.tabs.count >= 2 else {
+            return false
+        }
+        switch action {
+        case .nextTab:
+            _ = tabStore.selectNextTab()
+        case .previousTab:
+            _ = tabStore.selectPreviousTab()
+        case .newTab, .closeTab:
+            return false
+        }
+        fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+        syncFastPathBridgeAndTitle()
+        syncTabMenuCapabilities()
+        return true
+    }
+
+    private func requestCloseSessionTab(id: String) {
+        guard !appState.isLocked else { return }
+        executeClosePlan(candidateTabIDs: [id])
+    }
+
+    private func requestCloseOtherSessionTabs(keeping keepID: String) {
+        guard !appState.isLocked else { return }
+        let others = tabStore.state.closeableOtherTabIDs(keeping: keepID)
+        executeClosePlan(candidateTabIDs: others, keepFocusID: keepID)
+    }
+
+    private func executeClosePlan(
+        candidateTabIDs: [String],
+        keepFocusID: String? = nil
+    ) {
+        guard !appState.isLocked else { return }
+        let plan = MacSessionTabClosePlanner.planClose(
+            candidateTabIDs: candidateTabIDs,
+            in: tabStore.state,
+            unsavedNote: currentUnsavedNoteSnapshot
+        )
+        switch plan {
+        case .closeImmediately(let ids):
+            for id in ids {
+                _ = tabStore.closeTab(id: id, profileID: activeProfile?.id, clearDraft: true)
+            }
+            if let keepFocusID, tabStore.state.tab(id: keepFocusID) != nil {
+                _ = tabStore.selectTab(id: keepFocusID)
+            }
+            fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+            syncFastPathBridgeAndTitle()
+            syncTabMenuCapabilities()
+
+        case .closeCleanThenPrompt(let cleanTabIDs, let dirtyTabID, let remainingAfterDirty, let unsavedNote):
+            for id in cleanTabIDs {
+                _ = tabStore.closeTab(id: id, profileID: activeProfile?.id, clearDraft: true)
+            }
+            _ = tabStore.selectTab(id: dirtyTabID)
+            fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+            syncFastPathBridgeAndTitle()
+            syncTabMenuCapabilities()
+            pendingTabClosePrompt = MacPendingTabClosePrompt(
+                dirtyTabID: dirtyTabID,
+                unsavedNote: unsavedNote,
+                mode: .closeTabs(remainingAfterDirty: remainingAfterDirty, keepFocusID: keepFocusID)
+            )
+        }
+    }
+
+    private func requestMoveSessionTabToNewWindow(id: String) {
+        guard !appState.isLocked,
+              AppLockPolicy.allows(.windowCreation, isLocked: appState.isLocked),
+              let tab = tabStore.state.tab(id: id) else {
+            return
+        }
+        if let unsaved = currentUnsavedNoteSnapshot,
+           MacSessionTabClosePlanner.tabMatchesUnsavedNote(tab, unsavedNote: unsaved) {
+            _ = tabStore.selectTab(id: id)
+            fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+            syncFastPathBridgeAndTitle()
+            syncTabMenuCapabilities()
+            pendingTabClosePrompt = MacPendingTabClosePrompt(
+                dirtyTabID: id,
+                unsavedNote: unsaved,
+                mode: .moveToNewWindow
+            )
+            return
+        }
+        performMoveSessionTabToNewWindow(id: id)
+    }
+
+    private func performMoveSessionTabToNewWindow(id: String) {
+        guard !appState.isLocked,
+              let profile = activeProfile,
+              let tab = tabStore.state.tab(id: id) else {
+            return
+        }
+        let draft = tabStore.draftText(forProfileID: profile.id, targetID: tab.id)
+        let launchID = UUID()
+        appState.stageMovedTabForNewWindow(
+            requestID: launchID,
+            payload: MacMovedTabWindowPayload(
+                profileID: profile.id,
+                target: tab.target,
+                draftText: draft,
+                scrollState: tabStore.scrollState(for: tab.id)
+            )
+        )
+        let req = WindowLaunchRequest(
+            id: launchID,
+            profileID: profile.id,
+            urlString: profile.urlString,
+            isBreakout: false
+        )
+        openWindow(id: WindowLaunchRequest.sceneID, value: req)
+        _ = tabStore.closeTab(id: id, profileID: profile.id, clearDraft: false)
+        fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+        syncFastPathBridgeAndTitle()
+        syncTabMenuCapabilities()
+    }
+
+    private func consumeMovedTabLaunchIfNeeded() {
+        guard !hasConsumedMovedTabLaunch,
+              !appState.isLocked,
+              let reqID = launchRequest?.id,
+              let profile = activeProfile else {
+            return
+        }
+        hasConsumedMovedTabLaunch = true
+        guard let payload = appState.consumeMovedTabForNewWindow(
+            requestID: reqID,
+            expectedProfileID: profile.id
+        ) else {
+            return
+        }
+        if let draft = payload.draftText, !draft.isEmpty {
+            tabStore.prefillDraftInMemory(draft, profileID: profile.id, targetID: payload.target.id)
+        }
+        openPermanentTab(payload.target, initialScrollState: payload.scrollState)
+    }
+
+    private func performSaveAndContinuePendingTabPrompt(_ prompt: MacPendingTabClosePrompt) {
+        guard !appState.isLocked, let profile = activeProfile, !isSavingNoteBeforeTabClose else { return }
+        isSavingNoteBeforeTabClose = true
+        Task { @MainActor in
+            defer { isSavingNoteBeforeTabClose = false }
+            let outcome = await noteEditorStore.save(profile: profile)
+            guard !appState.isLocked else {
+                pendingTabClosePrompt = nil
+                return
+            }
+            switch outcome {
+            case .saved(let snapshot):
+                tabStore.notesStore(for: prompt.dirtyTabID).applyQuickEditorSave(
+                    vaultID: snapshot.vaultID,
+                    hostID: snapshot.hostID,
+                    path: snapshot.path,
+                    content: snapshot.content,
+                    version: snapshot.version,
+                    size: snapshot.size,
+                    mtimeMs: snapshot.mtimeMs,
+                    profile: profile
+                )
+                noteEditorStore.exitEditMode()
+                pendingTabClosePrompt = nil
+                continueAfterResolvedDirtyTab(prompt)
+            case .versionConflict:
+                pendingTabClosePrompt = nil
+                showToast(NativeToastPayload(kind: .info, message: "Save conflict detected — resolve it before closing."))
+            case .forbiddenPath(let path):
+                pendingTabClosePrompt = nil
+                showToast(NativeToastPayload(kind: .info, message: "Cannot save protected path: \(path)"))
+            case .unauthorized:
+                pendingTabClosePrompt = nil
+                handleFastPathUnauthorized(for: profile)
+            case .offline(let msg), .failed(let msg):
+                pendingTabClosePrompt = nil
+                showToast(NativeToastPayload(kind: .info, message: msg))
+            }
+        }
+    }
+
+    private func performDiscardAndContinuePendingTabPrompt(_ prompt: MacPendingTabClosePrompt) {
+        pendingTabClosePrompt = nil
+        noteEditorStore.exitEditMode()
+        continueAfterResolvedDirtyTab(prompt)
+    }
+
+    private func continueAfterResolvedDirtyTab(_ prompt: MacPendingTabClosePrompt) {
+        switch prompt.mode {
+        case .closeTabs(let remainingAfterDirty, let keepFocusID):
+            _ = tabStore.closeTab(id: prompt.dirtyTabID, profileID: activeProfile?.id, clearDraft: true)
+            if !remainingAfterDirty.isEmpty {
+                executeClosePlan(candidateTabIDs: remainingAfterDirty, keepFocusID: keepFocusID)
+            } else {
+                if let keepFocusID, tabStore.state.tab(id: keepFocusID) != nil {
+                    _ = tabStore.selectTab(id: keepFocusID)
+                }
+                fastPathRouter.selectNativeTarget(tabStore.activeTarget)
+                syncFastPathBridgeAndTitle()
+                syncTabMenuCapabilities()
+            }
+        case .moveToNewWindow:
+            performMoveSessionTabToNewWindow(id: prompt.dirtyTabID)
+        }
+    }
+
+    private func syncTabMenuCapabilities() {
+        let activeTabHasUnsavedNote: Bool = {
+            guard let activeTab = tabStore.state.activeTab else { return false }
+            return MacSessionTabClosePlanner.tabMatchesUnsavedNote(
+                activeTab,
+                unsavedNote: currentUnsavedNoteSnapshot
+            )
+        }()
+        let hasSheet = bridgeController.attachedWindow?.attachedSheet != nil
+        let caps = MacWindowTabMenuCapabilities.build(
+            isLocked: appState.isLocked,
+            isNativeFastPathActive: isShowingNativeFastPath,
+            hasAttachedSheet: hasSheet,
+            state: tabStore.state,
+            activeTabHasUnsavedNote: activeTabHasUnsavedNote
+        )
+        appState.updateShellWindowTabCapabilities(id: shellWindowID, capabilities: caps)
     }
 
     private func toastIcon(_ kind: NativeToastKind) -> String {

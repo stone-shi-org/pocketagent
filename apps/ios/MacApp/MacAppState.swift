@@ -93,6 +93,35 @@ extension Notification.Name {
     static let pocketAgentMacOpenBrowserActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openBrowser")
     static let pocketAgentMacOpenVoiceModeActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openVoiceMode")
     static let pocketAgentMacOpenMeetingRecorderActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.openMeetingRecorder")
+    static let pocketAgentMacNewTabActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.newTab")
+    static let pocketAgentMacCloseTabActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.closeTab")
+    static let pocketAgentMacCloseOtherTabsActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.closeOtherTabs")
+    static let pocketAgentMacNextTabActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.nextTab")
+    static let pocketAgentMacPreviousTabActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.previousTab")
+    static let pocketAgentMacMoveTabToNewWindowActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.moveTabToNewWindow")
+    static let pocketAgentMacPinActivePreviewTabActiveWindow = Notification.Name("com.shifamily.pocketagent.macos.pinActivePreviewTab")
+}
+
+/// Strictly in-memory handoff payload staged when **Move to New Window** pops a
+/// session tab into a brand-new native `MacShellWindowView` (PA-437).
+/// Never persisted to disk; wiped immediately on App Lock, logout, server switch, or deletion.
+public struct MacMovedTabWindowPayload: Sendable {
+    public let profileID: UUID
+    public let target: FastPathTargetSelection
+    public let draftText: String?
+    public let scrollState: MacTabScrollState?
+
+    public init(
+        profileID: UUID,
+        target: FastPathTargetSelection,
+        draftText: String? = nil,
+        scrollState: MacTabScrollState? = nil
+    ) {
+        self.profileID = profileID
+        self.target = target
+        self.draftText = draftText
+        self.scrollState = scrollState
+    }
 }
 
 /// Profile/vault-scoped notification payload posted when Quick Capture delivers a note
@@ -226,6 +255,8 @@ public final class MacAppState: ObservableObject {
 
     /// Strictly in-memory Command Palette index (wiped immediately on lock, logout, server switch, or delete).
     @Published public private(set) var commandPaletteState: CommandPaletteIndexState
+    /// Key-window tab menu capabilities driving `Close Tab (⌘W)` and Window tab commands (PA-437).
+    @Published public private(set) var keyWindowTabCapabilities: MacWindowTabMenuCapabilities = .empty
 
     /// Latest-wins deferred deep-link / activity buffer populated while App Lock is active.
     public var deferredUnlockBuffer = DeferredUnlockBuffer()
@@ -254,10 +285,13 @@ public final class MacAppState: ObservableObject {
         var profileID: UUID?
         var isBreakout: Bool
         var focusSequence: UInt64
+        var tabCapabilities: MacWindowTabMenuCapabilities
         var onNavigate: (@MainActor (NativeNavigateEventPayload, URL?, UUID) -> Void)?
         var onShowServerSwitcher: (@MainActor () -> Void)?
         var onPresentShell: (@MainActor (MacPendingShellPresentation) -> Void)?
     }
+
+    private var stagedMovedTabPayloads: [UUID: MacMovedTabWindowPayload] = [:]
 
     private let summaryClient: WidgetSummaryClient
     private let transport: HeadlessHTTPTransport
@@ -611,6 +645,8 @@ public final class MacAppState: ObservableObject {
             refreshGeneration &+= 1
             memoryWipeSequence &+= 1
             pendingShellPresentation = nil
+            stagedMovedTabPayloads.removeAll()
+            keyWindowTabCapabilities = .empty
             isLocked = true
             isRefreshing = false
             fastPathRouter.setLocked(true)
@@ -929,6 +965,8 @@ public final class MacAppState: ObservableObject {
             authLogoutSequence &+= 1
             memoryWipeSequence &+= 1
             pendingShellPresentation = nil
+            stagedMovedTabPayloads.removeAll()
+            keyWindowTabCapabilities = .empty
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         }
         guard let profile else { return }
@@ -1009,6 +1047,8 @@ public final class MacAppState: ObservableObject {
             refreshGeneration &+= 1
             memoryWipeSequence &+= 1
             pendingShellPresentation = nil
+            stagedMovedTabPayloads.removeAll()
+            keyWindowTabCapabilities = .empty
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             isAuthenticated = true
             spokenCues.handleServerSwitched()
@@ -1072,6 +1112,8 @@ public final class MacAppState: ObservableObject {
             memoryWipeSequence &+= 1
             authLogoutSequence &+= 1
             pendingShellPresentation = nil
+            stagedMovedTabPayloads.removeAll()
+            keyWindowTabCapabilities = .empty
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             let remaining = serverStore.profiles
             if plan.revokeMTLSIdentity {
@@ -1157,6 +1199,8 @@ public final class MacAppState: ObservableObject {
         authLogoutSequence &+= 1
         memoryWipeSequence &+= 1
         pendingShellPresentation = nil
+        stagedMovedTabPayloads.removeAll()
+        keyWindowTabCapabilities = .empty
         MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         let fallbackCookie = oldOrigin.flatMap { keychain.load(for: $0)?.cookieHeader }
         remotePushManager.unregister(from: profile, fallbackCookieHeader: fallbackCookie)
@@ -1792,12 +1836,14 @@ public final class MacAppState: ObservableObject {
             window.title = WindowTitleConstants.defaultTitle
             window.subtitle = ""
         }
+        let existingCaps = registeredShellWindows[id]?.tabCapabilities ?? .empty
         registeredShellWindows[id] = RegisteredShellWindow(
             id: id,
             window: window,
             profileID: profileID,
             isBreakout: isBreakout,
             focusSequence: seq,
+            tabCapabilities: existingCaps,
             onNavigate: onNavigate,
             onShowServerSwitcher: onShowServerSwitcher,
             onPresentShell: onPresentShell
@@ -1805,6 +1851,7 @@ public final class MacAppState: ObservableObject {
         if !shellWindowOrder.contains(id) {
             shellWindowOrder.append(id)
         }
+        recomputeKeyWindowTabCapabilities()
     }
 
     func updateShellWindow(id: UUID, profileID: UUID?, isBreakout: Bool) {
@@ -1815,12 +1862,25 @@ public final class MacAppState: ObservableObject {
         registeredShellWindows[id] = entry
     }
 
+    func updateShellWindowTabCapabilities(id: UUID, capabilities: MacWindowTabMenuCapabilities) {
+        pruneClosedShellWindows()
+        guard var entry = registeredShellWindows[id] else { return }
+        entry.tabCapabilities = capabilities
+        registeredShellWindows[id] = entry
+        recomputeKeyWindowTabCapabilities()
+    }
+
     func markShellWindowFocused(id: UUID) {
         pruneClosedShellWindows()
         guard var entry = registeredShellWindows[id] else { return }
         focusClock &+= 1
         entry.focusSequence = focusClock
         registeredShellWindows[id] = entry
+        recomputeKeyWindowTabCapabilities()
+    }
+
+    func markShellWindowFocusChanged() {
+        recomputeKeyWindowTabCapabilities()
     }
 
     func unregisterShellWindow(id: UUID) {
@@ -1828,6 +1888,48 @@ public final class MacAppState: ObservableObject {
         shellWindowOrder.removeAll { $0 == id }
         if registeredShellWindows.isEmpty {
             handoffManager.invalidate()
+        }
+        recomputeKeyWindowTabCapabilities()
+    }
+
+    public func stageMovedTabForNewWindow(
+        requestID: UUID,
+        payload: MacMovedTabWindowPayload
+    ) {
+        guard !isLocked else { return }
+        stagedMovedTabPayloads[requestID] = payload
+    }
+
+    public func consumeMovedTabForNewWindow(
+        requestID: UUID,
+        expectedProfileID: UUID
+    ) -> MacMovedTabWindowPayload? {
+        guard !isLocked,
+              let payload = stagedMovedTabPayloads.removeValue(forKey: requestID),
+              payload.profileID == expectedProfileID else {
+            return nil
+        }
+        return payload
+    }
+
+    private func recomputeKeyWindowTabCapabilities() {
+        guard !isLocked else {
+            if keyWindowTabCapabilities != .empty {
+                keyWindowTabCapabilities = .empty
+            }
+            return
+        }
+        pruneClosedShellWindows()
+        guard let keyWin = NSApp.keyWindow,
+              keyWin.attachedSheet == nil,
+              let entry = registeredShellWindows.values.first(where: { $0.window === keyWin }) else {
+            if keyWindowTabCapabilities != .empty {
+                keyWindowTabCapabilities = .empty
+            }
+            return
+        }
+        if keyWindowTabCapabilities != entry.tabCapabilities {
+            keyWindowTabCapabilities = entry.tabCapabilities
         }
     }
 

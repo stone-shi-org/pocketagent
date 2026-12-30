@@ -30,6 +30,11 @@ public struct MacNotesBrowserView: View {
     public let hostID: String?
     public let initialNotePath: String?
     public let isPresentedAsSheet: Bool
+    public let isManagedByTabPool: Bool
+    public let initialScrollState: MacTabScrollState?
+    public let onScrollStateChanged: ((MacTabScrollState) -> Void)?
+    public let onActiveNotePathChanged: ((String?) -> Void)?
+    public let onShowsSidebarChanged: ((Bool) -> Void)?
     public let onOpenFullWebView: (String) -> Void
     public let onOpenInNewWindow: ((String) -> Void)?
     public let onAskVaultAI: ((String, String, String?) -> Void)?
@@ -42,6 +47,7 @@ public struct MacNotesBrowserView: View {
 
     @State private var expandedFolderPaths: Set<String> = []
     @State private var showTreeSidebar: Bool = true
+    @State private var lastLoadedOpenNoteNonce: UInt64 = 0
     @State private var pendingOpenFilePath: String?
     @State private var showingDiscardExternalDraftAlert: Bool = false
     @State private var showingDiscardOnDismissAlert: Bool = false
@@ -58,6 +64,11 @@ public struct MacNotesBrowserView: View {
         hostID: String? = nil,
         initialNotePath: String? = nil,
         isPresentedAsSheet: Bool = false,
+        isManagedByTabPool: Bool = false,
+        initialScrollState: MacTabScrollState? = nil,
+        onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
+        onActiveNotePathChanged: ((String?) -> Void)? = nil,
+        onShowsSidebarChanged: ((Bool) -> Void)? = nil,
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenInNewWindow: ((String) -> Void)? = nil,
         onAskVaultAI: ((String, String, String?) -> Void)? = nil,
@@ -79,7 +90,13 @@ public struct MacNotesBrowserView: View {
         self.hostID = hostID
         self.initialNotePath = initialNotePath
         self.isPresentedAsSheet = isPresentedAsSheet
+        self.isManagedByTabPool = isManagedByTabPool
+        self.initialScrollState = initialScrollState
+        self.onScrollStateChanged = onScrollStateChanged
+        self.onActiveNotePathChanged = onActiveNotePathChanged
+        self.onShowsSidebarChanged = onShowsSidebarChanged
         self.onOpenFullWebView = onOpenFullWebView
+        _showTreeSidebar = State(initialValue: initialScrollState?.showsNotesSidebar ?? true)
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onAskVaultAI = onAskVaultAI
         self.onShareRouteQR = onShareRouteQR
@@ -140,6 +157,8 @@ public struct MacNotesBrowserView: View {
                         profile: profile,
                         isOnline: isOnline,
                         isEmbeddedInShell: !isPresentedAsSheet,
+                        initialScrollState: initialScrollState,
+                        onScrollStateChanged: onScrollStateChanged,
                         onOpenFullEditor: onOpenFullWebView,
                         onOpenInNewWindow: onOpenInNewWindow,
                         onShareRouteQR: onShareRouteQR,
@@ -172,6 +191,12 @@ public struct MacNotesBrowserView: View {
             if !isPresentedAsSheet {
                 bridgeController.notesShowsSidebar = shown
             }
+            onShowsSidebarChanged?(shown)
+        }
+        .onChange(of: notesStore.activeDocument?.path) { _, newPath in
+            if !appState.isLocked {
+                onActiveNotePathChanged?(newPath)
+            }
         }
         .onDisappear {
             if !isPresentedAsSheet {
@@ -184,17 +209,31 @@ public struct MacNotesBrowserView: View {
                 return
             }
             editorStore.handleVaultScopeChanged(vaultID: vaultID, hostID: hostID)
+            let effectiveNotePath = initialNotePath ?? initialScrollState?.activeNotePath
+            let alreadyLoadedSameVault = isManagedByTabPool
+                && notesStore.activeVault?.vaultID == vaultID
+                && notesStore.activeVault?.hostID == hostID
+                && !notesStore.entries.isEmpty
+                && lastLoadedOpenNoteNonce == notesStore.openNoteRequestNonce
+                && (initialNotePath == nil || notesStore.activeDocument?.path == initialNotePath)
+            if alreadyLoadedSameVault {
+                if expandedFolderPaths.isEmpty {
+                    autoExpandTopFolders()
+                }
+                return
+            }
+            lastLoadedOpenNoteNonce = notesStore.openNoteRequestNonce
             await notesStore.openVault(
                 profile: profile,
                 vaultID: vaultID,
                 vaultName: vaultName,
                 hostID: hostID,
-                initialNotePath: initialNotePath,
+                initialNotePath: effectiveNotePath,
                 isOnline: isOnline
             )
             autoExpandTopFolders()
-            if let initialNotePath, !initialNotePath.isEmpty {
-                expandAncestors(of: initialNotePath)
+            if let effectiveNotePath, !effectiveNotePath.isEmpty {
+                expandAncestors(of: effectiveNotePath)
             }
             if appState.offlineNotesCache.isEnabled && !appState.isLocked {
                 appState.offlineNotesStore.refresh(for: profile)

@@ -28,17 +28,21 @@ public struct MacNativeHomeView: View {
     @ObservedObject var appState: MacAppState
     @ObservedObject var router: FastPathRouter
     @ObservedObject var homeStore: NativeHomeStore
-    @ObservedObject var chatStore: NativeChatStore
-    @ObservedObject var terminalStore: NativeTerminalStore
+    @ObservedObject var tabStore: MacSessionTabStore
     @ObservedObject var missionControlStore: NativeMissionControlStore
     @ObservedObject var usageStore: NativeUsageStore
-    @ObservedObject var notesStore: NativeNotesBrowserStore
     @ObservedObject var noteEditorStore: NativeNoteEditorStore
-    @ObservedObject var annotationsStore: NativeAnnotationsStore
-    @ObservedObject var docWorkspacesStore: NativeDocWorkspacesStore
     @ObservedObject var bridgeController: MacShellWindowBridgeController
 
     public let profile: ServerProfile
+    public let onOpenPreviewTarget: (FastPathTargetSelection) -> Void
+    public let onOpenPermanentTarget: (FastPathTargetSelection) -> Void
+    public let onSelectTab: (String) -> Void
+    public let onPinPreviewTab: (String) -> Void
+    public let onRequestCloseTab: (String) -> Void
+    public let onRequestCloseOtherTabs: (String) -> Void
+    public let onRequestMoveTabToNewWindow: (String) -> Void
+    public let onMoveTab: (String, Int) -> Void
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void
@@ -85,16 +89,20 @@ public struct MacNativeHomeView: View {
         appState: MacAppState,
         router: FastPathRouter,
         homeStore: NativeHomeStore,
-        chatStore: NativeChatStore,
-        terminalStore: NativeTerminalStore,
+        tabStore: MacSessionTabStore,
         missionControlStore: NativeMissionControlStore,
         usageStore: NativeUsageStore,
-        notesStore: NativeNotesBrowserStore,
         noteEditorStore: NativeNoteEditorStore,
-        annotationsStore: NativeAnnotationsStore,
-        docWorkspacesStore: NativeDocWorkspacesStore,
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
+        onOpenPreviewTarget: @escaping (FastPathTargetSelection) -> Void,
+        onOpenPermanentTarget: @escaping (FastPathTargetSelection) -> Void,
+        onSelectTab: @escaping (String) -> Void,
+        onPinPreviewTab: @escaping (String) -> Void,
+        onRequestCloseTab: @escaping (String) -> Void,
+        onRequestCloseOtherTabs: @escaping (String) -> Void,
+        onRequestMoveTabToNewWindow: @escaping (String) -> Void,
+        onMoveTab: @escaping (String, Int) -> Void,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest, FastPathTargetSelection?) -> Void,
@@ -123,16 +131,20 @@ public struct MacNativeHomeView: View {
         self.appState = appState
         self.router = router
         self.homeStore = homeStore
-        self.chatStore = chatStore
-        self.terminalStore = terminalStore
+        self.tabStore = tabStore
         self.missionControlStore = missionControlStore
         self.usageStore = usageStore
-        self.notesStore = notesStore
         self.noteEditorStore = noteEditorStore
-        self.annotationsStore = annotationsStore
-        self.docWorkspacesStore = docWorkspacesStore
         self.bridgeController = bridgeController
         self.profile = profile
+        self.onOpenPreviewTarget = onOpenPreviewTarget
+        self.onOpenPermanentTarget = onOpenPermanentTarget
+        self.onSelectTab = onSelectTab
+        self.onPinPreviewTab = onPinPreviewTab
+        self.onRequestCloseTab = onRequestCloseTab
+        self.onRequestCloseOtherTabs = onRequestCloseOtherTabs
+        self.onRequestMoveTabToNewWindow = onRequestMoveTabToNewWindow
+        self.onMoveTab = onMoveTab
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
@@ -159,18 +171,26 @@ public struct MacNativeHomeView: View {
         self.onTurnCompleted = onTurnCompleted
     }
 
+    private var chatStore: NativeChatStore {
+        tabStore.activeChatStore
+    }
+
+    private var docWorkspacesStore: NativeDocWorkspacesStore {
+        tabStore.fallbackDocWorkspacesStore
+    }
+
     private var isIncreaseContrast: Bool {
         colorSchemeContrast == .increased
     }
 
     private var selectionBinding: Binding<FastPathTargetSelection?> {
         Binding(
-            get: { appState.isLocked ? nil : router.selectedTarget },
+            get: { appState.isLocked ? nil : (tabStore.activeTarget ?? router.selectedTarget) },
             set: { newValue in
                 // The list reports nil when the selected row goes away (its folder was
                 // collapsed, or a search filtered it out). That must not close the open chat.
                 guard let newValue else { return }
-                router.selectNativeTarget(newValue)
+                onOpenPreviewTarget(newValue)
             }
         )
     }
@@ -206,7 +226,7 @@ public struct MacNativeHomeView: View {
     }
 
     private var openChatUsageContext: (hostID: String?, agentID: String?, modelID: String?) {
-        guard !appState.isLocked, let target = router.selectedTarget else {
+        guard !appState.isLocked, let target = tabStore.activeTarget ?? router.selectedTarget else {
             return (nil, nil, nil)
         }
         switch target {
@@ -256,7 +276,7 @@ public struct MacNativeHomeView: View {
                         router.closeMissionControl()
                     },
                     onOpenNativeTarget: { target in
-                        router.selectNativeTarget(target)
+                        onOpenPermanentTarget(target)
                     },
                     onOpenWebRoute: onOpenWebRoute,
                     onOpenBrowser: onOpenBrowser,
@@ -361,6 +381,18 @@ public struct MacNativeHomeView: View {
         } message: {
             let summary = noteEditorStore.unsavedDraftSummary ?? "your open note"
             Text("Discard unsaved edits in \"\(summary)\"?")
+        }
+        .onChange(of: noteEditorStore.isEditing) { _, isEditing in
+            guard isEditing,
+                  !appState.isLocked,
+                  let activeTab = tabStore.activeTab,
+                  activeTab.isPreview,
+                  case .notesVault(let vaultID, let hostID, _, _) = activeTab.target,
+                  vaultID == noteEditorStore.vaultID,
+                  hostID == noteEditorStore.hostID else {
+                return
+            }
+            onPinPreviewTab(activeTab.id)
         }
         .onChange(of: appState.isLocked) { _, locked in
             if locked {
@@ -1065,6 +1097,9 @@ public struct MacNativeHomeView: View {
             }
             .contentShape(Rectangle())
         }
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            onOpenPermanentTarget(target)
+        })
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
                 Task { @MainActor in
@@ -1085,7 +1120,7 @@ public struct MacNativeHomeView: View {
         }
         .contextMenu {
             Button {
-                router.selectNativeTarget(target)
+                onOpenPermanentTarget(target)
             } label: {
                 Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
             }
@@ -1183,6 +1218,9 @@ public struct MacNativeHomeView: View {
                 .padding(.leading, indent)
                 .contentShape(Rectangle())
             }
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                onOpenPermanentTarget(target)
+            })
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 Button {
                     Task { @MainActor in
@@ -1210,7 +1248,7 @@ public struct MacNativeHomeView: View {
             }
             .contextMenu {
                 Button {
-                    router.selectNativeTarget(target)
+                    onOpenPermanentTarget(target)
                 } label: {
                     Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
                 }
@@ -1304,6 +1342,9 @@ public struct MacNativeHomeView: View {
                 NavigationLink(value: nativeTarget) {
                     rowContent
                 }
+                .simultaneousGesture(TapGesture(count: 2).onEnded {
+                    onOpenPermanentTarget(nativeTarget)
+                })
             } else {
                 Button {
                     onOpenWebRoute(shell.hashRoute, .terminal)
@@ -1341,7 +1382,7 @@ public struct MacNativeHomeView: View {
         .contextMenu {
             if let nativeTarget {
                 Button {
-                    router.selectNativeTarget(nativeTarget)
+                    onOpenPermanentTarget(nativeTarget)
                 } label: {
                     Label("Open Native Terminal", systemImage: "terminal")
                 }
@@ -1471,13 +1512,14 @@ public struct MacNativeHomeView: View {
                 await homeStore.selectHost(hostID, profile: profile)
             }
         }
-        notesStore.bumpOpenNoteRequestNonce()
-        router.selectNativeTarget(.notesVault(
+        let vaultTarget = FastPathTargetSelection.notesVault(
             vaultID: vaultID,
             hostID: hostID,
             name: vaultName,
             initialNotePath: notePath
-        ))
+        )
+        tabStore.notesStore(for: vaultTarget.id).bumpOpenNoteRequestNonce()
+        onOpenPermanentTarget(vaultTarget)
     }
 
     private var notesVaultsSection: some View {
@@ -1499,9 +1541,12 @@ public struct MacNativeHomeView: View {
                     }
                     .contentShape(Rectangle())
                 }
+                .simultaneousGesture(TapGesture(count: 2).onEnded {
+                    onOpenPermanentTarget(target)
+                })
                 .contextMenu {
                     Button {
-                        router.selectNativeTarget(target)
+                        onOpenPermanentTarget(target)
                     } label: {
                         Label("Open Native Notes", systemImage: "book.pages")
                     }
@@ -1581,9 +1626,12 @@ public struct MacNativeHomeView: View {
                 }
                 .contentShape(Rectangle())
             }
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                onOpenPermanentTarget(target)
+            })
             .contextMenu {
                 Button {
-                    router.selectNativeTarget(target)
+                    onOpenPermanentTarget(target)
                 } label: {
                     Label("Browse Documents", systemImage: "doc.on.doc")
                 }
@@ -1810,9 +1858,12 @@ public struct MacNativeHomeView: View {
             NavigationLink(value: target) {
                 content
             }
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                onOpenPermanentTarget(target)
+            })
             .contextMenu {
                 Button {
-                    router.selectNativeTarget(target)
+                    onOpenPermanentTarget(target)
                 } label: {
                     Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
                 }
@@ -1839,9 +1890,12 @@ public struct MacNativeHomeView: View {
             NavigationLink(value: termTarget) {
                 content
             }
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                onOpenPermanentTarget(termTarget)
+            })
             .contextMenu {
                 Button {
-                    router.selectNativeTarget(termTarget)
+                    onOpenPermanentTarget(termTarget)
                 } label: {
                     Label("Open Native Terminal", systemImage: "terminal")
                 }
@@ -1867,7 +1921,7 @@ public struct MacNativeHomeView: View {
             .contextMenu {
                 if let termTarget = ref.nativeTerminalTarget {
                     Button {
-                        router.selectNativeTarget(termTarget)
+                        onOpenPermanentTarget(termTarget)
                     } label: {
                         Label("Open Native Terminal", systemImage: "terminal")
                     }
@@ -1887,120 +1941,176 @@ public struct MacNativeHomeView: View {
         }
     }
 
-    // MARK: - Detail Column
+    // MARK: - Detail Column (Quiet Session Tab Strip at 2+ Tabs, PA-437)
 
     @ViewBuilder
     private var detailColumn: some View {
-        if let target = router.selectedTarget, !appState.isLocked {
-            switch target {
-            case .plannerChat, .codingSession, .conversation:
-                MacNativeChatView(
+        VStack(spacing: 0) {
+            if tabStore.state.shouldShowTabBar && !appState.isLocked {
+                MacSessionTabBarView(
                     appState: appState,
-                    chatStore: chatStore,
-                    usageStore: usageStore,
-                    profile: profile,
-                    target: target,
-                    onOpenFullWebView: { hashRoute in
-                        onOpenWebRoute(hashRoute, .fullWebView)
-                    },
-                    onOpenBrowser: { browserReq in
-                        onOpenBrowser(browserReq)
-                    },
-                    onRequestStopSession: onRequestStopSession,
-                    onOpenInspectorInfo: onOpenInspectorInfo,
-                    onToast: onToast,
-                    onApprovalResolved: { approvalID in
-                        notifyApprovalResolved(approvalID)
-                        Task { @MainActor in
-                            await homeStore.refresh(for: profile)
-                        }
-                    },
-                    onTurnCompleted: onTurnCompleted
+                    tabStore: tabStore,
+                    homeStore: homeStore,
+                    noteEditorStore: noteEditorStore,
+                    onSelectTab: onSelectTab,
+                    onPinPreviewTab: onPinPreviewTab,
+                    onRequestCloseTab: onRequestCloseTab,
+                    onRequestCloseOtherTabs: onRequestCloseOtherTabs,
+                    onRequestMoveTabToNewWindow: onRequestMoveTabToNewWindow,
+                    onMoveTab: onMoveTab
                 )
-                .id(target.id)
-
-            case .terminalSession(
-                let sessionID,
-                let hostID,
-                let title,
-                let agentDisplayName,
-                let cwd,
-                let isLive,
-                let adopted,
-                let skipPermissionsEnabled
-            ):
-                MacNativeTerminalView(
-                    appState: appState,
-                    terminalStore: terminalStore,
-                    macroStore: .shared,
-                    profile: profile,
-                    sessionID: sessionID,
-                    hostID: hostID,
-                    initialTitle: title,
-                    agentDisplayName: agentDisplayName,
-                    cwd: cwd,
-                    isLive: isLive,
-                    adopted: adopted,
-                    skipPermissionsEnabled: skipPermissionsEnabled,
-                    bridgeController: bridgeController,
-                    onOpenWebFallback: { hashRoute in
-                        onOpenWebRoute(hashRoute, .terminal)
-                    },
-                    onToast: onToast
-                )
-                .id(target.id)
-
-            case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
-                MacNotesBrowserView(
-                    appState: appState,
-                    notesStore: notesStore,
-                    editorStore: noteEditorStore,
-                    annotationsStore: annotationsStore,
-                    bridgeController: bridgeController,
-                    profile: profile,
-                    vaultID: vaultID,
-                    vaultName: name,
-                    hostID: hostID,
-                    initialNotePath: initialNotePath,
-                    isPresentedAsSheet: false,
-                    onOpenFullWebView: { hashRoute in
-                        onOpenWebRoute(hashRoute, .notes)
-                    },
-                    onOpenInNewWindow: onOpenInNewWindow,
-                    onAskVaultAI: onAskVaultAI,
-                    onShareRouteQR: onShareRouteQR,
-                    onResumeUnsavedDraft: { draftVaultID, draftHostID, draftVaultName, draftNotePath in
-                        resumeUnsavedNoteDraft(
-                            vaultID: draftVaultID,
-                            hostID: draftHostID,
-                            vaultName: draftVaultName,
-                            notePath: draftNotePath
-                        )
-                    },
-                    onStartFlashcardStudy: onStartFlashcardStudy,
-                    onOpenImportTriage: onOpenImportTriage,
-                    onOpenOfflineReader: onOpenOfflineReader
-                )
-                .id(target.id)
-
-            case .docWorkspace(let workspaceID, let hostID, let name):
-                MacDocWorkspacesView(
-                    appState: appState,
-                    docsStore: docWorkspacesStore,
-                    profile: profile,
-                    workspaceID: workspaceID,
-                    workspaceName: name,
-                    hostID: hostID,
-                    isPresentedAsSheet: false,
-                    bridgeController: bridgeController,
-                    onOpenWebHome: {
-                        onOpenWebRoute(target.fullWebHashRoute, .fullWebView)
-                    }
-                )
-                .id(target.id)
             }
-        } else {
-            emptyDetailView
+
+            if let activeTab = tabStore.activeTab, !appState.isLocked {
+                activeTabDetailView(for: activeTab)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                emptyDetailView
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func activeTabDetailView(for activeTab: MacSessionTab) -> some View {
+        let target = activeTab.target
+        let tabID = activeTab.id
+        let savedScroll = tabStore.scrollState(for: tabID)
+        switch target {
+        case .plannerChat, .codingSession, .conversation:
+            MacNativeChatView(
+                appState: appState,
+                chatStore: tabStore.chatStore(for: tabID),
+                usageStore: usageStore,
+                profile: profile,
+                target: target,
+                isManagedByTabPool: true,
+                initialScrollState: savedScroll,
+                onScrollStateChanged: { nextScroll in
+                    tabStore.updateScrollState(nextScroll, for: tabID)
+                },
+                onDraftDidBecomeNonEmpty: {
+                    onPinPreviewTab(tabID)
+                },
+                onOpenFullWebView: { hashRoute in
+                    onOpenWebRoute(hashRoute, .fullWebView)
+                },
+                onOpenBrowser: { browserReq in
+                    onOpenBrowser(browserReq)
+                },
+                onRequestStopSession: onRequestStopSession,
+                onOpenInspectorInfo: onOpenInspectorInfo,
+                onToast: onToast,
+                onApprovalResolved: { approvalID in
+                    notifyApprovalResolved(approvalID)
+                    Task { @MainActor in
+                        await homeStore.refresh(for: profile)
+                    }
+                },
+                onTurnCompleted: onTurnCompleted
+            )
+            .id(tabID)
+
+        case .terminalSession(
+            let sessionID,
+            let hostID,
+            let title,
+            let agentDisplayName,
+            let cwd,
+            let isLive,
+            let adopted,
+            let skipPermissionsEnabled
+        ):
+            MacNativeTerminalView(
+                appState: appState,
+                terminalStore: tabStore.terminalStore(for: tabID),
+                macroStore: .shared,
+                profile: profile,
+                sessionID: sessionID,
+                hostID: hostID,
+                initialTitle: title,
+                agentDisplayName: agentDisplayName,
+                cwd: cwd,
+                isLive: isLive,
+                adopted: adopted,
+                skipPermissionsEnabled: skipPermissionsEnabled,
+                bridgeController: bridgeController,
+                isManagedByTabPool: true,
+                initialScrollState: savedScroll,
+                onScrollStateChanged: { nextScroll in
+                    tabStore.updateScrollState(nextScroll, for: tabID)
+                },
+                onTitleChanged: { updatedTitle in
+                    tabStore.updateTitleOverride(updatedTitle, for: tabID)
+                },
+                onUserInteracted: {
+                    onPinPreviewTab(tabID)
+                },
+                onOpenWebFallback: { hashRoute in
+                    onOpenWebRoute(hashRoute, .terminal)
+                },
+                onToast: onToast
+            )
+            .id(tabID)
+
+        case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
+            MacNotesBrowserView(
+                appState: appState,
+                notesStore: tabStore.notesStore(for: tabID),
+                editorStore: noteEditorStore,
+                annotationsStore: tabStore.annotationsStore(for: tabID),
+                bridgeController: bridgeController,
+                profile: profile,
+                vaultID: vaultID,
+                vaultName: name,
+                hostID: hostID,
+                initialNotePath: initialNotePath,
+                isPresentedAsSheet: false,
+                isManagedByTabPool: true,
+                initialScrollState: savedScroll,
+                onScrollStateChanged: { nextScroll in
+                    tabStore.updateScrollState(nextScroll, for: tabID)
+                },
+                onActiveNotePathChanged: { updatedPath in
+                    tabStore.updateActiveNotePath(updatedPath, for: tabID)
+                },
+                onShowsSidebarChanged: { shown in
+                    tabStore.updateNotesSidebarVisible(shown, for: tabID)
+                },
+                onOpenFullWebView: { hashRoute in
+                    onOpenWebRoute(hashRoute, .notes)
+                },
+                onOpenInNewWindow: onOpenInNewWindow,
+                onAskVaultAI: onAskVaultAI,
+                onShareRouteQR: onShareRouteQR,
+                onResumeUnsavedDraft: { draftVaultID, draftHostID, draftVaultName, draftNotePath in
+                    resumeUnsavedNoteDraft(
+                        vaultID: draftVaultID,
+                        hostID: draftHostID,
+                        vaultName: draftVaultName,
+                        notePath: draftNotePath
+                    )
+                },
+                onStartFlashcardStudy: onStartFlashcardStudy,
+                onOpenImportTriage: onOpenImportTriage,
+                onOpenOfflineReader: onOpenOfflineReader
+            )
+            .id(tabID)
+
+        case .docWorkspace(let workspaceID, let hostID, let name):
+            MacDocWorkspacesView(
+                appState: appState,
+                docsStore: tabStore.docWorkspacesStore(for: tabID),
+                profile: profile,
+                workspaceID: workspaceID,
+                workspaceName: name,
+                hostID: hostID,
+                isPresentedAsSheet: false,
+                bridgeController: bridgeController,
+                onOpenWebHome: {
+                    onOpenWebRoute(target.fullWebHashRoute, .fullWebView)
+                }
+            )
+            .id(tabID)
         }
     }
 

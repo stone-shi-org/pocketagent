@@ -1013,6 +1013,80 @@ public final class NativeChatStore: ObservableObject {
         clearLocalState(clearPromptQueueStore: true, deferSessionEditSocketClose: false)
     }
 
+    /// Disconnects live streams and wipes this store's timeline/metadata from RAM
+    /// without clearing `promptQueueStore` (used when evicting or closing a single
+    /// macOS session tab in PA-437 while preserving sibling tabs' drafts or the
+    /// evicted tab's own draft; App Lock, logout, and server switch still clear
+    /// `promptQueueStore`).
+    public func disconnectAndWipePreservingSharedDraftStore(
+        saveActiveDraftFirst: Bool
+    ) {
+        if saveActiveDraftFirst && !isLocked {
+            persistActiveDraftInMemory()
+        }
+        clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
+    }
+
+    /// Detaches the SwiftUI view when switching to another connected macOS session
+    /// tab while keeping this tab's live SSE/WS stream, timeline, and staged
+    /// attachments warm in RAM (PA-437).
+    public func detachViewKeepingStreamWarm(targetID: String) {
+        guard target?.id == targetID else { return }
+        if !isLocked {
+            persistActiveDraftInMemory()
+        }
+        isViewAttached = false
+        highlightedTimelineItemID = nil
+    }
+
+    /// Re-attaches a SwiftUI view to an already-warm connected tab store without
+    /// wiping `timeline` or restarting the stream, falling back to `open(target:profile:)`
+    /// when the store is cold, on a different profile/target, or requires reload (PA-437).
+    public func resumeOrOpen(
+        target newTarget: FastPathTargetSelection,
+        profile: ServerProfile?
+    ) async {
+        guard AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked),
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked) else {
+            clearAll()
+            return
+        }
+        guard let profile else {
+            await open(target: newTarget, profile: nil)
+            return
+        }
+        let isSameTarget = activeProfile?.id == profile.id && target?.id == newTarget.id
+        let hasPendingInitialPrompt = pendingLaunchInitialPrompt?.profileID == profile.id
+            && pendingLaunchInitialPrompt?.targetID == newTarget.id
+        let canReuseWarm = isSameTarget
+            && !hasPendingInitialPrompt
+            && !isLoadingHistory
+            && !requiresWebLogin
+            && (isConnectedStream || isReconnecting || isStreaming || !timeline.isEmpty || isStreamClosedForSessionEnd)
+
+        guard canReuseWarm else {
+            await open(target: newTarget, profile: profile)
+            return
+        }
+
+        target = newTarget
+        isViewAttached = true
+        applyPendingJumpTargetIfMatching(profileID: profile.id, targetID: newTarget.id)
+        Task { [service] in
+            await service.markRead(profile: profile, target: newTarget)
+        }
+        if !isConnectedStream && !isReconnecting && !isStreamClosedForSessionEnd && effectiveNetworkOnline {
+            switch newTarget {
+            case .plannerChat:
+                triggerImmediateReconnect(profile: profile)
+            case .codingSession where sessionIsLive:
+                triggerImmediateReconnect(profile: profile)
+            default:
+                break
+            }
+        }
+    }
+
     private func clearLocalState(
         clearPromptQueueStore: Bool,
         deferSessionEditSocketClose: Bool

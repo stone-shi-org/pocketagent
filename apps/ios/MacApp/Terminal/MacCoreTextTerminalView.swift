@@ -66,6 +66,9 @@ struct MacCoreTextTerminalRepresentable: NSViewRepresentable {
     let scrollToBottomToken: Int
     let clearScrollbackToken: Int
     let autoFocusOnAttach: Bool
+    var initialScrollState: MacTabScrollState? = nil
+    var onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil
+    var onUserInput: (() -> Void)? = nil
     let onFontSizeChanged: (Int) -> Void
     let onToggleOptionAsMeta: () -> Void
     let onShowToast: (NativeToastPayload) -> Void
@@ -78,7 +81,8 @@ struct MacCoreTextTerminalRepresentable: NSViewRepresentable {
         let view = MacCoreTextTerminalContainerView(
             store: store,
             fontSizePt: fontSizePt,
-            autoFocusOnAttach: autoFocusOnAttach
+            autoFocusOnAttach: autoFocusOnAttach,
+            initialScrollState: initialScrollState
         )
         context.coordinator.bind(to: view)
         return view
@@ -128,6 +132,12 @@ struct MacCoreTextTerminalRepresentable: NSViewRepresentable {
             }
             view.onShowToast = { [weak self] toast in
                 self?.parent.onShowToast(toast)
+            }
+            view.onScrollStateChanged = { [weak self] next in
+                self?.parent.onScrollStateChanged?(next)
+            }
+            view.onUserInput = { [weak self] in
+                self?.parent.onUserInput?()
             }
             syncState(to: view)
         }
@@ -199,6 +209,8 @@ final class MacCoreTextTerminalContainerView: NSView {
     private let verticalInset: CGFloat = 8
 
     private var isPinnedToBottom: Bool = true
+    private var pendingInitialScrollState: MacTabScrollState?
+    private var isApplyingRestoredScroll: Bool = false
     private var lastRenderedRevision: UInt64 = .max
     private var lastEvictedLines: Int = 0
     private var lastGridSize: TerminalGridSize?
@@ -217,15 +229,20 @@ final class MacCoreTextTerminalContainerView: NSView {
     var onScrolledUpChanged: ((Bool) -> Void)?
     var onToggleOptionAsMeta: (() -> Void)?
     var onShowToast: ((NativeToastPayload) -> Void)?
+    var onScrollStateChanged: ((MacTabScrollState) -> Void)?
+    var onUserInput: (() -> Void)?
 
     init(
         store: NativeTerminalStore,
         fontSizePt: Int,
-        autoFocusOnAttach: Bool
+        autoFocusOnAttach: Bool,
+        initialScrollState: MacTabScrollState? = nil
     ) {
         self.store = store
         self.fontSizePt = MacTerminalFontZoom.clamp(fontSizePt)
         self.autoFocusOnAttach = autoFocusOnAttach
+        self.pendingInitialScrollState = initialScrollState
+        self.isPinnedToBottom = initialScrollState?.isPinnedToBottom ?? true
         self.canvasView = MacTerminalCanvasView(store: store)
         super.init(frame: .zero)
 
@@ -249,6 +266,7 @@ final class MacCoreTextTerminalContainerView: NSView {
         canvasView.onSendInput = { [weak self] data in
             guard let self, !self.isLocked else { return }
             _ = self.store.sendInput(data)
+            self.onUserInput?()
             self.resetCursorBlinkVisible()
             if !self.isPinnedToBottom {
                 self.scrollToBottom()
@@ -469,6 +487,8 @@ final class MacCoreTextTerminalContainerView: NSView {
         onScrolledUpChanged = nil
         onToggleOptionAsMeta = nil
         onShowToast = nil
+        onScrollStateChanged = nil
+        onUserInput = nil
     }
 
     // MARK: - 120 Hz CADisplayLink Coalescing (macOS 14+ NSView.displayLink)
@@ -650,6 +670,19 @@ final class MacCoreTextTerminalContainerView: NSView {
         }
 
         let maxOffsetY = max(0, contentHeight - clipSize.height)
+        if let saved = pendingInitialScrollState, maxOffsetY > 0, !store.engine.isAlternateScreenActive {
+            pendingInitialScrollState = nil
+            if !saved.isPinnedToBottom, let savedOffsetY = saved.scrollOffsetY {
+                let clampedY = max(0, min(maxOffsetY, CGFloat(savedOffsetY)))
+                isPinnedToBottom = false
+                isApplyingRestoredScroll = true
+                scrollView.contentView.scroll(to: NSPoint(x: 0, y: clampedY))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                isApplyingRestoredScroll = false
+                onScrolledUpChanged?(store.engine.activeScrollbackCount > 0)
+                return
+            }
+        }
         let currentY = scrollView.documentVisibleRect.origin.y
         if keepBottomIfPinned && isPinnedToBottom {
             if abs(currentY - maxOffsetY) > 0.5 {
@@ -688,6 +721,12 @@ final class MacCoreTextTerminalContainerView: NSView {
             onScrolledUpChanged?(!pinned && store.engine.activeScrollbackCount > 0)
         } else if !pinned && store.engine.activeScrollbackCount == 0 {
             onScrolledUpChanged?(false)
+        }
+        if !isApplyingRestoredScroll && !store.engine.isAlternateScreenActive {
+            onScrollStateChanged?(MacTabScrollState(
+                scrollOffsetY: Double(max(0, scrollView.documentVisibleRect.origin.y)),
+                isPinnedToBottom: pinned
+            ))
         }
         canvasView.inputContext?.invalidateCharacterCoordinates()
         pushRenderState(immediate: true)
