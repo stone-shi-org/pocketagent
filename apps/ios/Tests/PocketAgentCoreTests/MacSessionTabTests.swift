@@ -951,6 +951,89 @@ final class MacSessionTabTests: XCTestCase {
         // Crossing tab 2's midpoint moves right to index 2.
         XCTAssertEqual(MacSessionTabDragLayout.targetIndex(pointerX: 265, fromIndex: 1, tabFrames: frames), 2)
     }
+
+    // MARK: - PA-440: In-Flight Resume / Initial Prompt Eviction Protection
+
+    func testEvictionProtectedTabsSkipLRUExceedCapBrieflyTrimWhenReleasedAndWipeOnSecurityBoundaries() {
+        var state = MacSessionTabState(maxConnectedTabs: 4)
+        let t1 = codingTarget("s1")
+        let t2 = codingTarget("s2")
+        let t3 = codingTarget("s3")
+        let t4 = codingTarget("s4")
+        let t5 = codingTarget("s5")
+        let t6 = codingTarget("s6")
+
+        _ = state.openPermanent(t1)
+        _ = state.openPermanent(t2)
+        _ = state.openPermanent(t3)
+        _ = state.openPermanent(t4)
+        XCTAssertEqual(state.connectedTabIDs, [t1.id, t2.id, t3.id, t4.id])
+
+        // 1. Single protected LRU tab (t1) is skipped; t2 is evicted instead.
+        let openT5 = state.openPermanent(t5, evictionProtectedIDs: [t1.id])
+        XCTAssertEqual(openT5.evictedTabIDs, [t2.id])
+        XCTAssertTrue(state.isConnected(t1.id))
+        XCTAssertFalse(state.isConnected(t2.id))
+        XCTAssertEqual(state.connectedTabIDs, [t1.id, t3.id, t4.id, t5.id])
+
+        // 2. When all 4 background tabs are protected, opening t6 briefly exceeds maxConnectedTabs (5 > 4).
+        let allFourProtected: Set<String> = [t1.id, t3.id, t4.id, t5.id]
+        let openT6 = state.openPermanent(t6, evictionProtectedIDs: allFourProtected)
+        XCTAssertEqual(openT6.evictedTabIDs, [])
+        XCTAssertEqual(state.connectedTabIDs.count, 5)
+        XCTAssertEqual(state.connectedTabIDs, [t1.id, t3.id, t4.id, t5.id, t6.id])
+
+        // Selecting an evicted tab (t2) while those 4 stay protected evicts the unprotected t6,
+        // keeping all 4 protected tabs + active t2 connected (count stays 5).
+        let reselectT2 = state.selectTab(id: t2.id, evictionProtectedIDs: allFourProtected)
+        XCTAssertEqual(reselectT2.evictedTabIDs, [t6.id])
+        XCTAssertEqual(state.connectedTabIDs, [t1.id, t3.id, t4.id, t5.id, t2.id])
+
+        // 3. Once t1 finishes/fails and drops out of evictionProtectedIDs, trimming brings count back to 4.
+        let trimAfterT1Done = state.evictExcessConnectedTabs(evictionProtectedIDs: [t3.id, t4.id, t5.id])
+        XCTAssertEqual(trimAfterT1Done.evictedTabIDs, [t1.id])
+        XCTAssertEqual(state.connectedTabIDs, [t3.id, t4.id, t5.id, t2.id])
+        XCTAssertFalse(state.isConnected(t1.id))
+
+        // 4. Background replaceTab replaces t3 in place without stealing focus from active t2,
+        // keeping the replacement tab connected and protected.
+        let t3Resumed = codingTarget("s3-live")
+        let bgReplace = state.replaceTab(
+            id: t3.id,
+            with: t3Resumed,
+            evictionProtectedIDs: [t4.id, t5.id, t3Resumed.id],
+            preserveActiveIfInactive: true
+        )
+        XCTAssertEqual(bgReplace.closedTabIDs, [t3.id])
+        XCTAssertEqual(state.activeTabID, t2.id, "Background resume must not steal focus from the active tab")
+        XCTAssertTrue(state.isConnected(t3Resumed.id))
+        XCTAssertFalse(state.isConnected(t3.id))
+        XCTAssertEqual(state.index(of: t3Resumed.id), 2)
+
+        // 5. Protected preview tab is promoted rather than overwritten by a sidebar single-click.
+        var previewState = MacSessionTabState(maxConnectedTabs: 4)
+        let previewResuming = codingTarget("prev-resuming")
+        let nextPreview = codingTarget("next-preview")
+        _ = previewState.openPreview(previewResuming)
+        XCTAssertEqual(previewState.tab(id: previewResuming.id)?.isPreview, true)
+        let previewRes = previewState.openPreview(nextPreview, evictionProtectedIDs: [previewResuming.id])
+        XCTAssertEqual(previewRes.closedTabIDs, [])
+        XCTAssertEqual(previewState.tabs.map(\.id), [previewResuming.id, nextPreview.id])
+        XCTAssertEqual(previewState.tab(id: previewResuming.id)?.isPreview, false)
+
+        // 6. App Lock and wipeAll immediately wipe everything including protected tabs.
+        let lockRes = state.setLocked(true)
+        XCTAssertTrue(state.tabs.isEmpty)
+        XCTAssertTrue(state.connectedTabIDs.isEmpty)
+        XCTAssertNil(state.activeTabID)
+        XCTAssertTrue(lockRes.closedTabIDs.contains(t3Resumed.id))
+        XCTAssertTrue(lockRes.closedTabIDs.contains(t4.id))
+
+        let wipeRes = previewState.wipeAll()
+        XCTAssertTrue(previewState.tabs.isEmpty)
+        XCTAssertTrue(previewState.connectedTabIDs.isEmpty)
+        XCTAssertEqual(wipeRes.closedTabIDs, [previewResuming.id, nextPreview.id])
+    }
 }
 
 private final class MockTabStructuredSocket: NativeStructuredSessionSocket {

@@ -1757,9 +1757,737 @@ final class NativeChatParityTests: XCTestCase {
         XCTAssertEqual(service.plannerPatches[2].effort, .null)
         XCTAssertEqual(service.plannerPatches[3].thinking, false)
     }
+
+    // MARK: - PA-440: Queued Edit Slash-Command Validation
+
+    func testQueuedEditValidationBlocksWebOnlyTerminalOnlyAndLocalCommandsAndAllowsNormalCommands() {
+        let customTerminalOnly = NativeSlashCommandInfo(
+            name: "custom-tui",
+            description: "Custom TUI tool",
+            source: .plugin,
+            availability: .terminalOnly,
+            availabilityReason: "Requires TTY"
+        )
+
+        // 1. Web-only commands cannot be queued (Claude, Codex, OpenCode, Pi, Agy).
+        for (agent, cmd) in [
+            ("claude", "/resume"),
+            ("claude", "/resume fix"),
+            ("claude", "/add-dir /tmp/extra"),
+            ("custom-claude:work", "/resume"),
+            ("codex", "/resume"),
+            ("codex", "/fork"),
+            ("codex", "/mention foo"),
+            ("opencode", "/sessions"),
+            ("opencode", "/share"),
+            ("pi", "/export"),
+            ("agy", "/resume"),
+        ] {
+            let reason = NativeSlashCommandEngine.validateQueuedCodingPromptEdit(
+                text: cmd,
+                agentID: agent,
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: true,
+                hasArtifacts: false,
+                effectiveCommands: [customTerminalOnly]
+            )
+            XCTAssertNotNil(reason, "Expected web-only command \(cmd) for \(agent) to be rejected")
+        }
+
+        // 2. Terminal-only commands (static table + server-advertised) cannot be queued.
+        for cmd in ["/vim", "/theme", "/exit", "/login", "/custom-tui"] {
+            let reason = NativeSlashCommandEngine.validateQueuedCodingPromptEdit(
+                text: cmd,
+                agentID: "claude",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: true,
+                hasArtifacts: false,
+                effectiveCommands: [customTerminalOnly]
+            )
+            XCTAssertNotNil(reason, "Expected terminal-only command \(cmd) to be rejected")
+            XCTAssertTrue(
+                reason?.localizedCaseInsensitiveContains("terminal") == true,
+                "Expected terminal reason for \(cmd), got \(String(describing: reason))"
+            )
+        }
+
+        // 3. Native UI and server-local commands cannot be queued (would otherwise flush as plain text).
+        for cmd in ["/model opus", "/mode plan", "/permissions", "/permissions acceptEdits", "/copy", "/export", "/artifact", "/status", "/cost", "/add-dir"] {
+            let reason = NativeSlashCommandEngine.validateQueuedCodingPromptEdit(
+                text: cmd,
+                agentID: "claude",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: true,
+                hasArtifacts: false,
+                effectiveCommands: [customTerminalOnly]
+            )
+            XCTAssertNotNil(reason, "Expected local command \(cmd) to be rejected in queued edit")
+        }
+
+        // 4. Unknown agent (metadata still loading) holds back local commands while allowing normal text.
+        XCTAssertNotNil(NativeSlashCommandEngine.validateQueuedCodingPromptEdit(
+            text: "/resume",
+            agentID: nil,
+            sessionAlive: true,
+            bootResuming: false,
+            artifactsSupported: false,
+            hasArtifacts: false,
+            effectiveCommands: []
+        ))
+        XCTAssertNil(NativeSlashCommandEngine.validateQueuedCodingPromptEdit(
+            text: "Explain /resume behavior",
+            agentID: nil,
+            sessionAlive: true,
+            bootResuming: false,
+            artifactsSupported: false,
+            hasArtifacts: false,
+            effectiveCommands: []
+        ))
+
+        // 5. Agent-handled slash commands and normal prompts pass through.
+        for allowed in ["/compact", "/review", "/init", "/my-project-skill arg", "Run unit tests", "Mention /resume in docs"] {
+            let reason = NativeSlashCommandEngine.validateQueuedCodingPromptEdit(
+                text: allowed,
+                agentID: "claude",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: true,
+                hasArtifacts: false,
+                effectiveCommands: [customTerminalOnly]
+            )
+            XCTAssertNil(reason, "Expected normal command/prompt \(allowed) to pass through, got \(String(describing: reason))")
+        }
+
+        // 6. Pocket Agent queued edits reject web-only /context and local commands, allowing normal text.
+        XCTAssertNotNil(NativeSlashCommandEngine.validateQueuedPlannerPromptEdit(text: "/context", isBusy: true))
+        XCTAssertNotNil(NativeSlashCommandEngine.validateQueuedPlannerPromptEdit(text: "/clear", isBusy: true))
+        XCTAssertNotNil(NativeSlashCommandEngine.validateQueuedPlannerPromptEdit(text: "/compact keep tests", isBusy: true))
+        XCTAssertNil(NativeSlashCommandEngine.validateQueuedPlannerPromptEdit(text: "Summarize the diff", isBusy: true))
+    }
+
+    @MainActor
+    func testStoreEditQueuedPromptEnforcesSlashCommandCheckWhenOptedInAndPreservesIOSDefault() async throws {
+        let profile = try makeProfile()
+        let service = ParityMockChatService()
+        service.connectEmitsBusy = true
+        service.sessionDetail = NativeChatSessionMetadata(
+            id: "s-queue-edit",
+            title: "Coding",
+            agent: "claude",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            status: "running",
+            transport: "structured"
+        )
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "s-queue-edit",
+            hostID: nil,
+            title: "Coding",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+
+        // 1. Default store (`validatesSlashCommandsOnQueuedEdit == false`) preserves exact iPhone/iPad behavior.
+        let iosStore = NativeChatStore(service: service)
+        XCTAssertFalse(iosStore.validatesSlashCommandsOnQueuedEdit)
+        await iosStore.open(target: target, profile: profile)
+        await waitUntil { iosStore.isConnectedStream && iosStore.isStreaming && iosStore.sessionMetadata != nil }
+        iosStore.draftText = "iOS original"
+        await iosStore.sendDraft(profile: profile)
+        let iosItemID = try XCTUnwrap(iosStore.queuedPrompts.first?.id)
+        let iosEdited = await iosStore.editQueuedPrompt(itemID: iosItemID, newText: "/resume", profile: profile)
+        XCTAssertTrue(iosEdited)
+        XCTAssertEqual(iosStore.queuedPrompts.first?.text, "/resume")
+        iosStore.clearAll()
+
+        // 2. macOS opted-in store (`validatesSlashCommandsOnQueuedEdit = true`) enforces slash checks on edits.
+        let macStore = NativeChatStore(service: service)
+        macStore.validatesSlashCommandsOnQueuedEdit = true
+        await macStore.open(target: target, profile: profile)
+        await waitUntil { macStore.isConnectedStream && macStore.isStreaming && macStore.sessionMetadata != nil }
+        macStore.applyEvent(.commandsAvailable(commands: [
+            NativeSlashCommandInfo(
+                name: "custom-tui",
+                description: "Terminal widget",
+                source: .plugin,
+                availability: .terminalOnly,
+                availabilityReason: "Interactive TTY only"
+            ),
+        ]), source: .structuredWS)
+
+        // Queue a local follow-up and inject a server-backed coding queue item.
+        macStore.draftText = "Original follow-up"
+        await macStore.sendDraft(profile: profile)
+        let localID = try XCTUnwrap(macStore.queuedPrompts.first?.id)
+        macStore.applyStructuredWSFrame(.promptQueued(
+            promptID: "srv-q1",
+            position: 2,
+            treeRoot: "/src/repo",
+            waitingForResume: false,
+            failedReason: nil,
+            text: "Original server prompt"
+        ))
+
+        // Web-only command rejected: original queued prompt preserved, error shown.
+        let webOnlySaved = await macStore.editQueuedPrompt(itemID: localID, newText: "/resume", profile: profile)
+        XCTAssertFalse(webOnlySaved)
+        XCTAssertEqual(macStore.queuedPrompts.first(where: { $0.id == localID })?.text, "Original follow-up")
+        XCTAssertTrue(macStore.errorMessage?.localizedCaseInsensitiveContains("Full Web") == true)
+
+        // Terminal-only commands (static and advertised) rejected: original queued prompt preserved.
+        let termStaticSaved = await macStore.editQueuedPrompt(itemID: localID, newText: "/vim", profile: profile)
+        XCTAssertFalse(termStaticSaved)
+        XCTAssertEqual(macStore.queuedPrompts.first(where: { $0.id == localID })?.text, "Original follow-up")
+        XCTAssertTrue(macStore.errorMessage?.localizedCaseInsensitiveContains("terminal") == true)
+
+        let termAdvertisedSaved = await macStore.editQueuedPrompt(itemID: localID, newText: "/custom-tui", profile: profile)
+        XCTAssertFalse(termAdvertisedSaved)
+        XCTAssertEqual(macStore.queuedPrompts.first(where: { $0.id == localID })?.text, "Original follow-up")
+        XCTAssertTrue(macStore.errorMessage?.localizedCaseInsensitiveContains("terminal") == true)
+
+        // Local command rejected: original queued prompt preserved.
+        let localCmdSaved = await macStore.editQueuedPrompt(itemID: localID, newText: "/status", profile: profile)
+        XCTAssertFalse(localCmdSaved)
+        XCTAssertEqual(macStore.queuedPrompts.first(where: { $0.id == localID })?.text, "Original follow-up")
+        XCTAssertNotNil(macStore.errorMessage)
+
+        // Server-backed coding session prompt rejected BEFORE cancelling or sending on socket.
+        let srvWebOnlySaved = await macStore.editQueuedPrompt(itemID: "srv-q1", newText: "/resume", profile: profile)
+        XCTAssertFalse(srvWebOnlySaved)
+        XCTAssertTrue(service.socket.cancelledPromptIDs.isEmpty)
+        XCTAssertTrue(service.socket.sentPrompts.isEmpty)
+        XCTAssertEqual(macStore.queuedPrompts.first(where: { $0.id == "srv-q1" })?.text, "Original server prompt")
+
+        // Agent-handled normal slash command (`/compact` on Claude) passes through.
+        let agentCmdSaved = await macStore.editQueuedPrompt(itemID: localID, newText: "/compact", profile: profile)
+        XCTAssertTrue(agentCmdSaved)
+        XCTAssertNil(macStore.errorMessage)
+        XCTAssertEqual(macStore.queuedPrompts.first(where: { $0.id == localID })?.text, "/compact")
+
+        // Normal text edit passes through and flushes cleanly when turn completes.
+        let normalSaved = await macStore.editQueuedPrompt(itemID: localID, newText: "Run all unit tests", profile: profile)
+        XCTAssertTrue(normalSaved)
+        XCTAssertNil(macStore.errorMessage)
+        XCTAssertEqual(macStore.queuedPrompts.first(where: { $0.id == localID })?.text, "Run all unit tests")
+
+        macStore.applyStructuredWSFrame(.agentEvent(
+            seq: 10,
+            event: .turnComplete(isError: false, durationMs: 50, inputTokens: 1, outputTokens: 1, costUsd: nil, completedAtMs: nil)
+        ))
+        await waitUntil { !service.socket.sentPrompts.isEmpty }
+        XCTAssertEqual(service.socket.sentPrompts.map(\.text), ["Run all unit tests"])
+
+        // 3. Pocket Agent server-queued prompt rejects /context & /clear without touching server, allows normal text.
+        service.initialPlannerQueue = [
+            NativeQueuedPromptSummary(id: "pq-1", text: "Original planner follow-up"),
+        ]
+        let plannerTarget = FastPathTargetSelection.plannerChat(
+            chatID: "chat-q1",
+            hostID: nil,
+            title: "Planner",
+            workspaceName: "PA"
+        )
+        await macStore.open(target: plannerTarget, profile: profile)
+        await waitUntil { macStore.isConnectedStream }
+        XCTAssertEqual(macStore.queuedPrompts.map(\.text), ["Original planner follow-up"])
+
+        let plannerWebOnly = await macStore.editQueuedPrompt(itemID: "pq-1", newText: "/context", profile: profile)
+        XCTAssertFalse(plannerWebOnly)
+        XCTAssertTrue(service.cancelledPlannerPromptIDs.isEmpty)
+        XCTAssertTrue(service.enqueuedPlannerPrompts.isEmpty)
+        XCTAssertEqual(macStore.queuedPrompts.map(\.text), ["Original planner follow-up"])
+        XCTAssertTrue(macStore.errorMessage?.localizedCaseInsensitiveContains("Full Web") == true)
+
+        let plannerLocal = await macStore.editQueuedPrompt(itemID: "pq-1", newText: "/clear", profile: profile)
+        XCTAssertFalse(plannerLocal)
+        XCTAssertTrue(service.cancelledPlannerPromptIDs.isEmpty)
+        XCTAssertTrue(service.enqueuedPlannerPrompts.isEmpty)
+
+        let plannerNormal = await macStore.editQueuedPrompt(itemID: "pq-1", newText: "Summarize the changelog", profile: profile)
+        XCTAssertTrue(plannerNormal)
+        XCTAssertEqual(service.cancelledPlannerPromptIDs, ["pq-1"])
+        XCTAssertEqual(service.enqueuedPlannerPrompts, ["Summarize the changelog"])
+    }
+
+    // MARK: - PA-440: Eviction Protection During In-Flight Resume & First Prompt
+
+    @MainActor
+    func testEvictionDuringInFlightResumeSuccessCreatesOneSessionAndDeliversPromptOnce() async throws {
+        let profile = try makeProfile()
+        let service = ParityMockChatService()
+        service.sessionDetail = NativeChatSessionMetadata(
+            id: "s-ended-1",
+            title: "Finished Chat",
+            agent: "claude",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            status: "exited",
+            transport: "structured",
+            agentSessionId: "ag-flight-1",
+            skipPermissionsEnabled: false
+        )
+        service.resumedSessionID = "s-resumed-1"
+
+        let queueStore = NativePromptQueueStore()
+        var tabState = MacSessionTabState(maxConnectedTabs: 4)
+        var chatStores: [String: NativeChatStore] = [:]
+
+        func protectedIDs() -> Set<String> {
+            Set(chatStores.compactMap { $0.value.hasInFlightResumeOrInitialPrompt ? $0.key : nil })
+        }
+
+        let t1 = FastPathTargetSelection.codingSession(
+            sessionID: "s-ended-1",
+            hostID: nil,
+            title: "Finished Chat",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: false
+        )
+        let t2 = FastPathTargetSelection.codingSession(sessionID: "s-other-2", hostID: nil, title: "Tab 2", agentDisplayName: "Claude Code", cwd: "/src/repo", isLive: true)
+        let t3 = FastPathTargetSelection.codingSession(sessionID: "s-other-3", hostID: nil, title: "Tab 3", agentDisplayName: "Claude Code", cwd: "/src/repo", isLive: true)
+        let t4 = FastPathTargetSelection.codingSession(sessionID: "s-other-4", hostID: nil, title: "Tab 4", agentDisplayName: "Claude Code", cwd: "/src/repo", isLive: true)
+        let t5 = FastPathTargetSelection.codingSession(sessionID: "s-other-5", hostID: nil, title: "Tab 5", agentDisplayName: "Claude Code", cwd: "/src/repo", isLive: true)
+        let t6 = FastPathTargetSelection.codingSession(sessionID: "s-other-6", hostID: nil, title: "Tab 6", agentDisplayName: "Claude Code", cwd: "/src/repo", isLive: true)
+        let t7 = FastPathTargetSelection.codingSession(sessionID: "s-other-7", hostID: nil, title: "Tab 7", agentDisplayName: "Claude Code", cwd: "/src/repo", isLive: true)
+
+        _ = tabState.openPermanent(t1)
+        let store1 = NativeChatStore(service: service, promptQueueStore: queueStore)
+        store1.supportsInPlaceResume = true
+        store1.preservesStagedAttachmentsInMemory = true
+        chatStores[t1.id] = store1
+
+        await store1.open(target: t1, profile: profile)
+        await waitUntil { store1.sessionMetadata != nil }
+        XCTAssertTrue(store1.canResumeInComposer)
+
+        // Suspend Phase 1 (`POST /api/sessions`) in flight.
+        let resumeGate = ParityAsyncGate()
+        service.onBeforeResume = {
+            await resumeGate.wait()
+        }
+
+        // Suspend Phase 2 (`socket.sendPrompt` on the newly created session) in flight.
+        let sendPromptGate = ParityAsyncGate()
+        service.socket.onBeforeSendPrompt = {
+            await sendPromptGate.wait()
+        }
+
+        var resumedTarget: FastPathTargetSelection?
+        store1.onSessionResumed = { oldID, newTarget, prompt, attIDs in
+            resumedTarget = newTarget
+            var nextProtected = protectedIDs()
+            nextProtected.remove(oldID)
+            nextProtected.insert(newTarget.id)
+            let replaceRes = tabState.replaceTab(
+                id: oldID,
+                with: newTarget,
+                evictionProtectedIDs: nextProtected,
+                preserveActiveIfInactive: true
+            )
+            for closedID in replaceRes.closedTabIDs {
+                chatStores.removeValue(forKey: closedID)?
+                    .disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: false)
+            }
+            let newStore = NativeChatStore(service: service, promptQueueStore: queueStore)
+            newStore.supportsInPlaceResume = true
+            newStore.preservesStagedAttachmentsInMemory = true
+            newStore.queueInitialPromptForLaunch(
+                prompt,
+                profileID: profile.id,
+                targetID: newTarget.id,
+                attachmentIDs: attIDs
+            )
+            chatStores[newTarget.id] = newStore
+            newStore.ensureOpenForPendingInitialPrompt(
+                target: newTarget,
+                profile: profile,
+                attachView: tabState.activeTabID == newTarget.id
+            )
+        }
+
+        let spec = NativeChatComposerAttachment(
+            fileName: "spec.txt",
+            mimeType: "text/plain",
+            data: Data("spec".utf8),
+            systemImage: "doc.text"
+        )
+        store1.draftText = "Continue fixing PA-440"
+        store1.addAttachment(spec)
+
+        let sendTask = Task { @MainActor in
+            await store1.sendDraft(profile: profile)
+        }
+        await waitUntil { resumeGate.isWaiting && store1.hasInFlightResumeOrInitialPrompt }
+        XCTAssertTrue(store1.isResumingSession)
+        XCTAssertTrue(store1.hasInFlightResumeOrInitialPrompt)
+
+        // Open 4 more tabs while t1's resume is in flight -> t1 must NOT be evicted.
+        store1.detachViewKeepingStreamWarm(targetID: t1.id)
+        for other in [t2, t3, t4, t5] {
+            let res = tabState.openPermanent(other, evictionProtectedIDs: protectedIDs())
+            XCTAssertFalse(res.evictedTabIDs.contains(t1.id), "Resuming tab must not be evicted when opening \(other.id)")
+            for evictedID in res.evictedTabIDs {
+                chatStores.removeValue(forKey: evictedID)?
+                    .disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: true)
+            }
+        }
+        XCTAssertTrue(tabState.isConnected(t1.id))
+        XCTAssertNotNil(chatStores[t1.id])
+
+        // Returning to t1 mid-resume reuses store1 without cancelling or permitting a second resume.
+        _ = tabState.selectTab(id: t1.id, evictionProtectedIDs: protectedIDs())
+        await store1.resumeOrOpen(target: t1, profile: profile)
+        XCTAssertTrue(store1.isResumingSession)
+        await store1.sendDraft(profile: profile)
+        XCTAssertEqual(service.resumePayloads.count, 1, "Single-flight guard must prevent a duplicate resume")
+
+        // Switch back to t5 before Phase 1 completes.
+        store1.detachViewKeepingStreamWarm(targetID: t1.id)
+        _ = tabState.selectTab(id: t5.id, evictionProtectedIDs: protectedIDs())
+
+        // Release Phase 1 -> replaces t1 in background and starts Phase 2 first-prompt delivery.
+        resumeGate.open()
+        await sendTask.value
+
+        let newTarget = try XCTUnwrap(resumedTarget)
+        XCTAssertEqual(tabState.activeTabID, t5.id, "Background resume completion must keep active tab t5")
+        let newStore = try XCTUnwrap(chatStores[newTarget.id])
+        await waitUntil { sendPromptGate.isWaiting && newStore.hasInFlightResumeOrInitialPrompt }
+        XCTAssertTrue(newStore.hasPendingInitialPrompt)
+        XCTAssertTrue(newStore.hasInFlightResumeOrInitialPrompt)
+
+        // Open more tabs while Phase 2 first prompt is in flight -> newTarget must NOT be evicted.
+        for other in [t6, t7] {
+            let res = tabState.openPermanent(other, evictionProtectedIDs: protectedIDs())
+            XCTAssertFalse(res.evictedTabIDs.contains(newTarget.id), "Tab with first prompt in flight must not be evicted")
+            for evictedID in res.evictedTabIDs {
+                chatStores.removeValue(forKey: evictedID)?
+                    .disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: true)
+            }
+        }
+        XCTAssertTrue(tabState.isConnected(newTarget.id))
+
+        // Switching to newTarget while first prompt is still in flight attaches without duplicating send.
+        _ = tabState.selectTab(id: newTarget.id, evictionProtectedIDs: protectedIDs())
+        let reattachTask = Task { @MainActor in
+            await newStore.resumeOrOpen(target: newTarget, profile: profile)
+        }
+        await Task.yield()
+
+        // Release Phase 2 -> prompt is delivered exactly once and protection clears.
+        sendPromptGate.open()
+        await reattachTask.value
+        await waitUntil { !newStore.hasInFlightResumeOrInitialPrompt }
+
+        XCTAssertEqual(service.resumePayloads.count, 1, "One send must create exactly one session")
+        XCTAssertEqual(service.socket.sentPrompts.count, 1, "First prompt must be delivered exactly once")
+        XCTAssertEqual(service.socket.sentPrompts[0].text, "Continue fixing PA-440")
+        XCTAssertEqual(service.socket.sentPrompts[0].attachmentIDs, ["att-1"])
+        XCTAssertFalse(newStore.hasPendingInitialPrompt)
+        XCTAssertFalse(newStore.hasInFlightResumeOrInitialPrompt)
+        XCTAssertTrue(newStore.draftText.isEmpty)
+        XCTAssertTrue(newStore.pendingUploadedAttachmentIDs.isEmpty)
+    }
+
+    @MainActor
+    func testEvictionDuringInFlightResumeFailurePreservesDraftAndAttachmentsOnReturn() async throws {
+        let profile = try makeProfile()
+        let service = ParityMockChatService()
+        service.sessionDetail = NativeChatSessionMetadata(
+            id: "s-fail-1",
+            title: "Ended Chat",
+            agent: "claude",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            status: "exited",
+            transport: "structured",
+            agentSessionId: "ag-fail-1",
+            skipPermissionsEnabled: false
+        )
+        let queueStore = NativePromptQueueStore()
+        var tabState = MacSessionTabState(maxConnectedTabs: 2)
+
+        let t1 = FastPathTargetSelection.codingSession(
+            sessionID: "s-fail-1",
+            hostID: nil,
+            title: "Ended Chat",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: false
+        )
+        let t2 = FastPathTargetSelection.codingSession(sessionID: "s-bg-2", hostID: nil, title: "Tab 2", agentDisplayName: "Claude Code", cwd: "/src/repo", isLive: true)
+        let t3 = FastPathTargetSelection.codingSession(sessionID: "s-bg-3", hostID: nil, title: "Tab 3", agentDisplayName: "Claude Code", cwd: "/src/repo", isLive: true)
+        let t4 = FastPathTargetSelection.codingSession(sessionID: "s-bg-4", hostID: nil, title: "Tab 4", agentDisplayName: "Claude Code", cwd: "/src/repo", isLive: true)
+
+        _ = tabState.openPermanent(t1)
+        let store1 = NativeChatStore(service: service, promptQueueStore: queueStore)
+        store1.supportsInPlaceResume = true
+        store1.preservesStagedAttachmentsInMemory = true
+        await store1.open(target: t1, profile: profile)
+        await waitUntil { store1.sessionMetadata != nil }
+
+        let shot = NativeChatComposerAttachment(
+            fileName: "bug.png",
+            mimeType: "image/png",
+            data: Data([0x89, 0x50, 0x4E, 0x47]),
+            systemImage: "photo"
+        )
+        store1.draftText = "Please keep this draft on failure"
+        store1.addAttachment(shot)
+
+        // Suspend resume and fail it while t1 is in the background.
+        let resumeGate = ParityAsyncGate()
+        service.resumeError = NativeChatError.serverError(statusCode: 503, message: "Host restarting")
+        service.onBeforeResume = {
+            await resumeGate.wait()
+        }
+
+        let sendTask = Task { @MainActor in
+            await store1.sendDraft(profile: profile)
+        }
+        await waitUntil { resumeGate.isWaiting && store1.hasInFlightResumeOrInitialPrompt }
+
+        // Open t2 and t3 while t1 is resuming -> t1 stays protected (t2 evicted instead).
+        store1.detachViewKeepingStreamWarm(targetID: t1.id)
+        _ = tabState.openPermanent(t2, evictionProtectedIDs: [t1.id])
+        let openT3 = tabState.openPermanent(t3, evictionProtectedIDs: [t1.id])
+        XCTAssertEqual(openT3.evictedTabIDs, [t2.id])
+        XCTAssertTrue(tabState.isConnected(t1.id))
+
+        // Fail resume while t1 is in the background.
+        resumeGate.open()
+        await sendTask.value
+
+        XCTAssertFalse(store1.hasInFlightResumeOrInitialPrompt)
+        XCTAssertEqual(store1.errorMessage, "Host restarting")
+        XCTAssertEqual(store1.draftText, "Please keep this draft on failure")
+        XCTAssertEqual(store1.stagedAttachments, [shot])
+
+        // Once failed, t1 is no longer protected and can be evicted when t4 opens.
+        let openT4 = tabState.openPermanent(t4, evictionProtectedIDs: [])
+        XCTAssertEqual(openT4.evictedTabIDs, [t1.id])
+        store1.disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: true)
+
+        // When the user returns to t1 (fresh store after eviction), draft & attachments are still there.
+        _ = tabState.selectTab(id: t1.id)
+        let returnedStore = NativeChatStore(service: service, promptQueueStore: queueStore)
+        returnedStore.supportsInPlaceResume = true
+        returnedStore.preservesStagedAttachmentsInMemory = true
+        await returnedStore.open(target: t1, profile: profile)
+        XCTAssertEqual(returnedStore.draftText, "Please keep this draft on failure")
+        XCTAssertEqual(returnedStore.stagedAttachments, [shot])
+
+        // Part 2: Phase 2 (initial prompt send) fails in background -> draft + uploaded attachment IDs survive eviction.
+        service.onBeforeResume = nil
+        service.resumeError = nil
+        service.socket.sendPromptError = NativeChatError.networkError("Transient socket drop")
+        let liveResumed = FastPathTargetSelection.codingSession(
+            sessionID: "s-phase2-fail",
+            hostID: nil,
+            title: "Resumed Chat",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+        let phase2Store = NativeChatStore(service: service, promptQueueStore: queueStore)
+        phase2Store.supportsInPlaceResume = true
+        phase2Store.preservesStagedAttachmentsInMemory = true
+        phase2Store.queueInitialPromptForLaunch(
+            "Retry first prompt",
+            profileID: profile.id,
+            targetID: liveResumed.id,
+            attachmentIDs: ["att-uploaded-9"]
+        )
+        XCTAssertTrue(phase2Store.hasInFlightResumeOrInitialPrompt)
+        phase2Store.ensureOpenForPendingInitialPrompt(target: liveResumed, profile: profile, attachView: false)
+        await waitUntil { !phase2Store.hasInFlightResumeOrInitialPrompt }
+
+        XCTAssertEqual(phase2Store.draftText, "Retry first prompt")
+        XCTAssertEqual(phase2Store.pendingUploadedAttachmentIDs, ["att-uploaded-9"])
+        phase2Store.disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: true)
+
+        let returnedPhase2 = NativeChatStore(service: service, promptQueueStore: queueStore)
+        returnedPhase2.supportsInPlaceResume = true
+        returnedPhase2.preservesStagedAttachmentsInMemory = true
+        await returnedPhase2.open(target: liveResumed, profile: profile)
+        XCTAssertEqual(returnedPhase2.draftText, "Retry first prompt")
+        XCTAssertEqual(returnedPhase2.pendingUploadedAttachmentIDs, ["att-uploaded-9"])
+    }
+
+    @MainActor
+    func testAppLockLogoutAndServerSwitchImmediatelyWipeProtectedInFlightResumeTabs() async throws {
+        let profile = try makeProfile()
+        let service = ParityMockChatService()
+        service.sessionDetail = NativeChatSessionMetadata(
+            id: "s-sec-1",
+            title: "Secret Chat",
+            agent: "claude",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/secret",
+            status: "exited",
+            transport: "structured",
+            agentSessionId: "ag-sec-1",
+            skipPermissionsEnabled: false
+        )
+        let queueStore = NativePromptQueueStore()
+        var tabState = MacSessionTabState(maxConnectedTabs: 4)
+
+        let t1 = FastPathTargetSelection.codingSession(
+            sessionID: "s-sec-1",
+            hostID: nil,
+            title: "Secret Chat",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/secret",
+            isLive: false
+        )
+        let t2 = FastPathTargetSelection.codingSession(
+            sessionID: "s-sec-2",
+            hostID: nil,
+            title: "Launching Chat",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/secret",
+            isLive: true
+        )
+
+        _ = tabState.openPermanent(t1)
+        _ = tabState.openPermanent(t2)
+
+        let store1 = NativeChatStore(service: service, promptQueueStore: queueStore)
+        store1.supportsInPlaceResume = true
+        store1.preservesStagedAttachmentsInMemory = true
+        await store1.open(target: t1, profile: profile)
+        await waitUntil { store1.sessionMetadata != nil }
+
+        var onSessionResumedCalled = false
+        store1.onSessionResumed = { _, _, _, _ in
+            onSessionResumedCalled = true
+        }
+
+        let resumeGate = ParityAsyncGate()
+        service.onBeforeResume = {
+            await resumeGate.wait()
+        }
+        let sendGate = ParityAsyncGate()
+        service.socket.onBeforeSendPrompt = {
+            await sendGate.wait()
+        }
+
+        let secretAtt = NativeChatComposerAttachment(
+            fileName: "secret.png",
+            mimeType: "image/png",
+            data: Data([1, 2, 3]),
+            systemImage: "photo"
+        )
+        store1.draftText = "Confidential resume prompt"
+        store1.addAttachment(secretAtt)
+        let t1SendTask = Task { @MainActor in
+            await store1.sendDraft(profile: profile)
+        }
+
+        let store2 = NativeChatStore(service: service, promptQueueStore: queueStore)
+        store2.supportsInPlaceResume = true
+        store2.preservesStagedAttachmentsInMemory = true
+        store2.queueInitialPromptForLaunch(
+            "Confidential first prompt",
+            profileID: profile.id,
+            targetID: t2.id,
+            attachmentIDs: ["att-secret"]
+        )
+        store2.ensureOpenForPendingInitialPrompt(target: t2, profile: profile, attachView: false)
+
+        await waitUntil { resumeGate.isWaiting && sendGate.isWaiting }
+        XCTAssertTrue(store1.hasInFlightResumeOrInitialPrompt)
+        XCTAssertTrue(store2.hasInFlightResumeOrInitialPrompt)
+
+        // 1. App Lock immediately wipes EVERY tab (including protected in-flight tabs) and all drafts/attachments.
+        let lockResult = tabState.setLocked(true)
+        store1.setLocked(true)
+        store2.setLocked(true)
+        queueStore.setLocked(true)
+
+        XCTAssertTrue(tabState.tabs.isEmpty)
+        XCTAssertTrue(tabState.connectedTabIDs.isEmpty)
+        XCTAssertEqual(Set(lockResult.closedTabIDs), [t1.id, t2.id])
+        XCTAssertFalse(store1.hasInFlightResumeOrInitialPrompt)
+        XCTAssertFalse(store2.hasInFlightResumeOrInitialPrompt)
+        XCTAssertTrue(store1.draftText.isEmpty)
+        XCTAssertTrue(store1.stagedAttachments.isEmpty)
+        XCTAssertTrue(store2.pendingUploadedAttachmentIDs.isEmpty)
+        XCTAssertEqual(queueStore.draftCount, 0)
+        XCTAssertEqual(queueStore.stagedAttachmentSessionCount, 0)
+        XCTAssertEqual(queueStore.uploadedAttachmentSessionCount, 0)
+
+        // Late network completions after App Lock must not invoke onSessionResumed or repopulate RAM.
+        resumeGate.open()
+        sendGate.open()
+        await t1SendTask.value
+        await Task.yield()
+
+        XCTAssertFalse(onSessionResumedCalled)
+        XCTAssertTrue(store1.draftText.isEmpty)
+        XCTAssertTrue(store1.stagedAttachments.isEmpty)
+        XCTAssertNil(store1.errorMessage)
+        XCTAssertEqual(queueStore.draftCount, 0)
+        XCTAssertEqual(queueStore.uploadedAttachmentSessionCount, 0)
+
+        // 2. Logout and server switch also immediately wipe protected tabs.
+        tabState.setLocked(false)
+        store1.setLocked(false)
+        store2.setLocked(false)
+        queueStore.setLocked(false)
+        service.onBeforeResume = nil
+        service.socket.onBeforeSendPrompt = nil
+
+        _ = tabState.openPermanent(t2)
+        store2.queueInitialPromptForLaunch("Before logout", profileID: profile.id, targetID: t2.id, attachmentIDs: ["att-l"])
+        XCTAssertTrue(store2.hasInFlightResumeOrInitialPrompt)
+        let logoutWipe = tabState.wipeAll()
+        store2.setAuthenticated(false)
+        queueStore.setAuthenticated(false)
+        XCTAssertEqual(logoutWipe.closedTabIDs, [t2.id])
+        XCTAssertFalse(store2.hasInFlightResumeOrInitialPrompt)
+
+        _ = tabState.openPermanent(t2)
+        store2.setAuthenticated(true)
+        store2.queueInitialPromptForLaunch("Before switch", profileID: profile.id, targetID: t2.id, attachmentIDs: ["att-s"])
+        XCTAssertTrue(store2.hasInFlightResumeOrInitialPrompt)
+        let switchWipe = tabState.wipeAll()
+        store2.handleServerSwitched()
+        queueStore.handleServerSwitched()
+        XCTAssertEqual(switchWipe.closedTabIDs, [t2.id])
+        XCTAssertFalse(store2.hasInFlightResumeOrInitialPrompt)
+    }
 }
 
 // MARK: - Deterministic Mock Service for PA-439 Store Tests
+
+@MainActor
+private final class ParityAsyncGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isOpen = false
+    private(set) var isWaiting = false
+
+    func wait() async {
+        if isOpen { return }
+        isWaiting = true
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            self.continuation = cont
+        }
+        isWaiting = false
+    }
+
+    func open() {
+        isOpen = true
+        let cont = continuation
+        continuation = nil
+        cont?.resume()
+    }
+}
 
 private final class ParityMockChatService: NativeChatService, @unchecked Sendable {
     var sessionDetail: NativeChatSessionMetadata?
@@ -1767,6 +2495,11 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
     var resumeError: Error?
     var resumedSessionID: String = "s-resumed"
     var plannerPatches: [NativePlannerChatSettingsPatch] = []
+    var initialPlannerQueue: [NativeQueuedPromptSummary] = []
+    var cancelledPlannerPromptIDs: [String] = []
+    var enqueuedPlannerPrompts: [String] = []
+    var connectEmitsBusy: Bool = false
+    var onBeforeResume: (@MainActor @Sendable () async -> Void)?
     let socket = ParityRecordingSocket()
 
     func fetchHistory(profile: ServerProfile, target: FastPathTargetSelection) async throws -> [NativeChatEvent] {
@@ -1778,7 +2511,10 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
         sessionID: String,
         hostID: String?
     ) async throws -> NativeChatSessionMetadata? {
-        sessionDetail
+        if let sessionDetail, sessionDetail.id == sessionID {
+            return sessionDetail
+        }
+        return nil
     }
 
     func subscribePlannerEvents(
@@ -1786,7 +2522,9 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
         chatID: String,
         hostID: String?,
         onEvent: @escaping @Sendable (NativeChatEvent) -> Void
-    ) async throws {}
+    ) async throws {
+        try? await Task.sleep(nanoseconds: 5_000_000_000)
+    }
 
     func sendPlannerMessage(
         profile: ServerProfile,
@@ -1812,7 +2550,7 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
         chatID: String,
         hostID: String?
     ) async throws -> [NativeQueuedPromptSummary] {
-        []
+        initialPlannerQueue
     }
 
     func queuePlannerMessageWithSnapshot(
@@ -1822,7 +2560,13 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
         content: String,
         attachmentIDs: [String]
     ) async throws -> [NativeQueuedPromptSummary] {
-        []
+        enqueuedPlannerPrompts.append(content)
+        let entry = NativeQueuedPromptSummary(
+            id: "pq-enq-\(enqueuedPlannerPrompts.count)",
+            text: content
+        )
+        initialPlannerQueue.append(entry)
+        return initialPlannerQueue
     }
 
     func cancelPlannerQueuedPrompt(
@@ -1830,7 +2574,10 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
         chatID: String,
         hostID: String?,
         promptID: String
-    ) async throws {}
+    ) async throws {
+        cancelledPlannerPromptIDs.append(promptID)
+        initialPlannerQueue.removeAll { $0.id == promptID }
+    }
 
     func cancelSessionQueuedPrompt(
         profile: ServerProfile,
@@ -1873,7 +2620,7 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
     ) async throws -> NativeStructuredSessionSocket {
         onFrame(.attached(
             status: "running",
-            busy: false,
+            busy: connectEmitsBusy,
             epoch: "e-1",
             replayEvents: [],
             pendingPermissions: []
@@ -1899,6 +2646,9 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
         payload: NativeResumeSessionRequestPayload
     ) async throws -> NativeChatSessionMetadata {
         resumePayloads.append(payload)
+        if let onBeforeResume {
+            await onBeforeResume()
+        }
         if let resumeError {
             throw resumeError
         }
@@ -1930,8 +2680,13 @@ private final class ParityRecordingSocket: NativeStructuredSessionSocket, @unche
     var sentModels: [String] = []
     var sentEfforts: [String?] = []
     var sentPermissionAnswers: [(requestID: String, choice: NativeChatApprovalChoice, message: String?, answer: NativeChatQuestionAnswer?)] = []
+    var cancelledPromptIDs: [String] = []
+    var onBeforeSendPrompt: (@MainActor @Sendable () async -> Void)?
 
     func sendPrompt(text: String, attachmentIDs: [String]) async throws {
+        if let onBeforeSendPrompt {
+            await onBeforeSendPrompt()
+        }
         if let sendPromptError {
             throw sendPromptError
         }
@@ -1954,6 +2709,10 @@ private final class ParityRecordingSocket: NativeStructuredSessionSocket, @unche
     ) async throws {
         sentPermissionAnswers.append((requestID, choice, message, answer))
     }
-    func sendQueuedPromptAction(promptID: String, action: String) async throws {}
+    func sendQueuedPromptAction(promptID: String, action: String) async throws {
+        if action == "cancel" {
+            cancelledPromptIDs.append(promptID)
+        }
+    }
     func close() {}
 }

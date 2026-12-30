@@ -214,8 +214,10 @@ public struct MacSessionTabState: Equatable, Sendable {
     public private(set) var tabs: [MacSessionTab] = []
     public private(set) var activeTabID: String?
     /// Ordered from least-recently-used (index 0) to most-recently-used (last).
-    /// Always bounded to `<= maxConnectedTabs` and always contains `activeTabID`
-    /// when an active tab exists.
+    /// Bounded to `<= maxConnectedTabs` under normal operation, and may briefly
+    /// exceed `maxConnectedTabs` when non-active tabs are protected by an in-flight
+    /// resume or initial prompt (`evictionProtectedIDs`, PA-440). Always contains
+    /// `activeTabID` when an active tab exists.
     public private(set) var connectedTabIDs: [String] = []
     public let maxConnectedTabs: Int
     public private(set) var isLocked: Bool = false
@@ -276,19 +278,25 @@ public struct MacSessionTabState: Equatable, Sendable {
     /// - If `target.id` is already open, deduplicates and focuses it without altering
     ///   its preview/permanent state.
     /// - Otherwise replaces the single existing preview tab **in place**, unless that
-    ///   preview tab is in `protectedPreviewIDs` (e.g. holds an unsaved note draft),
-    ///   in which case the dirty preview tab is promoted to permanent and the new
-    ///   preview tab is appended.
+    ///   preview tab is in `protectedPreviewIDs` (e.g. holds an unsaved note draft) or
+    ///   `evictionProtectedIDs` (e.g. has a resume/first prompt in flight), in which
+    ///   case the protected preview tab is promoted to permanent and the new preview
+    ///   tab is appended.
     @discardableResult
     public mutating func openPreview(
         _ target: FastPathTargetSelection,
-        protectedPreviewIDs: Set<String> = []
+        protectedPreviewIDs: Set<String> = [],
+        evictionProtectedIDs: Set<String> = []
     ) -> MacSessionTabMutationResult {
         guard !isLocked else { return .empty }
 
         if let existingIndex = tabs.firstIndex(where: { $0.id == target.id }) {
             mergeTargetUpdate(target, at: existingIndex)
-            let evicted = activateAndTouchLRU(id: target.id, at: existingIndex)
+            let evicted = activateAndTouchLRU(
+                id: target.id,
+                at: existingIndex,
+                evictionProtectedIDs: evictionProtectedIDs
+            )
             return MacSessionTabMutationResult(
                 activeTabID: activeTabID,
                 connectedTabIDs: connectedTabIDs,
@@ -299,10 +307,11 @@ public struct MacSessionTabState: Equatable, Sendable {
 
         var closedIDs: [String] = []
         let insertedIndex: Int
+        let protectedFromPreviewReplace = protectedPreviewIDs.union(evictionProtectedIDs)
         if let previewIndex = tabs.firstIndex(where: \.isPreview) {
             let existingPreview = tabs[previewIndex]
-            if protectedPreviewIDs.contains(existingPreview.id) {
-                // Never silently overwrite a preview tab holding unsaved note edits.
+            if protectedFromPreviewReplace.contains(existingPreview.id) {
+                // Never silently overwrite a preview tab holding unsaved note edits or an in-flight resume.
                 tabs[previewIndex].isPreview = false
                 tabs.append(MacSessionTab(target: target, isPreview: true))
                 insertedIndex = tabs.count - 1
@@ -317,7 +326,11 @@ public struct MacSessionTabState: Equatable, Sendable {
             insertedIndex = tabs.count - 1
         }
 
-        let evicted = activateAndTouchLRU(id: target.id, at: insertedIndex)
+        let evicted = activateAndTouchLRU(
+            id: target.id,
+            at: insertedIndex,
+            evictionProtectedIDs: evictionProtectedIDs
+        )
         return MacSessionTabMutationResult(
             activeTabID: activeTabID,
             connectedTabIDs: connectedTabIDs,
@@ -335,7 +348,8 @@ public struct MacSessionTabState: Equatable, Sendable {
     @discardableResult
     public mutating func openPermanent(
         _ target: FastPathTargetSelection,
-        initialScrollState: MacTabScrollState? = nil
+        initialScrollState: MacTabScrollState? = nil,
+        evictionProtectedIDs: Set<String> = []
     ) -> MacSessionTabMutationResult {
         guard !isLocked else { return .empty }
 
@@ -345,7 +359,11 @@ public struct MacSessionTabState: Equatable, Sendable {
             if let initialScrollState {
                 tabs[existingIndex].scrollState = initialScrollState
             }
-            let evicted = activateAndTouchLRU(id: target.id, at: existingIndex)
+            let evicted = activateAndTouchLRU(
+                id: target.id,
+                at: existingIndex,
+                evictionProtectedIDs: evictionProtectedIDs
+            )
             return MacSessionTabMutationResult(
                 activeTabID: activeTabID,
                 connectedTabIDs: connectedTabIDs,
@@ -360,7 +378,11 @@ public struct MacSessionTabState: Equatable, Sendable {
             scrollState: initialScrollState
         ))
         let insertedIndex = tabs.count - 1
-        let evicted = activateAndTouchLRU(id: target.id, at: insertedIndex)
+        let evicted = activateAndTouchLRU(
+            id: target.id,
+            at: insertedIndex,
+            evictionProtectedIDs: evictionProtectedIDs
+        )
         return MacSessionTabMutationResult(
             activeTabID: activeTabID,
             connectedTabIDs: connectedTabIDs,
@@ -383,29 +405,87 @@ public struct MacSessionTabState: Equatable, Sendable {
 
     /// Replaces an existing tab in place with a new target (used when continuing a
     /// finished coding session or saved `.conversation` creates a fresh live session,
-    /// PA-439). Preserves tab index, promotes the tab to permanent, focuses the new
-    /// target, and lists the replaced tab ID in `closedTabIDs` so its old store tears down.
+    /// PA-439 / PA-440). Preserves tab index, promotes the tab to permanent, and lists
+    /// the replaced tab ID in `closedTabIDs` so its old store tears down. When
+    /// `preserveActiveIfInactive == true` and `oldID` was in the background, keeps the
+    /// current foreground tab active while placing `newTarget.id` in `connectedTabIDs`
+    /// protected from eviction so first-prompt delivery runs without stealing focus.
     @discardableResult
     public mutating func replaceTab(
         id oldID: String,
-        with newTarget: FastPathTargetSelection
+        with newTarget: FastPathTargetSelection,
+        evictionProtectedIDs: Set<String> = [],
+        preserveActiveIfInactive: Bool = false
     ) -> MacSessionTabMutationResult {
         guard !isLocked else { return .empty }
         guard oldID != newTarget.id else {
-            return openPermanent(newTarget)
+            if preserveActiveIfInactive,
+               let existingIndex = tabs.firstIndex(where: { $0.id == oldID }),
+               activeTabID != oldID {
+                mergeTargetUpdate(newTarget, at: existingIndex)
+                tabs[existingIndex].isPreview = false
+                if !connectedTabIDs.contains(oldID) {
+                    if let activeID = activeTabID,
+                       let activeIdx = connectedTabIDs.firstIndex(of: activeID) {
+                        connectedTabIDs.insert(oldID, at: activeIdx)
+                    } else {
+                        connectedTabIDs.append(oldID)
+                    }
+                }
+                let protected = evictionProtectedIDs.union([oldID])
+                let evicted = trimConnectedTabsToCap(
+                    activeID: activeTabID,
+                    evictionProtectedIDs: protected
+                )
+                return MacSessionTabMutationResult(
+                    activeTabID: activeTabID,
+                    connectedTabIDs: connectedTabIDs,
+                    evictedTabIDs: evicted,
+                    closedTabIDs: []
+                )
+            }
+            return openPermanent(newTarget, evictionProtectedIDs: evictionProtectedIDs)
         }
         guard let oldIndex = tabs.firstIndex(where: { $0.id == oldID }) else {
-            return openPermanent(newTarget)
+            if preserveActiveIfInactive && activeTabID != nil {
+                return MacSessionTabMutationResult(
+                    activeTabID: activeTabID,
+                    connectedTabIDs: connectedTabIDs
+                )
+            }
+            return openPermanent(newTarget, evictionProtectedIDs: evictionProtectedIDs)
         }
 
-        // If `newTarget.id` is already open in another tab, focus it and remove `oldID`.
+        let wasOldActive = (activeTabID == oldID)
+
+        // If `newTarget.id` is already open in another tab, remove `oldID` and focus/connect `newTarget.id`.
         if let existingNewIndex = tabs.firstIndex(where: { $0.id == newTarget.id }) {
             mergeTargetUpdate(newTarget, at: existingNewIndex)
             tabs[existingNewIndex].isPreview = false
             tabs.remove(at: oldIndex)
             connectedTabIDs.removeAll { $0 == oldID }
             let adjustedIndex = tabs.firstIndex(where: { $0.id == newTarget.id }) ?? 0
-            let evicted = activateAndTouchLRU(id: newTarget.id, at: adjustedIndex)
+            let evicted: [String]
+            if preserveActiveIfInactive && !wasOldActive, let currentActive = activeTabID {
+                if !connectedTabIDs.contains(newTarget.id) {
+                    if let activeIdx = connectedTabIDs.firstIndex(of: currentActive) {
+                        connectedTabIDs.insert(newTarget.id, at: activeIdx)
+                    } else {
+                        connectedTabIDs.append(newTarget.id)
+                    }
+                }
+                let protected = evictionProtectedIDs.union([newTarget.id])
+                evicted = trimConnectedTabsToCap(
+                    activeID: currentActive,
+                    evictionProtectedIDs: protected
+                )
+            } else {
+                evicted = activateAndTouchLRU(
+                    id: newTarget.id,
+                    at: adjustedIndex,
+                    evictionProtectedIDs: evictionProtectedIDs
+                )
+            }
             return MacSessionTabMutationResult(
                 activeTabID: activeTabID,
                 connectedTabIDs: connectedTabIDs,
@@ -414,9 +494,30 @@ public struct MacSessionTabState: Equatable, Sendable {
             )
         }
 
+        let oldConnectedIndex = connectedTabIDs.firstIndex(of: oldID)
         connectedTabIDs.removeAll { $0 == oldID }
         tabs[oldIndex] = MacSessionTab(target: newTarget, isPreview: false)
-        let evicted = activateAndTouchLRU(id: newTarget.id, at: oldIndex)
+        let evicted: [String]
+        if preserveActiveIfInactive && !wasOldActive, let currentActive = activeTabID {
+            if let insertIdx = oldConnectedIndex, insertIdx <= connectedTabIDs.count {
+                connectedTabIDs.insert(newTarget.id, at: insertIdx)
+            } else if let activeIdx = connectedTabIDs.firstIndex(of: currentActive) {
+                connectedTabIDs.insert(newTarget.id, at: activeIdx)
+            } else {
+                connectedTabIDs.append(newTarget.id)
+            }
+            let protected = evictionProtectedIDs.union([newTarget.id])
+            evicted = trimConnectedTabsToCap(
+                activeID: currentActive,
+                evictionProtectedIDs: protected
+            )
+        } else {
+            evicted = activateAndTouchLRU(
+                id: newTarget.id,
+                at: oldIndex,
+                evictionProtectedIDs: evictionProtectedIDs
+            )
+        }
         return MacSessionTabMutationResult(
             activeTabID: activeTabID,
             connectedTabIDs: connectedTabIDs,
@@ -425,17 +526,44 @@ public struct MacSessionTabState: Equatable, Sendable {
         )
     }
 
+    /// Trims `connectedTabIDs` back down to `maxConnectedTabs` after a previously
+    /// eviction-protected tab finishes or fails its resume/initial prompt (PA-440).
+    /// Never evicts `activeTabID` or any tab still listed in `evictionProtectedIDs`.
+    @discardableResult
+    public mutating func evictExcessConnectedTabs(
+        evictionProtectedIDs: Set<String> = []
+    ) -> MacSessionTabMutationResult {
+        guard !isLocked else { return .empty }
+        let evicted = trimConnectedTabsToCap(
+            activeID: activeTabID,
+            evictionProtectedIDs: evictionProtectedIDs
+        )
+        return MacSessionTabMutationResult(
+            activeTabID: activeTabID,
+            connectedTabIDs: connectedTabIDs,
+            evictedTabIDs: evicted,
+            closedTabIDs: []
+        )
+    }
+
     // MARK: - Selection & Cycling
 
     @discardableResult
-    public mutating func selectTab(id: String) -> MacSessionTabMutationResult {
+    public mutating func selectTab(
+        id: String,
+        evictionProtectedIDs: Set<String> = []
+    ) -> MacSessionTabMutationResult {
         guard !isLocked, let idx = tabs.firstIndex(where: { $0.id == id }) else {
             return MacSessionTabMutationResult(
                 activeTabID: activeTabID,
                 connectedTabIDs: connectedTabIDs
             )
         }
-        let evicted = activateAndTouchLRU(id: id, at: idx)
+        let evicted = activateAndTouchLRU(
+            id: id,
+            at: idx,
+            evictionProtectedIDs: evictionProtectedIDs
+        )
         return MacSessionTabMutationResult(
             activeTabID: activeTabID,
             connectedTabIDs: connectedTabIDs,
@@ -445,7 +573,9 @@ public struct MacSessionTabState: Equatable, Sendable {
     }
 
     @discardableResult
-    public mutating func selectNextTab() -> MacSessionTabMutationResult {
+    public mutating func selectNextTab(
+        evictionProtectedIDs: Set<String> = []
+    ) -> MacSessionTabMutationResult {
         guard !isLocked, tabs.count >= 2 else {
             return MacSessionTabMutationResult(
                 activeTabID: activeTabID,
@@ -454,11 +584,13 @@ public struct MacSessionTabState: Equatable, Sendable {
         }
         let currentIndex = activeTabID.flatMap { id in tabs.firstIndex(where: { $0.id == id }) } ?? 0
         let nextIndex = (currentIndex + 1) % tabs.count
-        return selectTab(id: tabs[nextIndex].id)
+        return selectTab(id: tabs[nextIndex].id, evictionProtectedIDs: evictionProtectedIDs)
     }
 
     @discardableResult
-    public mutating func selectPreviousTab() -> MacSessionTabMutationResult {
+    public mutating func selectPreviousTab(
+        evictionProtectedIDs: Set<String> = []
+    ) -> MacSessionTabMutationResult {
         guard !isLocked, tabs.count >= 2 else {
             return MacSessionTabMutationResult(
                 activeTabID: activeTabID,
@@ -467,7 +599,7 @@ public struct MacSessionTabState: Equatable, Sendable {
         }
         let currentIndex = activeTabID.flatMap { id in tabs.firstIndex(where: { $0.id == id }) } ?? 0
         let prevIndex = (currentIndex - 1 + tabs.count) % tabs.count
-        return selectTab(id: tabs[prevIndex].id)
+        return selectTab(id: tabs[prevIndex].id, evictionProtectedIDs: evictionProtectedIDs)
     }
 
     // MARK: - Close, Close Others & Terminal Preference Removal
@@ -476,7 +608,10 @@ public struct MacSessionTabState: Equatable, Sendable {
     /// When the active tab closes, focuses the neighbor that slides into its slot
     /// (else the preceding tab, else `nil`), matching `apps/web/src/agent/tab-list.ts`.
     @discardableResult
-    public mutating func closeTab(id: String) -> MacSessionTabMutationResult {
+    public mutating func closeTab(
+        id: String,
+        evictionProtectedIDs: Set<String> = []
+    ) -> MacSessionTabMutationResult {
         guard !isLocked, let index = tabs.firstIndex(where: { $0.id == id }) else {
             return MacSessionTabMutationResult(
                 activeTabID: activeTabID,
@@ -495,7 +630,11 @@ public struct MacSessionTabState: Equatable, Sendable {
             } else {
                 let fallbackIndex = min(index, tabs.count - 1)
                 let fallbackID = tabs[fallbackIndex].id
-                evicted = activateAndTouchLRU(id: fallbackID, at: fallbackIndex)
+                evicted = activateAndTouchLRU(
+                    id: fallbackID,
+                    at: fallbackIndex,
+                    evictionProtectedIDs: evictionProtectedIDs
+                )
             }
         }
 
@@ -512,7 +651,8 @@ public struct MacSessionTabState: Equatable, Sendable {
     @discardableResult
     public mutating func closeOtherTabs(
         keeping keepID: String,
-        protectedIDs: Set<String> = []
+        protectedIDs: Set<String> = [],
+        evictionProtectedIDs: Set<String> = []
     ) -> MacSessionTabMutationResult {
         guard !isLocked, tabs.contains(where: { $0.id == keepID }) else {
             return MacSessionTabMutationResult(
@@ -534,7 +674,11 @@ public struct MacSessionTabState: Equatable, Sendable {
 
         var evicted: [String] = []
         if let keepIndex = tabs.firstIndex(where: { $0.id == keepID }) {
-            evicted = activateAndTouchLRU(id: keepID, at: keepIndex)
+            evicted = activateAndTouchLRU(
+                id: keepID,
+                at: keepIndex,
+                evictionProtectedIDs: evictionProtectedIDs
+            )
         }
 
         return MacSessionTabMutationResult(
@@ -548,7 +692,9 @@ public struct MacSessionTabState: Equatable, Sendable {
     /// Closes every open `.terminalSession` tab (used when the user toggles Native PTY
     /// Terminal OFF in Settings).
     @discardableResult
-    public mutating func closeTerminalTabs() -> MacSessionTabMutationResult {
+    public mutating func closeTerminalTabs(
+        evictionProtectedIDs: Set<String> = []
+    ) -> MacSessionTabMutationResult {
         guard !isLocked else { return .empty }
         let terminalIDs = tabs.filter { $0.kind == .terminalSession }.map(\.id)
         guard !terminalIDs.isEmpty else {
@@ -570,7 +716,11 @@ public struct MacSessionTabState: Equatable, Sendable {
                 activeTabID = nil
             } else {
                 let fallbackIdx = min(previousActiveIndex, tabs.count - 1)
-                evicted = activateAndTouchLRU(id: tabs[fallbackIdx].id, at: fallbackIdx)
+                evicted = activateAndTouchLRU(
+                    id: tabs[fallbackIdx].id,
+                    at: fallbackIdx,
+                    evictionProtectedIDs: evictionProtectedIDs
+                )
             }
         }
 
@@ -705,7 +855,11 @@ public struct MacSessionTabState: Equatable, Sendable {
         }
     }
 
-    private mutating func activateAndTouchLRU(id: String, at index: Int) -> [String] {
+    private mutating func activateAndTouchLRU(
+        id: String,
+        at index: Int,
+        evictionProtectedIDs: Set<String> = []
+    ) -> [String] {
         activationClock &+= 1
         tabs[index].lastActivatedTick = activationClock
         activeTabID = id
@@ -713,12 +867,27 @@ public struct MacSessionTabState: Equatable, Sendable {
         connectedTabIDs.removeAll { $0 == id }
         connectedTabIDs.append(id)
 
+        return trimConnectedTabsToCap(
+            activeID: id,
+            evictionProtectedIDs: evictionProtectedIDs
+        )
+    }
+
+    private mutating func trimConnectedTabsToCap(
+        activeID: String?,
+        evictionProtectedIDs: Set<String>
+    ) -> [String] {
         var evicted: [String] = []
         while connectedTabIDs.count > maxConnectedTabs {
-            if let lruIndex = connectedTabIDs.firstIndex(where: { $0 != id }) {
+            if let lruIndex = connectedTabIDs.firstIndex(where: {
+                $0 != activeID && !evictionProtectedIDs.contains($0)
+            }) {
                 let evictedID = connectedTabIDs.remove(at: lruIndex)
                 evicted.append(evictedID)
             } else {
+                // Every remaining connected tab is either active or protected by an
+                // in-flight resume/initial prompt; allow `connectedTabIDs` to exceed
+                // `maxConnectedTabs` briefly until protection ends (PA-440).
                 break
             }
         }

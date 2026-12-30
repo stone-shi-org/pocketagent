@@ -604,7 +604,7 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       every session is listed.
     - Five chats per project and five projects before "Show more", like the web. Active rows never count as hidden.
     - The list setting its selection to nil (selected row collapsed or filtered out) must not close the open chat.
-  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-435, PA-436, PA-437, PA-438, PA-439):** Replaces stacked chat headers and chip strips with a single
+  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-435, PA-436, PA-437, PA-438, PA-439, PA-440):** Replaces stacked chat headers and chip strips with a single
     native macOS window toolbar (`.windowToolbarStyle(.unified(showsTitle: true))`, pure rules in
     `Sources/PocketAgentCore/MacToolbarModel.swift`) paired with a quiet HIG-aligned source-list sidebar + bottom usage
     line (`MacNativeHomeView.swift`, `MacUsageView.swift`, `MacSidebarModel.swift`), the Workspace Inspector **Info** tab
@@ -782,6 +782,15 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         active-server delete/origin edit, last shell window closed, and app termination in `MacAppState` +
         `MacServicesAndDockMenu`), alongside `NativeChatStore`'s command lists, image maps, pending uploaded attachment IDs,
         compaction summaries, prompt history, and suggestions.
+      - *Queued-prompt edit slash-command check (PA-440):* `NativeChatStore.editQueuedPrompt` runs the same slash-command
+        check as a new message (`NativeSlashCommandEngine.validateQueuedCodingPromptEdit` / `validateQueuedPlannerPromptEdit`,
+        delegating to `interceptCodingSessionSend` / `interceptPlannerChatSend`) when opted in via
+        `NativeChatStore.validatesSlashCommandsOnQueuedEdit = true` (enabled on macOS by `MacSessionTabStore` and
+        `MacNativeChatView`; defaults to `false` so iPhone/iPad `PocketAgentUI` behave unchanged). Editing a queued coding
+        follow-up or Pocket Agent prompt to a Full-Web-only, terminal-only, or local command leaves the original queued prompt
+        untouched without cancelling or sending on the server/socket, returns `false`, keeps the user's edit open in
+        `MacNativeChatView`'s sheet, and displays the reason inline; normal prompts and agent-handled slash commands (such as
+        Claude `/compact` or `/review`) pass through.
       - *Additional Part 6 parity shipped in PA-439:* Native `AskUserQuestion` form, collapsible compaction summaries
         preserving `context_compaction.summary` (`MacCompactionSummaryRow`), monospaced `command_output` blocks
         (`MacCommandOutputRow`), Copy / Export Conversation as Markdown (`/export` + window More menu + `Tools` key-window
@@ -830,6 +839,17 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         reconnects seamlessly and restores its draft, staged attachments, and scroll position; **Move to New Window**
         carries the draft, staged attachments, and scroll state in `MacMovedTabWindowPayload` (strictly in RAM) and clears
         the source window's copy immediately.
+      - *In-flight resume & initial-prompt LRU eviction protection (PA-440):* Tabs whose `NativeChatStore` has a finished-chat
+        resume (`POST /api/sessions` / pre-resume attachment upload) or a launch/post-resume first prompt in flight
+        (`hasInFlightResumeOrInitialPrompt`, plus `pendingLaunchPrompts` in `MacSessionTabStore`) are passed in
+        `evictionProtectedIDs` to `MacSessionTabState`. LRU trimming skips protected tabs and may briefly exceed
+        `maxConnectedTabs = 4` when all non-active connected tabs are protected, then automatically trims excess unprotected
+        tabs back down to the cap via `evictExcessConnectedTabs` once the resume or initial prompt finishes or fails.
+        Background resume completion replaces the tab in place without stealing focus (`preserveActiveIfInactive: true`) and
+        delivers the first prompt once via a store-owned `ensureOpenForPendingInitialPrompt` task (unaffected by SwiftUI view
+        switching and reused by `resumeOrOpen`). If a resume or first prompt fails in the background, the draft, staged
+        attachments, and any pre-uploaded attachment IDs remain intact in RAM for return; App Lock, logout, server switch,
+        and server delete still wipe every tab and in-flight task immediately with zero protection bypass.
       - *Web parity, interactions & unsaved-note close guard:* Tabs hold chats (Pocket Agent, coding sessions, transcripts),
         PTY terminals, Notes vaults, and Document Workspaces, deduplicated by host-qualified `FastPathTargetSelection.id`
         (host labels appear on tabs strictly when open tabs span multiple Hub hosts). Single-clicking a sidebar row reuses

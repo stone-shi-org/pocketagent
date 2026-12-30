@@ -88,6 +88,7 @@ public struct MacNativeChatView: View {
     @State private var dictationBaseText: String = ""
     @State private var editingQueuedItem: NativeQueuedPromptItem?
     @State private var editingQueuedDraftText: String = ""
+    @State private var editingQueuedErrorMessage: String?
     @State private var attachmentLoadTask: Task<Void, Never>?
     @State private var scrollToBottomTrigger: UInt64 = 0
     @State private var modelPopoverOpenTrigger: UInt64 = 0
@@ -321,6 +322,7 @@ public struct MacNativeChatView: View {
             }
             chatStore.supportsInPlaceResume = true
             chatStore.preservesStagedAttachmentsInMemory = true
+            chatStore.validatesSlashCommandsOnQueuedEdit = true
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }
@@ -421,6 +423,7 @@ public struct MacNativeChatView: View {
         isTranscriptPinnedToBottom = initialScrollState?.isPinnedToBottom ?? true
         editingQueuedItem = nil
         editingQueuedDraftText = ""
+        editingQueuedErrorMessage = nil
         dictationBaseText = ""
         slashPickerSelectedIndex = 0
         slashPickerDismissedFragment = nil
@@ -1743,6 +1746,7 @@ public struct MacNativeChatView: View {
                 if item.canEdit {
                     Button("Edit") {
                         editingQueuedDraftText = item.text
+                        editingQueuedErrorMessage = nil
                         editingQueuedItem = item
                     }
                     .controlSize(.mini)
@@ -1793,37 +1797,68 @@ public struct MacNativeChatView: View {
                     RoundedRectangle(cornerRadius: 6)
                         .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
                 )
+                .onChange(of: editingQueuedDraftText) { _, _ in
+                    if editingQueuedErrorMessage != nil {
+                        editingQueuedErrorMessage = nil
+                    }
+                }
                 .accessibilityIdentifier("macNativeChat.editQueuedPromptField")
+
+            if let errorText = editingQueuedErrorMessage, !errorText.isEmpty {
+                Text(errorText)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("macNativeChat.editQueuedPromptError")
+            }
 
             HStack {
                 Spacer()
                 Button("Cancel") {
+                    if let shownError = editingQueuedErrorMessage,
+                       chatStore.errorMessage == shownError {
+                        chatStore.clearErrorMessage()
+                    }
                     editingQueuedItem = nil
                     editingQueuedDraftText = ""
+                    editingQueuedErrorMessage = nil
                 }
                 .keyboardShortcut(.escape, modifiers: [])
 
                 Button("Save") {
                     let updated = editingQueuedDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
                     let targetItem = item
-                    editingQueuedItem = nil
-                    editingQueuedDraftText = ""
                     guard !updated.isEmpty else { return }
+                    editingQueuedErrorMessage = nil
                     Task { @MainActor in
-                        await chatStore.editQueuedPrompt(
+                        let saved = await chatStore.editQueuedPrompt(
                             itemID: targetItem.id,
                             newText: updated,
                             profile: profile
                         )
+                        guard !appState.isLocked, !chatStore.requiresWebLogin else { return }
+                        if saved {
+                            editingQueuedItem = nil
+                            editingQueuedDraftText = ""
+                            editingQueuedErrorMessage = nil
+                        } else {
+                            // Keep the user's edit in the editor and show why it could not be queued.
+                            editingQueuedErrorMessage = chatStore.errorMessage ?? "That prompt cannot be queued."
+                        }
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(editingQueuedDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(
+                    editingQueuedDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || chatStore.isMutatingQueue
+                        || appState.isLocked
+                )
                 .accessibilityIdentifier("macNativeChat.saveQueuedPromptButton")
             }
         }
         .padding(16)
-        .frame(width: 440, height: 240)
+        .frame(width: 440)
+        .frame(minHeight: 240)
     }
 
     // MARK: - One Rounded Floating Composer Field (PA-436)

@@ -1163,6 +1163,88 @@ public enum NativeSlashCommandEngine {
         }
     }
 
+    /// Validates whether `text` can be saved into a queued coding-session follow-up prompt
+    /// without smuggling a Full-Web-only, terminal-only, or local slash command as plain text
+    /// (PA-440). Returns `nil` when the prompt passes through to the agent, or a user-facing
+    /// rejection reason when it cannot be queued.
+    public static func validateQueuedCodingPromptEdit(
+        text: String,
+        agentID: String?,
+        sessionAlive: Bool,
+        bootResuming: Bool,
+        artifactsSupported: Bool,
+        hasArtifacts: Bool,
+        effectiveCommands: [NativeSlashCommandInfo]
+    ) -> String? {
+        let result = interceptCodingSessionSend(
+            text: text,
+            hasAttachments: false,
+            agentID: agentID,
+            sessionAlive: sessionAlive,
+            bootResuming: bootResuming,
+            artifactsSupported: artifactsSupported,
+            hasArtifacts: hasArtifacts,
+            effectiveCommands: effectiveCommands
+        )
+        return queuedEditRejectionReason(for: result, rawText: text)
+    }
+
+    /// Validates whether `text` can be saved into a queued Pocket Agent follow-up prompt
+    /// (PA-440). Returns `nil` when allowed, or a user-facing rejection reason for Full-Web-only
+    /// and local slash commands that cannot be queued.
+    public static func validateQueuedPlannerPromptEdit(
+        text: String,
+        isBusy: Bool
+    ) -> String? {
+        // Check known Pocket Agent commands first with `isBusy: false` so Full-Web-only
+        // commands like `/context` report their specific reason even while a turn is busy.
+        let unbusyResult = interceptPlannerChatSend(
+            text: text,
+            hasAttachments: false,
+            isBusy: false
+        )
+        if let reason = queuedEditRejectionReason(for: unbusyResult, rawText: text) {
+            return reason
+        }
+        if isBusy {
+            let busyResult = interceptPlannerChatSend(
+                text: text,
+                hasAttachments: false,
+                isBusy: true
+            )
+            return queuedEditRejectionReason(for: busyResult, rawText: text)
+        }
+        return nil
+    }
+
+    private static func queuedEditRejectionReason(
+        for result: NativeSlashCommandInterceptResult,
+        rawText: String
+    ) -> String? {
+        switch result {
+        case .passThrough:
+            return nil
+        case .fullWebOnly(_, let reason),
+             .terminalOnly(_, let reason),
+             .blocked(_, let reason):
+            return reason
+        case .serverLocalCommand(let name, _):
+            return "/\(name) cannot be queued — run it directly from the composer."
+        case .nativeArtifact,
+             .nativeModelPicker,
+             .nativeModePicker,
+             .nativeCopyLastReply,
+             .nativeExportMarkdown,
+             .nativeNewSession,
+             .nativePlannerClear,
+             .nativePlannerCompact,
+             .nativePlannerMcp,
+             .nativePlannerAttach:
+            let cmdName = parseInvocation(rawText)?.name ?? "command"
+            return "/\(cmdName) cannot be queued — run it directly from the composer."
+        }
+    }
+
     // MARK: - Private Helpers
 
     private static func matchRank(_ command: NativeSlashCommandInfo, needle: String) -> Int? {

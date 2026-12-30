@@ -5605,7 +5605,8 @@ public struct MacShellWindowView: View {
             newTarget: newTarget,
             initialPrompt: pendingPrompt,
             initialAttachmentIDs: pendingAttachmentIDs,
-            profileID: profile.id
+            profileID: profile.id,
+            profile: profile
         )
         fastPathRouter.selectNativeTarget(tabStore.activeTarget)
         syncFastPathBridgeAndTitle()

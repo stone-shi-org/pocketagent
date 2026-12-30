@@ -572,6 +572,10 @@ public final class NativeChatStore: ObservableObject {
     @Published public private(set) var conversationMetadata: NativeChatConversationMetadata?
     @Published public private(set) var hasLoadedSessionOrConvMetadata: Bool = false
     @Published public private(set) var isResumingSession: Bool = false
+    /// True while a launch or post-resume initial prompt is staged or in flight on this
+    /// store (PA-440). Observed by macOS tab pooling so the tab stays protected from LRU
+    /// eviction until delivery succeeds or fails.
+    @Published public private(set) var hasPendingInitialPrompt: Bool = false
     @Published public private(set) var liveSlashCommands: [NativeSlashCommandInfo] = []
     @Published public private(set) var commandsLive: Bool = false
     @Published public private(set) var cachedAgentCommands: NativeCachedAgentCommands = .empty
@@ -591,6 +595,10 @@ public final class NativeChatStore: ObservableObject {
     /// (PA-437 / PA-439). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) preserve
     /// their exact single-store behavior and clear attachment state on chat switch.
     public var preservesStagedAttachmentsInMemory: Bool = false
+    /// Opt-in flag enabling slash-command interception on queued-prompt edits so
+    /// Full-Web-only, terminal-only, and local commands are never queued as plain text
+    /// (PA-440). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) behave as before.
+    public var validatesSlashCommandsOnQueuedEdit: Bool = false
     @Published public private(set) var contextUsage: NativeContextUsage?
     @Published public private(set) var rateLimit: NativeRateLimitInfo?
     @Published public private(set) var touchedFiles: [String] = []
@@ -649,6 +657,9 @@ public final class NativeChatStore: ObservableObject {
     private var activeTurnTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var metadataRefreshTask: Task<Void, Never>?
+    private var inFlightLaunchOpenTask: Task<Void, Never>?
+    private var inFlightLaunchOpenID: UInt64 = 0
+    private var inFlightLaunchOpenTarget: (profileID: UUID, targetID: String)?
     private var structuredSocket: NativeStructuredSessionSocket?
     private var lastStructuredSeq: Int = 0
     private var lastStructuredEpoch: String?
@@ -670,7 +681,14 @@ public final class NativeChatStore: ObservableObject {
     /// Strictly memory-only, single-use initial prompt handed off from `NativeNewSessionSheet`
     /// (PA-393) or finished-session resume (PA-439). Wiped immediately on App Lock, logout,
     /// server switch, or deletion.
-    private var pendingLaunchInitialPrompt: (profileID: UUID, targetID: String, text: String, attachmentIDs: [String])?
+    private var pendingLaunchInitialPrompt: (profileID: UUID, targetID: String, text: String, attachmentIDs: [String])? {
+        didSet {
+            let next = (pendingLaunchInitialPrompt != nil)
+            if hasPendingInitialPrompt != next {
+                hasPendingInitialPrompt = next
+            }
+        }
+    }
     private var transcriptAgentSessionID: String?
     private var transcriptCwd: String?
     private var latestTurnID: String?
@@ -753,6 +771,7 @@ public final class NativeChatStore: ObservableObject {
         observerTask?.cancel()
         activeTurnTask?.cancel()
         metadataRefreshTask?.cancel()
+        inFlightLaunchOpenTask?.cancel()
         structuredSocket?.close()
         deferredCloseAfterLockRestoreSocket?.close()
     }
@@ -832,6 +851,14 @@ public final class NativeChatStore: ObservableObject {
     public var isBootResuming: Bool {
         if case .bootResuming = resumeState { return true }
         return false
+    }
+
+    /// True while an in-place resume (`POST /api/sessions` / pre-resume attachment upload)
+    /// or a launch/post-resume initial prompt is still in flight (PA-440).
+    /// Always `false` when locked.
+    public var hasInFlightResumeOrInitialPrompt: Bool {
+        guard !isLocked else { return false }
+        return isResumingSession || resumeFlightGuard.isInFlight || hasPendingInitialPrompt
     }
 
     public var effectiveAgentID: String? {
@@ -1284,6 +1311,51 @@ public final class NativeChatStore: ObservableObject {
         highlightedTimelineItemID = nil
     }
 
+    /// Starts `open` in a store-owned task when a launch or post-resume initial prompt is
+    /// staged for `(profile.id, newTarget.id)`, so switching macOS tabs (which cancels
+    /// SwiftUI `.task`) or completing a resume while the tab is in the background never
+    /// interrupts or duplicates first-prompt delivery (PA-440). Cancelled immediately on
+    /// App Lock, logout, server switch, server delete, or tab close.
+    @discardableResult
+    public func ensureOpenForPendingInitialPrompt(
+        target newTarget: FastPathTargetSelection,
+        profile: ServerProfile,
+        attachView: Bool = false
+    ) -> Bool {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked),
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let pending = pendingLaunchInitialPrompt,
+              pending.profileID == profile.id,
+              pending.targetID == newTarget.id else {
+            return false
+        }
+        if let existing = inFlightLaunchOpenTarget,
+           existing.profileID == profile.id,
+           existing.targetID == newTarget.id,
+           inFlightLaunchOpenTask != nil {
+            if attachView {
+                isViewAttached = true
+            }
+            return true
+        }
+        inFlightLaunchOpenTask?.cancel()
+        inFlightLaunchOpenID &+= 1
+        let myOpenID = inFlightLaunchOpenID
+        inFlightLaunchOpenTarget = (profileID: profile.id, targetID: newTarget.id)
+        inFlightLaunchOpenTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.inFlightLaunchOpenID == myOpenID {
+                    self.inFlightLaunchOpenTask = nil
+                    self.inFlightLaunchOpenTarget = nil
+                }
+            }
+            await self.openInternal(target: newTarget, profile: profile, attachView: attachView)
+        }
+        return true
+    }
+
     /// Re-attaches a SwiftUI view to an already-warm connected tab store without
     /// wiping `timeline` or restarting the stream, falling back to `open(target:profile:)`
     /// when the store is cold, on a different profile/target, or requires reload (PA-437).
@@ -1300,14 +1372,47 @@ public final class NativeChatStore: ObservableObject {
             await open(target: newTarget, profile: nil)
             return
         }
+        // If an initial-prompt open is already in flight in a store-owned task for this
+        // exact target, attach the view and await its completion without restarting `open`
+        // or duplicating first-prompt delivery.
+        if let existing = inFlightLaunchOpenTarget,
+           existing.profileID == profile.id,
+           existing.targetID == newTarget.id,
+           let task = inFlightLaunchOpenTask {
+            isViewAttached = true
+            await task.value
+            guard !Task.isCancelled, !isLocked, isViewAttached else { return }
+            applyPendingJumpTargetIfMatching(profileID: profile.id, targetID: newTarget.id)
+            Task { [service] in
+                await service.markRead(profile: profile, target: newTarget)
+            }
+            return
+        }
+
         let isSameTarget = activeProfile?.id == profile.id && target?.id == newTarget.id
-        let hasPendingInitialPrompt = pendingLaunchInitialPrompt?.profileID == profile.id
+        let hasMatchingPendingPrompt = pendingLaunchInitialPrompt?.profileID == profile.id
             && pendingLaunchInitialPrompt?.targetID == newTarget.id
+        if hasMatchingPendingPrompt {
+            if ensureOpenForPendingInitialPrompt(target: newTarget, profile: profile, attachView: true),
+               let task = inFlightLaunchOpenTask {
+                await task.value
+            }
+            return
+        }
+
+        // Returning to a tab whose Phase 1 resume (`POST /api/sessions`) is still in flight
+        // must reuse the live store untouched rather than tearing down `resumeFlightGuard`.
+        if isSameTarget && !requiresWebLogin && (isResumingSession || resumeFlightGuard.isInFlight) {
+            target = newTarget
+            isViewAttached = true
+            return
+        }
+
+        let hasLoadedEndedState = !sessionIsLive && hasLoadedSessionOrConvMetadata
         let canReuseWarm = isSameTarget
-            && !hasPendingInitialPrompt
             && !isLoadingHistory
             && !requiresWebLogin
-            && (isConnectedStream || isReconnecting || isStreaming || !timeline.isEmpty || isStreamClosedForSessionEnd)
+            && (isConnectedStream || isReconnecting || isStreaming || !timeline.isEmpty || isStreamClosedForSessionEnd || hasLoadedEndedState)
 
         guard canReuseWarm else {
             await open(target: newTarget, profile: profile)
@@ -1338,6 +1443,10 @@ public final class NativeChatStore: ObservableObject {
     ) {
         stateGeneration &+= 1
         activeConnectionID &+= 1
+        inFlightLaunchOpenID &+= 1
+        inFlightLaunchOpenTask?.cancel()
+        inFlightLaunchOpenTask = nil
+        inFlightLaunchOpenTarget = nil
         teardownActiveStreams(deferSessionEditSocketClose: deferSessionEditSocketClose)
         if clearPromptQueueStore {
             promptQueueStore.clearAll()
@@ -1595,6 +1704,14 @@ public final class NativeChatStore: ObservableObject {
         target newTarget: FastPathTargetSelection,
         profile: ServerProfile?
     ) async {
+        await openInternal(target: newTarget, profile: profile, attachView: true)
+    }
+
+    private func openInternal(
+        target newTarget: FastPathTargetSelection,
+        profile: ServerProfile?,
+        attachView: Bool
+    ) async {
         guard AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked),
               AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked) else {
             clearAll()
@@ -1624,7 +1741,7 @@ public final class NativeChatStore: ObservableObject {
         let switchingChat = activeProfile?.id != profile.id || target?.id != newTarget.id
         activeProfile = profile
         target = newTarget
-        isViewAttached = true
+        isViewAttached = attachView
         let sessionKey = NativePromptSessionKey(profileID: profile.id, targetID: newTarget.id)
         let restoredDraft = promptQueueStore.draft(for: sessionKey)
         setDraftTextWithoutPersisting(restoredDraft)
@@ -1714,9 +1831,11 @@ public final class NativeChatStore: ObservableObject {
             }
             isLoadingHistory = false
             highlightedTimelineItemID = nil
-            applyPendingJumpTargetIfMatching(profileID: profile.id, targetID: newTarget.id)
-            Task { [service] in
-                await service.markRead(profile: profile, target: newTarget)
+            if isViewAttached {
+                applyPendingJumpTargetIfMatching(profileID: profile.id, targetID: newTarget.id)
+                Task { [service] in
+                    await service.markRead(profile: profile, target: newTarget)
+                }
             }
             scheduleHeaderMetadataRefresh(profile: profile, target: newTarget, generation: capturedGen)
         } catch let err as NativeChatError where err == .unauthorized {
@@ -1728,10 +1847,11 @@ public final class NativeChatStore: ObservableObject {
             return
         } catch let err as NativeChatError where Self.isNotFoundError(err) {
             guard !isLocked, stateGeneration == capturedGen else { return }
-            if pendingLaunchInitialPrompt?.profileID == profile.id,
-               pendingLaunchInitialPrompt?.targetID == newTarget.id {
-                pendingLaunchInitialPrompt = nil
-            }
+            restoreUnconsumedLaunchPromptToDraftIfMatching(
+                profile: profile,
+                targetID: newTarget.id,
+                generation: capturedGen
+            )
             isLoadingHistory = false
             isStreamClosedForSessionEnd = true
             errorMessage = err.errorDescription
@@ -2169,9 +2289,6 @@ public final class NativeChatStore: ObservableObject {
                     resumeFlightGuard.finish()
                     return
                 }
-                resumeFlightGuard.finish()
-                isResumingSession = false
-                isSending = false
                 recordSentPromptHistory(text)
                 clearPendingLaunchPromptIfMatching(launchPrompt)
                 clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
@@ -2194,8 +2311,16 @@ public final class NativeChatStore: ObservableObject {
                     isLive: true,
                     skipPermissionsEnabled: created.skipPermissionsEnabled
                 )
+                // Hand off to the new live tab BEFORE clearing `isResumingSession` so there
+                // is zero eviction-protection gap between Phase 1 (resume) and Phase 2
+                // (first-prompt delivery on the new live tab) (PA-440).
                 if let onSessionResumed {
                     onSessionResumed(oldTargetID, newTarget, text, uploadedIDs)
+                    resumeFlightGuard.finish()
+                    if stateGeneration == capturedGen {
+                        isResumingSession = false
+                        isSending = false
+                    }
                 } else {
                     queueInitialPromptForLaunch(
                         text,
@@ -2203,6 +2328,9 @@ public final class NativeChatStore: ObservableObject {
                         targetID: newTarget.id,
                         attachmentIDs: uploadedIDs
                     )
+                    resumeFlightGuard.finish()
+                    isResumingSession = false
+                    isSending = false
                     await open(target: newTarget, profile: profile)
                 }
             } catch let err as NativeChatError where err == .unauthorized {
@@ -2483,17 +2611,49 @@ public final class NativeChatStore: ObservableObject {
         return promptQueueStore.canMove(itemID: itemID, direction: direction, for: key)
     }
 
+    /// Returns a user-facing rejection reason if `newText` is a Full-Web-only, terminal-only,
+    /// or local slash command that cannot be queued on the active chat target, or `nil` when
+    /// it can be queued safely (PA-440).
+    public func queuedPromptEditRejectionReason(for newText: String) -> String? {
+        guard !isLocked, let target else { return nil }
+        switch target {
+        case .plannerChat:
+            return NativeSlashCommandEngine.validateQueuedPlannerPromptEdit(
+                text: newText,
+                isBusy: isStreaming
+            )
+        case .codingSession, .conversation:
+            return NativeSlashCommandEngine.validateQueuedCodingPromptEdit(
+                text: newText,
+                agentID: effectiveAgentID,
+                sessionAlive: sessionIsLive,
+                bootResuming: isBootResuming,
+                artifactsSupported: artifactsSupported,
+                hasArtifacts: artifactsTotalCount > 0,
+                effectiveCommands: effectiveSlashCommandsResolution.commands
+            )
+        case .notesVault, .docWorkspace, .terminalSession:
+            return nil
+        }
+    }
+
+    @discardableResult
     public func editQueuedPrompt(
         itemID: String,
         newText: String,
         profile: ServerProfile?
-    ) async {
+    ) async -> Bool {
         guard !isLocked,
               AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked),
               let profile,
               let target,
               let key = activeSessionKey else {
-            return
+            return false
+        }
+        if validatesSlashCommandsOnQueuedEdit,
+           let rejectionReason = queuedPromptEditRejectionReason(for: newText) {
+            errorMessage = rejectionReason
+            return false
         }
         let capturedGen = stateGeneration
         errorMessage = nil
@@ -2536,7 +2696,7 @@ public final class NativeChatStore: ObservableObject {
                 let capturedSocket = structuredSocket
                 if editingSessionServerItem && capturedSocket == nil {
                     errorMessage = NativeChatError.networkError("Session stream is not connected.").errorDescription
-                    return
+                    return false
                 }
                 if editingSessionServerItem {
                     inFlightSessionServerEditSocket = capturedSocket
@@ -2586,21 +2746,25 @@ public final class NativeChatStore: ObservableObject {
                     }
                 )
             case .conversation, .notesVault, .docWorkspace, .terminalSession:
-                break
+                return false
             }
+            guard !isLocked, stateGeneration == capturedGen else { return false }
+            return true
         } catch let err as NativeChatError where err == .unauthorized {
-            guard !isLocked, stateGeneration == capturedGen else { return }
+            guard !isLocked, stateGeneration == capturedGen else { return false }
             clearAll()
             requiresWebLogin = true
             onUnauthorized?()
+            return false
         } catch {
-            guard !isLocked, stateGeneration == capturedGen else { return }
+            guard !isLocked, stateGeneration == capturedGen else { return false }
             let recovered = promptQueueStore.draft(for: key)
             if !recovered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, recovered != draftText {
                 setDraftTextWithoutPersisting(recovered)
                 draftRecoveredBanner = true
             }
             errorMessage = error.localizedDescription
+            return false
         }
     }
 

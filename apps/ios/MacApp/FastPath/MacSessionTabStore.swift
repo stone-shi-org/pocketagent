@@ -100,6 +100,7 @@ public final class MacSessionTabStore: ObservableObject {
         )
         chat.supportsInPlaceResume = true
         chat.preservesStagedAttachmentsInMemory = true
+        chat.validatesSlashCommandsOnQueuedEdit = true
         chat.setLocked(isLocked)
         chat.configureNetworkOnlineProvider(networkOnlineProvider)
         self.fallbackChatStore = chat
@@ -229,6 +230,18 @@ public final class MacSessionTabStore: ObservableObject {
         for store in docWorkspacesStores.values { store.onUnauthorized = handler }
     }
 
+    /// Tab IDs protected from LRU eviction because a finished-chat resume
+    /// (`POST /api/sessions` / pre-resume attachment upload) or launch/post-resume
+    /// first prompt is currently in flight (PA-440). Always empty while locked.
+    public var evictionProtectedTabIDs: Set<String> {
+        guard !state.isLocked else { return [] }
+        var protected = Set(pendingLaunchPrompts.keys)
+        for (tabID, store) in chatStores where store.hasInFlightResumeOrInitialPrompt {
+            protected.insert(tabID)
+        }
+        return protected
+    }
+
     // MARK: - Tab Mutations
 
     @discardableResult
@@ -236,7 +249,12 @@ public final class MacSessionTabStore: ObservableObject {
         _ target: FastPathTargetSelection,
         protectedPreviewIDs: Set<String> = []
     ) -> MacSessionTabMutationResult {
-        let result = state.openPreview(target, protectedPreviewIDs: protectedPreviewIDs)
+        let evictionProtected = evictionProtectedTabIDs
+        let result = state.openPreview(
+            target,
+            protectedPreviewIDs: protectedPreviewIDs.union(evictionProtected),
+            evictionProtectedIDs: evictionProtected
+        )
         applyMutation(result)
         return result
     }
@@ -246,7 +264,11 @@ public final class MacSessionTabStore: ObservableObject {
         _ target: FastPathTargetSelection,
         initialScrollState: MacTabScrollState? = nil
     ) -> MacSessionTabMutationResult {
-        let result = state.openPermanent(target, initialScrollState: initialScrollState)
+        let result = state.openPermanent(
+            target,
+            initialScrollState: initialScrollState,
+            evictionProtectedIDs: evictionProtectedTabIDs
+        )
         if let initialScrollState {
             liveScrollStates[target.id] = initialScrollState
         }
@@ -261,14 +283,16 @@ public final class MacSessionTabStore: ObservableObject {
 
     /// Replaces a finished coding session or `.conversation` tab in place with a newly
     /// resumed live coding session, staging the user's prompt & uploaded attachment IDs
-    /// strictly in RAM so the new tab sends them immediately upon connecting (PA-439).
+    /// strictly in RAM so the new tab sends them immediately upon connecting — even if
+    /// the resume completed while the tab was in the background (PA-439 / PA-440).
     @discardableResult
     public func replaceTabWithResumedSession(
         oldTabID: String,
         newTarget: FastPathTargetSelection,
         initialPrompt: String,
         initialAttachmentIDs: [String] = [],
-        profileID: UUID
+        profileID: UUID,
+        profile: ServerProfile? = nil
     ) -> MacSessionTabMutationResult {
         guard !state.isLocked,
               AppLockPolicy.allowsFastPathNetworkActivity(isLocked: state.isLocked) else {
@@ -282,28 +306,60 @@ public final class MacSessionTabStore: ObservableObject {
                 attachmentIDs: initialAttachmentIDs
             )
         }
-        let result = state.replaceTab(id: oldTabID, with: newTarget)
+        var protected = evictionProtectedTabIDs
+        protected.remove(oldTabID)
+        protected.insert(newTarget.id)
+        let result = state.replaceTab(
+            id: oldTabID,
+            with: newTarget,
+            evictionProtectedIDs: protected,
+            preserveActiveIfInactive: profile != nil
+        )
         applyMutation(result, profileIDForDraftCleanup: profileID)
+        if let profile, state.tab(id: newTarget.id) != nil {
+            let newStore = ensureChatStore(for: newTarget.id)
+            let isForeground = (state.activeTabID == newTarget.id)
+            newStore.ensureOpenForPendingInitialPrompt(
+                target: newTarget,
+                profile: profile,
+                attachView: isForeground
+            )
+        }
+        return result
+    }
+
+    /// Trims connected tabs back down to `state.maxConnectedTabs` once an in-flight
+    /// resume or initial prompt completes or fails (PA-440).
+    @discardableResult
+    public func evictExcessConnectedTabsIfNeeded() -> MacSessionTabMutationResult {
+        guard !state.isLocked, state.connectedTabIDs.count > state.maxConnectedTabs else {
+            return MacSessionTabMutationResult(
+                activeTabID: state.activeTabID,
+                connectedTabIDs: state.connectedTabIDs
+            )
+        }
+        let result = state.evictExcessConnectedTabs(evictionProtectedIDs: evictionProtectedTabIDs)
+        applyMutation(result)
         return result
     }
 
     @discardableResult
     public func selectTab(id: String) -> MacSessionTabMutationResult {
-        let result = state.selectTab(id: id)
+        let result = state.selectTab(id: id, evictionProtectedIDs: evictionProtectedTabIDs)
         applyMutation(result)
         return result
     }
 
     @discardableResult
     public func selectNextTab() -> MacSessionTabMutationResult {
-        let result = state.selectNextTab()
+        let result = state.selectNextTab(evictionProtectedIDs: evictionProtectedTabIDs)
         applyMutation(result)
         return result
     }
 
     @discardableResult
     public func selectPreviousTab() -> MacSessionTabMutationResult {
-        let result = state.selectPreviousTab()
+        let result = state.selectPreviousTab(evictionProtectedIDs: evictionProtectedTabIDs)
         applyMutation(result)
         return result
     }
@@ -314,7 +370,7 @@ public final class MacSessionTabStore: ObservableObject {
         profileID: UUID? = nil,
         clearDraft: Bool = true
     ) -> MacSessionTabMutationResult {
-        let result = state.closeTab(id: id)
+        let result = state.closeTab(id: id, evictionProtectedIDs: evictionProtectedTabIDs)
         applyMutation(result, profileIDForDraftCleanup: clearDraft ? profileID : nil)
         return result
     }
@@ -325,14 +381,18 @@ public final class MacSessionTabStore: ObservableObject {
         protectedIDs: Set<String> = [],
         profileID: UUID? = nil
     ) -> MacSessionTabMutationResult {
-        let result = state.closeOtherTabs(keeping: keepID, protectedIDs: protectedIDs)
+        let result = state.closeOtherTabs(
+            keeping: keepID,
+            protectedIDs: protectedIDs,
+            evictionProtectedIDs: evictionProtectedTabIDs
+        )
         applyMutation(result, profileIDForDraftCleanup: profileID)
         return result
     }
 
     @discardableResult
     public func closeTerminalTabs() -> MacSessionTabMutationResult {
-        let result = state.closeTerminalTabs()
+        let result = state.closeTerminalTabs(evictionProtectedIDs: evictionProtectedTabIDs)
         applyMutation(result)
         return result
     }
@@ -838,6 +898,7 @@ public final class MacSessionTabStore: ObservableObject {
         )
         store.supportsInPlaceResume = true
         store.preservesStagedAttachmentsInMemory = true
+        store.validatesSlashCommandsOnQueuedEdit = true
         store.setLocked(state.isLocked)
         store.setAuthenticated(isAuthenticated)
         store.configureNetworkOnlineProvider(networkOnlineProvider)
@@ -860,6 +921,25 @@ public final class MacSessionTabStore: ObservableObject {
         }
         chatStores[tabID] = store
         observeStore(store, for: tabID)
+        let resumeToken = store.$isResumingSession
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] isResuming in
+                guard !isResuming else { return }
+                Task { @MainActor [weak self] in
+                    self?.evictExcessConnectedTabsIfNeeded()
+                }
+            }
+        let initialPromptToken = store.$hasPendingInitialPrompt
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] hasPending in
+                guard !hasPending else { return }
+                Task { @MainActor [weak self] in
+                    self?.evictExcessConnectedTabsIfNeeded()
+                }
+            }
+        storeCancellables[tabID, default: []].append(contentsOf: [resumeToken, initialPromptToken])
         return store
     }
 
