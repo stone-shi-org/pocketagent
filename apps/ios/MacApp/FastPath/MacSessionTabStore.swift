@@ -501,6 +501,38 @@ public final class MacSessionTabStore: ObservableObject {
         return promptQueueStore.stagedAttachments(for: key)
     }
 
+    public func prefillUploadedAttachmentIDsInMemory(
+        _ ids: [String],
+        profileID: UUID,
+        targetID: String
+    ) {
+        guard !state.isLocked, !ids.isEmpty else { return }
+        if let existing = chatStores[targetID] {
+            existing.prefillUploadedAttachmentIDsInMemory(ids, profileID: profileID, targetID: targetID)
+        } else {
+            let key = NativePromptSessionKey(profileID: profileID, targetID: targetID)
+            var merged = promptQueueStore.uploadedAttachmentIDs(for: key)
+            for raw in ids {
+                let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty, !merged.contains(id) else { continue }
+                merged.append(id)
+            }
+            promptQueueStore.saveUploadedAttachmentIDs(merged, for: key)
+        }
+    }
+
+    public func pendingUploadedAttachmentIDs(
+        forProfileID profileID: UUID,
+        targetID: String
+    ) -> [String] {
+        guard !state.isLocked else { return [] }
+        let key = NativePromptSessionKey(profileID: profileID, targetID: targetID)
+        if let existing = chatStores[targetID], existing.activeSessionKey == key {
+            return existing.pendingUploadedAttachmentIDs
+        }
+        return promptQueueStore.uploadedAttachmentIDs(for: key)
+    }
+
     public func requestJumpToTurn(
         profileID: UUID,
         targetID: String,
@@ -748,6 +780,7 @@ public final class MacSessionTabStore: ObservableObject {
             let key = NativePromptSessionKey(profileID: profileID, targetID: id)
             promptQueueStore.clearDraft(for: key)
             promptQueueStore.clearStagedAttachments(for: key)
+            promptQueueStore.clearUploadedAttachmentIDs(for: key)
         }
         if let terminal = terminalStores.removeValue(forKey: id) {
             terminal.disconnectAndWipe()

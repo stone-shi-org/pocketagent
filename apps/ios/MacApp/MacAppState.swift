@@ -111,6 +111,7 @@ public struct MacMovedTabWindowPayload: Sendable {
     public let target: FastPathTargetSelection
     public let draftText: String?
     public let stagedAttachments: [NativeChatComposerAttachment]
+    public let pendingUploadedAttachmentIDs: [String]
     public let scrollState: MacTabScrollState?
 
     public init(
@@ -118,12 +119,14 @@ public struct MacMovedTabWindowPayload: Sendable {
         target: FastPathTargetSelection,
         draftText: String? = nil,
         stagedAttachments: [NativeChatComposerAttachment] = [],
+        pendingUploadedAttachmentIDs: [String] = [],
         scrollState: MacTabScrollState? = nil
     ) {
         self.profileID = profileID
         self.target = target
         self.draftText = draftText
         self.stagedAttachments = stagedAttachments
+        self.pendingUploadedAttachmentIDs = pendingUploadedAttachmentIDs
         self.scrollState = scrollState
     }
 }

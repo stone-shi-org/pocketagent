@@ -40,6 +40,20 @@ public struct NativePromptStagedAttachments: Equatable, Sendable {
     }
 }
 
+/// Already-uploaded attachment IDs retained strictly in memory when the first prompt
+/// after resuming a finished chat fails, so tab switches, LRU eviction/reconnection,
+/// and Move to New Window never lose them before retry (PA-439).
+/// Never written to disk, `UserDefaults`, App Group, iCloud, Spotlight, or logs.
+public struct NativePromptUploadedAttachmentIDs: Equatable, Hashable, Sendable {
+    public let ids: [String]
+    public let updatedAt: Date
+
+    public init(ids: [String], updatedAt: Date = Date()) {
+        self.ids = ids
+        self.updatedAt = updatedAt
+    }
+}
+
 /// Wire mirror of `QueuedPromptSummary` (`packages/protocol/src/agent-events.ts`)
 /// returned by Pocket Agent `POST /api/planner/chats/:id/queue`, `GET /api/planner/chats/:id`,
 /// and SSE `prompt_queue` events.
@@ -223,6 +237,7 @@ public final class NativePromptQueueStore: ObservableObject {
 
     @Published public private(set) var draftsBySession: [NativePromptSessionKey: NativePromptDraft] = [:]
     @Published public private(set) var stagedAttachmentsBySession: [NativePromptSessionKey: NativePromptStagedAttachments] = [:]
+    @Published public private(set) var uploadedAttachmentIDsBySession: [NativePromptSessionKey: NativePromptUploadedAttachmentIDs] = [:]
     @Published public private(set) var queuesBySession: [NativePromptSessionKey: [NativeQueuedPromptItem]] = [:]
     @Published public private(set) var isLocked: Bool = false
     @Published public private(set) var isMutatingQueue: Bool = false
@@ -258,6 +273,7 @@ public final class NativePromptQueueStore: ObservableObject {
         stateGeneration &+= 1
         draftsBySession.removeAll()
         stagedAttachmentsBySession.removeAll()
+        uploadedAttachmentIDsBySession.removeAll()
         queuesBySession.removeAll()
         isMutatingQueue = false
         lastQueueError = nil
@@ -378,6 +394,66 @@ public final class NativePromptQueueStore: ObservableObject {
 
     public var stagedAttachmentSessionCount: Int {
         isLocked ? 0 : stagedAttachmentsBySession.count
+    }
+
+    // MARK: - Per-Session In-Memory Uploaded Attachment ID Recovery (PA-439)
+
+    /// Retains already-uploaded attachment IDs (e.g., from a failed post-resume send)
+    /// strictly in memory while unlocked so tab switches, LRU eviction/reconnection, and
+    /// Move to New Window never lose them before retry. Bounded to `maxStoredDraftSessions`
+    /// sessions and `SharePayloadExtractor.maxAttachments` IDs per session; zero disk writes.
+    public func saveUploadedAttachmentIDs(
+        _ ids: [String],
+        for key: NativePromptSessionKey,
+        now: Date = Date()
+    ) {
+        guard AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked) else {
+            return
+        }
+        var deduped: [String] = []
+        deduped.reserveCapacity(min(ids.count, SharePayloadExtractor.maxAttachments))
+        for raw in ids {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !deduped.contains(trimmed) else { continue }
+            deduped.append(trimmed)
+            if deduped.count >= SharePayloadExtractor.maxAttachments {
+                break
+            }
+        }
+        if deduped.isEmpty {
+            uploadedAttachmentIDsBySession.removeValue(forKey: key)
+            return
+        }
+        uploadedAttachmentIDsBySession[key] = NativePromptUploadedAttachmentIDs(
+            ids: deduped,
+            updatedAt: now
+        )
+        if uploadedAttachmentIDsBySession.count > Self.maxStoredDraftSessions {
+            let sorted = uploadedAttachmentIDsBySession.sorted { $0.value.updatedAt < $1.value.updatedAt }
+            let excess = uploadedAttachmentIDsBySession.count - Self.maxStoredDraftSessions
+            for (oldestKey, _) in sorted.prefix(excess) {
+                uploadedAttachmentIDsBySession.removeValue(forKey: oldestKey)
+            }
+        }
+    }
+
+    /// Returns the in-memory retained uploaded attachment IDs for `key`, or `[]` when locked or absent.
+    public func uploadedAttachmentIDs(for key: NativePromptSessionKey) -> [String] {
+        guard !isLocked else { return [] }
+        return uploadedAttachmentIDsBySession[key]?.ids ?? []
+    }
+
+    public func hasUploadedAttachmentIDs(for key: NativePromptSessionKey) -> Bool {
+        guard !isLocked else { return false }
+        return !(uploadedAttachmentIDsBySession[key]?.ids.isEmpty ?? true)
+    }
+
+    public func clearUploadedAttachmentIDs(for key: NativePromptSessionKey) {
+        uploadedAttachmentIDsBySession.removeValue(forKey: key)
+    }
+
+    public var uploadedAttachmentSessionCount: Int {
+        isLocked ? 0 : uploadedAttachmentIDsBySession.count
     }
 
     // MARK: - Queue Inspection

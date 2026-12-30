@@ -9,13 +9,25 @@ final class NativeChatParityTests: XCTestCase {
     private func makeProfile(
         urlString: String = "https://pa.example.com",
         kind: ServerKind = .standalone
-    ) -> ServerProfile {
-        ServerProfile(
+    ) throws -> ServerProfile {
+        try ServerProfile(
             id: UUID(),
             name: "Test Server",
             urlString: urlString,
             kind: kind
         )
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<50 {
+            if condition() { return }
+            await Task.yield()
+        }
+        for _ in 0..<50 {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
     }
 
     // MARK: - Part 1: Latest Button Scroll Policy
@@ -1175,10 +1187,10 @@ final class NativeChatParityTests: XCTestCase {
     // MARK: - Store End-to-End Tests (Replace Semantics, Resume, Failure Retention & Memory-Only Wipe)
 
     @MainActor
-    func testStoreCommandsAvailableReplacesListAndWipesAllMemoryCachesOnLockAndLogout() async {
+    func testStoreCommandsAvailableReplacesListAndWipesAllMemoryCachesOnLockAndLogout() async throws {
         let service = ParityMockChatService()
         let store = NativeChatStore(service: service)
-        let profile = makeProfile()
+        let profile = try makeProfile()
         let target = FastPathTargetSelection.codingSession(
             sessionID: "s-live",
             hostID: nil,
@@ -1299,7 +1311,7 @@ final class NativeChatParityTests: XCTestCase {
             skipPermissionsEnabled: false
         )
         let store = NativeChatStore(service: service)
-        let profile = makeProfile()
+        let profile = try makeProfile()
         let endedTarget = FastPathTargetSelection.codingSession(
             sessionID: "s-ended",
             hostID: "agent-02",
@@ -1313,9 +1325,7 @@ final class NativeChatParityTests: XCTestCase {
         // Default (`supportsInPlaceResume == false`) preserves exact iOS/iPadOS read-only behavior.
         XCTAssertFalse(store.supportsInPlaceResume)
         await store.open(target: endedTarget, profile: profile)
-        for _ in 0..<25 where store.sessionMetadata == nil {
-            await Task.yield()
-        }
+        await waitUntil { store.sessionMetadata != nil }
         store.draftText = "Recovered draft on iOS"
         XCTAssertFalse(store.canResumeInComposer)
         XCTAssertFalse(store.canSendCurrentDraft)
@@ -1340,9 +1350,7 @@ final class NativeChatParityTests: XCTestCase {
         // Opting in (macOS) enables composer resume on both ended sessions and conversations.
         store.supportsInPlaceResume = true
         await store.open(target: endedTarget, profile: profile)
-        for _ in 0..<25 where store.sessionMetadata == nil {
-            await Task.yield()
-        }
+        await waitUntil { store.sessionMetadata != nil }
         XCTAssertTrue(store.canResumeInComposer)
 
         // Pick model & effort before resuming.
@@ -1398,11 +1406,11 @@ final class NativeChatParityTests: XCTestCase {
     }
 
     @MainActor
-    func testStoreResetsSentPromptHistoryOnChatSwitchAndRetainsUploadedAttachmentsOnPostResumeFailure() async {
+    func testStoreResetsSentPromptHistoryOnChatSwitchAndRetainsUploadedAttachmentsOnPostResumeFailure() async throws {
         let service = ParityMockChatService()
         let store = NativeChatStore(service: service)
         store.supportsInPlaceResume = true
-        let profile = makeProfile()
+        let profile = try makeProfile()
 
         let live1 = FastPathTargetSelection.codingSession(
             sessionID: "s-live-a",
@@ -1423,9 +1431,7 @@ final class NativeChatParityTests: XCTestCase {
 
         // 1. Sending on Session A records history; opening Session B resets history.
         await store.open(target: live1, profile: profile)
-        for _ in 0..<50 where !store.isConnectedStream {
-            await Task.yield()
-        }
+        await waitUntil { store.isConnectedStream }
         store.draftText = "Prompt on session A"
         await store.sendDraft(profile: profile)
         XCTAssertEqual(store.sentPromptHistory, ["Prompt on session A"])
@@ -1444,10 +1450,10 @@ final class NativeChatParityTests: XCTestCase {
             attachmentIDs: ["att-uploaded-1"]
         )
         await resumedStore.open(target: live2, profile: profile)
-        for _ in 0..<200 where !resumedStore.isConnectedStream
-            || resumedStore.draftText.isEmpty
-            || resumedStore.pendingUploadedAttachmentIDs.isEmpty {
-            await Task.yield()
+        await waitUntil {
+            resumedStore.isConnectedStream
+                && !resumedStore.draftText.isEmpty
+                && !resumedStore.pendingUploadedAttachmentIDs.isEmpty
         }
         XCTAssertEqual(resumedStore.draftText, "Retry me with attachment")
         XCTAssertEqual(resumedStore.pendingUploadedAttachmentIDs, ["att-uploaded-1"])
@@ -1462,7 +1468,146 @@ final class NativeChatParityTests: XCTestCase {
     }
 
     @MainActor
-    func testStoreBootResumingWaitsAndDoesNotCreateDuplicateSession() async {
+    func testUploadedAttachmentIDsOptInPersistenceAcrossEvictionMoveAndSecurityWipes() async throws {
+        let profile = try makeProfile()
+        let service = ParityMockChatService()
+        service.socket.sendPromptError = NativeChatError.networkError("Socket dropped before send")
+
+        let tab1 = FastPathTargetSelection.codingSession(
+            sessionID: "s-att-1",
+            hostID: nil,
+            title: "Resumed Tab 1",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+        let tab2 = FastPathTargetSelection.codingSession(
+            sessionID: "s-att-2",
+            hostID: nil,
+            title: "Sibling Tab 2",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+        let key1 = NativePromptSessionKey(profileID: profile.id, targetID: tab1.id)
+        let key2 = NativePromptSessionKey(profileID: profile.id, targetID: tab2.id)
+
+        // 1. Default store (`preservesStagedAttachmentsInMemory == false`, iPhone/iPad parity)
+        // keeps uploaded IDs strictly on the active store instance and never persists across chat switches.
+        let defaultQueue = NativePromptQueueStore()
+        let defaultStore = NativeChatStore(service: service, promptQueueStore: defaultQueue)
+        XCTAssertFalse(defaultStore.preservesStagedAttachmentsInMemory)
+        defaultStore.queueInitialPromptForLaunch(
+            "Retry on iOS",
+            profileID: profile.id,
+            targetID: tab1.id,
+            attachmentIDs: ["att-ios-1"]
+        )
+        await defaultStore.open(target: tab1, profile: profile)
+        await waitUntil {
+            defaultStore.isConnectedStream && !defaultStore.pendingUploadedAttachmentIDs.isEmpty
+        }
+        XCTAssertEqual(defaultStore.pendingUploadedAttachmentIDs, ["att-ios-1"])
+        XCTAssertEqual(defaultQueue.uploadedAttachmentSessionCount, 0)
+        XCTAssertTrue(defaultQueue.uploadedAttachmentIDs(for: key1).isEmpty)
+
+        // Switching to tab2 and back clears uploaded IDs without persisting them.
+        await defaultStore.open(target: tab2, profile: profile)
+        XCTAssertTrue(defaultStore.pendingUploadedAttachmentIDs.isEmpty)
+        await defaultStore.open(target: tab1, profile: profile)
+        XCTAssertEqual(defaultStore.draftText, "Retry on iOS")
+        XCTAssertTrue(defaultStore.pendingUploadedAttachmentIDs.isEmpty)
+
+        // Prefill is a no-op and pre-existing queue entries are ignored when opt-in is false.
+        defaultStore.prefillUploadedAttachmentIDsInMemory(["att-ignored"], profileID: profile.id, targetID: tab2.id)
+        XCTAssertTrue(defaultQueue.uploadedAttachmentIDs(for: key2).isEmpty)
+        defaultQueue.saveUploadedAttachmentIDs(["att-preexisting"], for: key2)
+        await defaultStore.open(target: tab2, profile: profile)
+        XCTAssertTrue(defaultStore.pendingUploadedAttachmentIDs.isEmpty)
+
+        // 2. Opted-in macOS store (`preservesStagedAttachmentsInMemory == true`) persists uploaded IDs
+        // per session in `NativePromptQueueStore`, survives LRU eviction & chat switches, and transfers
+        // cleanly to a new window via `prefillUploadedAttachmentIDsInMemory`.
+        let macQueue = NativePromptQueueStore()
+        let macStore = NativeChatStore(service: service, promptQueueStore: macQueue)
+        macStore.supportsInPlaceResume = true
+        macStore.preservesStagedAttachmentsInMemory = true
+        macStore.queueInitialPromptForLaunch(
+            "Retry on macOS",
+            profileID: profile.id,
+            targetID: tab1.id,
+            attachmentIDs: ["att-mac-1", "att-mac-2"]
+        )
+        await macStore.open(target: tab1, profile: profile)
+        await waitUntil {
+            macStore.isConnectedStream && !macStore.pendingUploadedAttachmentIDs.isEmpty
+        }
+        XCTAssertEqual(macStore.pendingUploadedAttachmentIDs, ["att-mac-1", "att-mac-2"])
+        XCTAssertEqual(macQueue.uploadedAttachmentIDs(for: key1), ["att-mac-1", "att-mac-2"])
+
+        // Sibling tab2 has its own uploaded IDs; evicting tab1 preserves both in shared queue store.
+        macQueue.saveUploadedAttachmentIDs(["att-sibling"], for: key2)
+        macStore.disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: true)
+        XCTAssertTrue(macStore.pendingUploadedAttachmentIDs.isEmpty)
+        XCTAssertEqual(macQueue.uploadedAttachmentIDs(for: key1), ["att-mac-1", "att-mac-2"])
+        XCTAssertEqual(macQueue.uploadedAttachmentIDs(for: key2), ["att-sibling"])
+
+        // Reconnecting an evicted tab restores both draft text and uploaded attachment IDs.
+        let reconnected = NativeChatStore(service: service, promptQueueStore: macQueue)
+        reconnected.supportsInPlaceResume = true
+        reconnected.preservesStagedAttachmentsInMemory = true
+        await reconnected.open(target: tab1, profile: profile)
+        await waitUntil { reconnected.isConnectedStream }
+        XCTAssertEqual(reconnected.draftText, "Retry on macOS")
+        XCTAssertEqual(reconnected.pendingUploadedAttachmentIDs, ["att-mac-1", "att-mac-2"])
+
+        // Move to New Window transfers IDs to the destination window queue store and clears source tab1 only.
+        let destQueue = NativePromptQueueStore()
+        let destStore = NativeChatStore(service: service, promptQueueStore: destQueue)
+        destStore.supportsInPlaceResume = true
+        destStore.preservesStagedAttachmentsInMemory = true
+        destStore.prefillDraftInMemory("Retry on macOS", profileID: profile.id, targetID: tab1.id)
+        destStore.prefillUploadedAttachmentIDsInMemory(["att-mac-1", "att-mac-2"], profileID: profile.id, targetID: tab1.id)
+        await destStore.open(target: tab1, profile: profile)
+        await waitUntil { destStore.isConnectedStream }
+        XCTAssertEqual(destStore.pendingUploadedAttachmentIDs, ["att-mac-1", "att-mac-2"])
+
+        macQueue.clearUploadedAttachmentIDs(for: key1)
+        XCTAssertTrue(macQueue.uploadedAttachmentIDs(for: key1).isEmpty)
+        XCTAssertEqual(macQueue.uploadedAttachmentIDs(for: key2), ["att-sibling"])
+
+        // Retrying on the destination window delivers both uploaded IDs and clears the queue entry.
+        service.socket.sendPromptError = nil
+        await destStore.sendDraft(profile: profile)
+        XCTAssertEqual(service.socket.sentPrompts.last?.attachmentIDs, ["att-mac-1", "att-mac-2"])
+        XCTAssertTrue(destStore.pendingUploadedAttachmentIDs.isEmpty)
+        XCTAssertTrue(destQueue.uploadedAttachmentIDs(for: key1).isEmpty)
+
+        // 3. Security wipes: App Lock, logout, server switch, and server delete immediately erase all IDs.
+        macQueue.setLocked(true)
+        XCTAssertTrue(macQueue.uploadedAttachmentIDs(for: key2).isEmpty)
+        XCTAssertEqual(macQueue.uploadedAttachmentSessionCount, 0)
+        // Mutations are refused while locked.
+        macQueue.saveUploadedAttachmentIDs(["att-blocked"], for: key2)
+        macQueue.setLocked(false)
+        XCTAssertTrue(macQueue.uploadedAttachmentIDs(for: key2).isEmpty)
+
+        macQueue.saveUploadedAttachmentIDs(["att-logout"], for: key1)
+        XCTAssertEqual(macQueue.uploadedAttachmentIDs(for: key1), ["att-logout"])
+        macQueue.setAuthenticated(false)
+        XCTAssertTrue(macQueue.uploadedAttachmentIDs(for: key1).isEmpty)
+
+        macQueue.saveUploadedAttachmentIDs(["att-switch"], for: key1)
+        macQueue.handleServerSwitched()
+        XCTAssertTrue(macQueue.uploadedAttachmentIDs(for: key1).isEmpty)
+
+        macQueue.saveUploadedAttachmentIDs(["att-delete"], for: key1)
+        macQueue.handleServerDeleted()
+        XCTAssertTrue(macQueue.uploadedAttachmentIDs(for: key1).isEmpty)
+    }
+
+    @MainActor
+    func testStoreBootResumingWaitsAndDoesNotCreateDuplicateSession() async throws {
         let service = ParityMockChatService()
         service.sessionDetail = NativeChatSessionMetadata(
             id: "s-boot",
@@ -1476,7 +1621,7 @@ final class NativeChatParityTests: XCTestCase {
         )
         let store = NativeChatStore(service: service)
         store.supportsInPlaceResume = true
-        let profile = makeProfile()
+        let profile = try makeProfile()
         let target = FastPathTargetSelection.codingSession(
             sessionID: "s-boot",
             hostID: nil,
@@ -1487,9 +1632,7 @@ final class NativeChatParityTests: XCTestCase {
         )
 
         await store.open(target: target, profile: profile)
-        for _ in 0..<25 where store.sessionMetadata == nil {
-            await Task.yield()
-        }
+        await waitUntil { store.sessionMetadata != nil }
         XCTAssertTrue(store.isBootResuming)
         XCTAssertFalse(store.canResumeInComposer)
         store.draftText = "Hello?"
@@ -1498,10 +1641,10 @@ final class NativeChatParityTests: XCTestCase {
     }
 
     @MainActor
-    func testStoreModelEffortThinkingSwitchingAndQuestionSubmission() async {
+    func testStoreModelEffortThinkingSwitchingAndQuestionSubmission() async throws {
         let service = ParityMockChatService()
         let store = NativeChatStore(service: service)
-        let profile = makeProfile()
+        let profile = try makeProfile()
 
         // 1. Live coding session sends WS model/effort frames and question answers (never without explicitUserAction).
         let codingTarget = FastPathTargetSelection.codingSession(
@@ -1513,9 +1656,7 @@ final class NativeChatParityTests: XCTestCase {
             isLive: true
         )
         await store.open(target: codingTarget, profile: profile)
-        for _ in 0..<50 where !store.isConnectedStream {
-            await Task.yield()
-        }
+        await waitUntil { store.isConnectedStream }
         await store.setModel("claude-sonnet-4-6", profile: profile)
         await store.setEffort("high", profile: profile)
         await store.setEffort(nil, profile: profile)
@@ -1692,7 +1833,7 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
         onClosed: @escaping @Sendable (NativeChatError?) -> Void
     ) async throws -> NativeStructuredSessionSocket {
         onFrame(.attached(
-            status: "idle",
+            status: "running",
             busy: false,
             epoch: "e-1",
             replayEvents: [],

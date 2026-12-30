@@ -736,7 +736,10 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         On success, `MacSessionTabStore.replaceTabWithResumedSession` replaces the tab in place, updates sidebar selection,
         and delivers the prompt + uploaded attachment IDs to the new live session; on failure before or after the resumed
         session opens, draft text, staged attachments, and any already-uploaded attachment IDs
-        (`pendingUploadedAttachmentIDs`, memory-only and cleared on success/discard/chat-switch/wipe) remain intact for
+        (`pendingUploadedAttachmentIDs`, persisted per session strictly in RAM inside `NativePromptQueueStore` and carried
+        by `MacMovedTabWindowPayload` under the macOS opt-in `preservesStagedAttachmentsInMemory` flag so tab switches, LRU
+        eviction/reconnection, and Move to New Window never lose them before retry; cleared on success, discard, tab close,
+        App Lock, logout, server switch, or server delete, while iPhone/iPad keep the default `false`) remain intact for
         retry with the error reason. While `resuming == true` after a server restart, the composer waits instead of creating
         a duplicate session; non-resumable sessions explain why in the status line and placeholder.
       - *Slash commands & local-command interception:* Typing `/` at the start opens `MacSlashCommandPickerView` with name,

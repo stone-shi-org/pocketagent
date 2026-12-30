@@ -5770,6 +5770,7 @@ public struct MacShellWindowView: View {
         }
         let draft = tabStore.draftText(forProfileID: profile.id, targetID: tab.id)
         let attachments = tabStore.stagedAttachments(forProfileID: profile.id, targetID: tab.id)
+        let uploadedAttachmentIDs = tabStore.pendingUploadedAttachmentIDs(forProfileID: profile.id, targetID: tab.id)
         let launchID = UUID()
         appState.stageMovedTabForNewWindow(
             requestID: launchID,
@@ -5778,6 +5779,7 @@ public struct MacShellWindowView: View {
                 target: tab.target,
                 draftText: draft,
                 stagedAttachments: attachments,
+                pendingUploadedAttachmentIDs: uploadedAttachmentIDs,
                 scrollState: tabStore.scrollState(for: tab.id)
             )
         )
@@ -5814,6 +5816,13 @@ public struct MacShellWindowView: View {
         if !payload.stagedAttachments.isEmpty {
             tabStore.prefillStagedAttachmentsInMemory(
                 payload.stagedAttachments,
+                profileID: profile.id,
+                targetID: payload.target.id
+            )
+        }
+        if !payload.pendingUploadedAttachmentIDs.isEmpty {
+            tabStore.prefillUploadedAttachmentIDsInMemory(
+                payload.pendingUploadedAttachmentIDs,
                 profileID: profile.id,
                 targetID: payload.target.id
             )

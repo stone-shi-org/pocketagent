@@ -586,9 +586,10 @@ public final class NativeChatStore: ObservableObject {
     /// (`PocketAgentUI`) preserve their exact read-only ended-session behavior.
     public var supportsInPlaceResume: Bool = false
     /// Opt-in flag enabling strictly in-memory persistence and restoration of staged
-    /// composer attachments via `promptQueueStore` across macOS tab LRU eviction/reconnect
-    /// and Move to New Window (PA-437). Defaults to `false` so iPhone/iPad (`PocketAgentUI`)
-    /// preserve their exact single-store behavior and clear staged attachments on chat switch.
+    /// composer attachments and retained post-resume uploaded attachment IDs via
+    /// `promptQueueStore` across macOS tab LRU eviction/reconnect and Move to New Window
+    /// (PA-437 / PA-439). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) preserve
+    /// their exact single-store behavior and clear attachment state on chat switch.
     public var preservesStagedAttachmentsInMemory: Bool = false
     @Published public private(set) var contextUsage: NativeContextUsage?
     @Published public private(set) var rateLimit: NativeRateLimitInfo?
@@ -719,6 +720,11 @@ public final class NativeChatStore: ObservableObject {
     private func persistActiveStagedAttachmentsInMemory() {
         guard preservesStagedAttachmentsInMemory, !isLocked, let key = activeSessionKey else { return }
         promptQueueStore.saveStagedAttachments(stagedAttachments, for: key)
+    }
+
+    private func persistActiveUploadedAttachmentIDsInMemory() {
+        guard preservesStagedAttachmentsInMemory, !isLocked, let key = activeSessionKey else { return }
+        promptQueueStore.saveUploadedAttachmentIDs(pendingUploadedAttachmentIDs, for: key)
     }
 
     private func syncPublishedQueueFromStore() {
@@ -1260,6 +1266,7 @@ public final class NativeChatStore: ObservableObject {
         if saveActiveDraftFirst && !isLocked {
             persistActiveDraftInMemory()
             persistActiveStagedAttachmentsInMemory()
+            persistActiveUploadedAttachmentIDsInMemory()
         }
         clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
     }
@@ -1599,11 +1606,12 @@ public final class NativeChatStore: ObservableObject {
             return
         }
 
-        // Retain the previous session's unsent draft & staged attachments strictly in
+        // Retain the previous session's unsent draft & attachment state strictly in
         // memory before switching to `newTarget` (if unlocked and on the same server profile).
         if !isLocked, let prevProfile = activeProfile, prevProfile.id == profile.id {
             persistActiveDraftInMemory()
             persistActiveStagedAttachmentsInMemory()
+            persistActiveUploadedAttachmentIDsInMemory()
         } else if let prevProfile = activeProfile, prevProfile.id != profile.id {
             promptQueueStore.handleServerSwitched()
         }
@@ -1624,9 +1632,11 @@ public final class NativeChatStore: ObservableObject {
         stagedAttachments = preservesStagedAttachmentsInMemory
             ? promptQueueStore.stagedAttachments(for: sessionKey)
             : []
+        pendingUploadedAttachmentIDs = preservesStagedAttachmentsInMemory
+            ? promptQueueStore.uploadedAttachmentIDs(for: sessionKey)
+            : []
         if switchingChat {
             sentPromptHistory = []
-            pendingUploadedAttachmentIDs = []
         }
         lastSubmittedCodingPromptText = nil
         timeline = []
@@ -1831,6 +1841,7 @@ public final class NativeChatStore: ObservableObject {
         if let sessionKey {
             promptQueueStore.clearDraft(for: sessionKey)
             promptQueueStore.clearStagedAttachments(for: sessionKey)
+            promptQueueStore.clearUploadedAttachmentIDs(for: sessionKey)
         }
         if draftText.trimmingCharacters(in: .whitespacesAndNewlines) == sentText {
             setDraftTextWithoutPersisting("")
@@ -1843,6 +1854,9 @@ public final class NativeChatStore: ObservableObject {
     /// Clears retained pre-uploaded attachment IDs (strictly memory-only).
     public func clearPendingUploadedAttachments() {
         pendingUploadedAttachmentIDs = []
+        if preservesStagedAttachmentsInMemory, let key = activeSessionKey {
+            promptQueueStore.clearUploadedAttachmentIDs(for: key)
+        }
     }
 
     /// Restores an unsent prompt strictly in memory when sending fails, unless
@@ -1879,6 +1893,9 @@ public final class NativeChatStore: ObservableObject {
                 merged.append(id)
             }
             pendingUploadedAttachmentIDs = merged
+            if preservesStagedAttachmentsInMemory, let sessionKey {
+                promptQueueStore.saveUploadedAttachmentIDs(merged, for: sessionKey)
+            }
         }
     }
 
@@ -1962,6 +1979,39 @@ public final class NativeChatStore: ObservableObject {
             merged.append(attachment)
         }
         promptQueueStore.saveStagedAttachments(merged, for: key)
+    }
+
+    /// Pre-fills already-uploaded attachment IDs strictly in memory for a specific session
+    /// target (e.g., Move to New Window in PA-437 / PA-439 after a failed post-resume send).
+    /// Opt-in via `preservesStagedAttachmentsInMemory`; never auto-sends, never touches disk,
+    /// and is immediately wiped on App Lock, logout, server switch, or delete.
+    public func prefillUploadedAttachmentIDsInMemory(
+        _ ids: [String],
+        profileID: UUID,
+        targetID: String
+    ) {
+        guard preservesStagedAttachmentsInMemory,
+              !isLocked,
+              AppLockPolicy.allowsPromptQueueMutation(isLocked: isLocked) else { return }
+        let cleaned = ids
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return }
+        let key = NativePromptSessionKey(profileID: profileID, targetID: targetID)
+        if activeSessionKey == key {
+            var merged = pendingUploadedAttachmentIDs
+            for id in cleaned where !merged.contains(id) {
+                merged.append(id)
+            }
+            pendingUploadedAttachmentIDs = merged
+            persistActiveUploadedAttachmentIDsInMemory()
+            return
+        }
+        var merged = promptQueueStore.uploadedAttachmentIDs(for: key)
+        for id in cleaned where !merged.contains(id) {
+            merged.append(id)
+        }
+        promptQueueStore.saveUploadedAttachmentIDs(merged, for: key)
     }
 
     private func recordSentPromptHistory(_ text: String) {
@@ -2416,6 +2466,9 @@ public final class NativeChatStore: ObservableObject {
     public func discardCurrentDraft() {
         if let key = activeSessionKey {
             promptQueueStore.clearDraft(for: key)
+            if preservesStagedAttachmentsInMemory {
+                promptQueueStore.clearUploadedAttachmentIDs(for: key)
+            }
         }
         setDraftTextWithoutPersisting("")
         draftRecoveredBanner = false
