@@ -604,7 +604,7 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
       every session is listed.
     - Five chats per project and five projects before "Show more", like the web. Active rows never count as hidden.
     - The list setting its selection to nil (selected row collapsed or filtered out) must not close the open chat.
-  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-435, PA-436, PA-437, PA-438, PA-439, PA-440):** Replaces stacked chat headers and chip strips with a single
+  - **macOS layout (Option A — PA-432, PA-433, PA-434, PA-435, PA-436, PA-437, PA-438, PA-439, PA-440, PA-441):** Replaces stacked chat headers and chip strips with a single
     native macOS window toolbar (`.windowToolbarStyle(.unified(showsTitle: true))`, pure rules in
     `Sources/PocketAgentCore/MacToolbarModel.swift`) paired with a quiet HIG-aligned source-list sidebar + bottom usage
     line (`MacNativeHomeView.swift`, `MacUsageView.swift`, `MacSidebarModel.swift`), the Workspace Inspector **Info** tab
@@ -795,9 +795,82 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         preserving `context_compaction.summary` (`MacCompactionSummaryRow`), monospaced `command_output` blocks
         (`MacCommandOutputRow`), Copy / Export Conversation as Markdown (`/export` + window More menu + `Tools` key-window
         menu bar via PA-433 `MacWindowToolbarMenuCapabilities` and `NativeChatTranscriptExporter`), follow-up suggestion
-        chips (`turn_suggestions` / `prompt_suggestion`), and multi-step Up/Down prompt history. Remaining web-only items
-        (per-turn changed-files box with Undo this turn, Mermaid/LaTeX math, `@` file mentions, and Page Watch `page_delta`
-        notes) remain follow-ups.
+        chips (`turn_suggestions` / `prompt_suggestion`), and multi-step Up/Down prompt history.
+    - **Native chat parity, part 2 (PA-441):** Extends macOS native chat with four opt-in, strictly memory-only
+      features backed by Foundation-only `PocketAgentCore` parsers/policies (`NativeChatTurnChangedFiles.swift`,
+      `NativeChatFileMentions.swift`, `NativeChatRichContent.swift`, `NativeChatPageDelta.swift`) so iPhone and iPad
+      (`PocketAgentUI`) keep their unchanged defaults (`tracksTurnChangedFiles`, `supportsFileMentions`,
+      `capturesPageDeltaEvents` all default to `false` on `NativeChatStore`):
+      - *1. Per-turn changed files & Undo this turn:* Under a finished turn that modified files, `MacTurnChangedFilesRow`
+        renders one quiet collapsed line (e.g. `"3 files changed, +24 -6"`, using system text styles) that expands to a
+        clickable file list; clicking any file calls `WorkspaceInspectorStore.openDiffFile(_:)` to open and focus that file
+        in the Inspector's **Changes** tab (live Git diff for coding sessions; turn changed-files view for Pocket Agent
+        chats). Pocket Agent turns read `turn_complete.{turnId, changedFiles, undone}`; coding-agent turns derive changed
+        files and LCS line stats from completed (`.ok`) mutating tool calls (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`,
+        `apply_patch`, `fileChange`, `write_file`, `edit_file`, etc.), skipping failed/denied/running calls and rejecting
+        `..` traversal or `.git`/`.obsidian`/`.pocketagent` metadata paths. **Undo this turn** (`NativeTurnUndoPolicy`) is
+        shown strictly when matching the web's `ChangedFilesBox` conditions: (a) target is a Pocket Agent chat
+        (`POST [/h/<hostId>]/api/planner/chats/:id/turns/:turnId/undo`), (b) the turn has server-reported document-workspace
+        `changedFiles`, (c) the turn has a non-empty `turnId`, and (d) `undone == false` (showing a quiet `"Undone"` label
+        once undone; disabled while streaming, locked, or in-flight). Clicking asks for explicit confirmation, runs behind
+        a synchronous single-flight guard (`NativeTurnUndoSingleFlightGuard`), prompts a second confirmation dialog when
+        the server returns post-turn `skippedConflicts` (`{ "confirm": true }`), and surfaces the server's exact error
+        message inline on failure without marking the turn undone.
+      - *2. `@` workspace file mentions:* Typing `@` at the start or after whitespace opens `MacFileMentionPickerView`
+        above the composer (`NativeFileMentionEngine`, exact parity with `PromptBox.tsx`: trigger `(?:^|\s)@"?([^\s@"]*)$`,
+        case-insensitive full-path/basename prefix-before-substring ranking capped at `MAX_MENTION_RESULTS = 8`, bare
+        `@path ` vs whitespace-quoted `@"path with spaces" ` insertion). Reuses the existing containment-enforced endpoints
+        lazily on first `@`: `GET [/h/<hostId>]/api/sessions/:id/files?recursive=1&limit=500` (falling back to
+        `/api/workspaces/files?cwd=...&recursive=1&limit=500` for ended sessions and `.conversation` targets) and
+        `GET [/h/<hostId>]/api/doc-workspaces/:id/files` for Pocket Agent chats with an attached workspace. Keyboard
+        navigation (`↑`, `↓`, `Return`, `Tab`, `Escape`) shares `MacComposerKeyEventMonitor`'s composer-focus and CJK IME
+        (`hasMarkedText()`) guard so composing text is never hijacked.
+      - *3. Mermaid diagrams & LaTeX math — recorded renderer choice & reasons:*
+        - **Chosen renderer:** A **single shared, strictly sandboxed off-screen `WKWebView` snapshot pipeline**
+          (`MacSandboxedRichRenderer` in `MacApp/FastPath/MacSandboxedRichRenderer.swift`) running the bundled offline
+          **Mermaid** (`mermaid.min.js`) and **KaTeX** (`katex.min.js` + font-inlined `katex-inlined.min.css`) engines to
+          produce cached 2× Retina `NSImage` snapshots rendered natively in SwiftUI (`MacMermaidDiagramCardView`,
+          `MacMathBlockCardView`, `MacInlineMathProseView`).
+        - **Reasons for this choice over native Swift libraries or inline per-block `WKWebView`s:** (a) No mature native
+          Swift Mermaid layout engine covers Mermaid's diagram types (flowchart/ELK/dagre, sequence, state, class, ER,
+          gantt, mindmap, gitGraph), and native Swift math packages (`SwiftMath`) would introduce external SwiftPM
+          dependencies into the zero-external-SPM-dependency `Package.swift`/`project.yml` setup while diverging from
+          KaTeX parity with `apps/web/src/agent/math.ts`; (b) rendering through one shared off-screen sandboxed `WKWebView`
+          into cached native `NSImage` bitmaps avoids spawning dozens of WebContent views in long chats, prevents scroll
+          wheel hijacking inside SwiftUI `ScrollView`/`LazyVStack`, supports inline `$...$` math inside flowing SwiftUI
+          `Text`, renders cleanly in Light/Dark/Increase Contrast with click-to-Quick-Look on diagrams and `"Copy source"`
+          on every diagram/math block, and falls back smoothly to monospaced source while streaming, if assets are absent,
+          or if rendering fails.
+        - **Untrusted-content sandbox invariants:** `WKWebsiteDataStore.nonPersistent()` (zero access to
+          `WKWebsiteDataStore.default()` session cookies, zero disk cache); fail-closed `WKContentRuleList` blocking every
+          `http://`, `https://`, `ws://`, `wss://`, `ftp://`, and `file://` URL; per-session random 128-bit hex nonce CSP
+          (`default-src 'none'; script-src 'nonce-<hex>'; style-src 'unsafe-inline'; img-src data:; font-src data:;
+          connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none';`);
+          `WKNavigationDelegate` allowing strictly the single initial `about:blank` load and cancelling every subsequent
+          navigation; `WKUIDelegate` denying popups/JS panels; zero `WKScriptMessageHandler`s (one-way `callAsyncJavaScript`
+          binding untrusted source as arguments, never HTML-interpolated); Mermaid `securityLevel: 'strict'` +
+          `htmlLabels: false` + post-render SVG DOM stripping (`<script>`, `<foreignObject>`, `on*`, external `href`/`src`);
+          KaTeX `trust: false`, `throwOnError: true`, `maxSize: 500`, `maxExpand: 1000`; source size caps (`32 KiB` Mermaid,
+          `8 KiB` LaTeX) and 5-second hard timeout tearing down the WebView on hang. Streaming turns skip diagram/math
+          splitting completely (`NativeChatRichMarkdownSplitter.parseBlocks(_, isStreaming: true)`), keeping streaming
+          overhead at zero.
+        - **Offline asset staging on `mbp`:** To avoid committing the 5.5 MB `mermaid.min.js` blob to git,
+          `apps/ios/scripts/stage-macos-renderers.sh` copies `mermaid.min.js` and `katex.min.js` and builds
+          `katex-inlined.min.css` (inlining KaTeX's `.woff2` fonts as `data:font/woff2;base64,...`) from
+          `apps/web/node_modules/{mermaid,katex}/dist/` into gitignored `apps/ios/MacApp/Resources/RichRenderers/`.
+          `apps/ios/scripts/generate.sh` invokes it automatically (`--if-available`), and `project.yml` bundles the folder
+          as an `optional: true` resource on `PocketAgentMac` and `PocketAgentMacPaid` only; if `pnpm install` has not been
+          run on `mbp`, builds still succeed and macOS chat falls back cleanly to showing source.
+        - **Memory-only wipe:** `MacSandboxedRichRenderer.shared.wipeAll()` cancels active jobs, tears down the sandboxed
+          `WKWebView` and off-screen host window, and clears the bounded LRU snapshot cache (60 entries / 32 MiB) at all
+          10 lifecycle wipe sites in `MacAppState` and `MacServicesAndDockMenu`.
+      - *4. Page Watch `page_delta` notes:* `NativeChatPageDeltaItem` parses `page_delta` events (`dom`, `tab-audio`,
+        `mic`, speaker tags, tab title, region label, added/updated/removed counts, host label) and strips C0/C1 control
+        characters and Unicode BiDi override scalars (`NativePageDeltaSanitizer`). `MacPageDeltaRow` renders collapsed by
+        default as one quiet line matching web `PageDeltaCard`, using strictly `Text(verbatim:)` everywhere (plain text
+        only — zero Markdown, zero clickable links, zero HTML rendering) and omitting raw `page_delta` cards from Markdown
+        transcript export (`NativeChatTranscriptExporter`). All `page_delta`, changed-files, undo, and mention caches stay
+        strictly in memory and wipe immediately on App Lock, logout, server switch, origin edit, and server delete.
     - **Always-visible rules (never hidden solely in the inspector or a menu):**
       - *Auto-approve / auto-approved edits:* always visible inside the chat composer as `"Ask first"` (neutral) or
         `"Auto-approve"` / `"Edits auto-approved"` in orange with its shield icon (`MacToolbarModel.resolveComposerApprovalMode`,

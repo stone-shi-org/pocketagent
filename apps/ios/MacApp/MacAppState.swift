@@ -1237,7 +1237,7 @@ public final class MacAppState: ObservableObject {
         keyWindowTabCapabilities = .empty
         keyWindowToolbarMenuCapabilities = .empty
         MacChatImageCache.shared.wipeAll()
-            MacSandboxedRichRenderer.shared.wipeAll()
+        MacSandboxedRichRenderer.shared.wipeAll()
         MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         let fallbackCookie = oldOrigin.flatMap { keychain.load(for: $0)?.cookieHeader }
         remotePushManager.unregister(from: profile, fallbackCookieHeader: fallbackCookie)

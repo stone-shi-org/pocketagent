@@ -790,7 +790,7 @@ public struct MacWorkspaceInspectorView: View {
                             Spacer()
                             if let ws = chatStore.attachedDocWorkspace, let onOpenDocWorkspace {
                                 Button("Open Workspace") {
-                                    onOpenDocWorkspace(ws.id, ws.name)
+                                    onOpenDocWorkspace(ws.id, ws.name, effectiveHostID)
                                 }
                                 .controlSize(.mini)
                                 .disabled(appState.isLocked)

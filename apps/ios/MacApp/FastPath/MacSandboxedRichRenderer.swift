@@ -34,6 +34,38 @@ import WebKit
 //    cancels pending jobs, tears down the WebView + off-screen window + non-persistent
 //    store, and purges all cached snapshots at all 10 lifecycle wipe sites.
 
+private struct RichRendererMainActorBox<T>: @unchecked Sendable {
+    let value: T
+}
+
+private struct RichRendererJSMetrics: Sendable {
+    let ok: Bool
+    let width: Double
+    let height: Double
+}
+
+private final class RichRendererOneShotContinuation<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Never>?
+
+    init(_ continuation: CheckedContinuation<T, Never>) {
+        self.continuation = continuation
+    }
+
+    var isCompleted: Bool {
+        lock.withLock { continuation == nil }
+    }
+
+    func resume(returning value: T) {
+        let cont: CheckedContinuation<T, Never>? = lock.withLock {
+            let current = continuation
+            continuation = nil
+            return current
+        }
+        cont?.resume(returning: value)
+    }
+}
+
 @MainActor
 public final class MacSandboxedRichRenderer {
     public static let shared = MacSandboxedRichRenderer()
@@ -43,27 +75,6 @@ public final class MacSandboxedRichRenderer {
         let logicalSize: CGSize
         let pngData: Data?
         let estimatedBytes: Int
-    }
-
-    private struct UncheckedMainActorBox<T>: @unchecked Sendable {
-        let value: T
-    }
-
-    @MainActor
-    private final class OneShotContinuation<T: Sendable> {
-        private var continuation: CheckedContinuation<T, Never>?
-
-        var isCompleted: Bool { continuation == nil }
-
-        init(_ continuation: CheckedContinuation<T, Never>) {
-            self.continuation = continuation
-        }
-
-        func resume(returning value: T) {
-            guard let cont = continuation else { return }
-            continuation = nil
-            cont.resume(returning: value)
-        }
     }
 
     private struct BundledAssets {
@@ -359,9 +370,9 @@ public final class MacSandboxedRichRenderer {
         snapConfig.rect = CGRect(x: 0, y: 0, width: clampedW, height: clampedH)
         snapConfig.snapshotWidth = NSNumber(value: clampedW * 2.0)
 
-        let imageBox: UncheckedMainActorBox<NSImage?> = await withCheckedContinuation { cont in
+        let imageBox: RichRendererMainActorBox<NSImage?> = await withCheckedContinuation { cont in
             webView.takeSnapshot(with: snapConfig) { image, _ in
-                cont.resume(returning: UncheckedMainActorBox(value: image))
+                cont.resume(returning: RichRendererMainActorBox(value: image))
             }
         }
         let rawImage = imageBox.value
@@ -390,12 +401,6 @@ public final class MacSandboxedRichRenderer {
         )
     }
 
-    private struct JSRenderMetrics: Sendable {
-        let ok: Bool
-        let width: Double
-        let height: Double
-    }
-
     private func evaluateWithTimeout(
         webView: WKWebView,
         kind: NativeRichRenderKind,
@@ -404,7 +409,7 @@ public final class MacSandboxedRichRenderer {
         isIncreaseContrast: Bool,
         maxWidth: Double,
         capturedGen: UInt64
-    ) async -> JSRenderMetrics? {
+    ) async -> RichRendererJSMetrics? {
         let args: [String: Any] = [
             "kind": kind.rawValue,
             "source": source,
@@ -416,7 +421,7 @@ public final class MacSandboxedRichRenderer {
         let timeoutNs = UInt64(NativeRichContentLimits.renderTimeoutSeconds * 1_000_000_000)
 
         return await withCheckedContinuation { cont in
-            let oneShot = OneShotContinuation(cont)
+            let oneShot = RichRendererOneShotContinuation(cont)
 
             let timeoutTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: timeoutNs)
@@ -443,7 +448,7 @@ public final class MacSandboxedRichRenderer {
                         let ok = (dict["ok"] as? Bool) ?? false
                         let width = (dict["width"] as? Double) ?? (dict["width"] as? NSNumber)?.doubleValue ?? 0
                         let height = (dict["height"] as? Double) ?? (dict["height"] as? NSNumber)?.doubleValue ?? 0
-                        oneShot.resume(returning: JSRenderMetrics(ok: ok, width: width, height: height))
+                        oneShot.resume(returning: RichRendererJSMetrics(ok: ok, width: width, height: height))
                     } else {
                         oneShot.resume(returning: nil)
                     }
@@ -565,12 +570,12 @@ public final class MacSandboxedRichRenderer {
         guard let store = WKContentRuleListStore.default() else {
             return nil
         }
-        let compiledBox: UncheckedMainActorBox<WKContentRuleList?> = await withCheckedContinuation { cont in
+        let compiledBox: RichRendererMainActorBox<WKContentRuleList?> = await withCheckedContinuation { cont in
             store.compileContentRuleList(
                 forIdentifier: NativeRichRendererSecurityPolicy.contentRuleListIdentifier,
                 encodedContentRuleList: NativeRichRendererSecurityPolicy.contentBlockingRuleListJSON
             ) { ruleList, _ in
-                cont.resume(returning: UncheckedMainActorBox(value: ruleList))
+                cont.resume(returning: RichRendererMainActorBox(value: ruleList))
             }
         }
         contentRuleList = compiledBox.value
@@ -1025,7 +1030,7 @@ struct MacMermaidDiagramCardView: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .task(id: "\(source.hashValue):\(isDark):\(isIncreaseContrast):\(shouldAttemptRender)") {
+        .task(id: "\(NativeRichRendererSecurityPolicy.cacheKey(kind: .mermaid, source: source, isDark: isDark, isIncreaseContrast: isIncreaseContrast, maxWidthBucket: 640)):\(shouldAttemptRender)") {
             guard shouldAttemptRender else {
                 rendered = nil
                 isRendering = false
@@ -1158,7 +1163,7 @@ struct MacMathBlockCardView: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .task(id: "\(tex.hashValue):\(isDark):\(isIncreaseContrast):\(shouldAttemptRender)") {
+        .task(id: "\(NativeRichRendererSecurityPolicy.cacheKey(kind: .mathBlock, source: tex, isDark: isDark, isIncreaseContrast: isIncreaseContrast, maxWidthBucket: 640)):\(shouldAttemptRender)") {
             guard shouldAttemptRender else {
                 rendered = nil
                 return
