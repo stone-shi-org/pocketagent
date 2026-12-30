@@ -138,6 +138,12 @@ public struct MacSessionTabBarView: View {
                     .onPreferenceChange(MacTabFramePreferenceKey.self) { measured in
                         tabFrames = measured
                     }
+                    // Resizing the window or opening the inspector narrows the strip without
+                    // changing the active tab, which would otherwise leave it off-screen.
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { _ in
+                        guard let activeID = tabStore.state.activeTabID else { return }
+                        proxy.scrollTo(activeID)
+                    }
                     .onChange(of: activeID) { _, nextID in
                         guard let nextID else { return }
                         if reduceMotion {

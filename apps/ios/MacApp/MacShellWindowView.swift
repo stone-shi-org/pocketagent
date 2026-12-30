@@ -2499,8 +2499,9 @@ public struct MacShellWindowView: View {
                                 }
                             }
                         }
+                        // No `.clipped()` here: it drops the title-bar safe area of the
+                        // NavigationSplitView inside, hiding the sidebar's host picker.
                         .frame(width: primaryWidth, height: proxy.size.height)
-                        .clipped()
 
                         if showDocked {
                             // 1 pt seam; the interactive 9 pt divider handle overlays
