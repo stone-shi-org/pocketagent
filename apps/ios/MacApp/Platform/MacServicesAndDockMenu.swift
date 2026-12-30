@@ -213,6 +213,7 @@ final class PocketAgentMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MacChatImageCache.shared.wipeAll()
         MacQuickLookPresenter.shared.cancelAndDismissAll(reason: nil)
         MacFloatingMiniMonitorController.shared.teardown()
         HandoffManager.shared.invalidate()

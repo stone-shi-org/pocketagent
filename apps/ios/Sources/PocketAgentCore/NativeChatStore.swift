@@ -578,6 +578,13 @@ public final class NativeChatStore: ObservableObject {
     @Published public private(set) var latestTurnSuggestions: [String] = []
     @Published public private(set) var promptSuggestion: String?
     @Published public private(set) var sentPromptHistory: [String] = []
+    /// Already-uploaded attachment IDs retained strictly in memory when the first prompt
+    /// after resuming a finished chat fails, so retrying does not lose them (PA-439).
+    @Published public private(set) var pendingUploadedAttachmentIDs: [String] = []
+    /// Opt-in flag enabling in-place resume of ended coding sessions and `.conversation`
+    /// targets directly from the composer (PA-439). Defaults to `false` so iPhone/iPad
+    /// (`PocketAgentUI`) preserve their exact read-only ended-session behavior.
+    public var supportsInPlaceResume: Bool = false
     @Published public private(set) var contextUsage: NativeContextUsage?
     @Published public private(set) var rateLimit: NativeRateLimitInfo?
     @Published public private(set) var touchedFiles: [String] = []
@@ -808,7 +815,7 @@ public final class NativeChatStore: ObservableObject {
     }
 
     public var canResumeInComposer: Bool {
-        resumeState.isResumable
+        supportsInPlaceResume && resumeState.isResumable
     }
 
     public var isBootResuming: Bool {
@@ -834,7 +841,7 @@ public final class NativeChatStore: ObservableObject {
     public var effectiveResumeModelState: NativeEffectiveResumeModelState {
         NativeResumeModelResolver.resolve(
             alive: sessionIsLive && target?.isCodingSession == true,
-            canResume: resumeState.isResumable,
+            canResume: canResumeInComposer,
             sessionAgent: effectiveAgentID,
             resumeModelOverride: resumeModelOverride,
             resumeEffortOverride: resumeEffortOverride,
@@ -1028,6 +1035,7 @@ public final class NativeChatStore: ObservableObject {
         }
         let hasContent = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !stagedAttachments.isEmpty
+            || !pendingUploadedAttachmentIDs.isEmpty
         guard hasContent, !isSending, !isResumingSession else { return false }
         switch target {
         case .plannerChat:
@@ -1036,9 +1044,9 @@ public final class NativeChatStore: ObservableObject {
             if sessionIsLive {
                 return structuredSocket != nil
             }
-            return resumeState.isResumable
+            return canResumeInComposer
         case .conversation:
-            return resumeState.isResumable
+            return canResumeInComposer
         case .notesVault, .docWorkspace, .terminalSession:
             return false
         }
@@ -1366,6 +1374,7 @@ public final class NativeChatStore: ObservableObject {
         isStreamClosedForSessionEnd = false
         isFlushingLocalFollowUp = false
         sentPromptHistory = []
+        pendingUploadedAttachmentIDs = []
         latestTurnSuggestions = []
         promptSuggestion = nil
         transcriptAgentSessionID = nil
@@ -1599,6 +1608,7 @@ public final class NativeChatStore: ObservableObject {
         activeConnectionID &+= 1
         let capturedGen = stateGeneration
 
+        let switchingChat = activeProfile?.id != profile.id || target?.id != newTarget.id
         activeProfile = profile
         target = newTarget
         isViewAttached = true
@@ -1607,6 +1617,10 @@ public final class NativeChatStore: ObservableObject {
         setDraftTextWithoutPersisting(restoredDraft)
         draftRecoveredBanner = !restoredDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         stagedAttachments = promptQueueStore.stagedAttachments(for: sessionKey)
+        if switchingChat {
+            sentPromptHistory = []
+            pendingUploadedAttachmentIDs = []
+        }
         lastSubmittedCodingPromptText = nil
         timeline = []
         promptHasImageIDs.removeAll()
@@ -1782,6 +1796,7 @@ public final class NativeChatStore: ObservableObject {
         let sessionKey = activeSessionKey ?? NativePromptSessionKey(profileID: profile.id, targetID: targetID)
         restoreFailedDraftInMemory(
             text: pending.text,
+            uploadedAttachmentIDs: pending.attachmentIDs,
             sessionKey: sessionKey,
             generation: generation
         )
@@ -1815,6 +1830,12 @@ public final class NativeChatStore: ObservableObject {
         }
         draftRecoveredBanner = false
         stagedAttachments = []
+        pendingUploadedAttachmentIDs = []
+    }
+
+    /// Clears retained pre-uploaded attachment IDs (strictly memory-only).
+    public func clearPendingUploadedAttachments() {
+        pendingUploadedAttachmentIDs = []
     }
 
     /// Restores an unsent prompt strictly in memory when sending fails, unless
@@ -1823,6 +1844,7 @@ public final class NativeChatStore: ObservableObject {
     private func restoreFailedDraftInMemory(
         text: String,
         attachments: [NativeChatComposerAttachment] = [],
+        uploadedAttachmentIDs: [String] = [],
         sessionKey: NativePromptSessionKey?,
         generation: UInt64
     ) {
@@ -1843,6 +1865,13 @@ public final class NativeChatStore: ObservableObject {
         }
         if let sessionKey, !stagedAttachments.isEmpty {
             promptQueueStore.saveStagedAttachments(stagedAttachments, for: sessionKey)
+        }
+        if !uploadedAttachmentIDs.isEmpty {
+            var merged = pendingUploadedAttachmentIDs
+            for id in uploadedAttachmentIDs where !merged.contains(id) {
+                merged.append(id)
+            }
+            pendingUploadedAttachmentIDs = merged
         }
     }
 
@@ -1970,7 +1999,12 @@ public final class NativeChatStore: ObservableObject {
         }
         let text = launchPrompt?.text ?? draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachmentsToSend = launchPrompt == nil ? stagedAttachments : []
-        let preUploadedIDs = launchPrompt?.attachmentIDs ?? []
+        let preUploadedIDs: [String] = {
+            if let launch = launchPrompt {
+                return launch.attachmentIDs
+            }
+            return pendingUploadedAttachmentIDs
+        }()
         guard !text.isEmpty || !attachmentsToSend.isEmpty || !preUploadedIDs.isEmpty else { return }
 
         // If this is an ended coding session or saved conversation, verify resume eligibility
@@ -1987,6 +2021,9 @@ public final class NativeChatStore: ObservableObject {
 
         var resumeDescriptorToUse: NativeChatResumeDescriptor?
         if needsResume {
+            guard supportsInPlaceResume else {
+                return
+            }
             switch resumeState {
             case .bootResuming(let reason):
                 errorMessage = reason ?? "Session is resuming after a server restart — please wait."
@@ -2123,6 +2160,7 @@ public final class NativeChatStore: ObservableObject {
                 restoreFailedDraftInMemory(
                     text: text,
                     attachments: attachmentsToSend,
+                    uploadedAttachmentIDs: preUploadedIDs,
                     sessionKey: sessionKey,
                     generation: capturedGen
                 )
@@ -2166,6 +2204,7 @@ public final class NativeChatStore: ObservableObject {
                     restoreFailedDraftInMemory(
                         text: text,
                         attachments: attachmentsToSend,
+                        uploadedAttachmentIDs: preUploadedIDs,
                         sessionKey: sessionKey,
                         generation: capturedGen
                     )
@@ -2263,6 +2302,7 @@ public final class NativeChatStore: ObservableObject {
                         self.restoreFailedDraftInMemory(
                             text: text,
                             attachments: attachmentsToSend,
+                            uploadedAttachmentIDs: preUploadedIDs,
                             sessionKey: sessionKey,
                             generation: capturedGen
                         )
@@ -2275,6 +2315,7 @@ public final class NativeChatStore: ObservableObject {
                         self.restoreFailedDraftInMemory(
                             text: text,
                             attachments: attachmentsToSend,
+                            uploadedAttachmentIDs: preUploadedIDs,
                             sessionKey: sessionKey,
                             generation: capturedGen
                         )
@@ -2292,6 +2333,7 @@ public final class NativeChatStore: ObservableObject {
                 restoreFailedDraftInMemory(
                     text: text,
                     attachments: attachmentsToSend,
+                    uploadedAttachmentIDs: preUploadedIDs,
                     sessionKey: sessionKey,
                     generation: capturedGen
                 )
@@ -2334,6 +2376,7 @@ public final class NativeChatStore: ObservableObject {
                 restoreFailedDraftInMemory(
                     text: text,
                     attachments: attachmentsToSend,
+                    uploadedAttachmentIDs: preUploadedIDs,
                     sessionKey: sessionKey,
                     generation: capturedGen
                 )
@@ -2346,6 +2389,7 @@ public final class NativeChatStore: ObservableObject {
             restoreFailedDraftInMemory(
                 text: text,
                 attachments: attachmentsToSend,
+                uploadedAttachmentIDs: preUploadedIDs,
                 sessionKey: sessionKey,
                 generation: capturedGen
             )
@@ -2366,6 +2410,7 @@ public final class NativeChatStore: ObservableObject {
         }
         setDraftTextWithoutPersisting("")
         draftRecoveredBanner = false
+        pendingUploadedAttachmentIDs = []
     }
 
     public func canMoveQueuedPrompt(
@@ -2957,12 +3002,12 @@ public final class NativeChatStore: ObservableObject {
                     activeModelID = previousModel
                     errorMessage = error.localizedDescription
                 }
-            } else if resumeState.isResumable {
+            } else if canResumeInComposer {
                 resumeModelOverride = trimmed
             }
 
         case .conversation:
-            if resumeState.isResumable {
+            if canResumeInComposer {
                 resumeModelOverride = trimmed
             }
 
@@ -3033,12 +3078,12 @@ public final class NativeChatStore: ObservableObject {
                     activeEffort = previousEffort
                     errorMessage = error.localizedDescription
                 }
-            } else if resumeState.isResumable {
+            } else if canResumeInComposer {
                 resumeEffortOverride = cleanEffort.map { .value($0) } ?? .null
             }
 
         case .conversation:
-            if resumeState.isResumable {
+            if canResumeInComposer {
                 resumeEffortOverride = cleanEffort.map { .value($0) } ?? .null
             }
 

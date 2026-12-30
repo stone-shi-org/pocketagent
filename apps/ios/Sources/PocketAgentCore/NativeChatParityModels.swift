@@ -995,3 +995,86 @@ public enum NativeChatTranscriptExporter {
         return stem.lowercased().hasSuffix(".md") ? stem : "\(stem).md"
     }
 }
+
+// MARK: - Composer Up/Down Prompt History Navigator (PA-439)
+
+/// Result of stepping through in-memory prompt history via Up/Down arrow keys.
+public struct NativePromptHistoryStepResult: Equatable, Sendable {
+    public let consumed: Bool
+    public let nextDraft: String?
+
+    public init(consumed: Bool, nextDraft: String?) {
+        self.consumed = consumed
+        self.nextDraft = nextDraft
+    }
+}
+
+/// Pure, Foundation-only state machine for Up/Down prompt history navigation.
+///
+/// Crucially, `handleDraftDidChange(_:history:)` keeps `index` intact when the
+/// incoming draft equals `history[index]` so async SwiftUI `.onChange` delivery
+/// after programmatic history assignment never breaks multi-step navigation.
+public struct NativeChatPromptHistoryNavigator: Equatable, Sendable {
+    public private(set) var index: Int?
+    public private(set) var savedDraft: String
+
+    public init(index: Int? = nil, savedDraft: String = "") {
+        self.index = index
+        self.savedDraft = savedDraft
+    }
+
+    public mutating func stepPrevious(
+        currentDraft: String,
+        history: [String]
+    ) -> NativePromptHistoryStepResult {
+        guard !history.isEmpty else {
+            return NativePromptHistoryStepResult(consumed: false, nextDraft: nil)
+        }
+        if let current = index {
+            let next = min(history.count - 1, current + 1)
+            guard next != current else {
+                return NativePromptHistoryStepResult(consumed: true, nextDraft: nil)
+            }
+            index = next
+            return NativePromptHistoryStepResult(consumed: true, nextDraft: history[next])
+        }
+        guard currentDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return NativePromptHistoryStepResult(consumed: false, nextDraft: nil)
+        }
+        savedDraft = currentDraft
+        index = 0
+        return NativePromptHistoryStepResult(consumed: true, nextDraft: history[0])
+    }
+
+    public mutating func stepNext(history: [String]) -> NativePromptHistoryStepResult {
+        guard let current = index else {
+            return NativePromptHistoryStepResult(consumed: false, nextDraft: nil)
+        }
+        if current > 0 && current - 1 < history.count {
+            let prev = current - 1
+            index = prev
+            return NativePromptHistoryStepResult(consumed: true, nextDraft: history[prev])
+        }
+        let restore = savedDraft
+        index = nil
+        savedDraft = ""
+        return NativePromptHistoryStepResult(consumed: true, nextDraft: restore)
+    }
+
+    /// Call from SwiftUI `.onChange(of: draftText)`: preserves the active history
+    /// cursor when `newDraft` matches `history[index]` and resets only when the user
+    /// edits away from that entry.
+    public mutating func handleDraftDidChange(_ newDraft: String, history: [String]) {
+        guard let current = index else { return }
+        if current >= 0 && current < history.count && newDraft == history[current] {
+            return
+        }
+        index = nil
+        savedDraft = ""
+    }
+
+    public mutating func reset() {
+        index = nil
+        savedDraft = ""
+    }
+}

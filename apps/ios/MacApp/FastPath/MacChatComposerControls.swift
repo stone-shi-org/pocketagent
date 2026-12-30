@@ -511,6 +511,7 @@ struct MacSlashCommandPickerView: View {
 /// ever crosses out of `MainActor.assumeIsolated`.
 struct MacComposerKeyEventMonitor: NSViewRepresentable {
     let isLocked: Bool
+    let isComposerFocused: Bool
     let isSlashPickerOpen: Bool
     let onSlashKey: @MainActor (SlashKeyAction) -> Bool
     let onHistoryKey: @MainActor (HistoryKeyAction) -> Bool
@@ -603,15 +604,17 @@ struct MacComposerKeyEventMonitor: NSViewRepresentable {
         }
 
         private func handleKeyDown(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
-            guard !parent.isLocked,
+            guard parent.isComposerFocused,
+                  !parent.isLocked,
                   let win = attachedWindow,
                   win.isKeyWindow,
                   win.attachedSheet == nil else {
                 return false
             }
 
-            // Never steal keys when a text view is composing IME input (e.g. CJK / dead keys)
-            // or when focus is outside a text input.
+            // Act strictly while the composer's own text input holds focus and is not
+            // composing CJK / dead-key IME marked text (never hijack sidebar search or
+            // approval question text fields).
             guard let textView = win.firstResponder as? NSTextView else {
                 return false
             }

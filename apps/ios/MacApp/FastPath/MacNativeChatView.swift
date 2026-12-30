@@ -94,9 +94,8 @@ public struct MacNativeChatView: View {
     @State private var approvalModePopoverOpenTrigger: UInt64 = 0
     @State private var slashPickerSelectedIndex: Int = 0
     @State private var slashPickerDismissedFragment: String?
-    @State private var historyIndex: Int?
-    @State private var historySavedDraft: String = ""
-    @State private var isApplyingHistoryDraft: Bool = false
+    @State private var historyNavigator = NativeChatPromptHistoryNavigator()
+    @FocusState private var isComposerInputFocused: Bool
 
     public init(
         appState: MacAppState,
@@ -320,6 +319,7 @@ public struct MacNativeChatView: View {
                     dictated: recognized
                 )
             }
+            chatStore.supportsInPlaceResume = true
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }
@@ -337,9 +337,7 @@ public struct MacNativeChatView: View {
             if !newDraft.isEmpty && !appState.isLocked {
                 onDraftDidBecomeNonEmpty?()
             }
-            if !isApplyingHistoryDraft {
-                historyIndex = nil
-            }
+            historyNavigator.handleDraftDidChange(newDraft, history: chatStore.sentPromptHistory)
             let currentFragment = NativeSlashCommandEngine.slashFragment(in: newDraft)
             if currentFragment != slashPickerDismissedFragment {
                 slashPickerDismissedFragment = nil
@@ -425,9 +423,8 @@ public struct MacNativeChatView: View {
         dictationBaseText = ""
         slashPickerSelectedIndex = 0
         slashPickerDismissedFragment = nil
-        historyIndex = nil
-        historySavedDraft = ""
-        isApplyingHistoryDraft = false
+        historyNavigator.reset()
+        isComposerInputFocused = false
     }
 
     // MARK: - Main Canvas Layout
@@ -1833,9 +1830,39 @@ public struct MacNativeChatView: View {
     private var floatingComposerField: some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return VStack(alignment: .leading, spacing: 8) {
-            if !chatStore.stagedAttachments.isEmpty {
+            if !chatStore.stagedAttachments.isEmpty || !chatStore.pendingUploadedAttachmentIDs.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
+                        if !chatStore.pendingUploadedAttachmentIDs.isEmpty {
+                            let count = chatStore.pendingUploadedAttachmentIDs.count
+                            HStack(spacing: 5) {
+                                Image(systemName: "paperclip")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(count == 1 ? "1 uploaded attachment" : "\(count) uploaded attachments")
+                                    .font(.caption)
+                                    .lineLimit(1)
+                                Button {
+                                    chatStore.clearPendingUploadedAttachments()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Remove uploaded attachments")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.6)
+                            )
+                        }
                         ForEach(chatStore.stagedAttachments) { item in
                             HStack(spacing: 5) {
                                 Image(systemName: item.systemImage)
@@ -1877,6 +1904,7 @@ public struct MacNativeChatView: View {
             .textFieldStyle(.plain)
             .lineLimit(1...6)
             .font(.body)
+            .focused($isComposerInputFocused)
             .disabled(!canAcceptComposerMedia)
             .onSubmit {
                 submitDraftIfPossible()
@@ -2030,6 +2058,7 @@ public struct MacNativeChatView: View {
                 floatingComposerSurface(shape: shape)
                 MacComposerKeyEventMonitor(
                     isLocked: appState.isLocked || !supportsComposerInput,
+                    isComposerFocused: isComposerInputFocused,
                     isSlashPickerOpen: isSlashPickerVisible,
                     onSlashKey: { action in
                         handleSlashPickerKey(action)
@@ -2192,7 +2221,7 @@ public struct MacNativeChatView: View {
         }
         isTranscriptPinnedToBottom = true
         scrollToBottomTrigger &+= 1
-        historyIndex = nil
+        historyNavigator.reset()
         Task { @MainActor in
             await chatStore.sendDraft(profile: profile)
         }
@@ -2250,43 +2279,20 @@ public struct MacNativeChatView: View {
 
     private func handlePromptHistoryKey(_ action: MacComposerKeyEventMonitor.HistoryKeyAction) -> Bool {
         let history = chatStore.sentPromptHistory
-        guard !history.isEmpty else { return false }
-
+        let result: NativePromptHistoryStepResult
         switch action {
         case .previous:
-            if let current = historyIndex {
-                let next = min(history.count - 1, current + 1)
-                guard next != current else { return true }
-                historyIndex = next
-                applyHistoryDraft(history[next])
-                return true
-            }
-            guard chatStore.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return false
-            }
-            historySavedDraft = chatStore.draftText
-            historyIndex = 0
-            applyHistoryDraft(history[0])
-            return true
-
+            result = historyNavigator.stepPrevious(
+                currentDraft: chatStore.draftText,
+                history: history
+            )
         case .next:
-            guard let current = historyIndex else { return false }
-            if current > 0 {
-                let prev = current - 1
-                historyIndex = prev
-                applyHistoryDraft(history[prev])
-            } else {
-                historyIndex = nil
-                applyHistoryDraft(historySavedDraft)
-            }
-            return true
+            result = historyNavigator.stepNext(history: history)
         }
-    }
-
-    private func applyHistoryDraft(_ value: String) {
-        isApplyingHistoryDraft = true
-        chatStore.draftText = value
-        isApplyingHistoryDraft = false
+        if let nextDraft = result.nextDraft {
+            chatStore.draftText = nextDraft
+        }
+        return result.consumed
     }
 
     /// Intercepts local, Full-Web-only, and terminal-only slash commands BEFORE sending or
@@ -2295,17 +2301,18 @@ public struct MacNativeChatView: View {
         let trimmed = chatStore.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("/") else { return false }
 
+        let hasAnyAttachments = !chatStore.stagedAttachments.isEmpty || !chatStore.pendingUploadedAttachmentIDs.isEmpty
         let result: NativeSlashCommandInterceptResult
         if target.isPlannerChat {
             result = NativeSlashCommandEngine.interceptPlannerChatSend(
                 text: trimmed,
-                hasAttachments: !chatStore.stagedAttachments.isEmpty,
+                hasAttachments: hasAnyAttachments,
                 isBusy: chatStore.isStreaming
             )
         } else {
             result = NativeSlashCommandEngine.interceptCodingSessionSend(
                 text: trimmed,
-                hasAttachments: !chatStore.stagedAttachments.isEmpty,
+                hasAttachments: hasAnyAttachments,
                 agentID: chatStore.effectiveAgentID,
                 sessionAlive: chatStore.sessionIsLive,
                 bootResuming: chatStore.isBootResuming,

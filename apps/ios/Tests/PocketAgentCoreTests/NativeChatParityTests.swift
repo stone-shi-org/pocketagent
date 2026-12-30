@@ -72,7 +72,7 @@ final class NativeChatParityTests: XCTestCase {
 
     func testModelsAvailableAndEffortChangedEventParsingPreservesFreeFormLevels() throws {
         let modelsPayload: [String: Any] = [
-            "type": "models_available",
+            "kind": "models_available",
             "models": [
                 [
                     "value": "claude-opus-4-6",
@@ -106,13 +106,13 @@ final class NativeChatParityTests: XCTestCase {
 
         // Free-form effort value and explicit null -> nil ("Default").
         let setEffort = NativeChatEventParser.parse(dictionary: [
-            "type": "effort_changed",
+            "kind": "effort_changed",
             "effort": "ultra",
         ])
         XCTAssertEqual(setEffort, .effortChanged(effort: "ultra"))
 
         let clearEffort = NativeChatEventParser.parse(dictionary: [
-            "type": "effort_changed",
+            "kind": "effort_changed",
             "effort": NSNull(),
         ])
         XCTAssertEqual(clearEffort, .effortChanged(effort: nil))
@@ -201,14 +201,26 @@ final class NativeChatParityTests: XCTestCase {
             ),
         ]
 
-        let mapped = NativePlannerModelMapper.toModelInfos(models: models, providers: providers)
-        XCTAssertEqual(mapped.map(\.value), ["claude-opus-4-6", "imagen-4"])
+        // Default excludes image-only models (matching web `toPlannerModelInfos` default).
+        let chatOnly = NativePlannerModelMapper.toModelInfos(models: models, providers: providers)
+        XCTAssertEqual(chatOnly.map(\.value), ["m-1"])
+        XCTAssertEqual(chatOnly[0].resolvedModel, "claude-opus-4-6")
+
+        // Pocket Agent chat picker passes `includeImageModels: true` (matching `PlannerChatPane.tsx`).
+        let mapped = NativePlannerModelMapper.toModelInfos(
+            models: models,
+            providers: providers,
+            includeImageModels: true
+        )
+        XCTAssertEqual(mapped.map(\.value), ["m-1", "m-img"])
+        XCTAssertEqual(mapped.map(\.resolvedModel), ["claude-opus-4-6", "imagen-4"])
         XCTAssertEqual(mapped[0].group, "Anthropic")
         XCTAssertTrue(mapped[0].supportsEffort)
         XCTAssertEqual(mapped[0].supportedEffortLevels, NativePlannerModelMapper.defaultPlannerEffortLevels)
         XCTAssertFalse(mapped[0].imageOnly)
         XCTAssertTrue(mapped[1].imageOnly)
         XCTAssertFalse(mapped[1].supportsEffort)
+        XCTAssertEqual(mapped[1].supportedEffortLevels, [])
 
         // Verify explicit JSON null for Default effort vs omitted .unchanged.
         let resetPatch = NativePlannerChatSettingsPatch(effort: .null, thinking: true)
@@ -227,24 +239,36 @@ final class NativeChatParityTests: XCTestCase {
     }
 
     func testWSSetModelEffortAndLocalCommandFrameEncoding() throws {
-        let modelFrame = try NativeChatRequestBuilder.encodeWSSetModelFrame(model: "claude-sonnet-4-6")
+        let modelFrame = try XCTUnwrap(
+            NativeChatRequestBuilder.encodeWSSetModelFrame(sessionID: "sess-1", model: "claude-sonnet-4-6")
+        )
         let modelDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(modelFrame.utf8)) as? [String: Any])
         XCTAssertEqual(modelDict["type"] as? String, "model")
+        XCTAssertEqual(modelDict["sessionId"] as? String, "sess-1")
         XCTAssertEqual(modelDict["model"] as? String, "claude-sonnet-4-6")
 
-        let defaultEffortFrame = try NativeChatRequestBuilder.encodeWSSetEffortFrame(effort: nil)
+        let defaultEffortFrame = try XCTUnwrap(
+            NativeChatRequestBuilder.encodeWSSetEffortFrame(sessionID: "sess-1", effort: nil)
+        )
         let defaultEffortDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(defaultEffortFrame.utf8)) as? [String: Any])
         XCTAssertEqual(defaultEffortDict["type"] as? String, "effort")
+        XCTAssertEqual(defaultEffortDict["sessionId"] as? String, "sess-1")
         XCTAssertTrue(defaultEffortDict["effort"] is NSNull)
 
-        let customEffortFrame = try NativeChatRequestBuilder.encodeWSSetEffortFrame(effort: "ultra")
+        let customEffortFrame = try XCTUnwrap(
+            NativeChatRequestBuilder.encodeWSSetEffortFrame(sessionID: "sess-1", effort: "ultra")
+        )
         let customEffortDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(customEffortFrame.utf8)) as? [String: Any])
         XCTAssertEqual(customEffortDict["type"] as? String, "effort")
+        XCTAssertEqual(customEffortDict["sessionId"] as? String, "sess-1")
         XCTAssertEqual(customEffortDict["effort"] as? String, "ultra")
 
-        let localCmdFrame = try NativeChatRequestBuilder.encodeWSLocalCommandFrame(name: "compact", args: "keep tests")
+        let localCmdFrame = try XCTUnwrap(
+            NativeChatRequestBuilder.encodeWSLocalCommandFrame(sessionID: "sess-1", name: "compact", args: "keep tests")
+        )
         let localCmdDict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(localCmdFrame.utf8)) as? [String: Any])
         XCTAssertEqual(localCmdDict["type"] as? String, "local_command")
+        XCTAssertEqual(localCmdDict["sessionId"] as? String, "sess-1")
         XCTAssertEqual(localCmdDict["name"] as? String, "compact")
         XCTAssertEqual(localCmdDict["args"] as? String, "keep tests")
     }
@@ -570,14 +594,17 @@ final class NativeChatParityTests: XCTestCase {
     }
 
     func testWebLocalAndTerminalOnlyCommandsAreNeverSentAsPlainText() {
+        // Claude (`claude` & `custom-claude:*`): native local UI commands.
         let claudeNativeCases: [(String, NativeSlashCommandInterceptResult)] = [
             ("/model", .nativeModelPicker(query: "")),
             ("/model opus", .nativeModelPicker(query: "opus")),
+            ("/models", .nativeModelPicker(query: "")),
             ("/mode plan", .nativeModePicker(query: "plan")),
             ("/permissions", .nativeModePicker(query: "")),
             ("/copy", .nativeCopyLastReply),
             ("/export report.md", .nativeExportMarkdown(filenameArg: "report.md")),
             ("/artifact", .nativeArtifact(query: "")),
+            ("/artifacts plan", .nativeArtifact(query: "plan")),
         ]
         for (input, expected) in claudeNativeCases {
             let result = NativeSlashCommandEngine.interceptCodingSessionSend(
@@ -593,12 +620,26 @@ final class NativeChatParityTests: XCTestCase {
             XCTAssertEqual(result, expected, "Failed for \(input)")
         }
 
-        // Server-handled local commands route via WS `local_command` when live, blocked when stopped.
-        for serverInput in ["/compact focus on tests", "/cost", "/usage", "/status", "/permissions allow Bash", "/add-dir"] {
+        // Claude server-backed local commands (`claude-local-commands.ts`): WS `local_command` when live,
+        // blocked when stopped or boot-resuming — NEVER pass through as plain text.
+        let claudeServerInputs = [
+            "/status",
+            "/agents",
+            "/mcp status",
+            "/tasks",
+            "/bashes",
+            "/cost",
+            "/help",
+            "/reload-skills",
+            "/reload-plugins",
+            "/permissions acceptEdits",
+            "/add-dir",
+        ]
+        for serverInput in claudeServerInputs {
             let liveResult = NativeSlashCommandEngine.interceptCodingSessionSend(
                 text: serverInput,
                 hasAttachments: false,
-                agentID: "claude",
+                agentID: "custom-claude:work",
                 sessionAlive: true,
                 bootResuming: false,
                 artifactsSupported: false,
@@ -612,18 +653,21 @@ final class NativeChatParityTests: XCTestCase {
             let stoppedResult = NativeSlashCommandEngine.interceptCodingSessionSend(
                 text: serverInput,
                 hasAttachments: false,
-                agentID: "claude",
+                agentID: "custom-claude:work",
                 sessionAlive: false,
                 bootResuming: false,
                 artifactsSupported: false,
                 hasArtifacts: false,
                 effectiveCommands: []
             )
-            XCTAssertNotEqual(stoppedResult, .passThrough, "\(serverInput) must never pass through as plain text when stopped")
+            guard case .blocked = stoppedResult else {
+                XCTFail("Expected .blocked when stopped for \(serverInput), got \(stoppedResult)")
+                continue
+            }
         }
 
-        // Full-Web-only commands NEVER pass through as plain text.
-        for webOnly in ["/resume", "/context", "/mcp", "/hooks", "/agents", "/config", "/memory", "/plugins", "/fork", "/rewind", "/rename new title", "/add-dir /tmp/extra"] {
+        // Claude Full-Web-only commands NEVER pass through as plain text.
+        for webOnly in ["/resume", "/resume fix", "/add-dir /tmp/extra"] {
             let result = NativeSlashCommandEngine.interceptCodingSessionSend(
                 text: webOnly,
                 hasAttachments: false,
@@ -658,7 +702,7 @@ final class NativeChatParityTests: XCTestCase {
             }
         }
 
-        // Other agent families: Codex /new, OpenCode /models + /undo, Pi /export (HTML -> Full Web only), Agy /resume.
+        // Codex (`codex`): native `/model`, `/new`, `/export`; Full Web only `/resume`, `/fork`, `/mention`.
         XCTAssertEqual(
             NativeSlashCommandEngine.interceptCodingSessionSend(
                 text: "/new",
@@ -672,6 +716,92 @@ final class NativeChatParityTests: XCTestCase {
             ),
             .nativeNewSession(titleArg: "")
         )
+        XCTAssertEqual(
+            NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: "/model",
+                hasAttachments: false,
+                agentID: "codex",
+                sessionAlive: false,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            ),
+            .nativeModelPicker(query: "")
+        )
+        for codexWebOnly in ["/resume", "/fork", "/mention foo"] {
+            if case .fullWebOnly = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: codexWebOnly,
+                hasAttachments: false,
+                agentID: "codex",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            ) {} else {
+                XCTFail("Expected .fullWebOnly for Codex \(codexWebOnly)")
+            }
+        }
+
+        // OpenCode: native `/models`, server `/init`/`/compact`/`/undo`/`/redo`/`/help`, Full Web only `/sessions`/`/share`.
+        XCTAssertEqual(
+            NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: "/models",
+                hasAttachments: false,
+                agentID: "opencode",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            ),
+            .nativeModelPicker(query: "")
+        )
+        for ocServer in ["/init", "/compact", "/summarize", "/undo", "/redo", "/help"] {
+            if case .serverLocalCommand = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: ocServer,
+                hasAttachments: false,
+                agentID: "opencode",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            ) {} else {
+                XCTFail("Expected .serverLocalCommand for OpenCode \(ocServer)")
+            }
+        }
+        for ocWebOnly in ["/sessions", "/resume", "/share"] {
+            if case .fullWebOnly = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: ocWebOnly,
+                hasAttachments: false,
+                agentID: "opencode",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            ) {} else {
+                XCTFail("Expected .fullWebOnly for OpenCode \(ocWebOnly)")
+            }
+        }
+
+        // Pi: native `/model`/`/new`/`/copy`, server `/thinking`/`/compact`/`/session`/`/stats`, Full Web only `/export` (HTML).
+        for piServer in ["/thinking high", "/compact", "/session", "/stats"] {
+            if case .serverLocalCommand = NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: piServer,
+                hasAttachments: false,
+                agentID: "pi",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            ) {} else {
+                XCTFail("Expected .serverLocalCommand for Pi \(piServer)")
+            }
+        }
         if case .fullWebOnly = NativeSlashCommandEngine.interceptCodingSessionSend(
             text: "/export",
             hasAttachments: false,
@@ -683,6 +813,33 @@ final class NativeChatParityTests: XCTestCase {
             effectiveCommands: []
         ) {} else {
             XCTFail("Pi /export (HTML) must be Full Web only")
+        }
+
+        // Agy: native `/model`, `/mode`, `/artifact`; Full Web only `/resume`.
+        XCTAssertEqual(
+            NativeSlashCommandEngine.interceptCodingSessionSend(
+                text: "/mode auto",
+                hasAttachments: false,
+                agentID: "agy",
+                sessionAlive: true,
+                bootResuming: false,
+                artifactsSupported: false,
+                hasArtifacts: false,
+                effectiveCommands: []
+            ),
+            .nativeModePicker(query: "auto")
+        )
+        if case .fullWebOnly = NativeSlashCommandEngine.interceptCodingSessionSend(
+            text: "/resume",
+            hasAttachments: false,
+            agentID: "agy",
+            sessionAlive: true,
+            bootResuming: false,
+            artifactsSupported: false,
+            hasArtifacts: false,
+            effectiveCommands: []
+        ) {} else {
+            XCTFail("Agy /resume must be Full Web only")
         }
 
         // Pocket Agent PLANNER_SLASH_COMMANDS.
@@ -801,8 +958,10 @@ final class NativeChatParityTests: XCTestCase {
         }
         XCTAssertEqual(
             url.absoluteString,
-            "https://hub.example.com/h/agent-02/api/sessions/ayX04miGJb3c/file?path=.pocketagent%2Fmac-redesign%2Fu1.png"
+            "https://hub.example.com/h/agent-02/api/sessions/ayX04miGJb3c/file?path=.pocketagent/mac-redesign/u1.png"
         )
+        let parsedQuery = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        XCTAssertEqual(parsedQuery?.first(where: { $0.name == "path" })?.value, ".pocketagent/mac-redesign/u1.png")
         XCTAssertEqual(filename, "u1.png")
         XCTAssertEqual(mimeType, "image/png")
         XCTAssertEqual(alt, "Option A mockup")
@@ -884,25 +1043,25 @@ final class NativeChatParityTests: XCTestCase {
         let tinyPngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 
         let promptEv = NativeChatEventParser.parse(dictionary: [
-            "type": "user_prompt",
+            "kind": "user_prompt",
             "id": "u-1",
             "text": "Check this screenshot",
             "image": ["mediaType": "image/png", "data": tinyPngBase64],
         ])
-        guard case .userPrompt("u-1", "Check this screenshot", [], true, let pImg)? = promptEv else {
+        guard case .userPrompt("u-1", "Check this screenshot", [], true, let pImg?)? = promptEv else {
             return XCTFail("Expected .userPrompt with inline image")
         }
         XCTAssertEqual(pImg.mediaType, "image/png")
         XCTAssertNotNil(pImg.decodedData())
 
         let toolResEv = NativeChatEventParser.parse(dictionary: [
-            "type": "tool_result",
+            "kind": "tool_result",
             "id": "tr-1",
             "toolUseId": "tu-1",
             "content": "Screenshot captured",
             "image": ["mediaType": "image/jpeg", "data": tinyPngBase64],
         ])
-        guard case .toolResult("tr-1", "tu-1", "Screenshot captured", false, false, let tImg)? = toolResEv else {
+        guard case .toolResult("tr-1", "tu-1", "Screenshot captured", false, false, let tImg?)? = toolResEv else {
             return XCTFail("Expected .toolResult with inline image")
         }
         XCTAssertEqual(tImg.mediaType, "image/jpeg")
@@ -918,7 +1077,7 @@ final class NativeChatParityTests: XCTestCase {
 
     func testAskUserQuestionParsingValidationAndWSPermissionFrame() throws {
         let reqEvent = NativeChatEventParser.parse(dictionary: [
-            "type": "permission_request",
+            "kind": "permission_request",
             "id": "perm-q1",
             "toolName": "AskUserQuestion",
             "title": "Choose strategy",
@@ -969,13 +1128,15 @@ final class NativeChatParityTests: XCTestCase {
         XCTAssertEqual(answer.answers["Which transport should we use?"], "Hybrid mode")
         XCTAssertEqual(answer.answers["Which platforms?"], "macOS, iOS")
 
-        let frame = try NativeChatRequestBuilder.encodeWSPermissionFrame(
+        let frame = try XCTUnwrap(NativeChatRequestBuilder.encodeWSPermissionFrame(
+            sessionID: "sess-1",
             requestID: "perm-q1",
             choice: .allowOnce,
             answer: answer
-        )
+        ))
         let dict = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [String: Any])
         XCTAssertEqual(dict["type"] as? String, "permission")
+        XCTAssertEqual(dict["sessionId"] as? String, "sess-1")
         XCTAssertEqual(dict["decision"] as? String, "allow")
         let wireAnswer = try XCTUnwrap(dict["answer"] as? [String: Any])
         let wireAnswers = try XCTUnwrap(wireAnswer["answers"] as? [String: String])
@@ -992,7 +1153,7 @@ final class NativeChatParityTests: XCTestCase {
         )
         let timeline: [NativeChatTimelineItem] = [
             .message(id: "u1", role: .user, text: "Check git status", attachmentNames: [], isStreaming: false, isInterim: false),
-            .toolCall(NativeChatToolCallItem(id: "t1", name: "Bash", summary: "git status", status: .completed)),
+            .toolCall(NativeChatToolCallItem(id: "t1", name: "Bash", summary: "git status", status: .ok)),
             .message(id: "a1", role: .assistant, text: "Working tree is clean.", attachmentNames: [], isStreaming: false, isInterim: false),
             .notice(id: "cmd1", level: "info", text: "v1.2.3"),
             .notice(id: "cmp1", level: "info", text: compaction.headlineText),
@@ -1053,8 +1214,8 @@ final class NativeChatParityTests: XCTestCase {
         store.applyEvent(.effortChanged(effort: "high"), source: .structuredWS)
 
         XCTAssertEqual(store.promptImagesByTimelineID["msg:u-img"], inlineImg)
-        XCTAssertEqual(store.compactionDetailsByID["cmp:cmp-1"]?.summary, "Preserved summary text")
-        XCTAssertTrue(store.commandOutputIDs.contains("cmd:co-1"))
+        XCTAssertEqual(store.compactionDetailsByID["cmp-1"]?.summary, "Preserved summary text")
+        XCTAssertTrue(store.commandOutputIDs.contains("co-1"))
         XCTAssertEqual(store.latestTurnSuggestions, ["Run tests next"])
         XCTAssertEqual(store.activeEffort, "high")
 
@@ -1069,10 +1230,63 @@ final class NativeChatParityTests: XCTestCase {
         XCTAssertNil(store.promptSuggestion)
         XCTAssertNil(store.activeEffort)
         XCTAssertTrue(store.sentPromptHistory.isEmpty)
+        XCTAssertTrue(store.pendingUploadedAttachmentIDs.isEmpty)
+    }
+
+    func testPromptHistoryNavigatorMultiStepAndManualEditReset() {
+        var nav = NativeChatPromptHistoryNavigator()
+        let history = ["third", "second", "first"] // newest-first as stored in NativeChatStore
+
+        // Non-empty fresh draft does not enter history on Up arrow.
+        let blocked = nav.stepPrevious(currentDraft: "typing", history: history)
+        XCTAssertFalse(blocked.consumed)
+        XCTAssertNil(blocked.nextDraft)
+        XCTAssertNil(nav.index)
+
+        // Multi-step Up -> Up -> Up -> clamp, with SwiftUI onChange firing after each step.
+        let s1 = nav.stepPrevious(currentDraft: "", history: history)
+        XCTAssertEqual(s1, NativePromptHistoryStepResult(consumed: true, nextDraft: "third"))
+        nav.handleDraftDidChange("third", history: history)
+        XCTAssertEqual(nav.index, 0)
+
+        let s2 = nav.stepPrevious(currentDraft: "third", history: history)
+        XCTAssertEqual(s2, NativePromptHistoryStepResult(consumed: true, nextDraft: "second"))
+        nav.handleDraftDidChange("second", history: history)
+        XCTAssertEqual(nav.index, 1)
+
+        let s3 = nav.stepPrevious(currentDraft: "second", history: history)
+        XCTAssertEqual(s3, NativePromptHistoryStepResult(consumed: true, nextDraft: "first"))
+        nav.handleDraftDidChange("first", history: history)
+        XCTAssertEqual(nav.index, 2)
+
+        // Clamped at oldest entry.
+        let clamped = nav.stepPrevious(currentDraft: "first", history: history)
+        XCTAssertEqual(clamped, NativePromptHistoryStepResult(consumed: true, nextDraft: nil))
+        XCTAssertEqual(nav.index, 2)
+
+        // Step Down back through entries and restore original empty draft.
+        let d1 = nav.stepNext(history: history)
+        XCTAssertEqual(d1, NativePromptHistoryStepResult(consumed: true, nextDraft: "second"))
+        nav.handleDraftDidChange("second", history: history)
+        XCTAssertEqual(nav.index, 1)
+
+        // Manual edit away from the history entry resets index to nil.
+        nav.handleDraftDidChange("second edited", history: history)
+        XCTAssertNil(nav.index)
+
+        // Stepping Down when not in history is not consumed.
+        XCTAssertEqual(nav.stepNext(history: history), NativePromptHistoryStepResult(consumed: false, nextDraft: nil))
+
+        // Full Up -> Down restores savedDraft.
+        _ = nav.stepPrevious(currentDraft: "  ", history: history)
+        nav.handleDraftDidChange("third", history: history)
+        let restored = nav.stepNext(history: history)
+        XCTAssertEqual(restored, NativePromptHistoryStepResult(consumed: true, nextDraft: "  "))
+        XCTAssertNil(nav.index)
     }
 
     @MainActor
-    func testStoreResumePreservesDraftAndAttachmentsOnFailureAndHandsOffOnSuccess() async {
+    func testDefaultStoreBlocksInPlaceResumeForIOSParityAndOptInEnablesIt() async throws {
         let service = ParityMockChatService()
         service.sessionDetail = NativeChatSessionMetadata(
             id: "s-ended",
@@ -1096,6 +1310,35 @@ final class NativeChatParityTests: XCTestCase {
             skipPermissionsEnabled: false
         )
 
+        // Default (`supportsInPlaceResume == false`) preserves exact iOS/iPadOS read-only behavior.
+        XCTAssertFalse(store.supportsInPlaceResume)
+        await store.open(target: endedTarget, profile: profile)
+        for _ in 0..<25 where store.sessionMetadata == nil {
+            await Task.yield()
+        }
+        store.draftText = "Recovered draft on iOS"
+        XCTAssertFalse(store.canResumeInComposer)
+        XCTAssertFalse(store.canSendCurrentDraft)
+        await store.sendDraft(profile: profile)
+        XCTAssertTrue(service.resumePayloads.isEmpty, "Default iOS store must never resume ended sessions")
+
+        // Also verify `.conversation` stays non-sendable by default.
+        let convTarget = FastPathTargetSelection.conversation(
+            conversationID: "conv-ios-1",
+            hostID: nil,
+            title: "Past transcript",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo"
+        )
+        await store.open(target: convTarget, profile: profile)
+        store.draftText = "Should not send on iOS"
+        XCTAssertFalse(store.canResumeInComposer)
+        XCTAssertFalse(store.canSendCurrentDraft)
+        await store.sendDraft(profile: profile)
+        XCTAssertTrue(service.resumePayloads.isEmpty, "Default iOS store must never resume conversations")
+
+        // Opting in (macOS) enables composer resume on both ended sessions and conversations.
+        store.supportsInPlaceResume = true
         await store.open(target: endedTarget, profile: profile)
         for _ in 0..<25 where store.sessionMetadata == nil {
             await Task.yield()
@@ -1116,6 +1359,7 @@ final class NativeChatParityTests: XCTestCase {
         )
         store.draftText = "Continue fixing the layout"
         store.addAttachment(attachment)
+        XCTAssertTrue(store.canSendCurrentDraft)
 
         await store.sendDraft(profile: profile)
         XCTAssertEqual(store.draftText, "Continue fixing the layout")
@@ -1127,6 +1371,7 @@ final class NativeChatParityTests: XCTestCase {
         XCTAssertEqual(service.resumePayloads[0].transport, "structured")
         XCTAssertEqual(service.resumePayloads[0].skipPermissions, false)
         XCTAssertEqual(service.resumePayloads[0].model, "claude-opus-4-6")
+        XCTAssertEqual(service.resumePayloads[0].effort, .value("high"))
 
         // 2. Resume success hands off oldTargetID + new live target + prompt + attachmentIDs.
         service.resumeError = nil
@@ -1138,11 +1383,11 @@ final class NativeChatParityTests: XCTestCase {
 
         await store.sendDraft(profile: profile)
         XCTAssertEqual(service.resumePayloads.count, 2)
-        let handoff = try? XCTUnwrap(handedOff)
-        XCTAssertEqual(handoff?.0, endedTarget.id)
-        XCTAssertEqual(handoff?.2, "Continue fixing the layout")
-        XCTAssertEqual(handoff?.3, ["att-1"])
-        if case .codingSession(let newSID, let newHost, _, _, _, let isLive, let skip) = handoff?.1 {
+        let handoff = try XCTUnwrap(handedOff)
+        XCTAssertEqual(handoff.0, endedTarget.id)
+        XCTAssertEqual(handoff.2, "Continue fixing the layout")
+        XCTAssertEqual(handoff.3, ["att-1"])
+        if case .codingSession(let newSID, let newHost, _, _, _, let isLive, let skip) = handoff.1 {
             XCTAssertEqual(newSID, "s-new-live")
             XCTAssertEqual(newHost, "agent-02")
             XCTAssertTrue(isLive)
@@ -1150,6 +1395,70 @@ final class NativeChatParityTests: XCTestCase {
         } else {
             XCTFail("Expected resumed live .codingSession target")
         }
+    }
+
+    @MainActor
+    func testStoreResetsSentPromptHistoryOnChatSwitchAndRetainsUploadedAttachmentsOnPostResumeFailure() async {
+        let service = ParityMockChatService()
+        let store = NativeChatStore(service: service)
+        store.supportsInPlaceResume = true
+        let profile = makeProfile()
+
+        let live1 = FastPathTargetSelection.codingSession(
+            sessionID: "s-live-a",
+            hostID: nil,
+            title: "Session A",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+        let live2 = FastPathTargetSelection.codingSession(
+            sessionID: "s-live-b",
+            hostID: nil,
+            title: "Session B",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/repo",
+            isLive: true
+        )
+
+        // 1. Sending on Session A records history; opening Session B resets history.
+        await store.open(target: live1, profile: profile)
+        for _ in 0..<50 where !store.isConnectedStream {
+            await Task.yield()
+        }
+        store.draftText = "Prompt on session A"
+        await store.sendDraft(profile: profile)
+        XCTAssertEqual(store.sentPromptHistory, ["Prompt on session A"])
+
+        await store.open(target: live2, profile: profile)
+        XCTAssertTrue(store.sentPromptHistory.isEmpty, "Opening another chat must clear sentPromptHistory")
+
+        // 2. If the first post-resume prompt fails on the new live socket, uploaded attachment IDs are retained for retry.
+        service.socket.sendPromptError = NativeChatError.networkError("Transient socket drop")
+        let resumedStore = NativeChatStore(service: service)
+        resumedStore.supportsInPlaceResume = true
+        resumedStore.queueInitialPromptForLaunch(
+            "Retry me with attachment",
+            profileID: profile.id,
+            targetID: live2.id,
+            attachmentIDs: ["att-uploaded-1"]
+        )
+        await resumedStore.open(target: live2, profile: profile)
+        for _ in 0..<200 where !resumedStore.isConnectedStream
+            || resumedStore.draftText.isEmpty
+            || resumedStore.pendingUploadedAttachmentIDs.isEmpty {
+            await Task.yield()
+        }
+        XCTAssertEqual(resumedStore.draftText, "Retry me with attachment")
+        XCTAssertEqual(resumedStore.pendingUploadedAttachmentIDs, ["att-uploaded-1"])
+        XCTAssertTrue(resumedStore.canSendCurrentDraft)
+
+        // Retrying delivers the retained pre-uploaded attachment ID and clears it on success.
+        service.socket.sendPromptError = nil
+        await resumedStore.sendDraft(profile: profile)
+        XCTAssertEqual(service.socket.sentPrompts.last?.text, "Retry me with attachment")
+        XCTAssertEqual(service.socket.sentPrompts.last?.attachmentIDs, ["att-uploaded-1"])
+        XCTAssertTrue(resumedStore.pendingUploadedAttachmentIDs.isEmpty)
     }
 
     @MainActor
@@ -1166,6 +1475,7 @@ final class NativeChatParityTests: XCTestCase {
             resumingReason: "Restoring after server restart"
         )
         let store = NativeChatStore(service: service)
+        store.supportsInPlaceResume = true
         let profile = makeProfile()
         let target = FastPathTargetSelection.codingSession(
             sessionID: "s-boot",
@@ -1435,11 +1745,18 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
 }
 
 private final class ParityRecordingSocket: NativeStructuredSessionSocket, @unchecked Sendable {
+    var sentPrompts: [(text: String, attachmentIDs: [String])] = []
+    var sendPromptError: Error?
     var sentModels: [String] = []
     var sentEfforts: [String?] = []
     var sentPermissionAnswers: [(requestID: String, choice: NativeChatApprovalChoice, message: String?, answer: NativeChatQuestionAnswer?)] = []
 
-    func sendPrompt(text: String, attachmentIDs: [String]) async throws {}
+    func sendPrompt(text: String, attachmentIDs: [String]) async throws {
+        if let sendPromptError {
+            throw sendPromptError
+        }
+        sentPrompts.append((text, attachmentIDs))
+    }
     func sendInterrupt() async throws {}
     func sendMode(_ modeID: String) async throws {}
     func sendModel(_ model: String) async throws {

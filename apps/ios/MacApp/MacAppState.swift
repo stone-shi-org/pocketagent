@@ -853,7 +853,12 @@ public final class MacAppState: ObservableObject {
             if isAuthenticated {
                 isAuthenticated = false
                 authLogoutSequence &+= 1
+                memoryWipeSequence &+= 1
             }
+            pendingShellPresentation = nil
+            stagedMovedTabPayloads.removeAll()
+            MacChatImageCache.shared.wipeAll()
+            MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             spokenCues.setAuthenticated(false)
             spokenCueEventDetector.reset()
             entityCacheStore.clear(forProfileID: profile.id)
@@ -1924,6 +1929,8 @@ public final class MacAppState: ObservableObject {
         shellWindowOrder.removeAll { $0 == id }
         if registeredShellWindows.isEmpty {
             handoffManager.invalidate()
+            MacChatImageCache.shared.wipeAll()
+            MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         }
         recomputeKeyWindowCapabilities()
     }

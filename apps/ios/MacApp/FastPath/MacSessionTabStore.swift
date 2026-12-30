@@ -98,6 +98,7 @@ public final class MacSessionTabStore: ObservableObject {
             service: NativeChatClient(cookieProvider: cookieProvider),
             promptQueueStore: queueStore
         )
+        chat.supportsInPlaceResume = true
         chat.setLocked(isLocked)
         chat.configureNetworkOnlineProvider(networkOnlineProvider)
         self.fallbackChatStore = chat
@@ -801,6 +802,7 @@ public final class MacSessionTabStore: ObservableObject {
             service: NativeChatClient(cookieProvider: cookieProvider),
             promptQueueStore: promptQueueStore
         )
+        store.supportsInPlaceResume = true
         store.setLocked(state.isLocked)
         store.setAuthenticated(isAuthenticated)
         store.configureNetworkOnlineProvider(networkOnlineProvider)

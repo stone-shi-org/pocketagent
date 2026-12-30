@@ -312,6 +312,30 @@ public enum NativeSlashCommandCatalog {
 
     public static let claudeLocalDescriptors: [NativeLocalCommandDescriptor] = [
         NativeLocalCommandDescriptor(
+            name: "model",
+            aliases: ["models"],
+            description: "Open the model picker or switch models",
+            argumentHint: "[model]",
+            agents: ["claude"],
+            execution: .native,
+            allowWhenStopped: true
+        ),
+        NativeLocalCommandDescriptor(
+            name: "mode",
+            description: "Open the agent mode picker or switch operating mode",
+            argumentHint: "[default|plan|acceptEdits|auto|dontAsk]",
+            agents: ["claude"],
+            execution: .native,
+            allowWhenStopped: false
+        ),
+        NativeLocalCommandDescriptor(
+            name: "copy",
+            description: "Copy the last assistant reply to the clipboard",
+            agents: ["claude"],
+            execution: .native,
+            allowWhenStopped: true
+        ),
+        NativeLocalCommandDescriptor(
             name: "permissions",
             description: "View or switch tool permission mode",
             argumentHint: "[default|plan|acceptEdits|auto|dontAsk]",
@@ -401,6 +425,15 @@ public enum NativeSlashCommandCatalog {
     ]
 
     public static let codexLocalDescriptors: [NativeLocalCommandDescriptor] = [
+        NativeLocalCommandDescriptor(
+            name: "model",
+            aliases: ["models"],
+            description: "Open the model picker or switch models",
+            argumentHint: "[model]",
+            agents: ["codex"],
+            execution: .native,
+            allowWhenStopped: true
+        ),
         NativeLocalCommandDescriptor(
             name: "new",
             description: "Start a new Codex session in this workspace",

@@ -720,28 +720,50 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         `group`, and `imageOnly`; `NativeChatEventParser` handles `effort_changed` (including explicit `null` for Default).
         Effort and Thinking controls hide automatically when `!supportsEffort`. Coding sessions switch via WS `model` and
         `effort` (and explicitly state *"Changes apply to the next prompt."*), while ended/conversation targets store
-        pre-resume overrides (`NativeResumeModelResolver`). Pocket Agent chats load `GET [/h/<hostId>]/api/planner/models`
-        + `/providers` (`NativePlannerModelMapper`) and persist via `PATCH [/h/<hostId>]/api/planner/chats/:id`
-        (`modelId`, `effort`, `thinking`).
-      - *Resume finished chats & past conversations:* Ended coding sessions with an `agentSessionId` and `.conversation`
-        targets keep the composer enabled (`NativeChatResumePolicy`). Sending uploads any staged attachments, guards against
-        double sends via `NativeResumeSingleFlightGuard`, creates a session via `POST [/h/<hostId>]/api/sessions` with
+        pre-resume overrides (`NativeResumeModelResolver`) when in-place resume is enabled. Pocket Agent chats load
+        `GET [/h/<hostId>]/api/planner/models` + `/providers` (`NativePlannerModelMapper`, returning row IDs and excluding
+        image-only models by default) and persist via `PATCH [/h/<hostId>]/api/planner/chats/:id` (`modelId`, `effort`,
+        `thinking`).
+      - *Resume finished chats & past conversations (macOS opt-in):* In-place resume is opt-in on `NativeChatStore` via
+        `supportsInPlaceResume` (default `false`, preserving iPhone/iPad `PocketAgentUI` read-only ended-session and
+        `.conversation` behavior unchanged; enabled on macOS by `MacSessionTabStore` and `MacNativeChatView`). When opted
+        in, ended coding sessions with an `agentSessionId` and `.conversation` targets keep the composer enabled
+        (`NativeChatResumePolicy`). Sending uploads any staged attachments, guards against double sends via
+        `NativeResumeSingleFlightGuard`, creates a session via `POST [/h/<hostId>]/api/sessions` with
         `resumeAgentSessionId`, `forkSession: false`, `transport: "structured"`, the same agent, folder, clamped title,
         optional chosen model/effort, and exact approval carry-over (`skipPermissions` strictly mirrors the ended session's
         own setting and is always `false` for `.conversation`, with the orange `"Auto-approve"` notice visible beforehand).
         On success, `MacSessionTabStore.replaceTabWithResumedSession` replaces the tab in place, updates sidebar selection,
-        and delivers the prompt + uploaded attachment IDs to the new live session; on failure, draft and staged attachments
-        stay intact with the error reason. While `resuming == true` after a server restart, the composer waits instead of
-        creating a duplicate session; non-resumable sessions explain why in the status line and placeholder.
+        and delivers the prompt + uploaded attachment IDs to the new live session; on failure before or after the resumed
+        session opens, draft text, staged attachments, and any already-uploaded attachment IDs
+        (`pendingUploadedAttachmentIDs`, memory-only and cleared on success/discard/chat-switch/wipe) remain intact for
+        retry with the error reason. While `resuming == true` after a server restart, the composer waits instead of creating
+        a duplicate session; non-resumable sessions explain why in the status line and placeholder.
       - *Slash commands & local-command interception:* Typing `/` at the start opens `MacSlashCommandPickerView` with name,
         argument hint, description, source, Full-Web-only cue, and dimmed non-selectable terminal-only entries with reasons.
-        Keyboard navigation (`↑`, `↓`, `Return`, `Tab`, `Escape`) and single-line prompt history (`↑`/`↓`) run through
-        `MacComposerKeyEventMonitor` (IME-safe `hasMarkedText()` check, Swift 6 `Sendable`-safe `Bool` return out of
-        `MainActor.assumeIsolated`). `commands_available` replaces the entire live list (not a merge), falling back to
+        Keyboard navigation (`↑`, `↓`, `Return`, `Tab`, `Escape`) and multi-step single-line prompt history (`↑`/`↓`,
+        managed by Foundation-only `NativeChatPromptHistoryNavigator`, resetting history position only on real user edits
+        and clearing `sentPromptHistory` when switching chats) run through `MacComposerKeyEventMonitor`, gated strictly on
+        the composer text field's `@FocusState` (`isComposerInputFocused`) plus `hasMarkedText()` CJK IME safety and Swift 6
+        `Sendable`-safe `Bool` return out of `MainActor.assumeIsolated`, so sidebar search and question form fields are never
+        intercepted. `commands_available` replaces the entire live list (not a merge), falling back to
         `GET [/h/<hostId>]/api/agents/:id/commands` before live commands arrive and on ended sessions; Pocket Agent chats use
         `PLANNER_SLASH_COMMANDS`. `NativeSlashCommandEngine.interceptCodingSessionSend` / `interceptPlannerChatSend`
-        guarantee web-local and terminal-only commands are never sent to the agent as plain text (supported natively, routed
-        via WS `local_command`, or surfaced as `"Full Web only"` / unavailable with an inline explanation).
+        guarantee web-local and terminal-only commands never reach the agent as plain text:
+        - *All coding agents:* `/artifact` (`/artifacts`) → native (when artifacts enabled/present or Agy).
+        - *Claude (`claude`, `custom-claude:*`):* `/model` (`/models`), `/mode`, `/permissions` (bare), `/copy`, `/export` →
+          native; `/permissions <args>`, `/status`, `/agents`, `/mcp`, `/tasks` (`/bashes`), `/cost`, `/help`,
+          `/reload-skills`, `/reload-plugins`, `/add-dir` (bare) → server WS `local_command` (live only); `/resume`,
+          `/add-dir <dir>` → Full Web only. (CLI built-ins like `/compact`, `/context`, `/init`, `/review` remain agent
+          commands per `local-commands.ts`.)
+        - *Codex:* `/model` (`/models`), `/new`, `/export` → native; `/resume`, `/fork`, `/mention` → Full Web only.
+        - *OpenCode:* `/models` (`/model`) → native; `/init`, `/compact` (`/summarize`), `/undo`, `/redo`, `/help` → server
+          WS `local_command`; `/sessions` (`/resume`, `/continue`), `/share` → Full Web only.
+        - *Pi:* `/model` (`/models`), `/new`, `/copy` → native; `/thinking`, `/compact`, `/session`, `/stats` → server WS
+          `local_command`; `/export` (HTML) → Full Web only.
+        - *Agy:* `/model`, `/mode`, `/artifact` → native; `/resume` → Full Web only.
+        - *Pocket Agent:* `/clear` (`/reset`), `/compact`, `/mcp`, `/add` (`/attach`, `/photo`, `/file`) → native;
+          `/context` → Full Web only.
       - *Inline images & memory-only cache:* Assistant Markdown replies split prose around `![alt](href)` (ignoring inline
         code backticks) via `NativeChatImageRefParser` (mirroring `session-image-refs.ts` and `artifact-refs.ts`), resolving
         relative, absolute, and `file://` paths to `GET [/h/<hostId>]/api/sessions/:id/file?path=` or
@@ -752,15 +774,18 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         `MacChatImageCache` enforces `OriginGuard` + `SameOriginRedirectDelegate` on an ephemeral `URLSession` (`urlCache = nil`),
         caps downloads at 12 MiB, decodes/downsamples bitmaps off the main thread (`ImageIO`), opens any image in Quick Look
         via `MacQuickLookPresenter.presentInlineData` (staging `0700`/`0600` temp files wiped on panel close/lock), uses alt
-        text for VoiceOver, displays filenames on missing images, and wipes completely from RAM on App Lock, logout, server
-        switch, origin edit, and server deletion (`MacAppState` all 7 wipe sites, alongside `NativeChatStore`'s command lists,
-        image maps, compaction summaries, prompt history, and suggestions).
+        text for VoiceOver, displays filenames on missing images, and wipes completely from RAM across all 10 lifecycle wipe
+        sites (App Lock, explicit logout, `.unauthenticated` poll, server switch, origin edit, server delete, iCloud sync
+        active-server delete/origin edit, last shell window closed, and app termination in `MacAppState` +
+        `MacServicesAndDockMenu`), alongside `NativeChatStore`'s command lists, image maps, pending uploaded attachment IDs,
+        compaction summaries, prompt history, and suggestions.
       - *Additional Part 6 parity shipped in PA-439:* Native `AskUserQuestion` form, collapsible compaction summaries
         preserving `context_compaction.summary` (`MacCompactionSummaryRow`), monospaced `command_output` blocks
-        (`MacCommandOutputRow`), Copy / Export Conversation as Markdown (`/export` + window More menu via
-        `NativeChatTranscriptExporter`), follow-up suggestion chips (`turn_suggestions` / `prompt_suggestion`), and Up/Down
-        prompt history. Remaining web-only items (per-turn changed-files box with Undo this turn, Mermaid/LaTeX math, `@`
-        file mentions, and Page Watch `page_delta` notes) remain follow-ups.
+        (`MacCommandOutputRow`), Copy / Export Conversation as Markdown (`/export` + window More menu + `Tools` key-window
+        menu bar via PA-433 `MacWindowToolbarMenuCapabilities` and `NativeChatTranscriptExporter`), follow-up suggestion
+        chips (`turn_suggestions` / `prompt_suggestion`), and multi-step Up/Down prompt history. Remaining web-only items
+        (per-turn changed-files box with Undo this turn, Mermaid/LaTeX math, `@` file mentions, and Page Watch `page_delta`
+        notes) remain follow-ups.
     - **Always-visible rules (never hidden solely in the inspector or a menu):**
       - *Auto-approve / auto-approved edits:* always visible inside the chat composer as `"Ask first"` (neutral) or
         `"Auto-approve"` / `"Edits auto-approved"` in orange with its shield icon (`MacToolbarModel.resolveComposerApprovalMode`,
