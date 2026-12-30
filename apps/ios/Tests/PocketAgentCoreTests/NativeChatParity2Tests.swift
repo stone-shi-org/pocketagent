@@ -761,6 +761,119 @@ final class NativeChatParity2Tests: XCTestCase {
         XCTAssertNotEqual(lightKey, darkKey)
         XCTAssertEqual(lightKey.count, 64) // SHA-256 hex
     }
+
+    // MARK: - Part 4: Page Watch `page_delta` Notes
+
+    func testPageDeltaParsingPlainTextSanitizationAndSummaryParityWithWeb() throws {
+        let domDict: [String: Any] = [
+            "kind": "page_delta",
+            "id": "pd-1",
+            "source": "dom",
+            "tabId": 7,
+            "url": "https://docs.example.com/guide?tab=1",
+            "title": "API Guide \u{202E}spoof",
+            "regionLabel": "Main content",
+            "added": [
+                ["key": "b1", "tag": "p", "text": "Hello **markdown** [link](https://evil.test) <script>alert(1)</script>"],
+                ["key": "b2", "tag": "li", "text": "Item 2"],
+            ],
+            "updated": [
+                ["key": "b3", "tag": "h2", "text": "Updated heading"],
+            ],
+            "removedKeys": ["b0"],
+        ]
+
+        guard case .pageDelta(let domItem) = NativeChatEventParser.parse(dictionary: domDict) else {
+            return XCTFail("Expected pageDelta event")
+        }
+
+        XCTAssertEqual(domItem.id, "pd-1")
+        XCTAssertEqual(domItem.sourceLabel, "Page changed")
+        XCTAssertEqual(domItem.tabLabel, "Tab #7 · API Guide spoof")
+        // BiDi override U+202E must be stripped from untrusted title.
+        XCTAssertFalse(domItem.title?.contains("\u{202E}") == true)
+        XCTAssertEqual(domItem.regionLabel, "Main content")
+        XCTAssertEqual(domItem.countsSummary, "+2 added, 1 updated, -1 removed")
+        XCTAssertEqual(domItem.hostLabel, "docs.example.com")
+        // Raw untrusted markdown/HTML text stays verbatim plain text (never parsed/stripped as HTML).
+        XCTAssertEqual(
+            domItem.added[0].text,
+            "Hello **markdown** [link](https://evil.test) <script>alert(1)</script>"
+        )
+
+        // Tab audio & mic speaker labels match `PageDeltaCard` in `Transcript.tsx`.
+        let tabAudioOther = try XCTUnwrap(NativeChatPageDeltaItem.parse(dictionary: [
+            "id": "pd-2",
+            "source": "tab-audio",
+            "speaker": "other",
+            "tabId": 2,
+            "url": "https://meet.example.com/abc",
+            "text": "Let's review the schema.",
+        ]))
+        XCTAssertEqual(tabAudioOther.sourceLabel, "Tab audio · Other")
+        XCTAssertEqual(tabAudioOther.countsSummary, "transcript")
+
+        let tabAudioUser = try XCTUnwrap(NativeChatPageDeltaItem.parse(dictionary: [
+            "id": "pd-3",
+            "source": "tab-audio",
+            "speaker": "user",
+            "tabId": 2,
+            "url": "https://meet.example.com/abc",
+            "text": "Sounds good.",
+        ]))
+        XCTAssertEqual(tabAudioUser.sourceLabel, "Tab audio · You")
+
+        let micUser = try XCTUnwrap(NativeChatPageDeltaItem.parse(dictionary: [
+            "id": "pd-4",
+            "source": "mic",
+            "tabId": 3,
+            "url": "not-a-valid-url",
+            "text": "Testing mic.",
+        ]))
+        XCTAssertEqual(micUser.sourceLabel, "Mic · You")
+        XCTAssertEqual(micUser.hostLabel, "not-a-valid-url")
+    }
+
+    @MainActor
+    func testStorePageDeltaOptInDeduplicationExportExclusionAndWipe() async throws {
+        let service = Parity2MockChatService()
+        let delta = NativeChatPageDeltaItem(
+            id: "pd-99",
+            source: .dom,
+            tabID: 4,
+            url: "https://example.org/page",
+            title: "Docs",
+            added: [NativePageDeltaBlock(key: "k1", tag: "p", text: "Untrusted page text")]
+        )
+
+        // Default `capturesPageDeltaEvents == false` (iPhone/iPad stay unchanged).
+        let iosStore = NativeChatStore(service: service)
+        XCTAssertFalse(iosStore.capturesPageDeltaEvents)
+        iosStore.applyEvent(.pageDelta(delta), source: .observer)
+        XCTAssertTrue(iosStore.timeline.isEmpty)
+        XCTAssertTrue(iosStore.pageDeltasByID.isEmpty)
+
+        // Opt-in enabled (macOS): records once (deduped across observer/active), omits from Markdown export, wipes on lock.
+        let macStore = NativeChatStore(service: service)
+        macStore.capturesPageDeltaEvents = true
+        macStore.applyEvent(.pageDelta(delta), source: .observer)
+        macStore.applyEvent(.pageDelta(delta), source: .activeTurn) // Duplicate must be ignored.
+        XCTAssertEqual(macStore.timeline.count, 1)
+        XCTAssertEqual(macStore.pageDeltasByID.count, 1)
+        XCTAssertEqual(macStore.pageDeltasByID["pd-99"], delta)
+
+        let exported = NativeChatTranscriptExporter.toMarkdown(
+            title: "Watch Chat",
+            timeline: macStore.timeline,
+            pageDeltaIDs: Set(macStore.pageDeltasByID.keys)
+        )
+        XCTAssertFalse(exported.contains("Untrusted page text"))
+        XCTAssertFalse(exported.contains("Page changed"))
+
+        macStore.setLocked(true)
+        XCTAssertTrue(macStore.timeline.isEmpty)
+        XCTAssertTrue(macStore.pageDeltasByID.isEmpty)
+    }
 }
 
 // MARK: - Test Double

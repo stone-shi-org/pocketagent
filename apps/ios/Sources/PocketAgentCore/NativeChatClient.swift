@@ -228,6 +228,7 @@ public enum NativeChatEvent: Equatable, Sendable {
     case contextUsage(usedTokens: Int, contextWindow: Int)
     case rateLimit(NativeRateLimitInfo)
     case conversationReset(newConversationID: String)
+    case pageDelta(NativeChatPageDeltaItem)
     case unknown(kind: String)
 
     /// Deduplication key shared across `GET /events` observer stream and `POST /messages`
@@ -245,6 +246,7 @@ public enum NativeChatEvent: Equatable, Sendable {
         case .contextCompaction(let id, _, _, _, _): return "context_compaction:\(id)"
         case .browserHelpRequest(let id, _, _): return "browser_help_request:\(id)"
         case .browserHelpResolved(let id, _): return "browser_help_resolved:\(id)"
+        case .pageDelta(let item): return "page_delta:\(item.id)"
         case .sessionStarted, .textDelta, .thinkingDelta, .turnComplete, .turnSuggestions,
              .promptSuggestion, .notice, .promptQueue, .commandsAvailable,
              .modelsAvailable, .modelChanged, .effortChanged, .modesAvailable, .modeChanged,
@@ -593,6 +595,10 @@ public enum NativeChatEventParser {
         case "conversation_reset":
             let newConversationID = (raw["newConversationId"] as? String) ?? ""
             return .conversationReset(newConversationID: newConversationID)
+
+        case "page_delta":
+            guard let parsed = NativeChatPageDeltaItem.parse(dictionary: raw) else { return nil }
+            return .pageDelta(parsed)
 
         default:
             return .unknown(kind: kind)

@@ -75,6 +75,7 @@ public struct MacNativeChatView: View {
     @State private var expandedThinkingIDs: Set<String> = []
     @State private var expandedPromptIDs: Set<String> = []
     @State private var expandedChangedFilesTurnIDs: Set<String> = []
+    @State private var expandedPageDeltaIDs: Set<String> = []
     @State private var pendingUndoConfirmation: PendingTurnUndoConfirmation?
     @State private var rateLimitScheduledSuccess: Bool = false
     @State private var windowHeight: Double = 0
@@ -354,6 +355,7 @@ public struct MacNativeChatView: View {
             chatStore.validatesSlashCommandsOnQueuedEdit = true
             chatStore.tracksTurnChangedFiles = true
             chatStore.supportsFileMentions = true
+            chatStore.capturesPageDeltaEvents = true
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }
@@ -514,6 +516,7 @@ public struct MacNativeChatView: View {
         expandedThinkingIDs.removeAll()
         expandedPromptIDs.removeAll()
         expandedChangedFilesTurnIDs.removeAll()
+        expandedPageDeltaIDs.removeAll()
         pendingUndoConfirmation = nil
         rateLimitScheduledSuccess = false
         headerHeights.removeAll()
@@ -1459,7 +1462,28 @@ public struct MacNativeChatView: View {
             browserHelpCard(help, isInlineTimeline: true)
 
         case .notice(let id, let level, let text):
-            if let compaction = chatStore.compactionDetailsByID[id] {
+            if let pageDelta = chatStore.pageDeltasByID[id] {
+                MacPageDeltaRow(
+                    item: pageDelta,
+                    isExpanded: expandedPageDeltaIDs.contains(id),
+                    onToggle: {
+                        let update = {
+                            if expandedPageDeltaIDs.contains(id) {
+                                expandedPageDeltaIDs.remove(id)
+                            } else {
+                                expandedPageDeltaIDs.insert(id)
+                            }
+                        }
+                        if reduceMotion {
+                            update()
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.14)) {
+                                update()
+                            }
+                        }
+                    }
+                )
+            } else if let compaction = chatStore.compactionDetailsByID[id] {
                 MacCompactionSummaryRow(
                     detail: compaction,
                     isLocked: appState.isLocked,
@@ -2714,7 +2738,8 @@ public struct MacNativeChatView: View {
             title: target.displayTitle,
             timeline: chatStore.timeline,
             compactionSummaries: chatStore.compactionDetailsByID,
-            commandOutputIDs: chatStore.commandOutputIDs
+            commandOutputIDs: chatStore.commandOutputIDs,
+            pageDeltaIDs: Set(chatStore.pageDeltasByID.keys)
         )
         guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             chatStore.setLocalCommandNotice("Nothing to export yet.")

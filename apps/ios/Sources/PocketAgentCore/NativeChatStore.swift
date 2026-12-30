@@ -605,6 +605,11 @@ public final class NativeChatStore: ObservableObject {
     /// Opt-in flag enabling lazy `@` workspace file-mention autocomplete in the composer
     /// (PA-441 Part 2). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) stay unchanged.
     public var supportsFileMentions: Bool = false
+    /// Opt-in flag enabling Page Watch `page_delta` notes in the transcript
+    /// (PA-441 Part 4). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) stay unchanged.
+    public var capturesPageDeltaEvents: Bool = false
+    /// Strictly memory-only Page Watch `page_delta` payloads keyed by notice ID (PA-441 Part 4).
+    public private(set) var pageDeltasByID: [String: NativeChatPageDeltaItem] = [:]
     /// Strictly memory-only workspace file paths loaded lazily when the user types `@` (PA-441 Part 2).
     @Published public private(set) var mentionableWorkspaceFiles: [String] = []
     @Published public private(set) var isLoadingMentionFiles: Bool = false
@@ -1486,6 +1491,7 @@ public final class NativeChatStore: ObservableObject {
         promptImagesByTimelineID.removeAll()
         compactionDetailsByID.removeAll()
         commandOutputIDs.removeAll()
+        pageDeltasByID.removeAll()
         turnChangedFilesByFooterID.removeAll()
         toolMutationsByToolID.removeAll()
         undoingTurnID = nil
@@ -1801,6 +1807,7 @@ public final class NativeChatStore: ObservableObject {
         promptImagesByTimelineID.removeAll()
         compactionDetailsByID.removeAll()
         commandOutputIDs.removeAll()
+        pageDeltasByID.removeAll()
         turnChangedFilesByFooterID.removeAll()
         toolMutationsByToolID.removeAll()
         undoingTurnID = nil
@@ -3467,6 +3474,7 @@ public final class NativeChatStore: ObservableObject {
             promptImagesByTimelineID.removeAll()
             compactionDetailsByID.removeAll()
             commandOutputIDs.removeAll()
+            pageDeltasByID.removeAll()
             turnChangedFilesByFooterID.removeAll()
             toolMutationsByToolID.removeAll()
             undoingTurnID = nil
@@ -4774,6 +4782,7 @@ public final class NativeChatStore: ObservableObject {
             promptImagesByTimelineID.removeAll()
             compactionDetailsByID.removeAll()
             commandOutputIDs.removeAll()
+            pageDeltasByID.removeAll()
             turnChangedFilesByFooterID.removeAll()
             toolMutationsByToolID.removeAll()
             undoingTurnID = nil
@@ -4791,6 +4800,16 @@ public final class NativeChatStore: ObservableObject {
             latestTurnSuggestions = []
             promptSuggestion = nil
             contextUsage = nil
+            streamTick &+= 1
+
+        case .pageDelta(let item):
+            guard capturesPageDeltaEvents else { return }
+            pageDeltasByID[item.id] = item
+            timeline.append(.notice(
+                id: item.id,
+                level: "info",
+                text: item.collapsedSummaryLine
+            ))
             streamTick &+= 1
 
         case .unknown:
@@ -5118,6 +5137,7 @@ public final class NativeChatStore: ObservableObject {
             promptImagesByTimelineID.removeAll()
             compactionDetailsByID.removeAll()
             commandOutputIDs.removeAll()
+            pageDeltasByID.removeAll()
             turnChangedFilesByFooterID.removeAll()
             toolMutationsByToolID.removeAll()
             undoingTurnID = nil

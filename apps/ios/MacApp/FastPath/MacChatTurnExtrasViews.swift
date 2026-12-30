@@ -342,4 +342,134 @@ struct MacFileMentionPickerView: View {
         .accessibilityIdentifier("macNativeChat.mentionOption.\(index)")
     }
 }
+
+// MARK: - Page Watch `page_delta` Quiet Collapsed Row (PA-441 Part 4)
+
+/// Quiet collapsed disclosure row for `page_delta` Page Watch events, mirroring web
+/// `PageDeltaCard` (`apps/web/src/components/Transcript.tsx`).
+///
+/// Security invariant: Page text, titles, URLs, tags, and transcripts are UNTRUSTED.
+/// Every string is rendered strictly via `Text(verbatim:)` — zero Markdown parsing,
+/// zero clickable links, zero HTML/WebView rendering.
+struct MacPageDeltaRow: View {
+    let item: NativeChatPageDeltaItem
+    let isExpanded: Bool
+    let onToggle: () -> Void
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button(action: onToggle) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10, alignment: .center)
+
+                    Text(verbatim: item.sourceLabel)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Text(verbatim: item.tabLabel)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if let region = item.regionLabel, !region.isEmpty {
+                        Text(verbatim: "· \(region)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    if let counts = item.countsSummary, !counts.isEmpty {
+                        Text(verbatim: "· \(counts)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if !item.hostLabel.isEmpty {
+                        Text(verbatim: "· \(item.hostLabel)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!item.hasExpandableBody)
+            .accessibilityLabel(item.accessibilityLabel(isExpanded: isExpanded))
+            .accessibilityIdentifier("macNativeChat.pageDelta.\(item.id)")
+
+            if isExpanded && item.hasExpandableBody {
+                HStack(alignment: .top, spacing: 10) {
+                    Rectangle()
+                        .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.65))
+                        .frame(width: 1.5)
+                        .padding(.leading, 4)
+
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if !item.url.isEmpty {
+                                Text(verbatim: item.url)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+
+                            ForEach(Array(item.added.enumerated()), id: \.offset) { _, block in
+                                Text(verbatim: "+ [\(block.tag)] \(block.text)")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+
+                            ForEach(Array(item.updated.enumerated()), id: \.offset) { _, block in
+                                Text(verbatim: "~ [\(block.tag)] \(block.text)")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+
+                            if !item.removedKeys.isEmpty && item.added.isEmpty && item.updated.isEmpty {
+                                Text(verbatim: "Removed \(item.removedKeys.count) section\(item.removedKeys.count == 1 ? "" : "s")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            if let transcript = item.text, !transcript.isEmpty {
+                                Text(verbatim: transcript)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 220)
+                }
+                .padding(.bottom, 2)
+                .accessibilityIdentifier("macNativeChat.pageDeltaBody.\(item.id)")
+            }
+        }
+    }
+}
 #endif

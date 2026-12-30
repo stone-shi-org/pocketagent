@@ -910,7 +910,8 @@ public enum NativeChatTranscriptExporter {
         title: String?,
         timeline: [NativeChatTimelineItem],
         compactionSummaries: [String: NativeChatCompactionDetail] = [:],
-        commandOutputIDs: Set<String> = []
+        commandOutputIDs: Set<String> = [],
+        pageDeltaIDs: Set<String> = []
     ) -> String {
         var sections: [String] = []
         let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -957,7 +958,10 @@ public enum NativeChatTranscriptExporter {
                 sections.append("> Browser help: \(help.reason)")
 
             case .notice(let id, _, let text):
-                if let compaction = compactionSummaries[id] {
+                if pageDeltaIDs.contains(id) {
+                    // Matches `apps/web/src/agent/transcript-export.ts`: omit raw untrusted `page_delta` cards.
+                    break
+                } else if let compaction = compactionSummaries[id] {
                     var block = "---\n\n_\(compaction.headlineText)_"
                     if !compaction.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         block += "\n\n```\n\(compaction.summary)\n```"

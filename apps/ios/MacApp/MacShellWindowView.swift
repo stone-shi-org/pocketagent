@@ -5626,7 +5626,8 @@ public struct MacShellWindowView: View {
             title: target.displayTitle,
             timeline: nativeChatStore.timeline,
             compactionSummaries: nativeChatStore.compactionDetailsByID,
-            commandOutputIDs: nativeChatStore.commandOutputIDs
+            commandOutputIDs: nativeChatStore.commandOutputIDs,
+            pageDeltaIDs: Set(nativeChatStore.pageDeltasByID.keys)
         )
         guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let pb = NSPasteboard.general
@@ -5642,7 +5643,8 @@ public struct MacShellWindowView: View {
             title: target.displayTitle,
             timeline: nativeChatStore.timeline,
             compactionSummaries: nativeChatStore.compactionDetailsByID,
-            commandOutputIDs: nativeChatStore.commandOutputIDs
+            commandOutputIDs: nativeChatStore.commandOutputIDs,
+            pageDeltaIDs: Set(nativeChatStore.pageDeltasByID.keys)
         )
         guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let suggested = FilenameSanitizer.sanitize(
