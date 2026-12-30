@@ -369,11 +369,12 @@ public struct MacNativeChatView: View {
                 await chatStore.open(target: target, profile: profile)
             }
         }
-        .onChange(of: chatStore.draftText) { _, newDraft in
+        .onChange(of: chatStore.draftText) { oldDraft, newDraft in
             if !newDraft.isEmpty && !appState.isLocked {
                 onDraftDidBecomeNonEmpty?()
             }
             historyNavigator.handleDraftDidChange(newDraft, history: chatStore.sentPromptHistory)
+            let previousFragment = NativeSlashCommandEngine.slashFragment(in: oldDraft)
             let currentFragment = NativeSlashCommandEngine.slashFragment(in: newDraft)
             if currentFragment != slashPickerDismissedFragment {
                 slashPickerDismissedFragment = nil
@@ -383,12 +384,16 @@ public struct MacNativeChatView: View {
             } ?? []
             slashPickerSelectedIndex = commands.firstIndex(where: { !$0.isTerminalOnly }) ?? 0
 
+            let previousMentionFragment = NativeFileMentionEngine.mentionFragment(in: oldDraft)
             let currentMentionFragment = NativeFileMentionEngine.mentionFragment(in: newDraft)
             if currentMentionFragment != mentionPickerDismissedFragment {
                 mentionPickerDismissedFragment = nil
             }
             mentionPickerSelectedIndex = 0
-            if currentMentionFragment != nil, currentFragment == nil, !appState.isLocked {
+            if currentMentionFragment != nil,
+               currentFragment == nil,
+               !appState.isLocked,
+               (previousMentionFragment == nil || previousFragment != nil) {
                 chatStore.ensureMentionFilesLoaded(profile: profile)
             }
         }

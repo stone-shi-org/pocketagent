@@ -12,6 +12,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then
   exit 1
 fi
 
+mkdir -p "${IOS_DIR}/MacApp/Resources/RichRenderers"
 if [[ -x "${SCRIPT_DIR}/stage-macos-renderers.sh" ]]; then
   "${SCRIPT_DIR}/stage-macos-renderers.sh" --if-available
 fi

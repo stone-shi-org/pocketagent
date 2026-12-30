@@ -12,4 +12,6 @@ xcuserdata/
 .swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
 .netrc
 Local.xcconfig
-MacApp/Resources/RichRenderers/
+MacApp/Resources/RichRenderers/mermaid.min.js
+MacApp/Resources/RichRenderers/katex.min.js
+MacApp/Resources/RichRenderers/katex-inlined.min.css

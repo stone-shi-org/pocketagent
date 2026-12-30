@@ -683,6 +683,7 @@ public final class NativeChatStore: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var metadataRefreshTask: Task<Void, Never>?
     private var mentionFilesTask: Task<Void, Never>?
+    private var mentionFilesRequestToken: UInt64 = 0
     private var hasLoadedMentionFiles: Bool = false
     private var inFlightLaunchOpenTask: Task<Void, Never>?
     private var inFlightLaunchOpenID: UInt64 = 0
@@ -1543,11 +1544,7 @@ public final class NativeChatStore: ObservableObject {
     private func clearHeaderMetadataState() {
         metadataRefreshTask?.cancel()
         metadataRefreshTask = nil
-        mentionFilesTask?.cancel()
-        mentionFilesTask = nil
-        mentionableWorkspaceFiles = []
-        isLoadingMentionFiles = false
-        hasLoadedMentionFiles = false
+        resetMentionFilesState(clearFiles: true)
         sessionMetadata = nil
         plannerMetadata = nil
         conversationMetadata = nil
@@ -1645,11 +1642,7 @@ public final class NativeChatStore: ObservableObject {
         pendingIdleFlushConnectionID = nil
         metadataRefreshTask?.cancel()
         metadataRefreshTask = nil
-        mentionFilesTask?.cancel()
-        mentionFilesTask = nil
-        mentionableWorkspaceFiles = []
-        isLoadingMentionFiles = false
-        hasLoadedMentionFiles = false
+        resetMentionFilesState(clearFiles: true)
         reconnectTask?.cancel()
         reconnectTask = nil
         observerTask?.cancel()
@@ -3481,11 +3474,7 @@ public final class NativeChatStore: ObservableObject {
             pendingUndoConflict = nil
             undoErrorByTurnID.removeAll()
             undoFlightGuard.finish()
-            mentionFilesTask?.cancel()
-            mentionFilesTask = nil
-            mentionableWorkspaceFiles = []
-            isLoadingMentionFiles = false
-            hasLoadedMentionFiles = false
+            resetMentionFilesState(clearFiles: true)
             seenEventKeys.removeAll()
             latestTurnSuggestions = []
             promptSuggestion = nil
@@ -3885,6 +3874,8 @@ public final class NativeChatStore: ObservableObject {
         if !forceRefresh && (hasLoadedMentionFiles || isLoadingMentionFiles) {
             return
         }
+        mentionFilesRequestToken &+= 1
+        let requestToken = mentionFilesRequestToken
         mentionFilesTask?.cancel()
         let capturedGen = stateGeneration
         let resolvedCwd = sessionMetadata?.cwd
@@ -3897,7 +3888,7 @@ public final class NativeChatStore: ObservableObject {
         mentionFilesTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                if self.stateGeneration == capturedGen {
+                if self.stateGeneration == capturedGen && self.mentionFilesRequestToken == requestToken {
                     self.isLoadingMentionFiles = false
                     self.mentionFilesTask = nil
                 }
@@ -3909,33 +3900,43 @@ public final class NativeChatStore: ObservableObject {
                     cwd: resolvedCwd,
                     docWorkspaceID: resolvedDocWSID
                 )
-                guard !Task.isCancelled, !self.isLocked, self.stateGeneration == capturedGen else {
+                guard !Task.isCancelled,
+                      !self.isLocked,
+                      self.stateGeneration == capturedGen,
+                      self.mentionFilesRequestToken == requestToken else {
                     return
                 }
                 self.mentionableWorkspaceFiles = files
                 self.hasLoadedMentionFiles = true
             } catch let err as NativeChatError {
-                guard !Task.isCancelled, !self.isLocked, self.stateGeneration == capturedGen else {
+                guard !Task.isCancelled,
+                      !self.isLocked,
+                      self.stateGeneration == capturedGen,
+                      self.mentionFilesRequestToken == requestToken else {
                     return
                 }
                 if err == .unauthorized {
                     self.requiresWebLogin = true
                     self.onUnauthorized?()
                 }
-                // Mark loaded on non-transient failures so typing doesn't spam retries on every keystroke.
-                self.hasLoadedMentionFiles = true
+                // Keep `hasLoadedMentionFiles == false` so subsequent `@` mention entry can retry.
             } catch {
-                guard !Task.isCancelled, !self.isLocked, self.stateGeneration == capturedGen else {
-                    return
-                }
-                self.hasLoadedMentionFiles = true
+                // Keep `hasLoadedMentionFiles == false` so subsequent `@` mention entry can retry.
             }
         }
     }
 
     public func invalidateMentionFilesCache() {
+        resetMentionFilesState(clearFiles: false)
+    }
+
+    private func resetMentionFilesState(clearFiles: Bool) {
+        mentionFilesRequestToken &+= 1
         mentionFilesTask?.cancel()
         mentionFilesTask = nil
+        if clearFiles {
+            mentionableWorkspaceFiles = []
+        }
         isLoadingMentionFiles = false
         hasLoadedMentionFiles = false
     }
@@ -4789,11 +4790,7 @@ public final class NativeChatStore: ObservableObject {
             pendingUndoConflict = nil
             undoErrorByTurnID.removeAll()
             undoFlightGuard.finish()
-            mentionFilesTask?.cancel()
-            mentionFilesTask = nil
-            mentionableWorkspaceFiles = []
-            isLoadingMentionFiles = false
-            hasLoadedMentionFiles = false
+            resetMentionFilesState(clearFiles: true)
             pendingApprovals = []
             seenEventKeys = []
             touchedFiles = []
@@ -5144,11 +5141,7 @@ public final class NativeChatStore: ObservableObject {
             pendingUndoConflict = nil
             undoErrorByTurnID.removeAll()
             undoFlightGuard.finish()
-            mentionFilesTask?.cancel()
-            mentionFilesTask = nil
-            mentionableWorkspaceFiles = []
-            isLoadingMentionFiles = false
-            hasLoadedMentionFiles = false
+            resetMentionFilesState(clearFiles: true)
             pendingApprovals = []
             seenEventKeys = []
             touchedFiles = []
@@ -5405,11 +5398,7 @@ public final class NativeChatStore: ObservableObject {
         activeTurnTask = nil
         metadataRefreshTask?.cancel()
         metadataRefreshTask = nil
-        mentionFilesTask?.cancel()
-        mentionFilesTask = nil
-        mentionableWorkspaceFiles = []
-        isLoadingMentionFiles = false
-        hasLoadedMentionFiles = false
+        resetMentionFilesState(clearFiles: true)
         if deferSessionEditSocketClose,
            let currentSocket = structuredSocket,
            let editSocket = inFlightSessionServerEditSocket,

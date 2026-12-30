@@ -568,6 +568,105 @@ final class NativeChatParity2Tests: XCTestCase {
         XCTAssertFalse(macStore.isLoadingMentionFiles)
     }
 
+    @MainActor
+    func testStoreFileMentionsRetriesAfterFailure() async throws {
+        let profile = try makeProfile()
+        let service = Parity2MockChatService()
+        service.mentionResultsQueue = [
+            .failure(NativeChatError.networkError("offline")),
+            .success(["Sources/App.swift", "README.md"]),
+        ]
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "s-retry",
+            hostID: nil,
+            title: "Retry Test",
+            agentDisplayName: "Claude",
+            cwd: "/repo",
+            isLive: true
+        )
+
+        let macStore = NativeChatStore(service: service)
+        macStore.supportsFileMentions = true
+        await macStore.open(target: target, profile: profile)
+
+        // First attempt fails: must NOT latch `hasLoadedMentionFiles = true`.
+        macStore.ensureMentionFilesLoaded(profile: profile)
+        for _ in 0..<40 {
+            if !macStore.isLoadingMentionFiles && service.mentionFetchCalls == 1 { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(service.mentionFetchCalls, 1)
+        XCTAssertFalse(macStore.isLoadingMentionFiles)
+        XCTAssertTrue(macStore.mentionableWorkspaceFiles.isEmpty)
+
+        // Second attempt retries without requiring manual invalidation and succeeds.
+        macStore.ensureMentionFilesLoaded(profile: profile)
+        for _ in 0..<40 {
+            if !macStore.mentionableWorkspaceFiles.isEmpty { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(service.mentionFetchCalls, 2)
+        XCTAssertFalse(macStore.isLoadingMentionFiles)
+        XCTAssertEqual(macStore.mentionableWorkspaceFiles, ["Sources/App.swift", "README.md"])
+
+        // Once succeeded, subsequent calls hit cache.
+        macStore.ensureMentionFilesLoaded(profile: profile)
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        XCTAssertEqual(service.mentionFetchCalls, 2)
+    }
+
+    @MainActor
+    func testStoreFileMentionsCancelledTaskDoesNotClearNewerTaskLoadingFlag() async throws {
+        let profile = try makeProfile()
+        let service = Parity2MockChatService()
+        service.suspendMentionFetches = true
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "s-cancel",
+            hostID: nil,
+            title: "Cancel Token Test",
+            agentDisplayName: "Claude",
+            cwd: "/repo",
+            isLive: true
+        )
+
+        let macStore = NativeChatStore(service: service)
+        macStore.supportsFileMentions = true
+        await macStore.open(target: target, profile: profile)
+
+        // Start Task 1 and wait until it is suspended inside the service.
+        macStore.ensureMentionFilesLoaded(profile: profile)
+        for _ in 0..<40 {
+            if service.pendingMentionContinuationCount == 1 { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(service.pendingMentionContinuationCount, 1)
+        XCTAssertTrue(macStore.isLoadingMentionFiles)
+
+        // Force-refresh cancels Task 1 and starts Task 2 with a newer request token.
+        macStore.ensureMentionFilesLoaded(profile: profile, forceRefresh: true)
+        for _ in 0..<40 {
+            if service.pendingMentionContinuationCount == 2 { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(service.pendingMentionContinuationCount, 2)
+        XCTAssertTrue(macStore.isLoadingMentionFiles)
+
+        // Resume cancelled Task 1 first; its `defer` must NOT clear Task 2's loading flag or publish stale files.
+        service.resumeMentionContinuation(at: 0, with: .success(["Stale.swift"]))
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertTrue(macStore.isLoadingMentionFiles)
+        XCTAssertTrue(macStore.mentionableWorkspaceFiles.isEmpty)
+
+        // Resume active Task 2; it publishes fresh files and clears loading cleanly.
+        service.resumeMentionContinuation(at: 1, with: .success(["Fresh.swift"]))
+        for _ in 0..<40 {
+            if !macStore.isLoadingMentionFiles && !macStore.mentionableWorkspaceFiles.isEmpty { break }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertFalse(macStore.isLoadingMentionFiles)
+        XCTAssertEqual(macStore.mentionableWorkspaceFiles, ["Fresh.swift"])
+    }
+
     // MARK: - Part 3: Mermaid Diagrams & LaTeX Math Parsing, Gating & Sandbox Policy
 
     func testMermaidDetectionAndStreamingAndLockGating() {
@@ -709,10 +808,43 @@ final class NativeChatParity2Tests: XCTestCase {
     }
 
     func testSandboxedRichRendererSecurityPolicy() throws {
-        // Content blocker JSON must parse cleanly and block network + file schemes.
+        // Content blocker JSON must parse cleanly into 4 separate disjunction-free block rules
+        // compatible with WebKit's `URLFilterParser`.
         let ruleData = Data(NativeRichRendererSecurityPolicy.contentBlockingRuleListJSON.utf8)
         let parsedRules = try XCTUnwrap(JSONSerialization.jsonObject(with: ruleData) as? [[String: Any]])
-        XCTAssertEqual(parsedRules.count, 1)
+        XCTAssertEqual(parsedRules.count, 4)
+
+        var filters: [String] = []
+        for rule in parsedRules {
+            let trigger = try XCTUnwrap(rule["trigger"] as? [String: Any])
+            let action = try XCTUnwrap(rule["action"] as? [String: Any])
+            XCTAssertEqual(Set(trigger.keys), Set(["url-filter", "url-filter-is-case-sensitive"]))
+            XCTAssertEqual(trigger["url-filter-is-case-sensitive"] as? Bool, false)
+            XCTAssertEqual(Set(action.keys), Set(["type"]))
+            XCTAssertEqual(action["type"] as? String, "block")
+
+            let urlFilter = try XCTUnwrap(trigger["url-filter"] as? String)
+            XCTAssertFalse(urlFilter.contains("|"), "WebKit URLFilterParser rejects disjunctions: \(urlFilter)")
+            XCTAssertTrue(
+                NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter(urlFilter),
+                "Expected WebKit-safe url-filter: \(urlFilter)"
+            )
+            filters.append(urlFilter)
+        }
+        XCTAssertEqual(filters, ["^https?://", "^wss?://", "^ftp://", "^file://"])
+
+        // Safety validator rejects regex constructs unsupported by WebKit's `URLFilterParser`.
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^(https?|wss?|ftp|file)://"))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^https://(?=evil)"))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^https://(?!good)"))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^https://(?:group)"))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^(a)\\1://"))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^https://.*?"))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^https://.+?"))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^https??://"))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^https{1,2}://"))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter(""))
+        XCTAssertFalse(NativeRichRendererSecurityPolicy.isWebKitContentBlockerSafeURLFilter("^https://café"))
 
         // CSP locks down default-src, connect-src, frame-src, object-src, form-action, base-uri, and uses nonce.
         let csp = NativeRichRendererSecurityPolicy.buildCSPHeader(nonce: "abc123def456")
@@ -882,12 +1014,35 @@ private final class Parity2MockChatService: NativeChatService, @unchecked Sendab
     private let lock = NSLock()
     var historyEvents: [NativeChatEvent] = []
     var mentionFiles: [String] = []
+    var mentionResultsQueue: [Result<[String], Error>] = []
+    var suspendMentionFetches: Bool = false
+    private var pendingMentionContinuations: [CheckedContinuation<[String], Error>?] = []
     private(set) var mentionFetchCalls: Int = 0
     var undoDelayNanoseconds: UInt64 = 0
     var nextUndoResult: Result<NativeTurnUndoResponse, Error> = .success(
         NativeTurnUndoResponse(ok: true, turnID: "", restoredPaths: [], skippedConflicts: [])
     )
     private(set) var undoCalls: [(chatID: String, turnID: String, confirm: Bool)] = []
+
+    var pendingMentionContinuationCount: Int {
+        lock.withLock { pendingMentionContinuations.count }
+    }
+
+    func resumeMentionContinuation(at index: Int, with result: Result<[String], Error>) {
+        let cont: CheckedContinuation<[String], Error>? = lock.withLock {
+            guard index >= 0, index < pendingMentionContinuations.count else { return nil }
+            let current = pendingMentionContinuations[index]
+            pendingMentionContinuations[index] = nil
+            return current
+        }
+        guard let cont else { return }
+        switch result {
+        case .success(let files):
+            cont.resume(returning: files)
+        case .failure(let err):
+            cont.resume(throwing: err)
+        }
+    }
 
     func fetchHistory(profile: ServerProfile, target: FastPathTargetSelection) async throws -> [NativeChatEvent] {
         lock.withLock { historyEvents }
@@ -964,10 +1119,24 @@ private final class Parity2MockChatService: NativeChatService, @unchecked Sendab
         cwd: String?,
         docWorkspaceID: String?
     ) async throws -> [String] {
-        lock.withLock {
+        let shouldSuspend: Bool = lock.withLock {
             mentionFetchCalls += 1
-            return mentionFiles
+            return suspendMentionFetches
         }
+        if shouldSuspend {
+            return try await withCheckedThrowingContinuation { cont in
+                lock.withLock {
+                    pendingMentionContinuations.append(cont)
+                }
+            }
+        }
+        let queued: Result<[String], Error>? = lock.withLock {
+            mentionResultsQueue.isEmpty ? nil : mentionResultsQueue.removeFirst()
+        }
+        if let queued {
+            return try queued.get()
+        }
+        return lock.withLock { mentionFiles }
     }
 
     func undoPlannerTurn(

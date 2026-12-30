@@ -386,7 +386,6 @@ targets:
       - path: MacApp/Resources/RichRenderers
         type: folder
         buildPhase: resources
-        optional: true
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
@@ -563,7 +562,6 @@ targets:
       - path: MacApp/Resources/RichRenderers
         type: folder
         buildPhase: resources
-        optional: true
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
       - path: MacApp/PrivacyInfo.xcprivacy
         buildPhase: resources

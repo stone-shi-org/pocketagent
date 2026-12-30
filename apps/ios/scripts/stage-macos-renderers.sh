@@ -23,8 +23,12 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
-WEB_NM="${REPO_ROOT}/apps/web/node_modules"
+WEB_NM="${POCKETAGENT_WEB_NODE_MODULES:-${REPO_ROOT}/apps/web/node_modules}"
 OUT_DIR="${IOS_DIR}/MacApp/Resources/RichRenderers"
+
+# Always ensure the folder reference directory exists before XcodeGen / xcodebuild runs,
+# even when `--if-available` skips staging on a checkout without `node_modules`.
+mkdir -p "$OUT_DIR"
 
 MERMAID_SRC="${WEB_NM}/mermaid/dist/mermaid.min.js"
 KATEX_JS_SRC="${WEB_NM}/katex/dist/katex.min.js"
@@ -32,7 +36,7 @@ KATEX_CSS_SRC="${WEB_NM}/katex/dist/katex.min.css"
 KATEX_FONTS_DIR="${WEB_NM}/katex/dist/fonts"
 
 if [[ ! -f "$MERMAID_SRC" || ! -f "$KATEX_JS_SRC" || ! -f "$KATEX_CSS_SRC" || ! -d "$KATEX_FONTS_DIR" ]]; then
-  MSG="Mermaid/KaTeX assets not found under apps/web/node_modules (run 'pnpm install' at repo root to bundle offline macOS diagram & math renderers; macOS chat will fall back to showing source until staged)."
+  MSG="Mermaid/KaTeX assets not found under ${WEB_NM} (run 'pnpm install' at repo root to bundle offline macOS diagram & math renderers; macOS chat will fall back to showing source until staged)."
   if [[ "$IF_AVAILABLE" == "1" ]]; then
     echo "note: ${MSG}"
     exit 0
@@ -41,7 +45,6 @@ if [[ ! -f "$MERMAID_SRC" || ! -f "$KATEX_JS_SRC" || ! -f "$KATEX_CSS_SRC" || ! 
   exit 1
 fi
 
-mkdir -p "$OUT_DIR"
 cp "$MERMAID_SRC" "${OUT_DIR}/mermaid.min.js"
 cp "$KATEX_JS_SRC" "${OUT_DIR}/katex.min.js"
 

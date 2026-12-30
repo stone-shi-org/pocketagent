@@ -574,15 +574,46 @@ public enum NativeChatRichMarkdownSplitter {
 public enum NativeRichRendererSecurityPolicy {
     /// Identifier for the `WKContentRuleList` blocking every network and file URL scheme.
     public static let contentRuleListIdentifier =
-        "com.shifamily.pocketagent.macos.rich-renderer.block-all-network.v1"
+        "com.shifamily.pocketagent.macos.rich-renderer.block-all-network.v2"
 
     /// `WKContentRuleList` JSON blocking every `http://`, `https://`, `ws://`, `wss://`,
     /// `ftp://`, and `file://` load inside the sandboxed renderer WebView.
+    ///
+    /// Uses one rule per scheme family (`^https?://`, `^wss?://`, `^ftp://`, `^file://`)
+    /// because WebKit's `URLFilterParser` does NOT support regex disjunctions (`|`),
+    /// lookaheads/lookbehinds, backreferences, non-greedy quantifiers, or `{m,n}` bounds.
     public static let contentBlockingRuleListJSON = """
     [
       {
         "trigger": {
-          "url-filter": "^(https?|wss?|ftp|file)://",
+          "url-filter": "^https?://",
+          "url-filter-is-case-sensitive": false
+        },
+        "action": {
+          "type": "block"
+        }
+      },
+      {
+        "trigger": {
+          "url-filter": "^wss?://",
+          "url-filter-is-case-sensitive": false
+        },
+        "action": {
+          "type": "block"
+        }
+      },
+      {
+        "trigger": {
+          "url-filter": "^ftp://",
+          "url-filter-is-case-sensitive": false
+        },
+        "action": {
+          "type": "block"
+        }
+      },
+      {
+        "trigger": {
+          "url-filter": "^file://",
           "url-filter-is-case-sensitive": false
         },
         "action": {
@@ -591,6 +622,43 @@ public enum NativeRichRendererSecurityPolicy {
       }
     ]
     """
+
+    /// Validates that a `WKContentRuleList` `url-filter` pattern stays strictly within
+    /// WebKit `URLFilterParser`'s supported ASCII regex subset (no `|` disjunctions,
+    /// no `(?...)` lookarounds/extensions, no `\1`..`\9` backreferences, no non-greedy
+    /// `*?`/`+?`/`??`/`}?` quantifiers, and no `{m,n}` quantifiers).
+    public static func isWebKitContentBlockerSafeURLFilter(_ pattern: String) -> Bool {
+        guard !pattern.isEmpty, pattern.allSatisfy(\.isASCII) else { return false }
+        let chars = Array(pattern)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            if ch == "\\" {
+                // Reject backreferences `\1`..`\9` and trailing lone backslash.
+                guard i + 1 < chars.count else { return false }
+                let next = chars[i + 1]
+                if next >= "1" && next <= "9" {
+                    return false
+                }
+                i += 2
+                continue
+            }
+            // Reject disjunction `|` and `{m,n}` quantifiers.
+            if ch == "|" || ch == "{" || ch == "}" {
+                return false
+            }
+            // Reject lookarounds / non-capturing group extensions `(?...)`.
+            if ch == "(", i + 1 < chars.count, chars[i + 1] == "?" {
+                return false
+            }
+            // Reject non-greedy quantifiers `*?`, `+?`, `??`.
+            if (ch == "*" || ch == "+" || ch == "?"), i + 1 < chars.count, chars[i + 1] == "?" {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
 
     /// Strict CSP `<meta>` header allowing ONLY the single nonce-tagged bundled script
     /// (`mermaid.min.js` / `katex.min.js` + harness), inline styles (required by SVG/KaTeX

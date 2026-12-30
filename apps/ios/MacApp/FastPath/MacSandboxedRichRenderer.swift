@@ -2,6 +2,7 @@
 import AppKit
 import Foundation
 import ImageIO
+import os
 import PocketAgentCore
 import Security
 import SwiftUI
@@ -36,6 +37,13 @@ import WebKit
 
 private struct RichRendererMainActorBox<T>: @unchecked Sendable {
     let value: T
+}
+
+private struct RichRendererRuleListResult: @unchecked Sendable {
+    let ruleList: WKContentRuleList?
+    let errorDomain: String?
+    let errorCode: Int?
+    let errorDescription: String?
 }
 
 private struct RichRendererJSMetrics: Sendable {
@@ -83,6 +91,10 @@ public final class MacSandboxedRichRenderer {
         let katexCSS: String?
     }
 
+    private static let logger = Logger(
+        subsystem: "com.shifamily.pocketagent.macos",
+        category: "SandboxedRichRenderer"
+    )
     private static let maxCacheEntries = 60
     private static let maxCacheBytes = 32 * 1024 * 1024
     private static let richRenderersSubdirectory = "RichRenderers"
@@ -568,18 +580,34 @@ public final class MacSandboxedRichRenderer {
         }
 
         guard let store = WKContentRuleListStore.default() else {
+            Self.logger.error("WKContentRuleListStore.default() unavailable; failing closed to source.")
             return nil
         }
-        let compiledBox: RichRendererMainActorBox<WKContentRuleList?> = await withCheckedContinuation { cont in
+        let result: RichRendererRuleListResult = await withCheckedContinuation { cont in
             store.compileContentRuleList(
                 forIdentifier: NativeRichRendererSecurityPolicy.contentRuleListIdentifier,
                 encodedContentRuleList: NativeRichRendererSecurityPolicy.contentBlockingRuleListJSON
-            ) { ruleList, _ in
-                cont.resume(returning: RichRendererMainActorBox(value: ruleList))
+            ) { ruleList, error in
+                let nsError = error as NSError?
+                cont.resume(returning: RichRendererRuleListResult(
+                    ruleList: ruleList,
+                    errorDomain: nsError?.domain,
+                    errorCode: nsError?.code,
+                    errorDescription: nsError?.localizedDescription
+                ))
             }
         }
-        contentRuleList = compiledBox.value
-        return compiledBox.value
+        if let compiled = result.ruleList {
+            contentRuleList = compiled
+            return compiled
+        }
+        let domain = result.errorDomain ?? "WKErrorDomain"
+        let code = result.errorCode ?? -1
+        let reason = result.errorDescription ?? "unknown compilation failure"
+        Self.logger.error(
+            "Failed to compile sandboxed rich-renderer content rule list (domain: \(domain, privacy: .public), code: \(code, privacy: .public), reason: \(reason, privacy: .public)); failing closed to source."
+        )
+        return nil
     }
 
     // MARK: - Bundled Offline Assets Loader

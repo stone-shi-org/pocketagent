@@ -842,25 +842,42 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
           on every diagram/math block, and falls back smoothly to monospaced source while streaming, if assets are absent,
           or if rendering fails.
         - **Untrusted-content sandbox invariants:** `WKWebsiteDataStore.nonPersistent()` (zero access to
-          `WKWebsiteDataStore.default()` session cookies, zero disk cache); fail-closed `WKContentRuleList` blocking every
-          `http://`, `https://`, `ws://`, `wss://`, `ftp://`, and `file://` URL; per-session random 128-bit hex nonce CSP
-          (`default-src 'none'; script-src 'nonce-<hex>'; style-src 'unsafe-inline'; img-src data:; font-src data:;
-          connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none'; base-uri 'none';`);
-          `WKNavigationDelegate` allowing strictly the single initial `about:blank` load and cancelling every subsequent
-          navigation; `WKUIDelegate` denying popups/JS panels; zero `WKScriptMessageHandler`s (one-way `callAsyncJavaScript`
-          binding untrusted source as arguments, never HTML-interpolated); Mermaid `securityLevel: 'strict'` +
-          `htmlLabels: false` + post-render SVG DOM stripping (`<script>`, `<foreignObject>`, `on*`, external `href`/`src`);
-          KaTeX `trust: false`, `throwOnError: true`, `maxSize: 500`, `maxExpand: 1000`; source size caps (`32 KiB` Mermaid,
-          `8 KiB` LaTeX) and 5-second hard timeout tearing down the WebView on hang. Streaming turns skip diagram/math
-          splitting completely (`NativeChatRichMarkdownSplitter.parseBlocks(_, isStreaming: true)`), keeping streaming
-          overhead at zero.
+          `WKWebsiteDataStore.default()` session cookies, zero disk cache); fail-closed `WKContentRuleList`
+          (`com.shifamily.pocketagent.macos.rich-renderer.block-all-network.v2`) emitting **four separate
+          disjunction-free block rules** (`^https?://`, `^wss?://`, `^ftp://`, `^file://`, `url-filter-is-case-sensitive: false`,
+          `action.type = "block"`) because WebKit's `URLFilterParser` rejects regex disjunctions (`|`), lookarounds,
+          backreferences, non-greedy quantifiers, and `{m,n}` bounds (compile errors are logged via `os.Logger` with
+          non-private domain/code/reason metadata only, and rendering fails closed to source); per-session random
+          128-bit hex nonce CSP (`default-src 'none'; script-src 'nonce-<hex>'; style-src 'unsafe-inline'; img-src data:;
+          font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; media-src 'none'; form-action 'none';
+          base-uri 'none';`, with **no `'unsafe-eval'`**); `WKNavigationDelegate` allowing strictly the single initial
+          `about:blank` load and cancelling every subsequent navigation; `WKUIDelegate` denying popups/JS panels; zero
+          `WKScriptMessageHandler`s (one-way `callAsyncJavaScript` binding untrusted source as arguments, never
+          HTML-interpolated); Mermaid `securityLevel: 'strict'` + `htmlLabels: false` + post-render SVG DOM stripping
+          (`<script>`, `<foreignObject>`, `on*`, external `href`/`src`); KaTeX `trust: false`, `throwOnError: true`,
+          `maxSize: 500`, `maxExpand: 1000`; source size caps (`32 KiB` Mermaid, `8 KiB` LaTeX) and 5-second hard
+          timeout tearing down the WebView on hang. Streaming turns skip diagram/math splitting completely
+          (`NativeChatRichMarkdownSplitter.parseBlocks(_, isStreaming: true)`), keeping streaming overhead at zero.
+        - **CSP / `'unsafe-eval'` verification note for `mbp`:** Static inspection of pinned
+          `apps/web/node_modules/katex/dist/katex.min.js` (v0.16.47) found zero `eval` / `Function` calls, and pinned
+          `mermaid/dist/mermaid.min.js` (v12.4.1) found zero `eval(` / `new Function` calls and only 3 lodash
+          `freeGlobal || freeSelf || Function("return this")()` fallbacks (short-circuited in `WKWebView` where `self`
+          is defined), so the strict CSP keeps `'unsafe-eval'` forbidden. Live verification on `mbp` across Mermaid
+          diagram types is still required; if any Mermaid code path triggers a CSP `EvalError` at runtime, `try/catch`
+          inside `callAsyncJavaScript` returns `{ ok: false }` immediately (fast fallback to monospaced source without
+          waiting for the 5-second timeout), and any decision to permit `'unsafe-eval'` for the isolated Mermaid shell
+          (which still has no network, no cookies, nonce-only scripts, and argument-bound source) must be made
+          explicitly rather than weakening CSP silently.
         - **Offline asset staging on `mbp`:** To avoid committing the 5.5 MB `mermaid.min.js` blob to git,
-          `apps/ios/scripts/stage-macos-renderers.sh` copies `mermaid.min.js` and `katex.min.js` and builds
-          `katex-inlined.min.css` (inlining KaTeX's `.woff2` fonts as `data:font/woff2;base64,...`) from
-          `apps/web/node_modules/{mermaid,katex}/dist/` into gitignored `apps/ios/MacApp/Resources/RichRenderers/`.
-          `apps/ios/scripts/generate.sh` invokes it automatically (`--if-available`), and `project.yml` bundles the folder
-          as an `optional: true` resource on `PocketAgentMac` and `PocketAgentMacPaid` only; if `pnpm install` has not been
-          run on `mbp`, builds still succeed and macOS chat falls back cleanly to showing source.
+          `apps/ios/MacApp/Resources/RichRenderers/` carries a tracked `.gitkeep` placeholder while `apps/ios/.gitignore`
+          ignores only the three staged files (`mermaid.min.js`, `katex.min.js`, `katex-inlined.min.css`), so fresh
+          checkouts always have the folder referenced by `project.yml` (`type: folder`, `buildPhase: resources` on
+          `PocketAgentMac` and `PocketAgentMacPaid` only). `apps/ios/scripts/stage-macos-renderers.sh` creates the
+          directory before its `--if-available` early exit (and `apps/ios/scripts/generate.sh` also runs `mkdir -p`
+          before invoking it), copying `mermaid.min.js` and `katex.min.js` and generating `katex-inlined.min.css`
+          (inlining KaTeX's `.woff2` fonts as `data:font/woff2;base64,...`) from
+          `apps/web/node_modules/{mermaid,katex}/dist/` when installed; if `pnpm install` has not been run on `mbp`,
+          both Free and Paid builds still succeed and macOS chat falls back cleanly to showing source.
         - **Memory-only wipe:** `MacSandboxedRichRenderer.shared.wipeAll()` cancels active jobs, tears down the sandboxed
           `WKWebView` and off-screen host window, and clears the bounded LRU snapshot cache (60 entries / 32 MiB) at all
           10 lifecycle wipe sites in `MacAppState` and `MacServicesAndDockMenu`.
