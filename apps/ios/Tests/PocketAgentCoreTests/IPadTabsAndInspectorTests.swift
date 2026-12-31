@@ -868,4 +868,86 @@ final class IPadTabsAndInspectorTests: XCTestCase {
         store.setAuthenticated(true)
         XCTAssertFalse(pooledChat.requiresWebLogin)
     }
+
+    // MARK: - Round 3 Rework Tests (PA-445)
+
+    func testDeleteAllServersThenAddOneRestoresNativeHomeForIPadDefaultOnAndIPhoneOptInWhileRespectingExplicitOff() {
+        let profileA = UUID()
+        let profileB = UUID()
+        let emptyKey = ActiveServerContextKey(profileID: nil, urlString: nil)
+        let firstServerKey = ActiveServerContextKey(profileID: profileA, urlString: "https://first.example.com")
+        let editedURLKey = ActiveServerContextKey(profileID: profileA, urlString: "https://edited.example.com")
+        let secondServerKey = ActiveServerContextKey(profileID: profileB, urlString: "https://second.example.com")
+
+        // Adding the first server does NOT trigger a server-switch wipe (so sheets are not dismissed),
+        // but DOES trigger initial server activation so `FastPathRouter.handleServerSwitched()` runs.
+        XCTAssertFalse(ActiveServerContextKey.requiresServerSwitchWipe(from: emptyKey, to: firstServerKey))
+        XCTAssertTrue(ActiveServerContextKey.requiresInitialServerActivation(from: emptyKey, to: firstServerKey))
+        XCTAssertFalse(ActiveServerContextKey.requiresInitialServerActivation(from: firstServerKey, to: secondServerKey))
+
+        // URL-edit wipe triggers ONLY when the same profile stays active and its URL changes
+        // (never when a pinned window clears `pinnedProfileID` to another profile during handoff).
+        XCTAssertTrue(ActiveServerContextKey.requiresURLEditWipe(from: firstServerKey, to: editedURLKey))
+        XCTAssertFalse(ActiveServerContextKey.requiresURLEditWipe(from: firstServerKey, to: secondServerKey))
+        XCTAssertFalse(ActiveServerContextKey.requiresURLEditWipe(from: emptyKey, to: firstServerKey))
+
+        // 1. iPad default-on install: delete all servers -> add first server -> returns to .native.
+        let ipadSuite = "test-pa445-r3-ipad-default-\(UUID().uuidString)"
+        let ipadDefaults = UserDefaults(suiteName: ipadSuite)!
+        let ipadRouter = FastPathRouter(
+            defaults: ipadDefaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        XCTAssertTrue(ipadRouter.isFastPathEnabled)
+        XCTAssertEqual(ipadRouter.activeSurface, .native)
+
+        ipadRouter.handleServerDeleted(remainingEmpty: true)
+        XCTAssertEqual(ipadRouter.activeSurface, .webView(.fastPathDisabled))
+        XCTAssertFalse(ipadRouter.shouldShowNativeSurface)
+
+        if ActiveServerContextKey.requiresInitialServerActivation(from: emptyKey, to: firstServerKey) {
+            ipadRouter.handleServerSwitched()
+        }
+        XCTAssertEqual(ipadRouter.activeSurface, .native, "iPad default-on must return to native Home after delete-all + add-server")
+        XCTAssertTrue(ipadRouter.shouldShowNativeSurface)
+
+        // 2. iPhone user who opted into Fast-Path: delete all servers -> add first server -> returns to .native.
+        let iphoneSuite = "test-pa445-r3-iphone-optin-\(UUID().uuidString)"
+        let iphoneDefaults = UserDefaults(suiteName: iphoneSuite)!
+        let iphoneRouter = FastPathRouter(
+            defaults: iphoneDefaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: false)
+        )
+        XCTAssertFalse(iphoneRouter.isFastPathEnabled)
+        iphoneRouter.setFastPathEnabled(true)
+        XCTAssertEqual(iphoneRouter.activeSurface, .native)
+
+        iphoneRouter.handleServerDeleted(remainingEmpty: true)
+        XCTAssertEqual(iphoneRouter.activeSurface, .webView(.fastPathDisabled))
+
+        if ActiveServerContextKey.requiresInitialServerActivation(from: emptyKey, to: firstServerKey) {
+            iphoneRouter.handleServerSwitched()
+        }
+        XCTAssertEqual(iphoneRouter.activeSurface, .native, "Opted-in iPhone must return to native Home after delete-all + add-server")
+        XCTAssertTrue(iphoneRouter.shouldShowNativeSurface)
+
+        // 3. Stored explicit Fast-Path OFF on iPad is still respected after delete-all + add-server.
+        let explicitOffSuite = "test-pa445-r3-explicit-off-\(UUID().uuidString)"
+        let explicitOffDefaults = UserDefaults(suiteName: explicitOffSuite)!
+        explicitOffDefaults.set(false, forKey: FastPathRouter.enabledPreferenceKey)
+        let offRouter = FastPathRouter(
+            defaults: explicitOffDefaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        XCTAssertFalse(offRouter.isFastPathEnabled)
+        XCTAssertEqual(offRouter.activeSurface, .webView(.fastPathDisabled))
+
+        offRouter.handleServerDeleted(remainingEmpty: true)
+        if ActiveServerContextKey.requiresInitialServerActivation(from: emptyKey, to: firstServerKey) {
+            offRouter.handleServerSwitched()
+        }
+        XCTAssertFalse(offRouter.isFastPathEnabled)
+        XCTAssertEqual(offRouter.activeSurface, .webView(.fastPathDisabled), "Explicit Fast-Path OFF must remain respected")
+        XCTAssertFalse(offRouter.shouldShowNativeSurface)
+    }
 }

@@ -1474,5 +1474,31 @@ public struct ActiveServerContextKey: Equatable, Hashable, Sendable {
         }
         return previous.profileID != next.profileID || previous.urlString != next.urlString
     }
+
+    /// Returns `true` when transitioning from no active server (`previous.profileID == nil`)
+    /// to a newly configured server (`next.profileID != nil`), so `FastPathRouter.handleServerSwitched()`
+    /// restores `.native` (when `isFastPathEnabled == true`) after `handleServerDeleted(remainingEmpty: true)`
+    /// parked the surface in `.webView(.fastPathDisabled)`, without dismissing sheets or wiping.
+    public static func requiresInitialServerActivation(
+        from previous: ActiveServerContextKey,
+        to next: ActiveServerContextKey
+    ) -> Bool {
+        previous.profileID == nil && next.profileID != nil
+    }
+
+    /// Returns `true` strictly when the same profile stays active in this window and its
+    /// configured `urlString` changed, so editing the active server's URL runs the full
+    /// server-switch wipe without firing a spurious wipe when a handoff/deep link merely
+    /// clears `pinnedProfileID` right before opening a route.
+    public static func requiresURLEditWipe(
+        from previous: ActiveServerContextKey,
+        to next: ActiveServerContextKey
+    ) -> Bool {
+        guard let prevID = previous.profileID,
+              prevID == next.profileID else {
+            return false
+        }
+        return previous.urlString != next.urlString
+    }
 }
 

@@ -110,6 +110,7 @@ public struct RootShellView: View {
     private let lastRouteStore = LastRouteStore()
 
     @State private var pinnedProfileID: UUID?
+    @State private var lastKnownActiveServerURL: String?
     @State private var initialURL: URL?
     @State private var navigationCommand: WebNavigationCommand?
     @State private var hardwareKeyCommand: WebHardwareKeyCommand?
@@ -2487,11 +2488,34 @@ public struct RootShellView: View {
             guard newRequest != nil, scenePhase == .active else { return }
             consumePendingIntentIfReady()
         }
-        .onChange(of: store.activeProfileID) { _, _ in
+        .onChange(of: store.activeProfileID) { oldID, newID in
             if launchRequest == nil {
                 pinnedProfileID = nil
                 initialURL = nil
             }
+            // Only act on global active-profile changes when this window actually shows
+            // the global active profile (not a secondary window pinned to another server).
+            if pinnedProfileID == nil, oldID != newID {
+                let previousKey = ActiveServerContextKey(
+                    profileID: oldID,
+                    urlString: oldID.flatMap { store.profile(id: $0)?.urlString ?? lastKnownActiveServerURL }
+                )
+                let nextKey = ActiveServerContextKey(
+                    profileID: newID,
+                    urlString: activeProfile?.urlString
+                )
+                if ActiveServerContextKey.requiresInitialServerActivation(from: previousKey, to: nextKey) {
+                    // Adding the first server (including after deleting the last server)
+                    // restores `.native` when Fast-Path is enabled, without dismissing sheets.
+                    fastPathRouter.handleServerSwitched()
+                } else if ActiveServerContextKey.requiresServerSwitchWipe(from: previousKey, to: nextKey) {
+                    handleActiveServerContextWipe(
+                        previousProfileID: previousKey.profileID,
+                        previousServerURL: previousKey.urlString
+                    )
+                }
+            }
+            lastKnownActiveServerURL = activeProfile?.urlString
             offlineNotesStore.refresh(for: activeProfile)
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
@@ -2504,7 +2528,8 @@ public struct RootShellView: View {
             )
         }
         .onChange(of: activeServerContextKey) { oldContext, newContext in
-            guard ActiveServerContextKey.requiresServerSwitchWipe(from: oldContext, to: newContext) else {
+            lastKnownActiveServerURL = newContext.urlString
+            guard ActiveServerContextKey.requiresURLEditWipe(from: oldContext, to: newContext) else {
                 return
             }
             handleActiveServerContextWipe(
@@ -2561,6 +2586,7 @@ public struct RootShellView: View {
             ICloudProfileSyncManager.shared.pushLocalChangesIfEligible()
         }
         .onAppear {
+            lastKnownActiveServerURL = activeProfile?.urlString
             let lockRef = appLock
             ICloudProfileSyncManager.shared.bind(
                 serverStore: store,
@@ -3089,8 +3115,8 @@ public struct RootShellView: View {
             || activeGlobalSearchTarget != nil
     }
 
-    /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
-    /// open sheet (including Diagnostics) can block another native sheet or route.
+    /// Shared fail-closed memory wipe run whenever the profile shown by this window
+    /// switches to another server or has its configured URL edited (PA-445).
     private func handleActiveServerContextWipe(
         previousProfileID: UUID?,
         previousServerURL: String?
@@ -3148,6 +3174,8 @@ public struct RootShellView: View {
         )
     }
 
+    /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
+    /// open sheet (including Diagnostics) can block another native sheet or route.
     private func dismissAllNativeSheets(
         preservePendingNextSheet: Bool = false,
         clearInboxStore: Bool = false,
