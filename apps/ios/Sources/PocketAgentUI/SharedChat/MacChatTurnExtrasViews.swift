@@ -81,6 +81,7 @@ struct MacTurnChangedFilesRow: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
+                    .chatPlatformTouchTarget()
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -109,6 +110,7 @@ struct MacTurnChangedFilesRow: View {
                                 .font(.caption)
                         }
                         .foregroundStyle(isUndoEnabled ? Color.secondary : ChatPlatformColors.tertiaryLabel)
+                        .chatPlatformTouchTarget()
                     }
                     .buttonStyle(.plain)
                     .disabled(!isUndoEnabled)
@@ -203,6 +205,7 @@ struct MacTurnChangedFilesRow: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .chatPlatformTouchTarget()
             .background(
                 Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025),
                 in: RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -322,6 +325,7 @@ struct MacFileMentionPickerView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .chatPlatformTouchTarget()
             .background(
                 isSelected
                     ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14)
@@ -406,6 +410,7 @@ struct MacPageDeltaRow: View {
                     Spacer(minLength: 4)
                 }
                 .padding(.vertical, 2)
+                .chatPlatformTouchTarget()
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

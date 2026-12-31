@@ -338,6 +338,68 @@ public enum IPadComposerKeyboardPolicy {
         let maxLift = max(0, containerFrameInWindow.height * 0.55)
         return min(maxLift, ceil(verticalOverlap) + 8)
     }
+
+    /// Resolves the height of the single stable touch-platform bottom-trays `ScrollView`
+    /// (`pendingBrowserHelps`, `pendingApprovals`, `queuedPrompts`) so it fits tightly when
+    /// small and scrolls smoothly above the on-screen keyboard without swapping view branches
+    /// (preserving `AskUserQuestion` `@State` answers and text-field focus across keyboard
+    /// show/hide and rotation).
+    public static func touchBottomTrayMaxHeight(viewportHeight: CGFloat) -> CGFloat {
+        guard viewportHeight.isFinite, viewportHeight > 1 else {
+            return 420
+        }
+        let reserved = viewportHeight - 175
+        // On full-height iPad viewports, cap bottom trays at 45% of the transcript viewport
+        // so multiple approval/question cards scroll inside the tray without crowding the
+        // transcript or pushing the floating "Latest" pill into the toolbar.
+        let capped = viewportHeight >= 520 ? min(reserved, floor(viewportHeight * 0.45)) : reserved
+        return max(84, capped)
+    }
+
+    public static func touchBottomTrayHeight(
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat
+    ) -> CGFloat? {
+        guard contentHeight.isFinite, contentHeight > 1 else { return nil }
+        let cap = touchBottomTrayMaxHeight(viewportHeight: viewportHeight)
+        return min(ceil(contentHeight), cap)
+    }
+
+    /// Returns `true` strictly when `url` points inside the app sandbox's temporary
+    /// directory (where `UIDocumentPickerViewController(..., asCopy: true)` stages copies)
+    /// or its `Documents/Inbox` directory, so cleanup can delete picked copies immediately
+    /// after reading into RAM without ever risking non-temporary user files.
+    public nonisolated static func isTemporaryPickedCopyURL(
+        _ url: URL,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+        documentsDirectory: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+    ) -> Bool {
+        guard url.isFileURL else { return false }
+        let targetPath = url.standardizedFileURL.resolvingSymlinksInPath().path
+        let tempPath = temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        if isDescendantPath(targetPath, ofDirectoryPath: tempPath) {
+            return true
+        }
+        if let docs = documentsDirectory {
+            let inboxPath = docs
+                .appendingPathComponent("Inbox", isDirectory: true)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+                .path
+            if isDescendantPath(targetPath, ofDirectoryPath: inboxPath) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func isDescendantPath(
+        _ candidatePath: String,
+        ofDirectoryPath directoryPath: String
+    ) -> Bool {
+        let normalizedDir = directoryPath.hasSuffix("/") ? directoryPath : directoryPath + "/"
+        return candidatePath.hasPrefix(normalizedDir) && candidatePath.count > normalizedDir.count
+    }
 }
 
 // MARK: - Web-Matched Sidebar Template Icons (Matching Mac PA-438)

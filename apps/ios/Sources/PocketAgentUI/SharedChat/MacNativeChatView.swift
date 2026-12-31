@@ -825,17 +825,9 @@ public struct MacNativeChatView: View {
             || !chatStore.queuedPrompts.isEmpty
         return VStack(alignment: .leading, spacing: 8) {
             if hasPendingTrays {
-                if ChatPlatformCapabilities.isTouchPlatform && transcriptViewportHeight > 1 {
-                    let maxTrayHeight = max(84, transcriptViewportHeight - 175)
-                    ViewThatFits(in: .vertical) {
-                        floatingBottomTrays
-                        ScrollView(.vertical, showsIndicators: true) {
-                            floatingBottomTrays
-                        }
-                        .frame(height: maxTrayHeight)
-                    }
-                    .frame(maxHeight: maxTrayHeight, alignment: .bottom)
-                } else {
+                ChatPlatformTouchTrayScrollContainer(
+                    viewportHeight: CGFloat(transcriptViewportHeight)
+                ) {
                     floatingBottomTrays
                 }
             }
@@ -1759,7 +1751,7 @@ public struct MacNativeChatView: View {
                             onOpenBrowser(browserReq)
                         }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
+                        .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
                         .disabled(isLocked)
                         .accessibilityIdentifier("macNativeChat.browserHelp.takeOver.\(help.id)")
 
@@ -1767,7 +1759,7 @@ public struct MacNativeChatView: View {
                             onOpenFullWebView(route)
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.regular)
+                        .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
                         .disabled(isLocked)
                         .accessibilityIdentifier("macNativeChat.browserHelp.fullWeb.\(help.id)")
                     } else {
@@ -1775,7 +1767,7 @@ public struct MacNativeChatView: View {
                             onOpenFullWebView(route)
                         }
                         .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
+                        .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
                         .disabled(isLocked)
                     }
                     Spacer(minLength: 0)
@@ -1959,8 +1951,9 @@ public struct MacNativeChatView: View {
                         }
                     } label: {
                         Image(systemName: "arrow.up")
+                            .chatPlatformTouchTarget()
                     }
-                    .controlSize(.mini)
+                    .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .regular : .mini)
                     .disabled(chatStore.isMutatingQueue || isLocked)
                     .help("Move up")
                     .accessibilityLabel("Move queued prompt up")
@@ -1973,41 +1966,51 @@ public struct MacNativeChatView: View {
                         }
                     } label: {
                         Image(systemName: "arrow.down")
+                            .chatPlatformTouchTarget()
                     }
-                    .controlSize(.mini)
+                    .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .regular : .mini)
                     .disabled(chatStore.isMutatingQueue || isLocked)
                     .help("Move down")
                     .accessibilityLabel("Move queued prompt down")
                 }
 
                 if item.canEdit {
-                    Button("Edit") {
+                    Button {
                         editingQueuedDraftText = item.text
                         editingQueuedErrorMessage = nil
                         editingQueuedItem = item
+                    } label: {
+                        Text("Edit")
+                            .chatPlatformTouchTarget()
                     }
-                    .controlSize(.mini)
+                    .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .regular : .mini)
                     .disabled(chatStore.isMutatingQueue || isLocked)
                 }
 
                 if item.canForceSend {
-                    Button("Send Anyway") {
+                    Button {
                         Task { @MainActor in
                             await chatStore.forceQueuedPrompt(itemID: item.id)
                         }
+                    } label: {
+                        Text("Send Anyway")
+                            .chatPlatformTouchTarget()
                     }
-                    .controlSize(.mini)
+                    .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .regular : .mini)
                     .disabled(chatStore.isMutatingQueue || isLocked)
                 }
 
                 Spacer()
 
-                Button("Cancel", role: .destructive) {
+                Button(role: .destructive) {
                     Task { @MainActor in
                         await chatStore.cancelQueuedPrompt(itemID: item.id, profile: profile)
                     }
+                } label: {
+                    Text("Cancel")
+                        .chatPlatformTouchTarget()
                 }
-                .controlSize(.mini)
+                .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .regular : .mini)
                 .disabled(chatStore.isMutatingQueue || isLocked)
             }
         }
@@ -2125,12 +2128,14 @@ public struct MacNativeChatView: View {
                                     Image(systemName: "xmark")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                        .chatPlatformTouchTarget()
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Remove uploaded attachments")
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .padding(.leading, 8)
+                            .padding(.trailing, ChatPlatformCapabilities.isTouchPlatform ? 0 : 8)
+                            .padding(.vertical, ChatPlatformCapabilities.isTouchPlatform ? 0 : 4)
                             .background(
                                 Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05),
                                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -2154,12 +2159,14 @@ public struct MacNativeChatView: View {
                                     Image(systemName: "xmark")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
+                                        .chatPlatformTouchTarget()
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel("Remove \(item.fileName)")
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .padding(.leading, 8)
+                            .padding(.trailing, ChatPlatformCapabilities.isTouchPlatform ? 0 : 8)
+                            .padding(.vertical, ChatPlatformCapabilities.isTouchPlatform ? 0 : 4)
                             .background(
                                 Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05),
                                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -2839,9 +2846,19 @@ public struct MacNativeChatView: View {
             remaining: remaining,
             isLockedProvider: { isLocked },
             onPicked: { urls in
-                guard !urls.isEmpty, !isLocked else { return }
+                guard !urls.isEmpty else { return }
+                guard !isLocked else {
+                    for url in urls {
+                        ChatPlatformFilePanels.cleanupTemporaryPickedFile(at: url)
+                    }
+                    return
+                }
                 let selected = Array(urls.prefix(remaining))
-                let truncatedCount = urls.count - selected.count
+                let overflow = Array(urls.dropFirst(remaining))
+                for url in overflow {
+                    ChatPlatformFilePanels.cleanupTemporaryPickedFile(at: url)
+                }
+                let truncatedCount = overflow.count
                 attachmentLoadTask?.cancel()
                 attachmentLoadTask = Task { @MainActor in
                     defer { attachmentLoadTask = nil }
@@ -2911,6 +2928,9 @@ public struct MacNativeChatView: View {
     private nonisolated static func readPickedFileAttachment(
         url: URL
     ) -> Result<NativeChatComposerAttachment, PickedFileError> {
+        defer {
+            ChatPlatformFilePanels.cleanupTemporaryPickedFile(at: url)
+        }
         let maxBytes = SharePayloadExtractor.maxAttachmentBytes
         let resolved = url.standardizedFileURL
         guard let values = try? resolved.resourceValues(forKeys: [.isDirectoryKey, .contentTypeKey, .fileSizeKey]),
@@ -2991,6 +3011,7 @@ private struct MacThinkingActivityRow: View {
                             .lineLimit(1)
                         Spacer(minLength: 4)
                     }
+                    .chatPlatformTouchTarget()
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -3070,6 +3091,7 @@ private struct MacToolGroupActivityRow: View {
                     Spacer(minLength: 4)
                 }
                 .padding(.vertical, 2)
+                .chatPlatformTouchTarget()
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -3170,6 +3192,7 @@ private struct MacSingleToolActivityRow: View {
 
                         Spacer(minLength: 4)
                     }
+                    .chatPlatformTouchTarget()
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -3318,7 +3341,7 @@ private struct MacAssistantMessageBlockView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 2)
-        .contextMenu {
+        .chatPlatformTouchContextMenu {
             if !isStreaming && !isLocked && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button("Copy Markdown") {
                     onCopyRaw(text, "Copied answer")
@@ -3865,7 +3888,7 @@ private struct MacCodeBlockCardView: View {
                 lineWidth: isIncreaseContrast ? 1.0 : 0.75
             )
         )
-        .contextMenu {
+        .chatPlatformTouchContextMenu {
             if !isLocked {
                 Button("Copy Code") {
                     if ChatPlatformClipboard.copy(code) {
@@ -4084,7 +4107,8 @@ private struct MacApprovalCardView: View {
                     if approval.hasQuestions {
                         Button("Answer in Full Web", action: onOpenFullWeb)
                             .buttonStyle(.borderedProminent)
-                            .controlSize(.regular)
+                            .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
+                            .chatPlatformTouchTarget(minHeight: 44)
                             .disabled(isLocked)
                             .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
                     } else {
@@ -4298,8 +4322,8 @@ private struct MacChatCopyButton: View {
             .padding(.horizontal, showsTitle || copyState == .failed ? 6 : 5)
             .padding(.vertical, ChatPlatformCapabilities.isTouchPlatform ? 6 : 3)
             .frame(
-                minWidth: ChatPlatformCapabilities.isTouchPlatform ? 36 : nil,
-                minHeight: ChatPlatformCapabilities.isTouchPlatform ? 36 : nil
+                minWidth: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil,
+                minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil
             )
             .background(
                 hoverFill,
@@ -4453,8 +4477,8 @@ private struct MacPromptHeaderRow: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
                             .frame(
-                                width: ChatPlatformCapabilities.isTouchPlatform ? 36 : 22,
-                                height: ChatPlatformCapabilities.isTouchPlatform ? 36 : 22
+                                width: ChatPlatformCapabilities.isTouchPlatform ? 44 : 22,
+                                height: ChatPlatformCapabilities.isTouchPlatform ? 44 : 22
                             )
                             .contentShape(Rectangle())
                     }
@@ -4477,7 +4501,7 @@ private struct MacPromptHeaderRow: View {
                 lineWidth: highlightIntensity > 0.01 ? 1.5 : (isIncreaseContrast ? 1.25 : 0.75)
             )
         }
-        .contextMenu {
+        .chatPlatformTouchContextMenu {
             if !isLocked && !display.copyText.isEmpty {
                 Button("Copy Prompt") {
                     if ChatPlatformClipboard.copy(display.copyText) {

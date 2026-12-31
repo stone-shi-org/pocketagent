@@ -2645,6 +2645,7 @@ public struct RootShellView: View {
         MacChatImageCache.shared.wipeAll()
         MacSandboxedRichRenderer.shared.wipeAll()
         ChatPlatformQuickLook.cancelAndDismissAll(reason: reason)
+        ChatPlatformFilePanels.wipeAllTemporaryFiles()
     }
 
     private func handleRootInitialTask() async {

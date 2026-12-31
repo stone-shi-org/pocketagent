@@ -292,6 +292,7 @@ private struct MacComposerModelPopover: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .chatPlatformTouchTarget()
             .background(
                 isSelected ? Color.primary.opacity(0.06) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -320,6 +321,7 @@ private struct MacComposerModelPopover: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .chatPlatformTouchTarget()
             .background(
                 isSelected ? Color.primary.opacity(0.06) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -475,6 +477,7 @@ struct MacSlashCommandPickerView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .chatPlatformTouchTarget()
             .background(
                 (!isTerminalOnly && isSelected)
                     ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14)
@@ -619,6 +622,7 @@ struct MacQuestionApprovalFormView: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .chatPlatformTouchTarget()
                         .background(
                             isPicked
                                 ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.10)
@@ -706,6 +710,7 @@ struct MacCompactionSummaryRow: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                        .chatPlatformTouchTarget()
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -727,8 +732,11 @@ struct MacCompactionSummaryRow: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Copy") {
+                        Button {
                             onCopy(detail.summary, "Copied compaction summary")
+                        } label: {
+                            Text("Copy")
+                                .chatPlatformTouchTarget()
                         }
                         .buttonStyle(.borderless)
                         .font(.caption)
@@ -780,8 +788,11 @@ struct MacCommandOutputRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Copy") {
+                Button {
                     onCopy(text, "Copied command output")
+                } label: {
+                    Text("Copy")
+                        .chatPlatformTouchTarget()
                 }
                 .buttonStyle(.borderless)
                 .font(.caption)
@@ -850,6 +861,7 @@ struct MacTurnSuggestionsRow: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
+                        .chatPlatformTouchTarget()
                         .background(
                             Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.035),
                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)

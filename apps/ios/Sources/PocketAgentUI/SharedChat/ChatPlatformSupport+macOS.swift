@@ -70,6 +70,29 @@ extension View {
     func chatPlatformFloatingKeyboardLift(composerMaxWidth: CGFloat) -> some View {
         self
     }
+
+    /// No-op on macOS: pointer controls keep their native desktop dimensions.
+    func chatPlatformTouchTarget(minWidth: CGFloat = 44, minHeight: CGFloat = 44) -> some View {
+        self
+    }
+
+    /// No-op on macOS so native text-selection right-click menus (`Copy`, `Look Up`, etc.)
+    /// remain completely untouched on selectable transcript/code/prompt text.
+    func chatPlatformTouchContextMenu<MenuItems: View>(
+        @ViewBuilder menuItems: () -> MenuItems
+    ) -> some View {
+        self
+    }
+}
+
+/// On macOS, bottom approval/queue trays render directly without an extra scroll wrapper.
+struct ChatPlatformTouchTrayScrollContainer<Content: View>: View {
+    let viewportHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+    }
 }
 
 // MARK: - macOS Pasteboard, Cursor, & Text Metrics
@@ -187,6 +210,12 @@ enum ChatPlatformFilePanels {
             }
         }
     }
+
+    /// No-op on macOS: `NSOpenPanel` returns user-owned file URLs directly (never temp copies).
+    nonisolated static func cleanupTemporaryPickedFile(at url: URL) {}
+
+    /// No-op on macOS: `NSSavePanel` writes directly to the user-selected destination.
+    static func wipeAllTemporaryFiles() {}
 }
 
 // MARK: - macOS Glass Surfaces (PA-436 / PA-438)

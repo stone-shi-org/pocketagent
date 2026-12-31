@@ -555,6 +555,7 @@ struct MacChatServerImageView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
+                .chatPlatformTouchTarget()
                 .background(
                     Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -801,7 +802,7 @@ private struct MacChatRenderedImageCard: View {
             .buttonStyle(.plain)
             .disabled(isLocked)
             .onHover { hovering in isHovered = hovering }
-            .contextMenu {
+            .chatPlatformTouchContextMenu {
                 if !isLocked {
                     Button("Open in Quick Look") {
                         onOpenQuickLook()

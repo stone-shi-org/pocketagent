@@ -481,6 +481,7 @@ public struct IPadSharedChatHostView: View {
         showingLiveTextScanner = false
         showingLocalSummarySheet = false
         selectedPhotoItems = []
+        ChatPlatformFilePanels.wipeAllTemporaryFiles()
         memoryWipeSequence &+= 1
     }
 
@@ -490,9 +491,17 @@ public struct IPadSharedChatHostView: View {
             remaining: remainingSlots,
             isLockedProvider: { appLock.isLocked },
             onPicked: { urls in
-                guard !urls.isEmpty, !appLock.isLocked else { return }
+                guard !urls.isEmpty else { return }
+                guard !appLock.isLocked else {
+                    ChatPlatformFilePanels.deleteTemporaryPickedCopies(urls)
+                    return
+                }
                 let selected = Array(urls.prefix(remainingSlots))
-                let truncatedCount = urls.count - selected.count
+                let overflow = Array(urls.dropFirst(remainingSlots))
+                if !overflow.isEmpty {
+                    ChatPlatformFilePanels.deleteTemporaryPickedCopies(overflow)
+                }
+                let truncatedCount = overflow.count
                 fileAttachmentTask?.cancel()
                 fileAttachmentTask = Task { @MainActor in
                     defer { fileAttachmentTask = nil }
@@ -522,10 +531,13 @@ public struct IPadSharedChatHostView: View {
         )
     }
 
-    private nonisolated static func readFileAttachment(url: URL) -> Result<NativeChatComposerAttachment, Error> {
+    nonisolated static func readFileAttachment(url: URL) -> Result<NativeChatComposerAttachment, Error> {
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed { url.stopAccessingSecurityScopedResource() }
+            // Delete the `asCopy: true` sandbox temporary copy immediately after reading
+            // bytes into RAM — on both success and failure — so attachments stay memory-only.
+            ChatPlatformFilePanels.cleanupTemporaryPickedFile(at: url)
         }
         do {
             let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .contentTypeKey])

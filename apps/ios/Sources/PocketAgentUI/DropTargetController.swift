@@ -136,28 +136,45 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
         activeLoadTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.activeLoadTask = nil }
-
-            var candidates: [RawDropCandidate] = []
-            candidates.reserveCapacity(providers.count)
-
-            for provider in providers {
-                if Task.isCancelled || !self.isAllowedProvider() {
-                    return
-                }
-                if let candidate = await self.extractCandidate(from: provider) {
-                    candidates.append(candidate)
-                }
+            guard let validated = await Self.extractValidatedBatch(
+                from: providers,
+                isAllowed: { [weak self] in self?.isAllowedProvider() ?? false }
+            ) else {
+                return
             }
-
-            guard !Task.isCancelled, self.isAllowedProvider() else { return }
-            let validated = DropPayloadValidator.validate(candidates: candidates)
             self.onDropValidated(validated)
         }
     }
 
+    /// Extracts and validates up to `DropPayloadLimits.maxItems + 1` dropped `NSItemProvider`s
+    /// strictly in memory (UIKit removes `loadFileRepresentation` temp copies immediately upon
+    /// callback return). Shared between `DropTargetController` (`WKWebView`) and SwiftUI
+    /// `.onDrop` (`ChatPlatformDropContainer` on iPad).
+    public static func extractValidatedBatch(
+        from providers: [NSItemProvider],
+        isAllowed: @escaping @MainActor () -> Bool
+    ) async -> ValidatedDropBatch? {
+        guard isAllowed(), !providers.isEmpty else { return nil }
+        let capped = Array(providers.prefix(DropPayloadLimits.maxItems + 1))
+        var candidates: [RawDropCandidate] = []
+        candidates.reserveCapacity(capped.count)
+
+        for provider in capped {
+            if Task.isCancelled || !isAllowed() {
+                return nil
+            }
+            if let candidate = await extractCandidate(from: provider) {
+                candidates.append(candidate)
+            }
+        }
+
+        guard !Task.isCancelled, isAllowed() else { return nil }
+        return DropPayloadValidator.validate(candidates: candidates)
+    }
+
     // MARK: - In-memory NSItemProvider extraction
 
-    private func extractCandidate(from provider: NSItemProvider) async -> RawDropCandidate? {
+    private static func extractCandidate(from provider: NSItemProvider) async -> RawDropCandidate? {
         let suggestedName = provider.suggestedName
         let registeredTypeIDs = provider.registeredTypeIdentifiers
 
@@ -233,7 +250,7 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
         return nil
     }
 
-    private func loadFileAsCandidate(
+    private static func loadFileAsCandidate(
         from provider: NSItemProvider,
         typeIdentifier: String,
         kind: DropPayloadItemKind,
@@ -258,7 +275,7 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
         }
     }
 
-    private func loadUIImageAsCandidate(
+    private static func loadUIImageAsCandidate(
         from provider: NSItemProvider,
         resolvedType: ResolvedImageType,
         suggestedName: String?
@@ -309,7 +326,7 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
         }
     }
 
-    private func loadURLAsCandidate(from provider: NSItemProvider) async -> RawDropCandidate? {
+    private static func loadURLAsCandidate(from provider: NSItemProvider) async -> RawDropCandidate? {
         await withCheckedContinuation { continuation in
             let guardOnce = ResumeOnceBox()
             provider.loadItem(forTypeIdentifier: UTType.url.identifier, options: nil) { item, _ in
@@ -346,12 +363,39 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
         }
     }
 
-    private func loadTextAsCandidate(from provider: NSItemProvider) async -> RawDropCandidate? {
-        await withCheckedContinuation { continuation in
+    private static func loadTextAsCandidate(from provider: NSItemProvider) async -> RawDropCandidate? {
+        let fromData: RawDropCandidate? = await withCheckedContinuation { continuation in
             let guardOnce = ResumeOnceBox()
             _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.plainText.identifier) { data, _ in
                 guard guardOnce.claim() else { return }
                 guard let data,
+                      let decoded = DropPayloadValidator.decodeAndTruncateUTF8Text(data) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: RawDropCandidate(
+                    kind: .text,
+                    mimeType: DropPayloadValidator.allowedTextMimeType,
+                    text: decoded.text,
+                    textWasTruncated: decoded.wasTruncated
+                ))
+            }
+        }
+        if let fromData {
+            return fromData
+        }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<RawDropCandidate?, Never>) in
+            let guardOnce = ResumeOnceBox()
+            _ = provider.loadFileRepresentation(forTypeIdentifier: UTType.plainText.identifier) { url, _ in
+                guard guardOnce.claim() else { return }
+                guard let url,
+                      let handle = try? FileHandle(forReadingFrom: url) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                defer { try? handle.close() }
+                let maxRead = DropPayloadLimits.maxTextScalars * 4 + 4
+                guard let data = (try? handle.read(upToCount: maxRead)) ?? nil,
                       let decoded = DropPayloadValidator.decodeAndTruncateUTF8Text(data) else {
                     continuation.resume(returning: nil)
                     return

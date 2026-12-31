@@ -969,8 +969,11 @@ struct MacMermaidDiagramCardView: View {
                 Spacer(minLength: 8)
 
                 if rendered != nil {
-                    Button(showingSource ? "Diagram" : "Source") {
+                    Button {
                         showingSource.toggle()
+                    } label: {
+                        Text(showingSource ? "Diagram" : "Source")
+                            .chatPlatformTouchTarget()
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
@@ -985,6 +988,7 @@ struct MacMermaidDiagramCardView: View {
                     Label("Copy source", systemImage: "doc.on.doc")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .chatPlatformTouchTarget()
                 }
                 .buttonStyle(.borderless)
                 .disabled(isLocked)
@@ -993,7 +997,6 @@ struct MacMermaidDiagramCardView: View {
                         ? 1
                         : 0.72
                 )
-                .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 36 : nil)
                 .accessibilityLabel("Copy source")
                 .accessibilityIdentifier("macNativeChat.mermaidCopy.\(blockID)")
             }
@@ -1051,7 +1054,7 @@ struct MacMermaidDiagramCardView: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .contextMenu {
+        .chatPlatformTouchContextMenu {
             if !isLocked {
                 Button("Copy source") {
                     onCopySource(source, "Copied diagram source")
@@ -1193,11 +1196,11 @@ struct MacMathBlockCardView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
+                    .chatPlatformTouchTarget()
             }
             .buttonStyle(.borderless)
             .disabled(isLocked)
             .opacity(!ChatPlatformCapabilities.hoverHidesCopyButton || isHovered || rendered == nil ? 1 : 0.0)
-            .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 36 : nil)
             .accessibilityLabel("Copy source")
             .accessibilityIdentifier("macNativeChat.mathBlockCopy.\(blockID)")
             .padding(4)

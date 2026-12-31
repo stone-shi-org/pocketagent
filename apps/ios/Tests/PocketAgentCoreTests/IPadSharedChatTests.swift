@@ -217,5 +217,99 @@ final class IPadSharedChatTests: XCTestCase {
             )
         )
     }
+
+    // MARK: - Stable Bottom Tray Scroll Sizing (PA-444 Round 1)
+
+    func testTouchBottomTrayHeightFitsNaturalContentAndCapsAboveLandscapeKeyboard() {
+        // Unmeasured content returns nil so ScrollView can measure without branch swapping.
+        XCTAssertNil(IPadComposerKeyboardPolicy.touchBottomTrayHeight(contentHeight: 0, viewportHeight: 800))
+
+        // Tall portrait viewport: natural tray height (220 pt) fits cleanly below cap (495 pt),
+        // while tall multi-card trays (620 pt) cap at 45% (495 pt) so transcript stays readable.
+        XCTAssertEqual(
+            IPadComposerKeyboardPolicy.touchBottomTrayHeight(contentHeight: 220, viewportHeight: 1100),
+            220
+        )
+        XCTAssertEqual(
+            IPadComposerKeyboardPolicy.touchBottomTrayHeight(contentHeight: 620, viewportHeight: 1100),
+            495
+        )
+
+        // Landscape with software keyboard up (viewport = 352 pt): cap is 177 pt, so a 480 pt
+        // approval/question tray scrolls inside 177 pt instead of pushing composer behind keyboard.
+        XCTAssertEqual(
+            IPadComposerKeyboardPolicy.touchBottomTrayHeight(contentHeight: 480, viewportHeight: 352),
+            177
+        )
+
+        // Very short viewport enforces 84 pt floor.
+        XCTAssertEqual(
+            IPadComposerKeyboardPolicy.touchBottomTrayMaxHeight(viewportHeight: 180),
+            84
+        )
+    }
+
+    // MARK: - Memory-Only Picked File Temp Copy Cleanup (PA-444 Round 1)
+
+    func testTemporaryPickedCopyClassificationAndImmediateCleanupOnSuccessAndFailure() throws {
+        let fm = FileManager.default
+
+        // 1. Non-temp path is never classified as a disposable picked copy.
+        let fakeUserDoc = URL(fileURLWithPath: "/Users/example/Documents/notes.txt")
+        XCTAssertFalse(IPadComposerKeyboardPolicy.isTemporaryPickedCopyURL(fakeUserDoc))
+
+        // 2. Valid temp copy is read into RAM and immediately deleted from disk (along with its empty pick dir).
+        let tempDir1 = fm.temporaryDirectory.appendingPathComponent("PA444PickedTest-1-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir1, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir1) }
+        let validFile = tempDir1.appendingPathComponent("sample.txt")
+        try Data("hello memory-only".utf8).write(to: validFile)
+        XCTAssertTrue(IPadComposerKeyboardPolicy.isTemporaryPickedCopyURL(validFile))
+        let okResult = IPadSharedChatHostView.readFileAttachment(url: validFile)
+        switch okResult {
+        case .success(let attachment):
+            XCTAssertEqual(attachment.fileName, "sample.txt")
+            XCTAssertEqual(attachment.data, Data("hello memory-only".utf8))
+        case .failure(let error):
+            XCTFail("Expected valid temp file read to succeed, got: \(error)")
+        }
+        XCTAssertFalse(fm.fileExists(atPath: validFile.path), "Picked temp copy must be deleted immediately after reading into memory")
+        XCTAssertFalse(fm.fileExists(atPath: tempDir1.path), "Empty per-pick temp folder should also be removed")
+
+        // 3. Failed read (empty file) STILL deletes the temp copy immediately.
+        let tempDir2 = fm.temporaryDirectory.appendingPathComponent("PA444PickedTest-2-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir2, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir2) }
+        let emptyFile = tempDir2.appendingPathComponent("empty.txt")
+        try Data().write(to: emptyFile)
+        XCTAssertTrue(fm.fileExists(atPath: emptyFile.path))
+        let emptyResult = IPadSharedChatHostView.readFileAttachment(url: emptyFile)
+        if case .success = emptyResult {
+            XCTFail("Expected empty file read to fail")
+        }
+        XCTAssertFalse(fm.fileExists(atPath: emptyFile.path), "Picked temp copy must be deleted even when reading fails")
+        XCTAssertFalse(fm.fileExists(atPath: tempDir2.path), "Empty per-pick temp folder should also be removed after failure")
+    }
+
+    // MARK: - SwiftUI .onDrop In-Memory Batch Extraction (PA-444 Round 1)
+
+    func testDropTargetExtractValidatedBatchHandlesTextAndRefusesWhenLocked() async {
+        let textProvider = NSItemProvider(object: "Dropped snippet for iPad composer" as NSString)
+
+        let unlockedBatch = await DropTargetController.extractValidatedBatch(
+            from: [textProvider],
+            isAllowed: { true }
+        )
+        XCTAssertNotNil(unlockedBatch)
+        XCTAssertEqual(unlockedBatch?.items.count, 1)
+        XCTAssertEqual(unlockedBatch?.items.first?.kind, .text)
+        XCTAssertEqual(unlockedBatch?.items.first?.text, "Dropped snippet for iPad composer")
+
+        let lockedBatch = await DropTargetController.extractValidatedBatch(
+            from: [textProvider],
+            isAllowed: { false }
+        )
+        XCTAssertNil(lockedBatch, "Drops must be refused fail-closed while App Lock is active")
+    }
 }
 #endif

@@ -2114,6 +2114,7 @@ public struct IPadWideShellView: View {
         MacChatImageCache.shared.wipeAll()
         MacSandboxedRichRenderer.shared.wipeAll()
         ChatPlatformQuickLook.cancelAndDismissAll(reason: appLock.isLocked ? .locked : .dismissed)
+        ChatPlatformFilePanels.wipeAllTemporaryFiles()
     }
 
     private func resumeUnsavedNoteDraft(

@@ -81,6 +81,54 @@ extension View {
     func chatPlatformFloatingKeyboardLift(composerMaxWidth: CGFloat) -> some View {
         modifier(ChatIOSFloatingKeyboardLiftModifier(composerMaxWidth: composerMaxWidth))
     }
+
+    /// Enforces >= 44x44 pt touch targets on iOS/iPadOS without altering macOS layout.
+    func chatPlatformTouchTarget(minWidth: CGFloat = 44, minHeight: CGFloat = 44) -> some View {
+        frame(minWidth: minWidth, minHeight: minHeight)
+            .contentShape(Rectangle())
+    }
+
+    /// Attaches a long-press `.contextMenu` on touch platforms (no-op on macOS so
+    /// native desktop right-click text-selection menus are never displaced).
+    func chatPlatformTouchContextMenu<MenuItems: View>(
+        @ViewBuilder menuItems: () -> MenuItems
+    ) -> some View {
+        contextMenu {
+            menuItems()
+        }
+    }
+}
+
+/// Single stable scroll container for touch-platform bottom trays (`pendingBrowserHelps`,
+/// `pendingApprovals`, `queuedPrompts`). Never swaps view branches when keyboard height or
+/// orientation changes, so `AskUserQuestion` `@State` answers and text-field focus survive
+/// keyboard show/hide and rotation while staying capped cleanly above the keyboard.
+struct ChatPlatformTouchTrayScrollContainer<Content: View>: View {
+    let viewportHeight: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    @State private var measuredContentHeight: CGFloat = 0
+
+    var body: some View {
+        let maxHeight = IPadComposerKeyboardPolicy.touchBottomTrayMaxHeight(viewportHeight: viewportHeight)
+        let targetHeight = IPadComposerKeyboardPolicy.touchBottomTrayHeight(
+            contentHeight: measuredContentHeight,
+            viewportHeight: viewportHeight
+        )
+        ScrollView(.vertical, showsIndicators: true) {
+            content()
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { newHeight in
+                    if newHeight.isFinite && newHeight > 1 && abs(newHeight - measuredContentHeight) > 0.5 {
+                        measuredContentHeight = newHeight
+                    }
+                }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: targetHeight)
+        .frame(maxHeight: targetHeight ?? maxHeight)
+    }
 }
 
 private struct ChatIOSFloatingKeyboardLiftModifier: ViewModifier {
@@ -263,6 +311,39 @@ private enum ChatActiveWindowFinder {
 @MainActor
 enum ChatPlatformFilePanels {
     private static var activeDocumentDelegate: DocumentPickerDelegate?
+    private static var activeExportTempDirs: Set<URL> = []
+
+    /// Immediately removes temporary files copied by `UIDocumentPickerViewController(..., asCopy: true)`
+    /// once their bytes have been read into memory (or on failure / cancellation / App Lock).
+    nonisolated static func cleanupTemporaryPickedFile(at url: URL) {
+        guard IPadComposerKeyboardPolicy.isTemporaryPickedCopyURL(url) else { return }
+        let fm = FileManager.default
+        let standardized = url.standardizedFileURL
+        try? fm.removeItem(at: standardized)
+        // Remove empty per-pick parent folder inside `tmp` (never removing `tmp` itself).
+        let parent = standardized.deletingLastPathComponent()
+        if IPadComposerKeyboardPolicy.isTemporaryPickedCopyURL(parent),
+           let contents = try? fm.contentsOfDirectory(atPath: parent.path),
+           contents.isEmpty {
+            try? fm.removeItem(at: parent)
+        }
+    }
+
+    nonisolated static func deleteTemporaryPickedCopies(_ urls: [URL]) {
+        for url in urls {
+            cleanupTemporaryPickedFile(at: url)
+        }
+    }
+
+    /// Immediately purges any temporary share-sheet export directories on App Lock,
+    /// logout, or server switch so zero exported markdown lingers on disk.
+    static func wipeAllTemporaryFiles() {
+        let dirs = activeExportTempDirs
+        activeExportTempDirs.removeAll()
+        for dir in dirs {
+            try? FileManager.default.removeItem(at: dir)
+        }
+    }
 
     static func presentOpenFiles(
         remaining: Int,
@@ -312,6 +393,7 @@ enum ChatPlatformFilePanels {
             onResult(.failure(error))
             return
         }
+        activeExportTempDirs.insert(tempDir)
 
         let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         if let popover = activity.popoverPresentationController {
@@ -336,6 +418,7 @@ enum ChatPlatformFilePanels {
         activity.completionWithItemsHandler = { _, completed, _, error in
             try? FileManager.default.removeItem(at: tempDir)
             Task { @MainActor in
+                activeExportTempDirs.remove(tempDir)
                 if let error {
                     onResult(.failure(error))
                 } else if completed {
@@ -361,6 +444,7 @@ enum ChatPlatformFilePanels {
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             guard !isLockedProvider() else {
+                ChatPlatformFilePanels.deleteTemporaryPickedCopies(urls)
                 onFinish([])
                 return
             }
@@ -472,108 +556,128 @@ struct ChatFloatingCapsuleSurface: View {
     }
 }
 
-// MARK: - iPadOS Drag-and-Drop Container (`DropTargetController`)
+// MARK: - iPadOS Drag-and-Drop Container (SwiftUI `.onDrop` on Chat Container)
+
+private enum ChatIOSDropTypes {
+    static let acceptedUTTypes: [UTType] =
+        DropPayloadValidator.acceptedUTTypeIdentifiers.compactMap(UTType.init)
+}
 
 struct ChatPlatformDropContainer<Content: View>: View {
     let isDropEnabled: Bool
-    let onDropValidated: (ValidatedDropBatch) -> Void
+    let onDropValidated: @MainActor (ValidatedDropBatch) -> Void
     @ViewBuilder let content: () -> Content
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @State private var isDropTargeted = false
 
     var body: some View {
         content()
-            .background(
-                ChatIOSDropOverlayHost(
+            .onDrop(
+                of: ChatIOSDropTypes.acceptedUTTypes,
+                delegate: ChatIOSDropDelegate(
+                    acceptedUTTypes: ChatIOSDropTypes.acceptedUTTypes,
                     isDropEnabled: isDropEnabled,
+                    isTargeted: $isDropTargeted,
                     onDropValidated: onDropValidated
                 )
             )
+            .overlay {
+                if isDropTargeted && isDropEnabled {
+                    dropHighlightOverlay
+                        .allowsHitTesting(false)
+                        .transition(reduceMotion ? .identity : .opacity)
+                }
+            }
+            .onChange(of: isDropEnabled) { _, enabled in
+                if !enabled {
+                    isDropTargeted = false
+                }
+            }
+    }
+
+    private var dropHighlightOverlay: some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let isIncreaseContrast = colorSchemeContrast == .increased
+        return ZStack {
+            if reduceTransparency {
+                ChatPlatformColors.windowBackground.opacity(0.86)
+            } else {
+                Rectangle().fill(.ultraThinMaterial)
+            }
+            VStack(spacing: 8) {
+                Image(systemName: "arrow.down.doc")
+                    .font(.largeTitle.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
+                Text("Drop images, PDFs, text, or links to attach")
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 18)
+            .background(
+                ChatPlatformColors.controlBackground.opacity(reduceTransparency ? 0.98 : 0.90),
+                in: shape
+            )
+            .overlay(
+                shape.stroke(
+                    Color.accentColor.opacity(isIncreaseContrast ? 0.95 : 0.65),
+                    style: StrokeStyle(lineWidth: isIncreaseContrast ? 2.5 : 2, dash: [8, 5])
+                )
+            )
+        }
+        .accessibilityHidden(true)
     }
 }
 
-private struct ChatIOSDropOverlayHost: UIViewRepresentable {
+private struct ChatIOSDropDelegate: DropDelegate {
+    let acceptedUTTypes: [UTType]
     let isDropEnabled: Bool
-    let onDropValidated: (ValidatedDropBatch) -> Void
+    @Binding var isTargeted: Bool
+    let onDropValidated: @MainActor (ValidatedDropBatch) -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(isDropEnabled: isDropEnabled, onDropValidated: onDropValidated)
+    func validateDrop(info: DropInfo) -> Bool {
+        guard isDropEnabled else { return false }
+        return info.hasItemsConforming(to: acceptedUTTypes)
     }
 
-    func makeUIView(context: Context) -> DropAttachUIView {
-        let view = DropAttachUIView()
-        view.isUserInteractionEnabled = false
-        view.backgroundColor = .clear
-        let coordinator = context.coordinator
-        view.onAttachedToSuperview = { [weak coordinator, weak view] in
-            guard let targetView = view?.superview else { return }
-            coordinator?.installIfNeeded(on: targetView)
-        }
-        return view
-    }
-
-    func updateUIView(_ uiView: DropAttachUIView, context: Context) {
-        context.coordinator.isDropEnabled = isDropEnabled
-        context.coordinator.onDropValidated = onDropValidated
-        if let targetView = uiView.superview {
-            context.coordinator.installIfNeeded(on: targetView)
-        }
-        if !isDropEnabled {
-            context.coordinator.cancelActiveDrop()
+    func dropEntered(info: DropInfo) {
+        if validateDrop(info: info) {
+            isTargeted = true
         }
     }
 
-    static func dismantleUIView(_ uiView: DropAttachUIView, coordinator: Coordinator) {
-        uiView.onAttachedToSuperview = nil
-        coordinator.uninstall()
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard validateDrop(info: info) else {
+            isTargeted = false
+            return DropProposal(operation: .cancel)
+        }
+        return DropProposal(operation: .copy)
     }
 
-    @MainActor
-    final class DropAttachUIView: UIView {
-        var onAttachedToSuperview: (@MainActor () -> Void)?
-
-        override func didMoveToSuperview() {
-            super.didMoveToSuperview()
-            onAttachedToSuperview?()
-        }
-
-        override func didMoveToWindow() {
-            super.didMoveToWindow()
-            onAttachedToSuperview?()
-        }
+    func dropExited(info: DropInfo) {
+        isTargeted = false
     }
 
-    @MainActor
-    final class Coordinator {
-        var isDropEnabled: Bool
-        var onDropValidated: (ValidatedDropBatch) -> Void
-        private weak var attachedView: UIView?
-        private var controller: DropTargetController?
-
-        init(isDropEnabled: Bool, onDropValidated: @escaping (ValidatedDropBatch) -> Void) {
-            self.isDropEnabled = isDropEnabled
-            self.onDropValidated = onDropValidated
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        guard isDropEnabled else { return false }
+        let providers = info.itemProviders(for: acceptedUTTypes)
+        guard !providers.isEmpty else { return false }
+        let deliver = onDropValidated
+        let allowed = isDropEnabled
+        Task { @MainActor in
+            guard let batch = await DropTargetController.extractValidatedBatch(
+                from: providers,
+                isAllowed: { allowed }
+            ) else {
+                return
+            }
+            deliver(batch)
         }
-
-        func installIfNeeded(on view: UIView) {
-            guard attachedView !== view else { return }
-            uninstall()
-            attachedView = view
-            let ctrl = DropTargetController(
-                isAllowedProvider: { [weak self] in self?.isDropEnabled ?? false },
-                onDropValidated: { [weak self] batch in self?.onDropValidated(batch) }
-            )
-            ctrl.install(on: view)
-            controller = ctrl
-        }
-
-        func cancelActiveDrop() {
-            controller?.cancelActiveDrop()
-        }
-
-        func uninstall() {
-            controller?.uninstall()
-            controller = nil
-            attachedView = nil
-        }
+        return true
     }
 }
 
@@ -737,9 +841,11 @@ struct ChatPlatformComposerTextInput: View {
                     .padding(.vertical, 6)
                     .padding(.horizontal, 2)
                     .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
 
             ChatHardwareKeyboardTextView(
+                placeholder: placeholder,
                 text: $text,
                 measuredHeight: $measuredHeight,
                 isDisabled: isDisabled,
@@ -766,6 +872,7 @@ struct ChatPlatformComposerTextInput: View {
 }
 
 private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
+    let placeholder: String
     @Binding var text: String
     @Binding var measuredHeight: CGFloat
     let isDisabled: Bool
@@ -797,6 +904,8 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
         tv.keyboardDismissMode = .interactive
         tv.autocapitalizationType = .sentences
         tv.autocorrectionType = .default
+        tv.accessibilityLabel = placeholder.isEmpty ? "Message" : placeholder
+        tv.accessibilityHint = "Type a message to send"
         tv.accessibilityIdentifier = "macNativeChat.composerTextView"
         tv.delegate = context.coordinator
         tv.coordinator = context.coordinator
@@ -809,6 +918,10 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
     func updateUIView(_ uiView: ComposerUITextView, context: Context) {
         context.coordinator.parent = self
         uiView.coordinator = context.coordinator
+        let desiredLabel = placeholder.isEmpty ? "Message" : placeholder
+        if uiView.accessibilityLabel != desiredLabel {
+            uiView.accessibilityLabel = desiredLabel
+        }
         let canEdit = !isDisabled && !isLocked
         if uiView.isEditable != canEdit {
             uiView.isEditable = canEdit

@@ -62,6 +62,7 @@ struct MacToolbarAttentionButton: View {
                     lineWidth: isIncreaseContrast ? 1.25 : 0.75
                 )
             )
+            .chatPlatformTouchTarget()
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
@@ -100,8 +101,11 @@ struct MacToolbarDisclosuresPopover: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Open Info") {
+                Button {
                     onOpenInspectorInfo()
+                } label: {
+                    Text("Open Info")
+                        .chatPlatformTouchTarget()
                 }
                 .chatPlatformLinkButtonStyle()
                 .font(.caption)
@@ -241,8 +245,11 @@ struct MacComposerStatusLineView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Button(isSchedulingContinue ? "Scheduling…" : "Continue after reset") {
+                    Button {
                         onScheduleContinue()
+                    } label: {
+                        Text(isSchedulingContinue ? "Scheduling…" : "Continue after reset")
+                            .chatPlatformTouchTarget()
                     }
                     .chatPlatformLinkButtonStyle()
                     .font(.caption)
@@ -252,29 +259,38 @@ struct MacComposerStatusLineView: View {
             }
 
             if status.showsStopAction, let onStop {
-                Button("Stop", role: .destructive, action: onStop)
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(ChatPlatformColors.systemRed)
-                    .disabled(isDisabled)
-                    .accessibilityIdentifier("macNativeChat.statusLine.stopButton")
+                Button(role: .destructive, action: onStop) {
+                    Text("Stop")
+                        .chatPlatformTouchTarget()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(ChatPlatformColors.systemRed)
+                .disabled(isDisabled)
+                .accessibilityIdentifier("macNativeChat.statusLine.stopButton")
             }
 
             if status.showsOpenInspectorInfoAction, let onOpenInspectorInfo {
-                Button("Details", action: onOpenInspectorInfo)
-                    .chatPlatformLinkButtonStyle()
-                    .font(.caption)
-                    .disabled(isDisabled)
-                    .accessibilityIdentifier("macNativeChat.statusLine.infoButton")
+                Button(action: onOpenInspectorInfo) {
+                    Text("Details")
+                        .chatPlatformTouchTarget()
+                }
+                .chatPlatformLinkButtonStyle()
+                .font(.caption)
+                .disabled(isDisabled)
+                .accessibilityIdentifier("macNativeChat.statusLine.infoButton")
             }
 
             if status.showsClearRecoveredDraftAction, let onClearRecoveredDraft {
-                Button("Clear", action: onClearRecoveredDraft)
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(ChatPlatformColors.systemRed)
-                    .disabled(isDisabled)
-                    .accessibilityIdentifier("macNativeChat.draftRecovered.clearButton")
+                Button(action: onClearRecoveredDraft) {
+                    Text("Clear")
+                        .chatPlatformTouchTarget()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(ChatPlatformColors.systemRed)
+                .disabled(isDisabled)
+                .accessibilityIdentifier("macNativeChat.draftRecovered.clearButton")
             }
 
             if status.showsDismissRecoveredDraftAction, let onDismissRecoveredDraft {
@@ -284,6 +300,7 @@ struct MacComposerStatusLineView: View {
                     Image(systemName: "xmark")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .chatPlatformTouchTarget()
                 }
                 .buttonStyle(.plain)
                 .disabled(isDisabled)
@@ -293,19 +310,25 @@ struct MacComposerStatusLineView: View {
             }
 
             if status.showsDismissDictationError {
-                Button("Dismiss", action: onDismissDictationError)
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("macNativeChat.statusLine.dismissButton")
+                Button(action: onDismissDictationError) {
+                    Text("Dismiss")
+                        .chatPlatformTouchTarget()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("macNativeChat.statusLine.dismissButton")
             }
 
             if status.showsOpenFullWebAction {
-                Button("Open Full Web", action: onOpenFullWeb)
-                    .chatPlatformLinkButtonStyle()
-                    .font(.caption)
-                    .disabled(isDisabled)
-                    .accessibilityIdentifier("macNativeChat.statusLine.fullWebButton")
+                Button(action: onOpenFullWeb) {
+                    Text("Open Full Web")
+                        .chatPlatformTouchTarget()
+                }
+                .chatPlatformLinkButtonStyle()
+                .font(.caption)
+                .disabled(isDisabled)
+                .accessibilityIdentifier("macNativeChat.statusLine.fullWebButton")
             }
         }
         .padding(.horizontal, 6)
@@ -443,10 +466,13 @@ struct MacComposerApprovalModePopover: View {
                     .foregroundStyle(accentTint)
                 Spacer(minLength: 8)
                 if let onOpenInspectorInfo {
-                    Button("Open Info", action: onOpenInspectorInfo)
-                        .chatPlatformLinkButtonStyle()
-                        .font(.caption)
-                        .accessibilityIdentifier("macNativeChat.approvalPopover.openInfo")
+                    Button(action: onOpenInspectorInfo) {
+                        Text("Open Info")
+                            .chatPlatformTouchTarget()
+                    }
+                    .chatPlatformLinkButtonStyle()
+                    .font(.caption)
+                    .accessibilityIdentifier("macNativeChat.approvalPopover.openInfo")
                 }
             }
 
@@ -511,6 +537,7 @@ struct MacComposerApprovalModePopover: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .chatPlatformTouchTarget()
                             .background(
                                 isCurrent ? Color.primary.opacity(0.06) : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)

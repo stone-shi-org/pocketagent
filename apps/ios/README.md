@@ -293,13 +293,18 @@ The Swift 6.4.4 / iOS SDK / `xtool` toolchain lives on `homesrv`, not inside the
 Use the `x86sim` MCP server with the absolute path to `apps/ios` (under `/data/homes/stoneshi/src`, which maps identically on host and container):
 
 1. **Check toolchain readiness:** `dev_status` (`ready_sim: true`).
-2. **Compile only:** `dev_build(project="<repo>/apps/ios", platform="ios")`.
-3. **Run unit tests:** `xctest_run(spm="<repo>/apps/ios", phone="iphone")`.
-4. **Build, install, launch & smoke-test:**
+2. **Stage offline Mermaid & KaTeX renderers (optional, required for rendered iPad diagrams/math):**
+   Because `mermaid.min.js` (~5.5 MB) and inlined KaTeX assets are gitignored under `apps/ios/Sources/PocketAgentUI/Resources/RichRenderers/`, a clean `xtool`/`x86sim` build falls back to showing raw source until staged. Run once after `pnpm install` at the repo root (worktrees automatically fall back to the main checkout's `apps/web/node_modules`, or pass `POCKETAGENT_WEB_NODE_MODULES=...`):
+   ```bash
+   apps/ios/scripts/stage-macos-renderers.sh
+   ```
+3. **Compile only:** `dev_build(project="<repo>/apps/ios", platform="ios")`.
+4. **Run unit tests:** `xctest_run(spm="<repo>/apps/ios", phone="iphone")`.
+5. **Build, install, launch & smoke-test:**
    - `dev_test(project="<repo>/apps/ios", phone="iphone")`
    - `dev_test(project="<repo>/apps/ios", phone="ipad")`
-5. **Test against a scratch server:** `localhost` inside the simulator points to `homesrv`, not the container. Start a throwaway PocketAgent server bound to `0.0.0.0` with a temporary `POCKETAGENT_DATA_DIR` and `POCKETAGENT_COOKIE_SECURE=false`, then connect to `http://<container-ip>:<port>` (check `hostname -i`).
-6. **Inspect & verify:** Use `snapshot`, `screenshot`, `sim_orientation` (`portrait` / `landscapeLeft` on iPad), and `app_terminate` + `app_launch` to confirm session cookies survive force-quit.
+6. **Test against a scratch server:** `localhost` inside the simulator points to `homesrv`, not the container. Start a throwaway PocketAgent server bound to `0.0.0.0` with a temporary `POCKETAGENT_DATA_DIR` and `POCKETAGENT_COOKIE_SECURE=false`, then connect to `http://<container-ip>:<port>` (check `hostname -i`).
+7. **Inspect & verify:** Use `snapshot`, `screenshot`, `sim_orientation` (`portrait` / `landscapeLeft` on iPad), and `app_terminate` + `app_launch` to confirm session cookies survive force-quit.
 
 Build artifacts (`.build/`, `build/`, `xtool/`) are gitignored (and ignored by `eslint.config.js`) and excluded from Docker contexts. Never call `dev_ship` or pass `accept_risk` on Linux.
 
@@ -409,13 +414,13 @@ Installing onto a physical iPhone or iPad uses Xcode on macOS with the XcodeGen 
 
 ### Generate, test, and install
 
-1. **Generate `PocketAgent.xcodeproj`:**
+1. **Generate `PocketAgent.xcodeproj` (also stages offline Mermaid & KaTeX renderers for iPad & macOS when `apps/web/node_modules` is installed):**
    ```bash
    cd apps/ios
    ./scripts/generate.sh
    open PocketAgent.xcodeproj
    ```
-   `PocketAgent.xcodeproj` is gitignored; re-run `./scripts/generate.sh` after adding or removing Swift files.
+   `PocketAgent.xcodeproj` is gitignored; re-run `./scripts/generate.sh` after adding or removing Swift files (or after running `pnpm install` at the repo root so `./scripts/stage-macos-renderers.sh` populates gitignored `Sources/PocketAgentUI/Resources/RichRenderers/` for offline iPad and macOS diagram/math rendering).
 
 2. **Run SwiftPM unit tests from the terminal (optional):**
    ```bash
