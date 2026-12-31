@@ -70,8 +70,9 @@ struct MacComposerModelButton: View {
                 }
             }
             .foregroundStyle(isHovered ? .primary : .secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(.horizontal, ChatPlatformCapabilities.isTouchPlatform ? 10 : 6)
+            .padding(.vertical, ChatPlatformCapabilities.isTouchPlatform ? 8 : 3)
+            .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil)
             .background(
                 isHovered ? Color.primary.opacity(0.07) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -546,7 +547,7 @@ struct MacQuestionApprovalFormView: View {
                     onSubmit(answer)
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+                .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
                 .disabled(validatedAnswer == nil || isBusy || isLocked)
                 .accessibilityIdentifier("macNativeChat.question.submit.\(approval.id)")
 
@@ -556,7 +557,7 @@ struct MacQuestionApprovalFormView: View {
                     onDecline(trimmed.isEmpty ? nil : trimmed)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.regular)
+                .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
                 .disabled(isBusy || isLocked)
                 .accessibilityIdentifier("macNativeChat.question.decline.\(approval.id)")
 

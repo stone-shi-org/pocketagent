@@ -67,6 +67,125 @@ extension View {
         buttonStyle(.borderless)
             .foregroundStyle(Color.accentColor)
     }
+
+    /// Adds extra bottom clearance strictly when an undocked (floating or split) iPad
+    /// keyboard overlaps the bottom composer area. When a standard docked keyboard is
+    /// shown, SwiftUI's `.safeAreaInset(edge: .bottom)` already lifts the composer so
+    /// the measured overlap with the container's window frame is zero (no double lift).
+    func chatPlatformFloatingKeyboardLift(composerMaxWidth: CGFloat) -> some View {
+        modifier(ChatIOSFloatingKeyboardLiftModifier(composerMaxWidth: composerMaxWidth))
+    }
+}
+
+private struct ChatIOSFloatingKeyboardLiftModifier: ViewModifier {
+    let composerMaxWidth: CGFloat
+
+    @State private var containerWindowFrame: CGRect = .zero
+    @State private var keyboardWindowFrame: CGRect = .zero
+    @State private var isKeyboardVisible: Bool = false
+
+    private var extraBottomLift: CGFloat {
+        guard isKeyboardVisible else { return 0 }
+        return IPadComposerKeyboardPolicy.floatingKeyboardExtraLift(
+            containerFrameInWindow: containerWindowFrame,
+            keyboardFrameInWindow: keyboardWindowFrame,
+            composerMaxWidth: composerMaxWidth
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .padding(.bottom, extraBottomLift)
+            .background(
+                ChatIOSWindowFrameReader { frame in
+                    if abs(frame.minY - containerWindowFrame.minY) > 1
+                        || abs(frame.maxY - containerWindowFrame.maxY) > 1
+                        || abs(frame.width - containerWindowFrame.width) > 1 {
+                        containerWindowFrame = frame
+                    }
+                }
+                .allowsHitTesting(false)
+            )
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+                updateKeyboardFrame(from: note, visible: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { note in
+                updateKeyboardFrame(from: note, visible: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                isKeyboardVisible = false
+                keyboardWindowFrame = .zero
+            }
+    }
+
+    private func updateKeyboardFrame(from notification: Notification, visible: Bool) {
+        guard let screenFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+              let window = ChatActiveWindowFinder.keyWindow() else {
+            isKeyboardVisible = false
+            keyboardWindowFrame = .zero
+            return
+        }
+        let converted = window.convert(screenFrame, from: nil)
+        let overlapsWindow = converted.height > 1 && converted.minY < window.bounds.maxY - 1
+        isKeyboardVisible = visible && overlapsWindow
+        keyboardWindowFrame = overlapsWindow ? converted : .zero
+    }
+}
+
+private struct ChatIOSWindowFrameReader: UIViewRepresentable {
+    let onFrameChange: @MainActor (CGRect) -> Void
+
+    func makeUIView(context: Context) -> FrameProbeView {
+        let view = FrameProbeView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        view.onFrameChange = onFrameChange
+        return view
+    }
+
+    func updateUIView(_ uiView: FrameProbeView, context: Context) {
+        uiView.onFrameChange = onFrameChange
+        uiView.reportFrameIfChanged()
+    }
+
+    @MainActor
+    final class FrameProbeView: UIView {
+        var onFrameChange: (@MainActor (CGRect) -> Void)?
+        private var lastReported: CGRect = .zero
+        private var isDispatchScheduled: Bool = false
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            reportFrameIfChanged()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            reportFrameIfChanged()
+        }
+
+        func reportFrameIfChanged() {
+            guard let window else { return }
+            let rect = convert(bounds, to: window)
+            guard rect.width > 0, rect.height > 0 else { return }
+            // Normalize top edge to 0 so `padding(.bottom, extraBottomLift)` never alters
+            // the measured frame (its minX, width, and bottom maxY stay invariant under lift),
+            // preventing any layout feedback loop when floating/split keyboards appear.
+            let stableRect = CGRect(x: rect.minX, y: 0, width: rect.width, height: rect.maxY)
+            if abs(stableRect.minX - lastReported.minX) > 1
+                || abs(stableRect.width - lastReported.width) > 1
+                || abs(stableRect.maxY - lastReported.maxY) > 1 {
+                lastReported = stableRect
+                guard !isDispatchScheduled else { return }
+                isDispatchScheduled = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.isDispatchScheduled = false
+                    self.onFrameChange?(self.lastReported)
+                }
+            }
+        }
+    }
 }
 
 // MARK: - iOS/iPadOS Pasteboard, Cursor, & Text Metrics
@@ -713,26 +832,31 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
                 guard let key = press.key else { continue }
                 let mods = key.modifierFlags.intersection([.command, .control, .alternate, .shift])
 
-                // Hardware Return / Enter (never fires for on-screen software keyboard):
-                // - Return (no modifiers): confirm picker or send message
-                // - Shift-Return: insert a newline (let super handle it)
-                if key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keypadEnter {
-                    if mods.contains(.shift) {
+                let hasShift = mods.contains(.shift)
+                let hasOtherModifiers = !mods.subtracting([.shift]).isEmpty
+                let isReturnKey = key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keypadEnter
+                if isReturnKey {
+                    let decision = IPadComposerKeyboardPolicy.resolveHardwareReturn(
+                        hasMarkedText: markedTextRange != nil,
+                        hasShiftModifier: hasShift,
+                        hasOtherModifiers: hasOtherModifiers,
+                        isSlashPickerOpen: coordinator.parent.isSlashPickerOpen,
+                        isMentionPickerOpen: coordinator.parent.isMentionPickerOpen
+                    )
+                    switch decision {
+                    case .passToSystem:
                         continue
-                    }
-                    if mods.isEmpty {
-                        if coordinator.parent.isSlashPickerOpen {
-                            if coordinator.parent.onSlashKey(.confirm) {
-                                handled = true
-                                continue
-                            }
+                    case .confirmSlashPicker:
+                        if coordinator.parent.onSlashKey(.confirm) {
+                            handled = true
+                            continue
                         }
-                        if coordinator.parent.isMentionPickerOpen {
-                            if coordinator.parent.onMentionKey(.confirm) {
-                                handled = true
-                                continue
-                            }
+                    case .confirmMentionPicker:
+                        if coordinator.parent.onMentionKey(.confirm) {
+                            handled = true
+                            continue
                         }
+                    case .submitDraft:
                         coordinator.parent.onSubmit()
                         handled = true
                         continue
@@ -1083,7 +1207,11 @@ final class ChatPlatformRichWebHost {
         webView.isUserInteractionEnabled = false
         webView.accessibilityElementsHidden = true
 
-        let container = UIView(frame: CGRect(x: -10_000, y: -10_000, width: 680, height: 800))
+        // Place inside the key window's coordinate space behind the opaque root view
+        // (index 0, alpha 0.01) and below the top safe area (y: 100) so WebKit's
+        // RemoteLayerTree actively composites frames for `WKWebView.takeSnapshot`
+        // without status-bar safe-area inset artifacts.
+        let container = UIView(frame: CGRect(x: 0, y: 100, width: 680, height: 800))
         container.backgroundColor = .clear
         container.isOpaque = false
         container.alpha = 0.01
@@ -1093,7 +1221,7 @@ final class ChatPlatformRichWebHost {
         webView.frame = container.bounds
 
         if let window = ChatActiveWindowFinder.keyWindow() {
-            window.addSubview(container)
+            window.insertSubview(container, at: 0)
         }
 
         self.hostContainer = container
@@ -1103,10 +1231,12 @@ final class ChatPlatformRichWebHost {
     func resize(width: CGFloat, height: CGFloat) {
         guard let webView else { return }
         if hostContainer?.superview == nil, let window = ChatActiveWindowFinder.keyWindow(), let hostContainer {
-            window.addSubview(hostContainer)
+            window.insertSubview(hostContainer, at: 0)
         }
-        hostContainer?.frame = CGRect(x: -10_000, y: -10_000, width: width, height: height)
+        hostContainer?.frame = CGRect(x: 0, y: 100, width: width, height: height)
         webView.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        webView.scrollView.contentInset = .zero
+        webView.scrollView.contentOffset = .zero
         webView.setNeedsLayout()
         webView.layoutIfNeeded()
     }
@@ -1115,6 +1245,7 @@ final class ChatPlatformRichWebHost {
         guard let webView else { return nil }
         let snapConfig = WKSnapshotConfiguration()
         snapConfig.rect = CGRect(x: 0, y: 0, width: clampedW, height: clampedH)
+        snapConfig.afterScreenUpdates = true
         // On iOS, `snapshotWidth` is in points and WKWebView multiplies by display scale
         // automatically, so passing `clampedW` yields a crisp 2x/3x Retina UIImage whose
         // logical `.size` matches `(clampedW, clampedH)` 1:1.

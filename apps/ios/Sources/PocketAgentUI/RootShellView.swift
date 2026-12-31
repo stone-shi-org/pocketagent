@@ -826,6 +826,7 @@ public struct RootShellView: View {
                                             browserStore.disconnectAndWipe()
                                             globalSearchStore.clearAll()
                                             chatScrollMemory.clearAll()
+                                            wipeSharedChatCaches(reason: .dismissed)
                                             shellState.windowTitle = nil
                                             diffViewerStore.clearAll()
                                             inspectorDiffStore.clearAll()
@@ -2294,6 +2295,7 @@ public struct RootShellView: View {
             if newLocked {
                 toastPresenter.dismiss()
                 chatScrollMemory.clearAll()
+                wipeSharedChatCaches(reason: .locked)
                 shellState.windowTitle = nil
                 wideIPadDockedLeadingInset = 0
                 diffViewerStore.clearAll()
@@ -2357,6 +2359,7 @@ public struct RootShellView: View {
             if !enabled {
                 nativeHomeStore.clearAll()
                 nativeChatStore.clearAll()
+                wipeSharedChatCaches(reason: .dismissed)
                 nativeNotesStore.clearAll()
                 noteEditorStore.clearAll()
                 annotationsStore.clearAll()
@@ -2424,6 +2427,7 @@ public struct RootShellView: View {
                 browserStore.disconnectAndWipe()
                 globalSearchStore.handleServerSwitched()
                 chatScrollMemory.clearAll()
+                wipeSharedChatCaches(reason: .dismissed)
                 shellState.windowTitle = nil
                 OnDeviceSummaryManager.shared.clearAll()
             }
@@ -2489,6 +2493,7 @@ public struct RootShellView: View {
                 browserStore.handleServerDeleted()
                 globalSearchStore.handleServerDeleted()
                 chatScrollMemory.clearAll()
+                wipeSharedChatCaches(reason: .dismissed)
                 shellState.windowTitle = nil
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
@@ -2502,6 +2507,11 @@ public struct RootShellView: View {
         }
         .onChange(of: terminalMacroStore.lastUpdatedAtEpochMs) { _, _ in
             ICloudProfileSyncManager.shared.pushLocalChangesIfEligible()
+        }
+        .onChange(of: activeProfile?.urlString) { oldURL, newURL in
+            if oldURL != newURL {
+                wipeSharedChatCaches(reason: .dismissed)
+            }
         }
         .onAppear {
             let lockRef = appLock
@@ -2596,113 +2606,123 @@ public struct RootShellView: View {
             }
         }
         .task {
-            let storeRef = store
-            meetingRecorder.configureActiveProfileProvider { [weak storeRef] in
-                storeRef?.activeProfile
-            }
-            nativeChatStore.configureNetworkOnlineProvider {
-                NetworkPathObserver.shared.isOnline
-            }
-            nativeTerminalStore.configureNetworkOnlineProvider {
-                NetworkPathObserver.shared.isOnline
-            }
-            studyDeckStore.configureNetworkOnlineProvider {
-                NetworkPathObserver.shared.isOnline
-            }
-            chromeStore.setLocked(appLock.isLocked)
-            attentionInboxStore.setLocked(appLock.isLocked)
-            fastPathRouter.setLocked(appLock.isLocked)
-            nativeHomeStore.setLocked(appLock.isLocked)
-            nativeChatStore.setLocked(appLock.isLocked)
-            nativeNotesStore.setLocked(appLock.isLocked)
-            studyDeckStore.setLocked(appLock.isLocked)
-            nativeTerminalStore.setLocked(appLock.isLocked)
-            sessionLauncherStore.setLocked(appLock.isLocked)
-            missionControlStore.setLocked(appLock.isLocked)
-            usageStore.setLocked(appLock.isLocked)
-            deviceApprovalStore.setLocked(appLock.isLocked)
-            fleetAdminStore.setLocked(appLock.isLocked)
-            noteEditorStore.setLocked(appLock.isLocked)
-            annotationsStore.setLocked(appLock.isLocked)
-            importTriageStore.setLocked(appLock.isLocked)
-            docWorkspacesStore.setLocked(appLock.isLocked)
-            workspaceInspectorStore.setLocked(appLock.isLocked)
-            worktreeManagerStore.setLocked(appLock.isLocked)
-            browserStore.setLocked(appLock.isLocked)
-            globalSearchStore.setLocked(appLock.isLocked)
-            pairedTerminalStore.setLocked(appLock.isLocked)
-            inspectorFileBrowserStore.setLocked(appLock.isLocked)
-            noteEditorStore.onUnauthorized = {
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            annotationsStore.onUnauthorized = {
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            importTriageStore.onUnauthorized = {
-                activeImportTriageRequest = nil
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            docWorkspacesStore.onUnauthorized = {
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            nativeHomeStore.onUnauthorized = {
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            nativeChatStore.onUnauthorized = {
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            nativeNotesStore.onUnauthorized = {
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            nativeTerminalStore.onUnauthorized = {
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            sessionLauncherStore.onUnauthorized = {
-                activeNewSessionRequest = nil
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            missionControlStore.onUnauthorized = {
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            browserStore.onUnauthorized = {
-                activeBrowserRequest = nil
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            globalSearchStore.onUnauthorized = {
-                showingGlobalSearch = false
-                activeGlobalSearchTarget = nil
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            usageStore.onUnauthorized = {
-                showingUsageDetail = false
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            studyDeckStore.onUnauthorized = {
-                activeFlashcardStudyRequest = nil
-                fastPathRouter.handleUnauthorizedHandoff()
-            }
-            KeepAwakeManager.shared.setLocked(appLock.isLocked)
-            SpokenCueService.shared.setLocked(appLock.isLocked)
-            commandPaletteStore.setLocked(appLock.isLocked)
-            offlineNotesStore.refresh(for: activeProfile)
-            SharedContainerCoordinator.shared.syncServers(
-                profiles: store.profiles,
-                activeProfileID: store.activeProfileID
-            )
-            SpotlightIndexManager.shared.setLocked(appLock.isLocked, profiles: store.profiles)
-            SpotlightIndexManager.shared.syncServerProfiles(store.profiles)
-            WatchConnectivityBridge.shared.syncInitialState(
-                activeProfile: activeProfile,
-                isLocked: appLock.isLocked
-            )
-            if appLock.isLocked && !didAttemptAutoUnlock {
-                didAttemptAutoUnlock = true
-                await appLock.unlock()
-            }
-            if scenePhase == .active {
-                consumePendingIntentIfReady()
-                consumeDeferredUnlockEventIfReady()
-            }
+            await handleRootInitialTask()
+        }
+    }
+
+    private func wipeSharedChatCaches(reason: QuickLookCancelReason) {
+        MacChatImageCache.shared.wipeAll()
+        MacSandboxedRichRenderer.shared.wipeAll()
+        ChatPlatformQuickLook.cancelAndDismissAll(reason: reason)
+    }
+
+    private func handleRootInitialTask() async {
+        let storeRef = store
+        meetingRecorder.configureActiveProfileProvider { [weak storeRef] in
+            storeRef?.activeProfile
+        }
+        nativeChatStore.configureNetworkOnlineProvider {
+            NetworkPathObserver.shared.isOnline
+        }
+        nativeTerminalStore.configureNetworkOnlineProvider {
+            NetworkPathObserver.shared.isOnline
+        }
+        studyDeckStore.configureNetworkOnlineProvider {
+            NetworkPathObserver.shared.isOnline
+        }
+        chromeStore.setLocked(appLock.isLocked)
+        attentionInboxStore.setLocked(appLock.isLocked)
+        fastPathRouter.setLocked(appLock.isLocked)
+        nativeHomeStore.setLocked(appLock.isLocked)
+        nativeChatStore.setLocked(appLock.isLocked)
+        nativeNotesStore.setLocked(appLock.isLocked)
+        studyDeckStore.setLocked(appLock.isLocked)
+        nativeTerminalStore.setLocked(appLock.isLocked)
+        sessionLauncherStore.setLocked(appLock.isLocked)
+        missionControlStore.setLocked(appLock.isLocked)
+        usageStore.setLocked(appLock.isLocked)
+        deviceApprovalStore.setLocked(appLock.isLocked)
+        fleetAdminStore.setLocked(appLock.isLocked)
+        noteEditorStore.setLocked(appLock.isLocked)
+        annotationsStore.setLocked(appLock.isLocked)
+        importTriageStore.setLocked(appLock.isLocked)
+        docWorkspacesStore.setLocked(appLock.isLocked)
+        workspaceInspectorStore.setLocked(appLock.isLocked)
+        worktreeManagerStore.setLocked(appLock.isLocked)
+        browserStore.setLocked(appLock.isLocked)
+        globalSearchStore.setLocked(appLock.isLocked)
+        pairedTerminalStore.setLocked(appLock.isLocked)
+        inspectorFileBrowserStore.setLocked(appLock.isLocked)
+        noteEditorStore.onUnauthorized = {
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        annotationsStore.onUnauthorized = {
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        importTriageStore.onUnauthorized = {
+            activeImportTriageRequest = nil
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        docWorkspacesStore.onUnauthorized = {
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        nativeHomeStore.onUnauthorized = {
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        nativeChatStore.onUnauthorized = {
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        nativeNotesStore.onUnauthorized = {
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        nativeTerminalStore.onUnauthorized = {
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        sessionLauncherStore.onUnauthorized = {
+            activeNewSessionRequest = nil
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        missionControlStore.onUnauthorized = {
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        browserStore.onUnauthorized = {
+            activeBrowserRequest = nil
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        globalSearchStore.onUnauthorized = {
+            showingGlobalSearch = false
+            activeGlobalSearchTarget = nil
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        usageStore.onUnauthorized = {
+            showingUsageDetail = false
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        studyDeckStore.onUnauthorized = {
+            activeFlashcardStudyRequest = nil
+            fastPathRouter.handleUnauthorizedHandoff()
+        }
+        KeepAwakeManager.shared.setLocked(appLock.isLocked)
+        SpokenCueService.shared.setLocked(appLock.isLocked)
+        commandPaletteStore.setLocked(appLock.isLocked)
+        offlineNotesStore.refresh(for: activeProfile)
+        SharedContainerCoordinator.shared.syncServers(
+            profiles: store.profiles,
+            activeProfileID: store.activeProfileID
+        )
+        SpotlightIndexManager.shared.setLocked(appLock.isLocked, profiles: store.profiles)
+        SpotlightIndexManager.shared.syncServerProfiles(store.profiles)
+        WatchConnectivityBridge.shared.syncInitialState(
+            activeProfile: activeProfile,
+            isLocked: appLock.isLocked
+        )
+        if appLock.isLocked && !didAttemptAutoUnlock {
+            didAttemptAutoUnlock = true
+            await appLock.unlock()
+        }
+        if scenePhase == .active {
+            consumePendingIntentIfReady()
+            consumeDeferredUnlockEventIfReady()
         }
     }
 

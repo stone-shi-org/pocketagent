@@ -176,6 +176,7 @@ public final class NativeChatScrollMemory: ObservableObject {
     public static let bottomAnchorID = "nativeChat.bottomAnchor"
 
     private var anchorByTargetID: [String: String] = [:]
+    private var tabScrollByTargetID: [String: MacTabScrollState] = [:]
 
     public init() {}
 
@@ -192,16 +193,104 @@ public final class NativeChatScrollMemory: ObservableObject {
         anchorByTargetID[targetID]
     }
 
+    public func save(tabScrollState: MacTabScrollState, for targetID: String) {
+        guard !targetID.isEmpty else { return }
+        tabScrollByTargetID[targetID] = tabScrollState
+    }
+
+    public func tabScrollState(for targetID: String) -> MacTabScrollState? {
+        tabScrollByTargetID[targetID]
+    }
+
     public var count: Int {
-        anchorByTargetID.count
+        max(anchorByTargetID.count, tabScrollByTargetID.count)
     }
 
     public func clear(targetID: String) {
         anchorByTargetID.removeValue(forKey: targetID)
+        tabScrollByTargetID.removeValue(forKey: targetID)
     }
 
     public func clearAll() {
         anchorByTargetID.removeAll()
+        tabScrollByTargetID.removeAll()
+    }
+}
+
+// MARK: - iPad Shared Chat Hardware Keyboard & Floating Keyboard Policy (PA-444)
+
+/// Pure, testable decision rules for iPad composer hardware Return handling, CJK IME
+/// safety, and floating/split on-screen keyboard clearance.
+public enum IPadComposerKeyboardPolicy {
+    public enum HardwareReturnDecision: Equatable, Sendable {
+        case submitDraft
+        case confirmSlashPicker
+        case confirmMentionPicker
+        case passToSystem
+    }
+
+    /// Resolves a hardware keyboard Return / Keypad Enter press on iPadOS:
+    /// - During CJK / dead-key composition (`hasMarkedText == true`): ALWAYS `.passToSystem`
+    ///   so Return confirms the candidate and never sends.
+    /// - With Shift or any other modifier (`Shift-Return` adds a line): `.passToSystem`.
+    /// - Unmodified hardware Return: confirms open slash/mention picker, else `.submitDraft`.
+    /// (On-screen software keyboard taps never invoke `pressesBegan` and always insert a newline.)
+    public static func resolveHardwareReturn(
+        hasMarkedText: Bool,
+        hasShiftModifier: Bool,
+        hasOtherModifiers: Bool,
+        isSlashPickerOpen: Bool,
+        isMentionPickerOpen: Bool
+    ) -> HardwareReturnDecision {
+        guard !hasMarkedText, !hasShiftModifier, !hasOtherModifiers else {
+            return .passToSystem
+        }
+        if isSlashPickerOpen {
+            return .confirmSlashPicker
+        }
+        if isMentionPickerOpen {
+            return .confirmMentionPicker
+        }
+        return .submitDraft
+    }
+
+    /// Computes extra bottom lift strictly when an undocked (floating or split) keyboard
+    /// overlaps the composer's horizontal and bottom region inside `containerFrameInWindow`.
+    ///
+    /// When the keyboard is docked full-width at the bottom, SwiftUI shrinks the container
+    /// above the keyboard via safe-area insets (`containerFrameInWindow.maxY <= keyboardFrameInWindow.minY`),
+    /// so this returns `0` and never double-pads.
+    public static func floatingKeyboardExtraLift(
+        containerFrameInWindow: CGRect,
+        keyboardFrameInWindow: CGRect,
+        composerMaxWidth: CGFloat
+    ) -> CGFloat {
+        guard containerFrameInWindow.width > 1,
+              containerFrameInWindow.height > 1,
+              keyboardFrameInWindow.width > 1,
+              keyboardFrameInWindow.height > 1 else {
+            return 0
+        }
+
+        // Only lift when the keyboard overlaps the bottom edge of the container
+        // (floating/split keyboards placed near the bottom, not dragged to the top).
+        let verticalOverlap = containerFrameInWindow.maxY - keyboardFrameInWindow.minY
+        guard verticalOverlap > 4 else { return 0 }
+        guard keyboardFrameInWindow.maxY >= containerFrameInWindow.maxY - 120 else {
+            return 0
+        }
+
+        // Check horizontal overlap with the centered composer column.
+        let effectiveWidth = min(containerFrameInWindow.width, composerMaxWidth)
+        let composerMinX = containerFrameInWindow.midX - effectiveWidth / 2
+        let composerMaxX = containerFrameInWindow.midX + effectiveWidth / 2
+        let horizontalOverlap = min(composerMaxX, keyboardFrameInWindow.maxX)
+            - max(composerMinX, keyboardFrameInWindow.minX)
+        guard horizontalOverlap > 8 else { return 0 }
+
+        // Cap lift so the transcript stays readable even on compact heights.
+        let maxLift = max(0, containerFrameInWindow.height * 0.55)
+        return min(maxLift, ceil(verticalOverlap) + 8)
     }
 }
 

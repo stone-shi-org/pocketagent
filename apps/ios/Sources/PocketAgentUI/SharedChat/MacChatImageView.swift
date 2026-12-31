@@ -801,6 +801,13 @@ private struct MacChatRenderedImageCard: View {
             .buttonStyle(.plain)
             .disabled(isLocked)
             .onHover { hovering in isHovered = hovering }
+            .contextMenu {
+                if !isLocked {
+                    Button("Open in Quick Look") {
+                        onOpenQuickLook()
+                    }
+                }
+            }
             .help("Click to open \(filename) in Quick Look")
             .accessibilityLabel(altText.isEmpty ? filename : altText)
             .accessibilityHint("Click to open in Quick Look")

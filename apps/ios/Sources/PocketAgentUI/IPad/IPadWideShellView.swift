@@ -103,6 +103,9 @@ public struct IPadWideShellView: View {
     @State private var showingDiscardNoteDraftAlert = false
 
     // Coordination tokens forwarded into embedded views when triggered from the one-row More menu
+    @State private var chatCopyTranscriptToken = 0
+    @State private var chatExportTranscriptToken = 0
+    @State private var chatSummarizeToken = 0
     @State private var notesToggleTreeToken = 0
     @State private var terminalToggleSelectToken = 0
     @State private var terminalToggleTrackpadToken = 0
@@ -757,6 +760,7 @@ public struct IPadWideShellView: View {
             availableAgentModes: chatStore.availableModes,
             currentAgentModeID: chatStore.effectiveModeID,
             isChatConnected: chatStore.isConnectedStream,
+            canShowChatSummarize: summaryManager.shouldShowAction(isLocked: appLock.isLocked) && !chatStore.timeline.isEmpty,
             canShowTerminalSummarize: onSummarizeTerminalLog != nil && summaryManager.shouldShowAction(isLocked: appLock.isLocked),
             isTerminalTrackpadEnabled: isTerminalTrackpadActive,
             isTerminalSelectionModeActive: terminalStore.isSelectionModeActive,
@@ -827,6 +831,15 @@ public struct IPadWideShellView: View {
                 Task {
                     await chatStore.setAgentMode(modeID, profile: profile)
                 }
+            },
+            onCopyConversationMarkdown: {
+                chatCopyTranscriptToken &+= 1
+            },
+            onExportConversationMarkdown: {
+                chatExportTranscriptToken &+= 1
+            },
+            onSummarizeConversation: {
+                chatSummarizeToken &+= 1
             },
             onToggleTerminalSelect: {
                 terminalToggleSelectToken &+= 1
@@ -1128,36 +1141,63 @@ public struct IPadWideShellView: View {
                         closeSidebarAnimated()
                     }
                 ) {
-                    NativeChatView(
+                    IPadSharedChatHostView(
                         chatStore: chatStore,
+                        usageStore: usageStore,
                         appLock: appLock,
+                        scrollMemory: chatScrollMemory,
                         profile: profile,
                         target: target,
-                        scrollMemory: chatScrollMemory,
-                        isEmbeddedInWideFrame: true,
                         shouldKeepStreamOnDisappear: {
                             router.selectedTarget?.id == target.id
                                 && !appLock.isLocked
                                 && router.shouldShowNativeSurface
                         },
+                        externalCopyTranscriptToken: chatCopyTranscriptToken,
+                        externalExportTranscriptToken: chatExportTranscriptToken,
+                        externalSummarizeToken: chatSummarizeToken,
                         onOpenFullWebView: { hashRoute in
                             onOpenWebRoute(hashRoute, .fullWebView)
                         },
-                        onOpenDiffViewer: { diffReq in
-                            inspectorStore.openInspector(
-                                tab: diffReq.initialTab == .artifacts ? .artifacts : .diff,
-                                isLocked: appLock.isLocked
-                            )
-                        },
-                        onOpenFileBrowser: { _ in
-                            inspectorStore.openInspector(tab: .code, isLocked: appLock.isLocked)
-                        },
                         onOpenBrowser: onOpenBrowser,
+                        onRequestStopSession: {
+                            confirmingStopActiveSession = true
+                        },
+                        onOpenInspectorInfo: {
+                            inspectorStore.openInspector(tab: .info, isLocked: appLock.isLocked)
+                        },
+                        onOpenChangedFileInInspector: { entry in
+                            inspectorStore.openDiffFile(entry.relPath, isLocked: appLock.isLocked)
+                        },
+                        onOpenArtifacts: {
+                            inspectorStore.openInspector(tab: .artifacts, isLocked: appLock.isLocked)
+                        },
+                        onRequestNewSession: { hostID, cwd in
+                            onOpenNewSession(.codingSession, hostID ?? homeStore.selectedHostID, cwd)
+                        },
+                        onSessionResumed: { oldTargetID, newTarget, prompt, attachmentIDs in
+                            guard !appLock.isLocked else { return }
+                            chatScrollMemory.clear(targetID: oldTargetID)
+                            let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty || !attachmentIDs.isEmpty {
+                                chatStore.queueInitialPromptForLaunch(
+                                    trimmed,
+                                    profileID: profile.id,
+                                    targetID: newTarget.id,
+                                    attachmentIDs: attachmentIDs
+                                )
+                            }
+                            router.selectNativeTarget(newTarget)
+                            Task { @MainActor in
+                                await homeStore.refresh(for: profile)
+                            }
+                        },
                         onOpenVoiceMode: onOpenVoiceMode,
-                        onShareRouteQR: onShareRouteQR,
-                        isInspectorOpen: inspectorStore.isInspectorOpen,
-                        onToggleInspector: {
-                            inspectorStore.toggleInspector(isLocked: appLock.isLocked)
+                        onToast: onShowToast,
+                        onApprovalResolved: { _ in
+                            Task { @MainActor in
+                                await homeStore.refresh(for: profile)
+                            }
                         },
                         onTurnCompleted: {
                             inspectorStore.notifyAdjacentTurnCompleted(isLocked: appLock.isLocked)
@@ -1370,6 +1410,9 @@ public struct IPadWideShellView: View {
         edgeSwipeDragOffset = 0
         isEdgeSwipeDragging = false
         overlayCloseDragOffset = 0
+        MacChatImageCache.shared.wipeAll()
+        MacSandboxedRichRenderer.shared.wipeAll()
+        ChatPlatformQuickLook.cancelAndDismissAll(reason: appLock.isLocked ? .locked : .dismissed)
     }
 
     private func resumeUnsavedNoteDraft(

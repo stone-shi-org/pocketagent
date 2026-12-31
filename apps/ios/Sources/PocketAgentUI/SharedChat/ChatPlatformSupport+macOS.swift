@@ -62,6 +62,10 @@ extension View {
     func chatPlatformLinkButtonStyle() -> some View {
         buttonStyle(.link)
     }
+
+    func chatPlatformFloatingKeyboardLift(composerMaxWidth: CGFloat) -> some View {
+        self
+    }
 }
 
 // MARK: - macOS Pasteboard, Cursor, & Text Metrics

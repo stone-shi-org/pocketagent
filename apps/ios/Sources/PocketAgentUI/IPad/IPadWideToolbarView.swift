@@ -43,6 +43,7 @@ public struct IPadWideToolbarView: View {
     public let availableAgentModes: [NativeAgentModeInfo]
     public let currentAgentModeID: String?
     public let isChatConnected: Bool
+    public let canShowChatSummarize: Bool
     public let canShowTerminalSummarize: Bool
     public let isTerminalTrackpadEnabled: Bool
     public let isTerminalSelectionModeActive: Bool
@@ -63,6 +64,9 @@ public struct IPadWideToolbarView: View {
     public let onOpenSharedBrowser: (NativeChatSharedBrowserScope) -> Void
     public let onOpenParentChat: (String) -> Void
     public let onSelectAgentMode: (String) -> Void
+    public let onCopyConversationMarkdown: (() -> Void)?
+    public let onExportConversationMarkdown: (() -> Void)?
+    public let onSummarizeConversation: (() -> Void)?
     public let onToggleTerminalSelect: () -> Void
     public let onToggleTerminalTrackpad: () -> Void
     public let onOpenTerminalMacros: () -> Void
@@ -106,6 +110,7 @@ public struct IPadWideToolbarView: View {
         availableAgentModes: [NativeAgentModeInfo],
         currentAgentModeID: String?,
         isChatConnected: Bool,
+        canShowChatSummarize: Bool = false,
         canShowTerminalSummarize: Bool,
         isTerminalTrackpadEnabled: Bool,
         isTerminalSelectionModeActive: Bool,
@@ -124,6 +129,9 @@ public struct IPadWideToolbarView: View {
         onOpenSharedBrowser: @escaping (NativeChatSharedBrowserScope) -> Void,
         onOpenParentChat: @escaping (String) -> Void,
         onSelectAgentMode: @escaping (String) -> Void,
+        onCopyConversationMarkdown: (() -> Void)? = nil,
+        onExportConversationMarkdown: (() -> Void)? = nil,
+        onSummarizeConversation: (() -> Void)? = nil,
         onToggleTerminalSelect: @escaping () -> Void,
         onToggleTerminalTrackpad: @escaping () -> Void,
         onOpenTerminalMacros: @escaping () -> Void,
@@ -164,6 +172,7 @@ public struct IPadWideToolbarView: View {
         self.availableAgentModes = availableAgentModes
         self.currentAgentModeID = currentAgentModeID
         self.isChatConnected = isChatConnected
+        self.canShowChatSummarize = canShowChatSummarize
         self.canShowTerminalSummarize = canShowTerminalSummarize
         self.isTerminalTrackpadEnabled = isTerminalTrackpadEnabled
         self.isTerminalSelectionModeActive = isTerminalSelectionModeActive
@@ -182,6 +191,9 @@ public struct IPadWideToolbarView: View {
         self.onOpenSharedBrowser = onOpenSharedBrowser
         self.onOpenParentChat = onOpenParentChat
         self.onSelectAgentMode = onSelectAgentMode
+        self.onCopyConversationMarkdown = onCopyConversationMarkdown
+        self.onExportConversationMarkdown = onExportConversationMarkdown
+        self.onSummarizeConversation = onSummarizeConversation
         self.onToggleTerminalSelect = onToggleTerminalSelect
         self.onToggleTerminalTrackpad = onToggleTerminalTrackpad
         self.onOpenTerminalMacros = onOpenTerminalMacros
@@ -486,12 +498,14 @@ public struct IPadWideToolbarView: View {
 
     private var moreMenuButton: some View {
         let surface = capabilities.surface
+        let isChatSurface = surface == .codingSession || surface == .plannerChat || surface == .conversation
         let hasModeSubmenu = surface == .codingSession && !availableAgentModes.isEmpty
         let hasViewSpecificItems = capabilities.canBrowseFiles
             || capabilities.canShowArtifacts
             || capabilities.sharedBrowser != nil
             || capabilities.parentChatID != nil
             || hasModeSubmenu
+            || isChatSurface
             || surface == .terminal
             || (surface == .notes && hasActiveNotesVault)
             || surface == .docWorkspace
@@ -554,6 +568,30 @@ public struct IPadWideToolbarView: View {
                     }
                 } label: {
                     Label("Agent Mode", systemImage: "slider.horizontal.3")
+                }
+            }
+
+            if isChatSurface {
+                if let onCopyConversationMarkdown {
+                    Button {
+                        onCopyConversationMarkdown()
+                    } label: {
+                        Label("Copy Conversation as Markdown", systemImage: "doc.on.doc")
+                    }
+                }
+                if let onExportConversationMarkdown {
+                    Button {
+                        onExportConversationMarkdown()
+                    } label: {
+                        Label("Export Conversation as Markdown…", systemImage: "square.and.arrow.up")
+                    }
+                }
+                if canShowChatSummarize, let onSummarizeConversation {
+                    Button {
+                        onSummarizeConversation()
+                    } label: {
+                        Label("Summarize Conversation…", systemImage: "sparkles")
+                    }
                 }
             }
 

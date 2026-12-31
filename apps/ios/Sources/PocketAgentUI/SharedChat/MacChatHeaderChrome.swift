@@ -370,8 +370,9 @@ struct MacComposerApprovalModeButton: View {
                     .lineLimit(1)
             }
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(.horizontal, ChatPlatformCapabilities.isTouchPlatform ? 10 : 6)
+            .padding(.vertical, ChatPlatformCapabilities.isTouchPlatform ? 8 : 3)
+            .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil)
             .background(
                 hoverFill,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)

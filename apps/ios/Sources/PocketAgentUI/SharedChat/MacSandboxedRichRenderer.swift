@@ -645,6 +645,7 @@ public final class MacSandboxedRichRenderer {
         <html>
         <head>
         <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
         <meta http-equiv="Content-Security-Policy" content="\(csp)">
         \(katexStyle)
         <style>
@@ -987,7 +988,12 @@ struct MacMermaidDiagramCardView: View {
                 }
                 .buttonStyle(.borderless)
                 .disabled(isLocked)
-                .opacity(isHovered || showingSource || rendered == nil ? 1 : 0.72)
+                .opacity(
+                    !ChatPlatformCapabilities.hoverHidesCopyButton || isHovered || showingSource || rendered == nil
+                        ? 1
+                        : 0.72
+                )
+                .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 36 : nil)
                 .accessibilityLabel("Copy source")
                 .accessibilityIdentifier("macNativeChat.mermaidCopy.\(blockID)")
             }
@@ -1044,6 +1050,28 @@ struct MacMermaidDiagramCardView: View {
         )
         .onHover { hovering in
             isHovered = hovering
+        }
+        .contextMenu {
+            if !isLocked {
+                Button("Copy source") {
+                    onCopySource(source, "Copied diagram source")
+                }
+                if rendered != nil {
+                    Button(showingSource ? "Show Diagram" : "Show Source") {
+                        showingSource.toggle()
+                    }
+                }
+                if let png = rendered?.pngData {
+                    Button("Open in Quick Look") {
+                        ChatPlatformQuickLook.presentInlineData(
+                            data: png,
+                            filename: "diagram.png",
+                            mimeType: "image/png",
+                            isLockedProvider: { isLocked }
+                        )
+                    }
+                }
+            }
         }
         .task(id: "\(NativeRichRendererSecurityPolicy.cacheKey(kind: .mermaid, source: source, isDark: isDark, isIncreaseContrast: isIncreaseContrast, maxWidthBucket: 640)):\(shouldAttemptRender)") {
             guard shouldAttemptRender else {
@@ -1168,7 +1196,8 @@ struct MacMathBlockCardView: View {
             }
             .buttonStyle(.borderless)
             .disabled(isLocked)
-            .opacity(isHovered || rendered == nil ? 1 : 0.0)
+            .opacity(!ChatPlatformCapabilities.hoverHidesCopyButton || isHovered || rendered == nil ? 1 : 0.0)
+            .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 36 : nil)
             .accessibilityLabel("Copy source")
             .accessibilityIdentifier("macNativeChat.mathBlockCopy.\(blockID)")
             .padding(4)
