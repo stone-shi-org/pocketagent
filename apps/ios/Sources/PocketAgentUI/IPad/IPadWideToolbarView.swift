@@ -31,6 +31,7 @@ public struct IPadWideToolbarView: View {
     public let isSidebarOpen: Bool
     public let isInspectorOpen: Bool
     public let isInspectorSupported: Bool
+    public let showsInspectorToggleButton: Bool
     public let isLocked: Bool
     public let isMultiWindowSupported: Bool
     public let isKeepAwakeActive: Bool
@@ -100,6 +101,7 @@ public struct IPadWideToolbarView: View {
         isSidebarOpen: Bool,
         isInspectorOpen: Bool,
         isInspectorSupported: Bool,
+        showsInspectorToggleButton: Bool = true,
         isLocked: Bool,
         isMultiWindowSupported: Bool,
         isKeepAwakeActive: Bool,
@@ -162,6 +164,7 @@ public struct IPadWideToolbarView: View {
         self.isSidebarOpen = isSidebarOpen
         self.isInspectorOpen = isInspectorOpen
         self.isInspectorSupported = isInspectorSupported
+        self.showsInspectorToggleButton = showsInspectorToggleButton
         self.isLocked = isLocked
         self.isMultiWindowSupported = isMultiWindowSupported
         self.isKeepAwakeActive = isKeepAwakeActive
@@ -403,7 +406,9 @@ public struct IPadWideToolbarView: View {
         HStack(spacing: 10) {
             newMenuButton
             diffAndMoreCapsule
-            inspectorButton
+            if showsInspectorToggleButton {
+                inspectorButton
+            }
         }
         .fixedSize(horizontal: true, vertical: false)
     }

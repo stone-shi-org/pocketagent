@@ -1035,8 +1035,11 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
         var parent: ChatPlatformScrollTracker
         private weak var scrollView: UIScrollView?
         private var offsetObservation: NSKeyValueObservation?
+        private var boundsObservation: NSKeyValueObservation?
         private var lastTrackedTabID: String?
         private var lastScrollToBottomTrigger: UInt64
+        private var lastBoundsHeight: CGFloat?
+        private var lastPinnedToBottom: Bool = true
         private var hasRestoredCurrentTab = false
         private var isApplyingProgrammaticScroll = false
         private var suppressUnpinUntil: Date = .distantPast
@@ -1053,6 +1056,7 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
                 lastTrackedTabID = parent.tabID
                 hasRestoredCurrentTab = false
                 restoreAttempts = 0
+                lastBoundsHeight = nil
             }
             guard let found = Self.findEnclosingScrollView(from: view) else { return }
             if scrollView === found {
@@ -1061,9 +1065,15 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             }
             detach()
             scrollView = found
+            lastBoundsHeight = found.bounds.size.height
             offsetObservation = found.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in
                     self?.handleOffsetChanged()
+                }
+            }
+            boundsObservation = found.observe(\.bounds, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.handleBoundsChanged()
                 }
             }
             restoreIfReady()
@@ -1072,6 +1082,9 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
         func detach() {
             offsetObservation?.invalidate()
             offsetObservation = nil
+            boundsObservation?.invalidate()
+            boundsObservation = nil
+            lastBoundsHeight = nil
             scrollView = nil
         }
 
@@ -1158,10 +1171,54 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             if !pinnedToBottom && Date() < suppressUnpinUntil {
                 return
             }
+            lastPinnedToBottom = pinnedToBottom
             parent.onScrollStateChanged(MacTabScrollState(
                 scrollOffsetY: offsetFromTop,
                 isPinnedToBottom: pinnedToBottom
             ))
+        }
+
+        /// Compensates `contentOffset.y` when top chrome (such as the 46 pt session tab
+        /// bar) appears or disappears above the transcript so visible content does not jump
+        /// vertically on screen (PA-445).
+        private func handleBoundsChanged() {
+            guard let scrollView else { return }
+            let newHeight = scrollView.bounds.size.height
+            defer { lastBoundsHeight = newHeight }
+            guard let oldHeight = lastBoundsHeight,
+                  hasRestoredCurrentTab,
+                  parent.isContentReady,
+                  !isApplyingProgrammaticScroll,
+                  !scrollView.isDragging,
+                  !scrollView.isTracking,
+                  !scrollView.isDecelerating else {
+                return
+            }
+            let deltaH = newHeight - oldHeight
+            guard abs(deltaH) >= 16, abs(deltaH) <= 72 else { return }
+            let insets = scrollView.adjustedContentInset
+            let minY = -insets.top
+            let viewportHeight = scrollView.bounds.height - insets.top - insets.bottom
+            let maxY = max(minY, scrollView.contentSize.height - viewportHeight - insets.top)
+            let currentOffsetFromTop = scrollView.contentOffset.y + insets.top
+
+            let targetY: CGFloat
+            if lastPinnedToBottom {
+                targetY = maxY
+            } else if currentOffsetFromTop >= 4 {
+                targetY = min(max(minY, scrollView.contentOffset.y - deltaH), maxY)
+            } else {
+                return
+            }
+            guard abs(targetY - scrollView.contentOffset.y) >= 0.5 else { return }
+            isApplyingProgrammaticScroll = true
+            scrollView.setContentOffset(
+                CGPoint(x: scrollView.contentOffset.x, y: targetY),
+                animated: false
+            )
+            DispatchQueue.main.async { [weak self] in
+                self?.isApplyingProgrammaticScroll = false
+            }
         }
     }
 }

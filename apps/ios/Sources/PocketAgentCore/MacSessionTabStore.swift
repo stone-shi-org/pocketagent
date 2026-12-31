@@ -1,22 +1,30 @@
-#if os(macOS)
-import AppKit
 import Combine
 import Foundation
-import PocketAgentCore
-import SwiftUI
 
 /// Pending unsaved-note confirmation queued when closing one tab, closing other
-/// tabs, or moving a dirty Notes tab to a new window (PA-437).
-struct MacPendingTabClosePrompt: Identifiable, Equatable {
-    enum Mode: Equatable {
+/// tabs, or moving a dirty Notes tab to a new window (PA-437, PA-445).
+public struct MacPendingTabClosePrompt: Identifiable, Equatable, Sendable {
+    public enum Mode: Equatable, Sendable {
         case closeTabs(remainingAfterDirty: [String], keepFocusID: String?)
         case moveToNewWindow
     }
 
-    let id = UUID()
-    let dirtyTabID: String
-    let unsavedNote: MacTabUnsavedNoteSnapshot
-    let mode: Mode
+    public let id: UUID
+    public let dirtyTabID: String
+    public let unsavedNote: MacTabUnsavedNoteSnapshot
+    public let mode: Mode
+
+    public init(
+        id: UUID = UUID(),
+        dirtyTabID: String,
+        unsavedNote: MacTabUnsavedNoteSnapshot,
+        mode: Mode
+    ) {
+        self.id = id
+        self.dirtyTabID = dirtyTabID
+        self.unsavedNote = unsavedNote
+        self.mode = mode
+    }
 }
 
 /// Per-window `@MainActor` coordinator owning the open session tab strip
@@ -48,7 +56,7 @@ public final class MacSessionTabStore: ObservableObject {
 
     public var onUnauthorized: (@MainActor () -> Void)?
 
-    private let cookieProvider: MacSessionCookieProvider
+    private let cookieProvider: any SessionCookieProvider
     private let offlineNotesCache: OfflineNotesCache
     private let networkOnlineProvider: @MainActor () -> Bool
 
@@ -80,7 +88,7 @@ public final class MacSessionTabStore: ObservableObject {
     private var liveScrollStates: [String: MacTabScrollState] = [:]
 
     public init(
-        cookieProvider: MacSessionCookieProvider,
+        cookieProvider: any SessionCookieProvider,
         offlineNotesCache: OfflineNotesCache,
         isLocked: Bool,
         maxConnectedTabs: Int = MacSessionTabLimits.defaultMaxConnectedTabs,
@@ -233,14 +241,52 @@ public final class MacSessionTabStore: ObservableObject {
         for store in docWorkspacesStores.values { store.onUnauthorized = handler }
     }
 
-    /// Tab IDs protected from LRU eviction because a finished-chat resume
-    /// (`POST /api/sessions` / pre-resume attachment upload) or launch/post-resume
-    /// first prompt is currently in flight (PA-440). Always empty while locked.
+    /// All pooled Notes stores plus the idle fallback store (used by platform
+    /// extensions such as macOS Quick Capture refresh).
+    public var allNotesStores: [NativeNotesBrowserStore] {
+        Array(notesStores.values) + [fallbackNotesStore]
+    }
+
+    /// Tab IDs protected from LRU eviction (and from silent preview replacement)
+    /// because they have a running turn, a non-empty draft or staged attachment,
+    /// a queued prompt, or an in-flight resume / launch prompt (PA-440, PA-445).
+    /// Always empty while locked.
     public var evictionProtectedTabIDs: Set<String> {
         guard !state.isLocked else { return [] }
         var protected = Set(pendingLaunchPrompts.keys)
-        for (tabID, store) in chatStores where store.hasInFlightResumeOrInitialPrompt {
-            protected.insert(tabID)
+        for (tabID, store) in chatStores {
+            if store.hasInFlightResumeOrInitialPrompt
+                || store.isStreaming
+                || !store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !store.stagedAttachments.isEmpty
+                || !store.pendingUploadedAttachmentIDs.isEmpty
+                || !store.queuedPrompts.isEmpty {
+                protected.insert(tabID)
+            }
+        }
+        for (key, draft) in promptQueueStore.draftsBySession
+            where !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if state.tab(id: key.targetID) != nil {
+                protected.insert(key.targetID)
+            }
+        }
+        for (key, staged) in promptQueueStore.stagedAttachmentsBySession
+            where !staged.attachments.isEmpty {
+            if state.tab(id: key.targetID) != nil {
+                protected.insert(key.targetID)
+            }
+        }
+        for (key, uploaded) in promptQueueStore.uploadedAttachmentIDsBySession
+            where !uploaded.ids.isEmpty {
+            if state.tab(id: key.targetID) != nil {
+                protected.insert(key.targetID)
+            }
+        }
+        for (key, queue) in promptQueueStore.queuesBySession
+            where !queue.isEmpty {
+            if state.tab(id: key.targetID) != nil {
+                protected.insert(key.targetID)
+            }
         }
         return protected
     }
@@ -684,41 +730,6 @@ public final class MacSessionTabStore: ObservableObject {
         }
     }
 
-    func refreshMatchingNotesTabsAfterQuickCapture(
-        event: MacQuickCaptureCommittedEvent,
-        profile: ServerProfile,
-        isOnline: Bool,
-        noteEditorStore: NativeNoteEditorStore
-    ) async {
-        let candidates: [NativeNotesBrowserStore] = Array(notesStores.values) + [fallbackNotesStore]
-        for store in candidates {
-            guard let vault = store.activeVault,
-                  MacNotesPolicy.shouldRefreshAfterQuickCapture(
-                      committedProfileID: event.profileID,
-                      committedHostID: event.hostID,
-                      committedVaultID: event.vaultID,
-                      destination: event.destination,
-                      activeProfileID: profile.id,
-                      activeVault: vault,
-                      isLocked: state.isLocked
-                  ) else {
-                continue
-            }
-            let editingThisVault = noteEditorStore.isEditing
-                && noteEditorStore.vaultID == vault.vaultID
-                && noteEditorStore.hostID == vault.hostID
-            let reopenPath = editingThisVault ? nil : store.activeDocument?.path
-            await store.openVault(
-                profile: profile,
-                vaultID: vault.vaultID,
-                vaultName: vault.name,
-                hostID: vault.hostID,
-                initialNotePath: reopenPath,
-                isOnline: isOnline
-            )
-        }
-    }
-
     // MARK: - Fail-Closed App Lock, Logout, Server Switch & Window Close Wipes
 
     public func setLocked(_ locked: Bool) {
@@ -945,7 +956,53 @@ public final class MacSessionTabStore: ObservableObject {
                     self?.evictExcessConnectedTabsIfNeeded()
                 }
             }
-        storeCancellables[tabID, default: []].append(contentsOf: [resumeToken, initialPromptToken])
+        let streamingToken = store.$isStreaming
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] isStreaming in
+                guard !isStreaming else { return }
+                Task { @MainActor [weak self] in
+                    self?.evictExcessConnectedTabsIfNeeded()
+                }
+            }
+        let draftToken = store.$draftText
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] isEmpty in
+                guard isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    self?.evictExcessConnectedTabsIfNeeded()
+                }
+            }
+        let attachmentsToken = store.$stagedAttachments
+            .map(\.isEmpty)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] isEmpty in
+                guard isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    self?.evictExcessConnectedTabsIfNeeded()
+                }
+            }
+        let queueToken = store.$queuedPrompts
+            .map(\.isEmpty)
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] isEmpty in
+                guard isEmpty else { return }
+                Task { @MainActor [weak self] in
+                    self?.evictExcessConnectedTabsIfNeeded()
+                }
+            }
+        storeCancellables[tabID, default: []].append(contentsOf: [
+            resumeToken,
+            initialPromptToken,
+            streamingToken,
+            draftToken,
+            attachmentsToken,
+            queueToken,
+        ])
         return store
     }
 
@@ -1024,4 +1081,3 @@ public final class MacSessionTabStore: ObservableObject {
         ]
     }
 }
-#endif

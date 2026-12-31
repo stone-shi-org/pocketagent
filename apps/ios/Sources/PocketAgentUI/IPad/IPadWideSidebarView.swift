@@ -47,6 +47,7 @@ public struct IPadWideSidebarView: View {
 
     public let onToggleSidebar: () -> Void
     public let onSelectTarget: (FastPathTargetSelection) -> Void
+    public let onOpenTargetInNewTab: ((FastPathTargetSelection) -> Void)?
     public let onOpenAttentionInbox: (AttentionInboxSection?) -> Void
     public let onOpenActivity: () -> Void
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
@@ -94,6 +95,7 @@ public struct IPadWideSidebarView: View {
         isDocWorkspacesExpanded: Binding<Bool>,
         onToggleSidebar: @escaping () -> Void,
         onSelectTarget: @escaping (FastPathTargetSelection) -> Void,
+        onOpenTargetInNewTab: ((FastPathTargetSelection) -> Void)? = nil,
         onOpenAttentionInbox: @escaping (AttentionInboxSection?) -> Void,
         onOpenActivity: @escaping () -> Void,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
@@ -134,6 +136,7 @@ public struct IPadWideSidebarView: View {
         self._isDocWorkspacesExpanded = isDocWorkspacesExpanded
         self.onToggleSidebar = onToggleSidebar
         self.onSelectTarget = onSelectTarget
+        self.onOpenTargetInNewTab = onOpenTargetInNewTab
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenActivity = onOpenActivity
         self.onOpenWebRoute = onOpenWebRoute
@@ -1135,6 +1138,13 @@ public struct IPadWideSidebarView: View {
             } label: {
                 Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
             }
+            if let onOpenTargetInNewTab {
+                Button {
+                    onOpenTargetInNewTab(target)
+                } label: {
+                    Label("Open in New Tab", systemImage: "plus.square.on.square")
+                }
+            }
             Button {
                 onOpenWebRoute(chat.hashRoute, .fullWebView)
             } label: {
@@ -1202,6 +1212,13 @@ public struct IPadWideSidebarView: View {
                 onSelectTarget(target)
             } label: {
                 Label("Browse Documents", systemImage: "doc.on.doc")
+            }
+            if let onOpenTargetInNewTab {
+                Button {
+                    onOpenTargetInNewTab(target)
+                } label: {
+                    Label("Open in New Tab", systemImage: "plus.square.on.square")
+                }
             }
             Button {
                 onOpenWebRoute(target.fullWebHashRoute, .fullWebView)
@@ -1321,6 +1338,13 @@ public struct IPadWideSidebarView: View {
                 } label: {
                     Label("Open Native Terminal", systemImage: "terminal")
                 }
+                if let onOpenTargetInNewTab {
+                    Button {
+                        onOpenTargetInNewTab(nativeTarget)
+                    } label: {
+                        Label("Open in New Tab", systemImage: "plus.square.on.square")
+                    }
+                }
             }
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
@@ -1412,6 +1436,13 @@ public struct IPadWideSidebarView: View {
                         onSelectTarget(target)
                     } label: {
                         Label("Open Native Notes Reader", systemImage: "book.pages")
+                    }
+                    if let onOpenTargetInNewTab {
+                        Button {
+                            onOpenTargetInNewTab(target)
+                        } label: {
+                            Label("Open in New Tab", systemImage: "plus.square.on.square")
+                        }
                     }
                     Button {
                         onStartFlashcardStudy(vault.vaultID, vault.name, vault.hostID, nil)
@@ -1716,6 +1747,13 @@ public struct IPadWideSidebarView: View {
                 } label: {
                     Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
                 }
+                if let onOpenTargetInNewTab {
+                    Button {
+                        onOpenTargetInNewTab(target)
+                    } label: {
+                        Label("Open in New Tab", systemImage: "plus.square.on.square")
+                    }
+                }
                 Button {
                     onOpenWebRoute(session.hashRoute, .fullWebView)
                 } label: {
@@ -1827,11 +1865,25 @@ public struct IPadWideSidebarView: View {
                 } label: {
                     Label("Open Native Chat", systemImage: "bubble.left.and.bubble.right")
                 }
+                if let onOpenTargetInNewTab {
+                    Button {
+                        onOpenTargetInNewTab(target)
+                    } label: {
+                        Label("Open in New Tab", systemImage: "plus.square.on.square")
+                    }
+                }
             } else if let termTarget = ref.nativeTerminalTarget {
                 Button {
                     onSelectTarget(termTarget)
                 } label: {
                     Label("Open Native Terminal", systemImage: "terminal")
+                }
+                if let onOpenTargetInNewTab {
+                    Button {
+                        onOpenTargetInNewTab(termTarget)
+                    } label: {
+                        Label("Open in New Tab", systemImage: "plus.square.on.square")
+                    }
                 }
             }
             Button {

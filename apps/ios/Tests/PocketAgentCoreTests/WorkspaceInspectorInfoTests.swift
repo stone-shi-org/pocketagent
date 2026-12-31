@@ -33,11 +33,11 @@ final class WorkspaceInspectorInfoTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let prefs = WorkspaceSplitPreferencesStore(defaults: defaults)
-        // macOS defaults to Info; iOS/iPadOS continue to default to Diff.
+        // macOS and iPadOS (PA-445) default to Info; iPhone continues to default to Diff.
         XCTAssertEqual(prefs.loadTab(for: .mac), .info)
         XCTAssertEqual(prefs.loadTab(for: .iphone), .diff)
-        XCTAssertEqual(prefs.loadTab(for: .ipadPortrait), .diff)
-        XCTAssertEqual(prefs.loadTab(for: .ipadLandscape), .diff)
+        XCTAssertEqual(prefs.loadTab(for: .ipadPortrait), .info)
+        XCTAssertEqual(prefs.loadTab(for: .ipadLandscape), .info)
 
         // Remembers last tab on macOS.
         prefs.saveTab(.artifacts, for: .mac)
@@ -45,7 +45,7 @@ final class WorkspaceInspectorInfoTests: XCTestCase {
         prefs.saveTab(.info, for: .mac)
         XCTAssertEqual(prefs.loadTab(for: .mac), .info)
 
-        // Guard: non-mac device classes fall back to Diff if .info was somehow stored.
+        // Guard: iPhone falls back to Diff if .info was somehow stored.
         prefs.saveTab(.info, for: .iphone)
         XCTAssertEqual(prefs.loadTab(for: .iphone), .diff)
     }

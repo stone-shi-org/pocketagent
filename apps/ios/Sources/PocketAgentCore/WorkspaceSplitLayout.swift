@@ -104,15 +104,19 @@ public struct WorkspaceSplitPaneWidths: Equatable, Sendable {
 /// Pure, Foundation-only layout & clamping rules for `NativeWorkspaceSplitView` (PA-401).
 public enum WorkspaceSplitLayoutCalculator {
     public static let defaultPrimaryRatio: Double = 0.54
+    /// Default chat/primary ratio on landscape iPad when sidebar, chat, and inspector
+    /// are all docked together (matches `landscape_inspector.png`: ~62% chat, ~38% inspector
+    /// within the detail area, ~330 pt inspector on an 11-inch iPad).
+    public static let ipadLandscapeDefaultPrimaryRatio: Double = 0.62
     public static let minPrimaryRatio: Double = 0.35
     public static let maxPrimaryRatio: Double = 0.72
     public static let defaultDividerWidth: Double = 10
-    /// Layout width for the macOS docked inspector hairline separator (PA-438);
+    /// Layout width for the macOS and wide iPad docked inspector hairline separator (PA-438, PA-445);
     /// the interactive drag/hover target overlays around this 1 pt seam without
     /// introducing a visible gutter.
     public static let macDividerWidth: Double = 1
     /// Default horizontal width increment/decrement (in points) for VoiceOver
-    /// adjustable actions on the split divider (PA-438).
+    /// adjustable actions on the split divider (PA-438, PA-445).
     public static let defaultAccessibilityStepWidth: Double = 40
     /// Minimum width for the primary (Chat / Terminal) pane when docked.
     public static let minPrimaryPaneWidth: Double = 280
@@ -121,9 +125,40 @@ public enum WorkspaceSplitLayoutCalculator {
     /// Minimum container width required to show a comfortable side-by-side split without
     /// chrome overlap (`minPrimaryPaneWidth + defaultDividerWidth + minInspectorPaneWidth + margin`).
     public static let minDockedContainerWidth: Double = 600
+    /// Minimum detail-area width (excluding any docked sidebar) required to dock the
+    /// wide iPad inspector side-by-side in landscape (PA-445). On an 11-inch iPad in
+    /// landscape (1180 pt total − 304 pt sidebar = 876 pt detail), all three panes fit
+    /// cleanly; as a Stage Manager / Split View window shrinks, the inspector gives way
+    /// to a sheet first before the sidebar collapses.
+    public static let wideIPadMinDockedDetailWidth: Double = 660
     /// Minimum macOS window width required to dock the inspector side-by-side alongside
     /// a primary pane that also hosts a visible sidebar column (PA-434).
     public static let minMacSidebarDockedWindowWidth: Double = 880
+
+    /// Default primary-pane ratio tailored to each device class.
+    public static func defaultPrimaryRatio(for deviceClass: WorkspaceDeviceClass) -> Double {
+        switch deviceClass {
+        case .ipadLandscape:
+            return ipadLandscapeDefaultPrimaryRatio
+        case .iphone, .ipadPortrait, .mac:
+            return defaultPrimaryRatio
+        }
+    }
+
+    /// Resolves docked vs. sheet inspector presentation for the redesigned wide iPad
+    /// shell (PA-445):
+    /// - Portrait ALWAYS presents as a sheet.
+    /// - Landscape docks side-by-side only when `detailWidth >= wideIPadMinDockedDetailWidth`;
+    ///   otherwise yields to a sheet first so the sidebar and chat stay usable.
+    public static func wideIPadPresentationMode(
+        isLandscape: Bool,
+        detailWidth: Double
+    ) -> WorkspaceSplitPresentationMode {
+        guard isLandscape, detailWidth.isFinite, detailWidth >= wideIPadMinDockedDetailWidth else {
+            return .sheet
+        }
+        return .dockedSideBySide
+    }
 
     /// Clamps a primary-pane ratio into `[minPrimaryRatio, maxPrimaryRatio]`, falling back
     /// to `defaultPrimaryRatio` on `NaN` or non-finite inputs.
@@ -327,9 +362,9 @@ public final class WorkspaceSplitPreferencesStore: @unchecked Sendable {
     public func loadTab(for deviceClass: WorkspaceDeviceClass) -> WorkspaceInspectorTab {
         guard let raw = defaults.string(forKey: tabKey(for: deviceClass)),
               let parsed = WorkspaceInspectorTab(rawValue: raw) else {
-            return deviceClass == .mac ? .info : .diff
+            return deviceClass == .iphone ? .diff : .info
         }
-        if deviceClass != .mac && parsed == .info {
+        if deviceClass == .iphone && parsed == .info {
             return .diff
         }
         return parsed
@@ -342,7 +377,7 @@ public final class WorkspaceSplitPreferencesStore: @unchecked Sendable {
     public func loadPrimaryRatio(for deviceClass: WorkspaceDeviceClass) -> Double {
         let key = ratioKey(for: deviceClass)
         guard defaults.object(forKey: key) != nil else {
-            return WorkspaceSplitLayoutCalculator.defaultPrimaryRatio
+            return WorkspaceSplitLayoutCalculator.defaultPrimaryRatio(for: deviceClass)
         }
         return WorkspaceSplitLayoutCalculator.clampRatio(defaults.double(forKey: key))
     }
@@ -520,6 +555,10 @@ public final class WorkspaceInspectorStore: ObservableObject {
     @Published public private(set) var pendingDiffFilePath: String?
     /// Monotonic token bumped on each `openDiffFile(_:isLocked:)` request.
     @Published public private(set) var pendingDiffFileSelectionToken: UInt64 = 0
+    /// Strictly memory-only requested relative file path to open in the Files (Code Reader) tab (PA-445).
+    @Published public private(set) var pendingCodeFilePath: String?
+    /// Monotonic token bumped on each `openCodeFile(_:isLocked:)` request.
+    @Published public private(set) var pendingCodeFileSelectionToken: UInt64 = 0
     /// Strictly memory-only paired shell attachment for the Terminal inspector tab.
     @Published public private(set) var pairedTerminal: WorkspacePairedTerminalBinding?
     @Published public private(set) var isStartingPairedTerminal: Bool = false
@@ -528,6 +567,10 @@ public final class WorkspaceInspectorStore: ObservableObject {
     private let preferences: WorkspaceSplitPreferencesStore
     private var isLocked: Bool = false
     private var pendingActionQueue = WorkspaceInspectorPendingActionQueue<WorkspaceInspectorDeferredAction>()
+    /// Strictly memory-only per-tab scroll offsets so rotating between docked (landscape)
+    /// and sheet (portrait) restores the exact scroll position without disk persistence (PA-445).
+    private var scrollOffsetsByTab: [WorkspaceInspectorTab: Double] = [:]
+    private var scrollOffsetScopeID: String?
 
     public var hasPendingSheetAction: Bool {
         pendingActionQueue.hasPendingAction
@@ -546,7 +589,11 @@ public final class WorkspaceInspectorStore: ObservableObject {
     public func updateDeviceClass(_ deviceClass: WorkspaceDeviceClass) {
         guard deviceClass != activeDeviceClass else { return }
         activeDeviceClass = deviceClass
-        selectedTab = preferences.loadTab(for: deviceClass)
+        // Rotating with the inspector open must preserve the active tab (PA-445);
+        // only reload the persisted per-device-class tab when the inspector is closed.
+        if !isInspectorOpen {
+            selectedTab = preferences.loadTab(for: deviceClass)
+        }
         primaryRatio = preferences.loadPrimaryRatio(for: deviceClass)
     }
 
@@ -600,6 +647,50 @@ public final class WorkspaceInspectorStore: ObservableObject {
         selectTab(.diff)
         isInspectorOpen = true
         diffAutoRefreshToken &+= 1
+    }
+
+    /// Opens the inspector directly to the Files (Code Reader) tab focused on `relativePath` (PA-445).
+    public func openCodeFile(_ relativePath: String, isLocked: Bool? = nil) {
+        let locked = isLocked ?? self.isLocked
+        guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: locked) else {
+            clearTransientState()
+            return
+        }
+        let cleaned = relativePath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        guard !cleaned.isEmpty else {
+            openInspector(tab: .code, isLocked: locked)
+            return
+        }
+        pendingActionQueue.wipe()
+        pendingCodeFilePath = cleaned
+        pendingCodeFileSelectionToken &+= 1
+        selectTab(.code)
+        isInspectorOpen = true
+    }
+
+    /// Saves a tab's vertical scroll offset strictly in memory for docked <-> sheet
+    /// transitions (PA-445). Ignored while locked.
+    public func saveScrollOffset(_ offsetY: Double, for tab: WorkspaceInspectorTab, scopeID: String) {
+        guard !isLocked, offsetY.isFinite, offsetY >= 0, !scopeID.isEmpty else { return }
+        if scrollOffsetScopeID != scopeID {
+            scrollOffsetsByTab.removeAll()
+            scrollOffsetScopeID = scopeID
+        }
+        scrollOffsetsByTab[tab] = offsetY
+    }
+
+    /// Returns the in-memory vertical scroll offset saved for `(tab, scopeID)`, or `nil`
+    /// while locked or after scope change / wipe.
+    public func scrollOffset(for tab: WorkspaceInspectorTab, scopeID: String) -> Double? {
+        guard !isLocked, scrollOffsetScopeID == scopeID else { return nil }
+        return scrollOffsetsByTab[tab]
+    }
+
+    public func clearScrollOffsets() {
+        scrollOffsetsByTab.removeAll()
+        scrollOffsetScopeID = nil
     }
 
     public func closeInspector() {
@@ -687,10 +778,13 @@ public final class WorkspaceInspectorStore: ObservableObject {
         }
     }
 
-    /// Resets the split divider to `WorkspaceSplitLayoutCalculator.defaultPrimaryRatio`
-    /// (e.g. double-clicking the divider on macOS) and optionally persists it.
+    /// Resets the split divider to the active device class's default primary ratio
+    /// (e.g. double-clicking or double-tapping the divider) and optionally persists it.
     public func resetPrimaryRatio(persist: Bool = true) {
-        setPrimaryRatio(WorkspaceSplitLayoutCalculator.resetPrimaryRatio(), persist: persist)
+        setPrimaryRatio(
+            WorkspaceSplitLayoutCalculator.defaultPrimaryRatio(for: activeDeviceClass),
+            persist: persist
+        )
     }
 
     /// Adjusts the inspector pane wider or narrower by one step (e.g. VoiceOver
@@ -818,6 +912,10 @@ public final class WorkspaceInspectorStore: ObservableObject {
         diffAutoRefreshToken = 0
         pendingDiffFilePath = nil
         pendingDiffFileSelectionToken = 0
+        pendingCodeFilePath = nil
+        pendingCodeFileSelectionToken = 0
+        scrollOffsetsByTab.removeAll()
+        scrollOffsetScopeID = nil
     }
 }
 

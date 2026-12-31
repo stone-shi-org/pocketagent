@@ -34,6 +34,10 @@ public struct IPadSharedChatHostView: View {
 
     public let profile: ServerProfile
     public let target: FastPathTargetSelection
+    public let isManagedByTabPool: Bool
+    public let initialScrollState: MacTabScrollState?
+    public let onScrollStateChanged: ((MacTabScrollState) -> Void)?
+    public let onDraftDidBecomeNonEmpty: (() -> Void)?
     public let shouldKeepStreamOnDisappear: () -> Bool
     public let externalCopyTranscriptToken: Int
     public let externalExportTranscriptToken: Int
@@ -69,6 +73,10 @@ public struct IPadSharedChatHostView: View {
         scrollMemory: NativeChatScrollMemory,
         profile: ServerProfile,
         target: FastPathTargetSelection,
+        isManagedByTabPool: Bool = false,
+        initialScrollState: MacTabScrollState? = nil,
+        onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
+        onDraftDidBecomeNonEmpty: (() -> Void)? = nil,
         shouldKeepStreamOnDisappear: @escaping () -> Bool,
         externalCopyTranscriptToken: Int = 0,
         externalExportTranscriptToken: Int = 0,
@@ -92,6 +100,10 @@ public struct IPadSharedChatHostView: View {
         self.scrollMemory = scrollMemory
         self.profile = profile
         self.target = target
+        self.isManagedByTabPool = isManagedByTabPool
+        self.initialScrollState = initialScrollState
+        self.onScrollStateChanged = onScrollStateChanged
+        self.onDraftDidBecomeNonEmpty = onDraftDidBecomeNonEmpty
         self.shouldKeepStreamOnDisappear = shouldKeepStreamOnDisappear
         self.externalCopyTranscriptToken = externalCopyTranscriptToken
         self.externalExportTranscriptToken = externalExportTranscriptToken
@@ -121,12 +133,14 @@ public struct IPadSharedChatHostView: View {
             memoryWipeSequence: memoryWipeSequence,
             authLogoutSequence: 0,
             cookieProvider: cookieProvider,
-            isManagedByTabPool: false,
+            isManagedByTabPool: isManagedByTabPool,
             shouldKeepStreamOnDisappear: shouldKeepStreamOnDisappear,
-            initialScrollState: scrollMemory.tabScrollState(for: target.id),
+            initialScrollState: initialScrollState ?? scrollMemory.tabScrollState(for: target.id),
             onScrollStateChanged: { nextScroll in
                 scrollMemory.save(tabScrollState: nextScroll, for: target.id)
+                onScrollStateChanged?(nextScroll)
             },
+            onDraftDidBecomeNonEmpty: onDraftDidBecomeNonEmpty,
             customAttachButton: { isDisabled, remainingSlots in
                 AnyView(attachMenuButton(isDisabled: isDisabled, remainingSlots: remainingSlots))
             },

@@ -31,12 +31,8 @@ public struct IPadWideShellView: View {
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject public var router: FastPathRouter
     @ObservedObject public var homeStore: NativeHomeStore
-    @ObservedObject public var chatStore: NativeChatStore
-    @ObservedObject public var notesStore: NativeNotesBrowserStore
+    @ObservedObject public var tabStore: MacSessionTabStore
     @ObservedObject public var noteEditorStore: NativeNoteEditorStore
-    @ObservedObject public var annotationsStore: NativeAnnotationsStore
-    @ObservedObject public var docWorkspacesStore: NativeDocWorkspacesStore
-    @ObservedObject public var terminalStore: NativeTerminalStore
     @ObservedObject public var pairedTerminalStore: NativeTerminalStore
     @ObservedObject public var inspectorStore: WorkspaceInspectorStore
     @ObservedObject public var inspectorDiffStore: NativeDiffViewerStore
@@ -59,6 +55,7 @@ public struct IPadWideShellView: View {
     public let isShowingFullWeb: Bool
 
     public let onDockedLeadingInsetChanged: (CGFloat) -> Void
+    public let onDockedTrailingInsetChanged: (CGFloat) -> Void
     public let onReloadWebView: () -> Void
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
@@ -101,6 +98,12 @@ public struct IPadWideShellView: View {
     @State private var sessionPendingStop: FleetSessionItem?
     @State private var confirmingStopActiveSession = false
     @State private var showingDiscardNoteDraftAlert = false
+    @State private var pendingTabClosePrompt: MacPendingTabClosePrompt?
+    @State private var isInspectorDocked = false
+    @State private var isSchedulingRateLimitContinue = false
+    @State private var rateLimitScheduledSuccess = false
+    @State private var isCancellingWakeTimer = false
+    @State private var isUpdatingDocWorkspace = false
 
     // Coordination tokens forwarded into embedded views when triggered from the one-row More menu
     @State private var chatCopyTranscriptToken = 0
@@ -117,12 +120,8 @@ public struct IPadWideShellView: View {
         appLock: AppLockManager,
         router: FastPathRouter,
         homeStore: NativeHomeStore,
-        chatStore: NativeChatStore,
-        notesStore: NativeNotesBrowserStore,
+        tabStore: MacSessionTabStore,
         noteEditorStore: NativeNoteEditorStore,
-        annotationsStore: NativeAnnotationsStore,
-        docWorkspacesStore: NativeDocWorkspacesStore,
-        terminalStore: NativeTerminalStore,
         pairedTerminalStore: NativeTerminalStore,
         inspectorStore: WorkspaceInspectorStore,
         inspectorDiffStore: NativeDiffViewerStore,
@@ -139,6 +138,7 @@ public struct IPadWideShellView: View {
         hasModalOverlay: Bool,
         isShowingFullWeb: Bool,
         onDockedLeadingInsetChanged: @escaping (CGFloat) -> Void,
+        onDockedTrailingInsetChanged: @escaping (CGFloat) -> Void = { _ in },
         onReloadWebView: @escaping () -> Void,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
@@ -170,12 +170,8 @@ public struct IPadWideShellView: View {
         self.appLock = appLock
         self.router = router
         self.homeStore = homeStore
-        self.chatStore = chatStore
-        self.notesStore = notesStore
+        self.tabStore = tabStore
         self.noteEditorStore = noteEditorStore
-        self.annotationsStore = annotationsStore
-        self.docWorkspacesStore = docWorkspacesStore
-        self.terminalStore = terminalStore
         self.pairedTerminalStore = pairedTerminalStore
         self.inspectorStore = inspectorStore
         self.inspectorDiffStore = inspectorDiffStore
@@ -192,6 +188,7 @@ public struct IPadWideShellView: View {
         self.hasModalOverlay = hasModalOverlay
         self.isShowingFullWeb = isShowingFullWeb
         self.onDockedLeadingInsetChanged = onDockedLeadingInsetChanged
+        self.onDockedTrailingInsetChanged = onDockedTrailingInsetChanged
         self.onReloadWebView = onReloadWebView
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
@@ -218,6 +215,18 @@ public struct IPadWideShellView: View {
         self.onOpenImportTriage = onOpenImportTriage
         self.onAskVaultAI = onAskVaultAI
         self.onShareRouteQR = onShareRouteQR
+    }
+
+    // MARK: - Active Pooled Stores (Driven by Shared `MacSessionTabStore`)
+
+    private var chatStore: NativeChatStore { tabStore.activeChatStore }
+    private var notesStore: NativeNotesBrowserStore { tabStore.activeNotesStore }
+    private var annotationsStore: NativeAnnotationsStore { tabStore.activeAnnotationsStore }
+    private var docWorkspacesStore: NativeDocWorkspacesStore { tabStore.fallbackDocWorkspacesStore }
+    private var terminalStore: NativeTerminalStore { tabStore.activeTerminalStore }
+
+    private var activeNativeTarget: FastPathTargetSelection? {
+        tabStore.activeTarget ?? router.selectedTarget
     }
 
     // MARK: - Derived Toolbar & Surface State (Driven by `MacToolbarModel`)
@@ -421,17 +430,18 @@ public struct IPadWideShellView: View {
         GeometryReader { proxy in
             let size = proxy.size
             let isLandscape = IPadWideLayoutPolicy.isLandscape(size: size)
+            let canDockSidebar = IPadWideLayoutPolicy.canDockSidebar(containerSize: size)
             let sidebarWidth = IPadWideLayoutPolicy.sidebarWidth(forContainerWidth: size.width)
             let isSidebarOpen = sidebarVisibility.isOpen
             let dockedInset = IPadWideLayoutPolicy.dockedLeadingInset(
                 containerSize: size,
                 isSidebarOpen: isSidebarOpen
             )
-            let isOverlayMode = !isLandscape
+            let isOverlayMode = !canDockSidebar
             let showOverlayScrim = isOverlayMode && (isSidebarOpen || isEdgeSwipeDragging)
             let overlaySidebarVisible = isSidebarOpen || isEdgeSwipeDragging
             let sidebarXOffset: CGFloat = {
-                if isLandscape {
+                if canDockSidebar {
                     return isSidebarOpen ? 0 : -(sidebarWidth + IPadWideLayoutPolicy.sidebarLeadingPadding * 2)
                 }
                 if isSidebarOpen {
@@ -457,22 +467,97 @@ public struct IPadWideShellView: View {
                 isSidebarOpen: isSidebarOpen,
                 hasModalOverlay: hasModalOverlay
             )
+            let inspectorSupported = IPadWideLayoutPolicy.supportsInspector(for: activeToolbarSurface)
+            let splitContext = activeWorkspaceSplitContext
+            let showTabBar = isShowingNativeFastPath
+                && !router.isShowingMissionControl
+                && tabStore.state.shouldShowTabBar
+                && !appLock.isLocked
 
             ZStack(alignment: .leading) {
-                // Single stable detail column: NEVER unmounts across landscape <-> portrait
-                // rotations or sidebar open/close toggles.
-                VStack(spacing: 0) {
-                    toolbarView(isSidebarOpen: isSidebarOpen)
+                // Single stable detail + inspector split container: NEVER unmounts across
+                // landscape <-> portrait rotations, tab switches, or sidebar open/close toggles.
+                NativeWorkspaceSplitView(
+                    inspectorStore: inspectorStore,
+                    diffStore: inspectorDiffStore,
+                    fileBrowserStore: inspectorFileBrowserStore,
+                    pairedTerminalStore: pairedTerminalStore,
+                    macroStore: macroStore,
+                    homeStore: homeStore,
+                    appLock: appLock,
+                    profile: profile,
+                    context: splitContext,
+                    launcherService: launcherService,
+                    style: .wideIPad,
+                    isWideIPadLandscape: isLandscape,
+                    wideIPadPresentationModeOverride: IPadWideLayoutPolicy.inspectorPresentationMode(
+                        containerSize: size,
+                        isSidebarOpen: isSidebarOpen
+                    ),
+                    isInspectorSupported: inspectorSupported,
+                    infoTabContent: {
+                        AnyView(inspectorInfoTabView)
+                    },
+                    onDockedInspectorInsetChanged: { trailingInset in
+                        onDockedTrailingInsetChanged(trailingInset)
+                    },
+                    onDockedPresentationChanged: { docked in
+                        if isInspectorDocked != docked {
+                            isInspectorDocked = docked
+                        }
+                    },
+                    onAskAgent: onAskAgentFromInspector,
+                    onOpenWorktreeManager: onOpenWorktreeManager,
+                    onOpenWebRoute: onOpenWebRoute,
+                    onOpenMacroEditor: onOpenMacroEditor,
+                    onShowToast: onShowToast,
+                    onRequestCollapseOuterSidebar: nil
+                ) {
+                    VStack(spacing: 0) {
+                        toolbarView(
+                            isSidebarOpen: isSidebarOpen,
+                            showsInspectorToggleButton: !isInspectorDocked
+                        )
 
-                    if isShowingNativeFastPath {
-                        detailSurface
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        // Transparent viewport letting touches pass through to `WebShellView`
-                        // positioned directly underneath by `RootShellView`.
-                        Color.clear
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .allowsHitTesting(false)
+                        if showTabBar {
+                            IPadSessionTabBarView(
+                                tabStore: tabStore,
+                                homeStore: homeStore,
+                                noteEditorStore: noteEditorStore,
+                                attentionInboxStore: attentionInboxStore,
+                                isLocked: appLock.isLocked,
+                                isMultiWindowSupported: isMultiWindowSupported,
+                                onSelectTab: { tabID in
+                                    selectTab(id: tabID)
+                                },
+                                onPinPreviewTab: { tabID in
+                                    _ = tabStore.pinPreviewTab(id: tabID)
+                                },
+                                onRequestCloseTab: { tabID in
+                                    requestCloseTab(id: tabID)
+                                },
+                                onRequestCloseOtherTabs: { keepID in
+                                    requestCloseOtherTabs(keeping: keepID)
+                                },
+                                onRequestOpenTabInNewWindow: { tabID in
+                                    requestOpenTabInNewWindow(id: tabID)
+                                },
+                                onMoveTab: { tabID, destinationIndex in
+                                    _ = tabStore.moveTab(id: tabID, toIndex: destinationIndex)
+                                }
+                            )
+                        }
+
+                        if isShowingNativeFastPath {
+                            detailSurface
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            // Transparent viewport letting touches pass through to `WebShellView`
+                            // positioned directly underneath by `RootShellView`.
+                            Color.clear
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .allowsHitTesting(false)
+                        }
                     }
                 }
                 .padding(.leading, dockedInset)
@@ -520,32 +605,36 @@ public struct IPadWideShellView: View {
                             toggleSidebarAnimated()
                         },
                         onSelectTarget: { target in
-                            router.selectNativeTarget(target)
-                            handleSidebarNavigationSelection(isLandscape: isLandscape)
+                            openPreviewTarget(target)
+                            handleSidebarNavigationSelection(canDockSidebar: canDockSidebar)
+                        },
+                        onOpenTargetInNewTab: { target in
+                            openPermanentTarget(target)
+                            handleSidebarNavigationSelection(canDockSidebar: canDockSidebar)
                         },
                         onOpenAttentionInbox: { section in
                             onOpenAttentionInbox(section)
-                            handleSidebarNavigationSelection(isLandscape: isLandscape)
+                            handleSidebarNavigationSelection(canDockSidebar: canDockSidebar)
                         },
                         onOpenActivity: {
                             router.openMissionControl()
-                            handleSidebarNavigationSelection(isLandscape: isLandscape)
+                            handleSidebarNavigationSelection(canDockSidebar: canDockSidebar)
                         },
                         onOpenWebRoute: { hashRoute, reason in
                             onOpenWebRoute(hashRoute, reason)
-                            handleSidebarNavigationSelection(isLandscape: isLandscape)
+                            handleSidebarNavigationSelection(canDockSidebar: canDockSidebar)
                         },
                         onOpenInNewWindow: onOpenInNewWindow,
                         onOpenDiffViewer: onOpenDiffViewer,
                         onOpenFileBrowser: onOpenFileBrowser,
                         onOpenBrowser: { req in
                             onOpenBrowser(req)
-                            handleSidebarNavigationSelection(isLandscape: isLandscape)
+                            handleSidebarNavigationSelection(canDockSidebar: canDockSidebar)
                         },
                         onOpenWorktreeManager: onOpenWorktreeManager,
                         onOpenOpsConsole: { tab, hostID in
                             onOpenOpsConsole(tab, hostID)
-                            handleSidebarNavigationSelection(isLandscape: isLandscape)
+                            handleSidebarNavigationSelection(canDockSidebar: canDockSidebar)
                         },
                         onOpenNewSession: onOpenNewSession,
                         onOpenServerSwitcher: onOpenServerSwitcher,
@@ -553,7 +642,7 @@ public struct IPadWideShellView: View {
                         onOpenGlobalSearch: onOpenGlobalSearch,
                         onOpenOfflineReader: {
                             onOpenOfflineReader()
-                            handleSidebarNavigationSelection(isLandscape: isLandscape)
+                            handleSidebarNavigationSelection(canDockSidebar: canDockSidebar)
                         },
                         onOpenFleetAdmin: onOpenFleetAdmin,
                         onStartFlashcardStudy: onStartFlashcardStudy,
@@ -571,7 +660,7 @@ public struct IPadWideShellView: View {
                                 vaultName: draftVaultName,
                                 notePath: draftNotePath
                             )
-                            handleSidebarNavigationSelection(isLandscape: isLandscape)
+                            handleSidebarNavigationSelection(canDockSidebar: canDockSidebar)
                         },
                         onRefreshAll: {
                             refreshSidebarAndUsage()
@@ -608,20 +697,41 @@ public struct IPadWideShellView: View {
             )
             .onAppear {
                 containerSize = size
-                sidebarVisibility.applyOrientation(isLandscape: isLandscape)
+                sidebarVisibility.applyDockCapability(canDockSidebar: canDockSidebar)
                 reportDockedInset(containerSize: size)
+                if tabStore.activeTab == nil, let existing = router.selectedTarget, !appLock.isLocked {
+                    _ = tabStore.openPreview(existing)
+                }
             }
             .onChange(of: size) { _, newSize in
                 containerSize = newSize
-                let newIsLandscape = IPadWideLayoutPolicy.isLandscape(size: newSize)
+                let newCanDockSidebar = IPadWideLayoutPolicy.canDockSidebar(containerSize: newSize)
                 if reduceMotion {
-                    sidebarVisibility.applyOrientation(isLandscape: newIsLandscape)
+                    sidebarVisibility.applyDockCapability(canDockSidebar: newCanDockSidebar)
                 } else {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                        sidebarVisibility.applyOrientation(isLandscape: newIsLandscape)
+                        sidebarVisibility.applyDockCapability(canDockSidebar: newCanDockSidebar)
                     }
                 }
                 reportDockedInset(containerSize: newSize)
+            }
+            .onChange(of: router.selectedTarget) { _, newTarget in
+                guard !appLock.isLocked else { return }
+                if let newTarget, tabStore.activeTarget != newTarget {
+                    _ = tabStore.openPermanent(newTarget)
+                }
+            }
+            .onChange(of: noteEditorStore.isEditing) { _, isEditing in
+                guard isEditing,
+                      !appLock.isLocked,
+                      let activeTab = tabStore.activeTab,
+                      activeTab.isPreview,
+                      case .notesVault(let vaultID, let hostID, _, _) = activeTab.target,
+                      vaultID == noteEditorStore.vaultID,
+                      hostID == noteEditorStore.hostID else {
+                    return
+                }
+                _ = tabStore.pinPreviewTab(id: activeTab.id)
             }
             .onChange(of: sidebarVisibility.isOpen) { _, _ in
                 reportDockedInset(containerSize: containerSize)
@@ -694,6 +804,28 @@ public struct IPadWideShellView: View {
             let existing = noteEditorStore.unsavedDraftSummary ?? "your open note"
             Text("Discard unsaved edits in \"\(existing)\"?")
         }
+        .alert(
+            "Unsaved Note Changes",
+            isPresented: Binding(
+                get: { pendingTabClosePrompt != nil && !appLock.isLocked },
+                set: { if !$0 { pendingTabClosePrompt = nil } }
+            ),
+            presenting: pendingTabClosePrompt
+        ) { prompt in
+            if prompt.unsavedNote.canSave {
+                Button("Save & Close") {
+                    performSaveAndContinuePendingTabPrompt(prompt)
+                }
+            }
+            Button("Discard Changes", role: .destructive) {
+                performDiscardAndContinuePendingTabPrompt(prompt)
+            }
+            Button("Cancel", role: .cancel) {
+                pendingTabClosePrompt = nil
+            }
+        } message: { prompt in
+            Text("Save or discard unsaved edits in \"\(prompt.unsavedNote.summary)\" before closing this tab?")
+        }
         .task(id: profile.id) {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
                 homeStore.clearAll()
@@ -725,19 +857,25 @@ public struct IPadWideShellView: View {
             if locked {
                 clearTransientState()
                 onDockedLeadingInsetChanged(0)
+                onDockedTrailingInsetChanged(0)
             }
         }
         .onChange(of: profile.id) { _, _ in
             clearTransientState()
+            onDockedTrailingInsetChanged(0)
         }
         .onDisappear {
             onDockedLeadingInsetChanged(0)
+            onDockedTrailingInsetChanged(0)
         }
     }
 
     // MARK: - Toolbar Builder
 
-    private func toolbarView(isSidebarOpen: Bool) -> some View {
+    private func toolbarView(
+        isSidebarOpen: Bool,
+        showsInspectorToggleButton: Bool
+    ) -> some View {
         let caps = toolbarCapabilities
         let inspectorSupported = IPadWideLayoutPolicy.supportsInspector(for: caps.surface)
         let hostID = resolvedToolbarHostID
@@ -750,6 +888,7 @@ public struct IPadWideShellView: View {
             isSidebarOpen: isSidebarOpen,
             isInspectorOpen: inspectorStore.isInspectorOpen,
             isInspectorSupported: inspectorSupported,
+            showsInspectorToggleButton: showsInspectorToggleButton,
             isLocked: appLock.isLocked,
             isMultiWindowSupported: isMultiWindowSupported,
             isKeepAwakeActive: keepAwake.isIdleTimerDisabled,
@@ -964,7 +1103,7 @@ public struct IPadWideShellView: View {
                     router.closeMissionControl()
                 },
                 onOpenNativeTarget: { target in
-                    router.selectNativeTarget(target)
+                    openPermanentTarget(target)
                 },
                 onOpenWebRoute: onOpenWebRoute,
                 onOpenDiffViewer: onOpenDiffViewer,
@@ -973,19 +1112,20 @@ public struct IPadWideShellView: View {
                     onOpenNewSession(kind, hostID ?? homeStore.selectedHostID, nil)
                 }
             )
-        } else if let target = router.selectedTarget, !appLock.isLocked {
+        } else if let target = activeNativeTarget, !appLock.isLocked {
             switch target {
             case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
+                let tabID = target.id
                 NativeNotesBrowserView(
-                    notesStore: notesStore,
+                    notesStore: tabStore.notesStore(for: tabID),
                     editorStore: noteEditorStore,
-                    annotationsStore: annotationsStore,
+                    annotationsStore: tabStore.annotationsStore(for: tabID),
                     appLock: appLock,
                     profile: profile,
                     vaultID: vaultID,
                     vaultName: name,
                     hostID: hostID,
-                    initialNotePath: initialNotePath,
+                    initialNotePath: tabStore.scrollState(for: tabID).activeNotePath ?? initialNotePath,
                     isEmbeddedInWideFrame: true,
                     toggleTreeToken: notesToggleTreeToken,
                     onOpenFullWebView: { hashRoute in
@@ -1004,11 +1144,12 @@ public struct IPadWideShellView: View {
                         )
                     }
                 )
-                .id(target.id)
+                .id(tabID)
 
             case .docWorkspace(let workspaceID, let hostID, let name):
+                let tabID = target.id
                 NativeDocWorkspacesView(
-                    docsStore: docWorkspacesStore,
+                    docsStore: tabStore.docWorkspacesStore(for: tabID),
                     appLock: appLock,
                     profile: profile,
                     workspaceID: workspaceID,
@@ -1019,7 +1160,7 @@ public struct IPadWideShellView: View {
                         onOpenWebRoute(FastPathRouteBuilder.homeHash(hostID: hostID), .fullWebView)
                     }
                 )
-                .id(target.id)
+                .id(tabID)
 
             case .terminalSession(
                 let sessionID,
@@ -1031,180 +1172,127 @@ public struct IPadWideShellView: View {
                 let adopted,
                 let skipPermissionsEnabled
             ):
-                let resolvedCwd = terminalStore.cwd.isEmpty ? cwd : terminalStore.cwd
-                let termContext = WorkspaceSplitContext(
-                    primaryKind: .terminal,
+                let tabID = target.id
+                NativeTerminalView(
+                    terminalStore: tabStore.terminalStore(for: tabID),
+                    macroStore: macroStore,
+                    appLock: appLock,
+                    profile: profile,
                     sessionID: sessionID,
                     hostID: hostID,
-                    title: title,
-                    cwd: resolvedCwd,
-                    diffRequest: target.diffViewerRequest,
-                    fileBrowserRequest: NativeChromeValidator.isValidOpaqueID(sessionID)
-                        ? FileBrowserOpenRequest(
-                            source: .session(
-                                sessionID: sessionID,
-                                hostID: hostID,
-                                title: title,
-                                cwd: resolvedCwd,
-                                transport: .terminal
-                            )
-                        )
-                        : nil,
-                    supportsArtifacts: true
-                )
-                NativeWorkspaceSplitView(
-                    inspectorStore: inspectorStore,
-                    diffStore: inspectorDiffStore,
-                    fileBrowserStore: inspectorFileBrowserStore,
-                    pairedTerminalStore: pairedTerminalStore,
-                    macroStore: macroStore,
-                    homeStore: homeStore,
-                    appLock: appLock,
-                    profile: profile,
-                    context: termContext,
-                    launcherService: launcherService,
-                    onAskAgent: onAskAgentFromInspector,
-                    onOpenWorktreeManager: onOpenWorktreeManager,
-                    onOpenWebRoute: onOpenWebRoute,
+                    initialTitle: title,
+                    agentDisplayName: agentDisplayName,
+                    cwd: cwd,
+                    isLive: isLive,
+                    adopted: adopted,
+                    skipPermissionsEnabled: skipPermissionsEnabled,
+                    onBack: nil,
+                    onOpenWebFallback: { hashRoute in
+                        onOpenWebRoute(hashRoute, .terminal)
+                    },
+                    onOpenDiffViewer: { _ in
+                        inspectorStore.openInspector(tab: .diff, isLocked: appLock.isLocked)
+                    },
+                    onOpenFileBrowser: { _ in
+                        inspectorStore.openInspector(tab: .code, isLocked: appLock.isLocked)
+                    },
                     onOpenMacroEditor: onOpenMacroEditor,
+                    onSummarizeTerminalLog: onSummarizeTerminalLog,
                     onShowToast: onShowToast,
-                    onRequestCollapseOuterSidebar: {
-                        closeSidebarAnimated()
-                    }
-                ) {
-                    NativeTerminalView(
-                        terminalStore: terminalStore,
-                        macroStore: macroStore,
-                        appLock: appLock,
-                        profile: profile,
-                        sessionID: sessionID,
-                        hostID: hostID,
-                        initialTitle: title,
-                        agentDisplayName: agentDisplayName,
-                        cwd: cwd,
-                        isLive: isLive,
-                        adopted: adopted,
-                        skipPermissionsEnabled: skipPermissionsEnabled,
-                        onBack: nil,
-                        onOpenWebFallback: { hashRoute in
-                            onOpenWebRoute(hashRoute, .terminal)
-                        },
-                        onOpenDiffViewer: { _ in
-                            inspectorStore.openInspector(tab: .diff, isLocked: appLock.isLocked)
-                        },
-                        onOpenFileBrowser: { _ in
-                            inspectorStore.openInspector(tab: .code, isLocked: appLock.isLocked)
-                        },
-                        onOpenMacroEditor: onOpenMacroEditor,
-                        onSummarizeTerminalLog: onSummarizeTerminalLog,
-                        onShowToast: onShowToast,
-                        onSessionStopped: {
-                            Task {
-                                await homeStore.refresh(for: profile)
-                            }
-                        },
-                        onShareRouteQR: onShareRouteQR,
-                        isInspectorOpen: inspectorStore.isInspectorOpen,
-                        onToggleInspector: {
-                            inspectorStore.toggleInspector(isLocked: appLock.isLocked)
-                        },
-                        isEmbeddedInWideFrame: true,
-                        externalToggleSelectToken: terminalToggleSelectToken,
-                        externalToggleTrackpadToken: terminalToggleTrackpadToken,
-                        externalSummarizeToken: terminalSummarizeToken,
-                        onTrackpadActiveChanged: { active in
-                            isTerminalTrackpadActive = active
+                    onSessionStopped: {
+                        Task {
+                            await homeStore.refresh(for: profile)
                         }
-                    )
-                }
-                .id(target.id)
+                    },
+                    onShareRouteQR: onShareRouteQR,
+                    isInspectorOpen: inspectorStore.isInspectorOpen,
+                    onToggleInspector: {
+                        inspectorStore.toggleInspector(isLocked: appLock.isLocked)
+                    },
+                    isEmbeddedInWideFrame: true,
+                    externalToggleSelectToken: terminalToggleSelectToken,
+                    externalToggleTrackpadToken: terminalToggleTrackpadToken,
+                    externalSummarizeToken: terminalSummarizeToken,
+                    onTrackpadActiveChanged: { active in
+                        isTerminalTrackpadActive = active
+                    }
+                )
+                .id(tabID)
 
             case .plannerChat, .codingSession, .conversation:
-                let chatContext = workspaceSplitContext(for: target)
-                NativeWorkspaceSplitView(
-                    inspectorStore: inspectorStore,
-                    diffStore: inspectorDiffStore,
-                    fileBrowserStore: inspectorFileBrowserStore,
-                    pairedTerminalStore: pairedTerminalStore,
-                    macroStore: macroStore,
-                    homeStore: homeStore,
+                let tabID = target.id
+                IPadSharedChatHostView(
+                    chatStore: tabStore.chatStore(for: tabID),
+                    usageStore: usageStore,
                     appLock: appLock,
+                    scrollMemory: chatScrollMemory,
                     profile: profile,
-                    context: chatContext,
-                    launcherService: launcherService,
-                    onAskAgent: onAskAgentFromInspector,
-                    onOpenWorktreeManager: onOpenWorktreeManager,
-                    onOpenWebRoute: onOpenWebRoute,
-                    onOpenMacroEditor: onOpenMacroEditor,
-                    onShowToast: onShowToast,
-                    onRequestCollapseOuterSidebar: {
-                        closeSidebarAnimated()
-                    }
-                ) {
-                    IPadSharedChatHostView(
-                        chatStore: chatStore,
-                        usageStore: usageStore,
-                        appLock: appLock,
-                        scrollMemory: chatScrollMemory,
-                        profile: profile,
-                        target: target,
-                        shouldKeepStreamOnDisappear: {
-                            router.selectedTarget?.id == target.id
-                                && !appLock.isLocked
-                                && router.shouldShowNativeSurface
-                        },
-                        externalCopyTranscriptToken: chatCopyTranscriptToken,
-                        externalExportTranscriptToken: chatExportTranscriptToken,
-                        externalSummarizeToken: chatSummarizeToken,
-                        onOpenFullWebView: { hashRoute in
-                            onOpenWebRoute(hashRoute, .fullWebView)
-                        },
-                        onOpenBrowser: onOpenBrowser,
-                        onRequestStopSession: {
-                            confirmingStopActiveSession = true
-                        },
-                        onOpenInspectorInfo: {
-                            inspectorStore.openInspector(tab: .info, isLocked: appLock.isLocked)
-                        },
-                        onOpenChangedFileInInspector: { entry in
-                            inspectorStore.openDiffFile(entry.relPath, isLocked: appLock.isLocked)
-                        },
-                        onOpenArtifacts: {
-                            inspectorStore.openInspector(tab: .artifacts, isLocked: appLock.isLocked)
-                        },
-                        onRequestNewSession: { hostID, cwd in
-                            onOpenNewSession(.codingSession, hostID ?? homeStore.selectedHostID, cwd)
-                        },
-                        onSessionResumed: { oldTargetID, newTarget, prompt, attachmentIDs in
-                            guard !appLock.isLocked else { return }
-                            chatScrollMemory.clear(targetID: oldTargetID)
-                            let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty || !attachmentIDs.isEmpty {
-                                chatStore.queueInitialPromptForLaunch(
-                                    trimmed,
-                                    profileID: profile.id,
-                                    targetID: newTarget.id,
-                                    attachmentIDs: attachmentIDs
-                                )
-                            }
-                            router.selectNativeTarget(newTarget)
-                            Task { @MainActor in
-                                await homeStore.refresh(for: profile)
-                            }
-                        },
-                        onOpenVoiceMode: onOpenVoiceMode,
-                        onToast: onShowToast,
-                        onApprovalResolved: { _ in
-                            Task { @MainActor in
-                                await homeStore.refresh(for: profile)
-                            }
-                        },
-                        onTurnCompleted: {
-                            inspectorStore.notifyAdjacentTurnCompleted(isLocked: appLock.isLocked)
+                    target: target,
+                    isManagedByTabPool: true,
+                    initialScrollState: tabStore.scrollState(for: tabID),
+                    onScrollStateChanged: { nextScroll in
+                        tabStore.updateScrollState(nextScroll, for: tabID)
+                    },
+                    onDraftDidBecomeNonEmpty: {
+                        _ = tabStore.pinPreviewTab(id: tabID)
+                    },
+                    shouldKeepStreamOnDisappear: {
+                        tabStore.state.isConnected(tabID)
+                            && !appLock.isLocked
+                            && router.shouldShowNativeSurface
+                    },
+                    externalCopyTranscriptToken: chatCopyTranscriptToken,
+                    externalExportTranscriptToken: chatExportTranscriptToken,
+                    externalSummarizeToken: chatSummarizeToken,
+                    onOpenFullWebView: { hashRoute in
+                        onOpenWebRoute(hashRoute, .fullWebView)
+                    },
+                    onOpenBrowser: onOpenBrowser,
+                    onRequestStopSession: {
+                        confirmingStopActiveSession = true
+                    },
+                    onOpenInspectorInfo: {
+                        inspectorStore.openInspector(tab: .info, isLocked: appLock.isLocked)
+                    },
+                    onOpenChangedFileInInspector: { entry in
+                        inspectorStore.openDiffFile(entry.relPath, isLocked: appLock.isLocked)
+                    },
+                    onOpenArtifacts: {
+                        inspectorStore.openInspector(tab: .artifacts, isLocked: appLock.isLocked)
+                    },
+                    onRequestNewSession: { hostID, cwd in
+                        onOpenNewSession(.codingSession, hostID ?? homeStore.selectedHostID, cwd)
+                    },
+                    onSessionResumed: { oldTargetID, newTarget, prompt, attachmentIDs in
+                        guard !appLock.isLocked else { return }
+                        chatScrollMemory.clear(targetID: oldTargetID)
+                        _ = tabStore.replaceTabWithResumedSession(
+                            oldTabID: oldTargetID,
+                            newTarget: newTarget,
+                            initialPrompt: prompt,
+                            initialAttachmentIDs: attachmentIDs,
+                            profileID: profile.id,
+                            profile: profile
+                        )
+                        if let activeTarget = tabStore.activeTarget {
+                            router.selectNativeTarget(activeTarget)
                         }
-                    )
-                }
-                .id(target.id)
+                        Task { @MainActor in
+                            await homeStore.refresh(for: profile)
+                        }
+                    },
+                    onOpenVoiceMode: onOpenVoiceMode,
+                    onToast: onShowToast,
+                    onApprovalResolved: { _ in
+                        Task { @MainActor in
+                            await homeStore.refresh(for: profile)
+                        }
+                    },
+                    onTurnCompleted: {
+                        inspectorStore.notifyAdjacentTurnCompleted(isLocked: appLock.isLocked)
+                    }
+                )
+                .id(tabID)
             }
         } else {
             emptyDetailView
@@ -1349,9 +1437,513 @@ public struct IPadWideShellView: View {
         }
     }
 
-    private func handleSidebarNavigationSelection(isLandscape: Bool) {
-        guard IPadWideLayoutPolicy.shouldCloseSidebarAfterSelection(isLandscape: isLandscape) else { return }
+    private func handleSidebarNavigationSelection(canDockSidebar: Bool) {
+        guard IPadWideLayoutPolicy.shouldCloseSidebarAfterSelection(isLandscape: canDockSidebar) else { return }
         closeSidebarAnimated()
+    }
+
+    // MARK: - Session Tab Coordination (PA-445)
+
+    private var currentUnsavedNoteSnapshot: MacTabUnsavedNoteSnapshot? {
+        guard !appLock.isLocked,
+              noteEditorStore.hasUnsavedChanges,
+              let vaultID = noteEditorStore.vaultID else {
+            return nil
+        }
+        return MacTabUnsavedNoteSnapshot(
+            vaultID: vaultID,
+            hostID: noteEditorStore.hostID,
+            summary: noteEditorStore.unsavedDraftSummary ?? "unsaved note",
+            canSave: noteEditorStore.canSave,
+            hasConflict: noteEditorStore.parkedConflict != nil
+        )
+    }
+
+    private func openPreviewTarget(_ target: FastPathTargetSelection) {
+        guard !appLock.isLocked else { return }
+        var protectedPreviewIDs: Set<String> = []
+        if let unsaved = currentUnsavedNoteSnapshot {
+            for tab in tabStore.state.tabs
+                where MacSessionTabClosePlanner.tabMatchesUnsavedNote(tab, unsavedNote: unsaved) {
+                protectedPreviewIDs.insert(tab.id)
+            }
+        }
+        _ = tabStore.openPreview(target, protectedPreviewIDs: protectedPreviewIDs)
+        router.selectNativeTarget(target)
+    }
+
+    private func openPermanentTarget(_ target: FastPathTargetSelection) {
+        guard !appLock.isLocked else { return }
+        _ = tabStore.openPermanent(target)
+        router.selectNativeTarget(target)
+    }
+
+    private func selectTab(id: String) {
+        guard !appLock.isLocked else { return }
+        _ = tabStore.selectTab(id: id)
+        if let nextTarget = tabStore.activeTarget {
+            router.selectNativeTarget(nextTarget)
+        }
+    }
+
+    private func requestCloseTab(id: String) {
+        guard !appLock.isLocked else { return }
+        let plan = MacSessionTabClosePlanner.planClose(
+            candidateTabIDs: [id],
+            in: tabStore.state,
+            unsavedNote: currentUnsavedNoteSnapshot
+        )
+        switch plan {
+        case .closeImmediately(let ids):
+            for closeID in ids {
+                chatScrollMemory.clear(targetID: closeID)
+                _ = tabStore.closeTab(id: closeID, profileID: profile.id, clearDraft: true)
+            }
+            syncRouterToActiveTab()
+        case .closeCleanThenPrompt(let cleanIDs, let dirtyTabID, let remaining, let unsaved):
+            for closeID in cleanIDs {
+                chatScrollMemory.clear(targetID: closeID)
+                _ = tabStore.closeTab(id: closeID, profileID: profile.id, clearDraft: true)
+            }
+            selectTab(id: dirtyTabID)
+            pendingTabClosePrompt = MacPendingTabClosePrompt(
+                dirtyTabID: dirtyTabID,
+                unsavedNote: unsaved,
+                mode: .closeTabs(remainingAfterDirty: remaining, keepFocusID: nil)
+            )
+        }
+    }
+
+    private func requestCloseOtherTabs(keeping keepID: String) {
+        guard !appLock.isLocked else { return }
+        let candidates = tabStore.state.closeableOtherTabIDs(keeping: keepID)
+        let plan = MacSessionTabClosePlanner.planClose(
+            candidateTabIDs: candidates,
+            in: tabStore.state,
+            unsavedNote: currentUnsavedNoteSnapshot
+        )
+        switch plan {
+        case .closeImmediately:
+            for closeID in candidates {
+                chatScrollMemory.clear(targetID: closeID)
+            }
+            _ = tabStore.closeOtherTabs(keeping: keepID, profileID: profile.id)
+            syncRouterToActiveTab()
+        case .closeCleanThenPrompt(let cleanIDs, let dirtyTabID, let remaining, let unsaved):
+            for closeID in cleanIDs {
+                chatScrollMemory.clear(targetID: closeID)
+                _ = tabStore.closeTab(id: closeID, profileID: profile.id, clearDraft: true)
+            }
+            selectTab(id: dirtyTabID)
+            pendingTabClosePrompt = MacPendingTabClosePrompt(
+                dirtyTabID: dirtyTabID,
+                unsavedNote: unsaved,
+                mode: .closeTabs(remainingAfterDirty: remaining, keepFocusID: keepID)
+            )
+        }
+    }
+
+    private func requestOpenTabInNewWindow(id: String) {
+        guard !appLock.isLocked, isMultiWindowSupported,
+              let tab = tabStore.state.tab(id: id) else {
+            return
+        }
+        onOpenInNewWindow(tab.effectiveFullWebHashRoute)
+    }
+
+    private func performSaveAndContinuePendingTabPrompt(_ prompt: MacPendingTabClosePrompt) {
+        pendingTabClosePrompt = nil
+        Task { @MainActor in
+            let outcome = await noteEditorStore.save(profile: profile)
+            guard !appLock.isLocked else { return }
+            switch outcome {
+            case .saved(let snapshot):
+                tabStore.notesStore(for: prompt.dirtyTabID).applyQuickEditorSave(
+                    vaultID: snapshot.vaultID,
+                    hostID: snapshot.hostID,
+                    path: snapshot.path,
+                    content: snapshot.content,
+                    version: snapshot.version,
+                    size: snapshot.size,
+                    mtimeMs: snapshot.mtimeMs,
+                    profile: profile
+                )
+                noteEditorStore.exitEditMode()
+                continueAfterResolvedDirtyTab(prompt)
+            case .versionConflict:
+                onShowToast(NativeToastPayload(kind: .info, message: "Save conflict detected — resolve it before closing."))
+            case .forbiddenPath(let path):
+                onShowToast(NativeToastPayload(kind: .info, message: "Cannot save \(path) — protected path."))
+            case .offline(let message), .failed(let message):
+                onShowToast(NativeToastPayload(kind: .info, message: message))
+            case .unauthorized:
+                onShowToast(NativeToastPayload(kind: .info, message: "Session expired — sign in to save."))
+            }
+        }
+    }
+
+    private func performDiscardAndContinuePendingTabPrompt(_ prompt: MacPendingTabClosePrompt) {
+        pendingTabClosePrompt = nil
+        noteEditorStore.exitEditMode()
+        continueAfterResolvedDirtyTab(prompt)
+    }
+
+    private func continueAfterResolvedDirtyTab(_ prompt: MacPendingTabClosePrompt) {
+        guard !appLock.isLocked else { return }
+        switch prompt.mode {
+        case .closeTabs(let remaining, let keepFocusID):
+            chatScrollMemory.clear(targetID: prompt.dirtyTabID)
+            _ = tabStore.closeTab(id: prompt.dirtyTabID, profileID: profile.id, clearDraft: true)
+            for nextID in remaining {
+                chatScrollMemory.clear(targetID: nextID)
+                _ = tabStore.closeTab(id: nextID, profileID: profile.id, clearDraft: true)
+            }
+            if let keepFocusID, tabStore.state.tab(id: keepFocusID) != nil {
+                _ = tabStore.selectTab(id: keepFocusID)
+            }
+            syncRouterToActiveTab()
+        case .moveToNewWindow:
+            requestOpenTabInNewWindow(id: prompt.dirtyTabID)
+        }
+    }
+
+    private func syncRouterToActiveTab() {
+        router.selectNativeTarget(tabStore.activeTarget)
+    }
+
+    // MARK: - Inspector Context & Info Tab Snapshot (PA-445)
+
+    private var activeWorkspaceSplitContext: WorkspaceSplitContext {
+        if !isShowingNativeFastPath {
+            let parsed = MacInspectorRouteParser.parse(url: webShellState.currentURL)
+            let matchedSession = parsed.sessionID.flatMap { sid in
+                (homeStore.sessions + homeStore.shells).first {
+                    $0.sessionID == sid && (profile.kind != .hub || $0.hostID == parsed.hostID)
+                }
+            }
+            let cwd = matchedSession?.cwd.isEmpty == false ? matchedSession?.cwd : nil
+            let fileReq: FileBrowserOpenRequest? = {
+                if let sid = parsed.sessionID, parsed.kind == .session,
+                   NativeChromeValidator.isValidOpaqueID(sid) {
+                    return FileBrowserOpenRequest(
+                        source: .session(
+                            sessionID: sid,
+                            hostID: parsed.hostID,
+                            title: matchedSession?.displayTitle ?? "Workspace Files",
+                            cwd: cwd,
+                            transport: matchedSession?.isTerminal == true ? .terminal : .structured
+                        )
+                    )
+                }
+                return nil
+            }()
+            return WorkspaceSplitContext(
+                primaryKind: .web,
+                sessionID: parsed.sessionID,
+                hostID: parsed.hostID ?? homeStore.selectedHostID,
+                title: resolvedToolbarTitle.title,
+                cwd: cwd,
+                diffRequest: parsed.diffRequest,
+                fileBrowserRequest: fileReq,
+                supportsArtifacts: parsed.diffRequest != nil
+            )
+        }
+        guard let target = activeNativeTarget else {
+            return WorkspaceSplitContext(
+                primaryKind: .chat,
+                sessionID: nil,
+                hostID: homeStore.selectedHostID,
+                title: profile.name,
+                cwd: nil,
+                diffRequest: nil,
+                fileBrowserRequest: nil,
+                supportsArtifacts: false
+            )
+        }
+        return workspaceSplitContext(for: target)
+    }
+
+    private var inspectorInfoSnapshot: WorkspaceInspectorInfoSnapshot {
+        guard !appLock.isLocked else { return .empty }
+        let hostID = activeWorkspaceSplitContext.hostID
+        let hostLabel: String? = {
+            if profile.kind == .hub {
+                if let hid = hostID {
+                    return homeStore.hosts.first(where: { $0.id == hid })?.label ?? hid
+                }
+                return homeStore.selectedHostLabel ?? profile.name
+            }
+            return profile.name
+        }()
+
+        if isShowingNativeFastPath, let target = activeNativeTarget {
+            switch target {
+            case .codingSession(let sid, let hid, _, _, _, _, _):
+                let fallbackItem = homeStore.sessions.first { $0.sessionID == sid && $0.hostID == hid }
+                let meta = (chatStore.sessionMetadata?.id == sid) ? chatStore.sessionMetadata : nil
+                let isLiveChat = (chatStore.target?.id == target.id)
+                let currentModeLabel = isLiveChat
+                    ? (chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID)
+                    : meta?.agentMode
+                return WorkspaceInspectorInfoBuilder.buildCodingSessionSnapshot(
+                    profile: profile,
+                    hostLabel: hostLabel,
+                    selectedHostID: hid,
+                    session: meta,
+                    fallbackSessionItem: fallbackItem,
+                    projects: homeStore.projects,
+                    availableModels: isLiveChat ? chatStore.availableModels : [],
+                    activeModelID: isLiveChat ? chatStore.activeModelID : (meta?.model ?? fallbackItem?.model),
+                    currentModeID: isLiveChat ? chatStore.effectiveModeID : meta?.agentMode,
+                    currentModeLabel: currentModeLabel,
+                    contextUsage: isLiveChat ? chatStore.contextUsage : nil,
+                    usageProviders: usageStore.providers,
+                    rateLimit: isLiveChat ? chatStore.effectiveRateLimit : meta?.rateLimit,
+                    observedSpend: isLiveChat ? chatStore.observedSpendSummary : nil,
+                    backgroundTasks: isLiveChat ? chatStore.backgroundTasks : [],
+                    diffFiles: inspectorDiffStore.document.files,
+                    touchedFiles: isLiveChat ? chatStore.touchedFiles : [],
+                    artifactsCount: max(chatStore.artifactsTotalCount, inspectorDiffStore.artifacts.count),
+                    primaryArtifactsCount: chatStore.primaryArtifactCount,
+                    artifactsSupported: chatStore.artifactsSupported || inspectorDiffStore.artifactsSupported,
+                    sharedBrowser: isLiveChat ? chatStore.sharedBrowser : nil,
+                    sessionStatusLabel: isLiveChat ? chatStore.sessionStatusBadge.label : nil
+                )
+
+            case .plannerChat(let cid, let hid, _, _, _):
+                let fallbackItem = homeStore.plannerChats.first { $0.chatID == cid && $0.hostID == hid }
+                let meta = (chatStore.plannerMetadata?.id == cid) ? chatStore.plannerMetadata : nil
+                let isLiveChat = (chatStore.target?.id == target.id)
+                return WorkspaceInspectorInfoBuilder.buildPlannerChatSnapshot(
+                    profile: profile,
+                    hostLabel: hostLabel,
+                    selectedHostID: hid,
+                    planner: meta,
+                    fallbackPlannerItem: fallbackItem,
+                    availableModels: isLiveChat ? chatStore.availableModels : [],
+                    activeModelID: isLiveChat ? chatStore.activeModelID : (meta?.lastModelId ?? fallbackItem?.lastModelID),
+                    attachedDocWorkspace: isLiveChat ? chatStore.attachedDocWorkspace : nil,
+                    attachedDocWorkspaceFileCount: isLiveChat ? chatStore.attachedDocWorkspaceFileCount : 0,
+                    docWorkspaces: isLiveChat ? chatStore.docWorkspaces : [],
+                    artifactsCount: max(chatStore.artifactsTotalCount, inspectorDiffStore.artifacts.count),
+                    geminiLiveStatus: isLiveChat ? chatStore.geminiLiveStatus : .default,
+                    contextUsage: isLiveChat ? chatStore.contextUsage : nil,
+                    usageProviders: usageStore.providers,
+                    observedSpend: isLiveChat ? chatStore.observedSpendSummary : nil,
+                    backgroundTasks: isLiveChat ? chatStore.backgroundTasks : [],
+                    sharedBrowser: isLiveChat ? chatStore.sharedBrowser : nil,
+                    sessionStatusLabel: isLiveChat ? chatStore.sessionStatusBadge.label : nil
+                )
+
+            case .terminalSession(let sid, let hid, _, _, _, _, _, _):
+                let fallbackItem = (homeStore.shells + homeStore.sessions).first {
+                    $0.sessionID == sid && $0.hostID == hid
+                }
+                return WorkspaceInspectorInfoBuilder.buildCodingSessionSnapshot(
+                    profile: profile,
+                    hostLabel: hostLabel,
+                    selectedHostID: hid,
+                    session: nil,
+                    fallbackSessionItem: fallbackItem,
+                    projects: homeStore.projects,
+                    availableModels: [],
+                    activeModelID: fallbackItem?.model,
+                    currentModeID: nil,
+                    currentModeLabel: nil,
+                    contextUsage: nil,
+                    usageProviders: usageStore.providers,
+                    rateLimit: nil,
+                    observedSpend: nil,
+                    backgroundTasks: [],
+                    diffFiles: inspectorDiffStore.document.files,
+                    touchedFiles: [],
+                    artifactsCount: inspectorDiffStore.artifacts.count,
+                    primaryArtifactsCount: inspectorDiffStore.artifacts.filter { !$0.scratch }.count,
+                    artifactsSupported: inspectorDiffStore.artifactsSupported,
+                    sharedBrowser: nil,
+                    sessionStatusLabel: terminalStore.isSessionAlive ? "Running" : "Exited"
+                )
+
+            case .conversation(_, let hid, _, _, _):
+                let isLiveChat = (chatStore.target?.id == target.id)
+                return WorkspaceInspectorInfoBuilder.buildCodingSessionSnapshot(
+                    profile: profile,
+                    hostLabel: hostLabel,
+                    selectedHostID: hid,
+                    session: isLiveChat ? chatStore.sessionMetadata : nil,
+                    fallbackSessionItem: nil,
+                    projects: homeStore.projects,
+                    availableModels: isLiveChat ? chatStore.availableModels : [],
+                    activeModelID: isLiveChat ? chatStore.activeModelID : nil,
+                    currentModeID: isLiveChat ? chatStore.effectiveModeID : nil,
+                    currentModeLabel: isLiveChat ? (chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID) : nil,
+                    contextUsage: isLiveChat ? chatStore.contextUsage : nil,
+                    usageProviders: usageStore.providers,
+                    rateLimit: isLiveChat ? chatStore.effectiveRateLimit : nil,
+                    observedSpend: isLiveChat ? chatStore.observedSpendSummary : nil,
+                    backgroundTasks: [],
+                    diffFiles: inspectorDiffStore.document.files,
+                    touchedFiles: isLiveChat ? chatStore.touchedFiles : [],
+                    artifactsCount: inspectorDiffStore.artifacts.count,
+                    primaryArtifactsCount: inspectorDiffStore.artifacts.filter { !$0.scratch }.count,
+                    artifactsSupported: inspectorDiffStore.artifactsSupported,
+                    sharedBrowser: nil,
+                    sessionStatusLabel: "Saved"
+                )
+
+            case .notesVault, .docWorkspace:
+                return .empty
+            }
+        }
+
+        // Full Web mode: build snapshot from parsed web route when inspecting a session/planner chat.
+        let parsed = MacInspectorRouteParser.parse(url: webShellState.currentURL)
+        guard let sid = parsed.sessionID, let kind = parsed.kind else {
+            return .empty
+        }
+        switch kind {
+        case .session:
+            let fallbackItem = (homeStore.sessions + homeStore.shells).first {
+                $0.sessionID == sid && (profile.kind != .hub || $0.hostID == parsed.hostID)
+            }
+            return WorkspaceInspectorInfoBuilder.buildCodingSessionSnapshot(
+                profile: profile,
+                hostLabel: hostLabel,
+                selectedHostID: parsed.hostID,
+                session: nil,
+                fallbackSessionItem: fallbackItem,
+                projects: homeStore.projects,
+                availableModels: [],
+                activeModelID: fallbackItem?.model,
+                currentModeID: nil,
+                currentModeLabel: nil,
+                contextUsage: nil,
+                usageProviders: usageStore.providers,
+                rateLimit: nil,
+                observedSpend: nil,
+                backgroundTasks: [],
+                diffFiles: inspectorDiffStore.document.files,
+                touchedFiles: [],
+                artifactsCount: inspectorDiffStore.artifacts.count,
+                primaryArtifactsCount: inspectorDiffStore.artifacts.filter { !$0.scratch }.count,
+                artifactsSupported: inspectorDiffStore.artifactsSupported,
+                sharedBrowser: nil,
+                sessionStatusLabel: fallbackItem.map { $0.isLive ? ($0.isBusy ? "Running" : "Idle") : "Exited" }
+            )
+        case .plannerChat:
+            let fallbackItem = homeStore.plannerChats.first {
+                $0.chatID == sid && (profile.kind != .hub || $0.hostID == parsed.hostID)
+            }
+            return WorkspaceInspectorInfoBuilder.buildPlannerChatSnapshot(
+                profile: profile,
+                hostLabel: hostLabel,
+                selectedHostID: parsed.hostID,
+                planner: nil,
+                fallbackPlannerItem: fallbackItem,
+                availableModels: [],
+                activeModelID: fallbackItem?.lastModelID,
+                attachedDocWorkspace: nil,
+                attachedDocWorkspaceFileCount: 0,
+                docWorkspaces: [],
+                artifactsCount: inspectorDiffStore.artifacts.count,
+                geminiLiveStatus: .default,
+                contextUsage: nil,
+                usageProviders: usageStore.providers,
+                observedSpend: nil,
+                backgroundTasks: [],
+                sharedBrowser: nil,
+                sessionStatusLabel: fallbackItem?.isBusy == true ? "Running" : nil
+            )
+        }
+    }
+
+    private var inspectorInfoTabView: some View {
+        let isLiveActiveChat = isShowingNativeFastPath && chatStore.target?.id == activeNativeTarget?.id
+        return IPadWorkspaceInspectorInfoView(
+            snapshot: inspectorInfoSnapshot,
+            isLoading: isLiveActiveChat && chatStore.isLoadingHistory,
+            isLocked: appLock.isLocked,
+            availableModes: isLiveActiveChat ? chatStore.availableModes : [],
+            currentModeID: isLiveActiveChat ? chatStore.effectiveModeID : nil,
+            currentModeLabel: isLiveActiveChat ? (chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID) : nil,
+            canChangeMode: isLiveActiveChat && chatStore.isConnectedStream && chatStore.sessionIsLive,
+            skipPermissionsEnabled: chatStore.sessionMetadata?.skipPermissionsEnabled == true,
+            isSchedulingRateLimitContinue: isSchedulingRateLimitContinue,
+            rateLimitScheduledSuccess: rateLimitScheduledSuccess,
+            isCancellingWakeTimer: isCancellingWakeTimer,
+            isUpdatingDocWorkspace: isUpdatingDocWorkspace,
+            onPickAgentMode: isLiveActiveChat ? { modeID in
+                Task {
+                    await chatStore.setAgentMode(modeID, profile: profile)
+                }
+            } : nil,
+            onScheduleContinueAfterLimit: isLiveActiveChat ? {
+                Task {
+                    isSchedulingRateLimitContinue = true
+                    defer { isSchedulingRateLimitContinue = false }
+                    let ok = await chatStore.scheduleContinueAfterLimit(profile: profile)
+                    if ok {
+                        rateLimitScheduledSuccess = true
+                        onShowToast(NativeToastPayload(kind: .success, message: "Continuation scheduled"))
+                    }
+                }
+            } : nil,
+            onInterruptBackgroundTasks: isLiveActiveChat ? {
+                Task {
+                    await chatStore.interrupt(profile: profile)
+                }
+            } : nil,
+            onCancelWakeTimer: isLiveActiveChat ? {
+                Task {
+                    isCancellingWakeTimer = true
+                    defer { isCancellingWakeTimer = false }
+                    await chatStore.cancelPlannerWakeTimer(profile: profile)
+                }
+            } : nil,
+            onSelectTarget: { target in
+                openPermanentTarget(target)
+            },
+            onOpenParentChat: { parentChatID in
+                openPermanentTarget(.plannerChat(
+                    chatID: parentChatID,
+                    hostID: activeWorkspaceSplitContext.hostID,
+                    title: "Parent Chat",
+                    workspaceName: chatStore.plannerMetadata?.workspaceName
+                ))
+            },
+            onOpenFileInDiff: { relPath in
+                inspectorStore.openDiffFile(relPath, isLocked: appLock.isLocked)
+            },
+            onOpenFileInCodeReader: { relPath in
+                inspectorStore.openCodeFile(relPath, isLocked: appLock.isLocked)
+            },
+            onOpenArtifactsTab: {
+                inspectorStore.selectTab(.artifacts)
+            },
+            onOpenDocWorkspace: { wsID, wsName in
+                openPermanentTarget(.docWorkspace(
+                    workspaceID: wsID,
+                    hostID: activeWorkspaceSplitContext.hostID,
+                    name: wsName
+                ))
+            },
+            onAttachDocWorkspace: isLiveActiveChat ? { wsID in
+                Task {
+                    isUpdatingDocWorkspace = true
+                    defer { isUpdatingDocWorkspace = false }
+                    _ = await chatStore.attachDocWorkspace(wsID, profile: profile)
+                }
+            } : nil,
+            onOpenVoiceMode: onOpenVoiceMode,
+            onOpenSharedBrowser: { browser in
+                let req = browser.openRequest(
+                    hostID: activeWorkspaceSplitContext.hostID,
+                    hostLabel: resolvedToolbarHostBadge?.label ?? homeStore.selectedHostLabel
+                )
+                onOpenBrowser(req)
+            },
+            onToast: onShowToast
+        )
     }
 
     private func reportDockedInset(containerSize: CGSize) {
@@ -1404,6 +1996,12 @@ public struct IPadWideShellView: View {
         sessionPendingStop = nil
         confirmingStopActiveSession = false
         showingDiscardNoteDraftAlert = false
+        pendingTabClosePrompt = nil
+        isInspectorDocked = false
+        isSchedulingRateLimitContinue = false
+        rateLimitScheduledSuccess = false
+        isCancellingWakeTimer = false
+        isUpdatingDocWorkspace = false
         collapsedProjectIDs.removeAll()
         showAllChatsProjectIDs.removeAll()
         showsAllProjects = false
@@ -1427,13 +2025,14 @@ public struct IPadWideShellView: View {
                 await homeStore.selectHost(hostID, profile: profile)
             }
         }
-        notesStore.bumpOpenNoteRequestNonce()
-        router.selectNativeTarget(.notesVault(
+        let vaultTarget = FastPathTargetSelection.notesVault(
             vaultID: vaultID,
             hostID: hostID,
             name: vaultName,
             initialNotePath: notePath
-        ))
+        )
+        tabStore.notesStore(for: vaultTarget.id).bumpOpenNoteRequestNonce()
+        openPermanentTarget(vaultTarget)
     }
 
     private func workspaceSplitContext(for target: FastPathTargetSelection) -> WorkspaceSplitContext {
@@ -1493,7 +2092,29 @@ public struct IPadWideShellView: View {
                 fileBrowserRequest: fileReq,
                 supportsArtifacts: false
             )
-        case .terminalSession, .notesVault, .docWorkspace:
+        case .terminalSession(let sid, let hid, let title, _, let cwd, _, _, _):
+            let resolvedCwd = terminalStore.cwd.isEmpty ? cwd : terminalStore.cwd
+            return WorkspaceSplitContext(
+                primaryKind: .terminal,
+                sessionID: sid,
+                hostID: hid,
+                title: title,
+                cwd: resolvedCwd,
+                diffRequest: target.diffViewerRequest,
+                fileBrowserRequest: NativeChromeValidator.isValidOpaqueID(sid)
+                    ? FileBrowserOpenRequest(
+                        source: .session(
+                            sessionID: sid,
+                            hostID: hid,
+                            title: title,
+                            cwd: resolvedCwd,
+                            transport: .terminal
+                        )
+                    )
+                    : nil,
+                supportsArtifacts: true
+            )
+        case .notesVault, .docWorkspace:
             return WorkspaceSplitContext(
                 primaryKind: .chat,
                 sessionID: nil,

@@ -33,12 +33,14 @@ public struct RootShellView: View {
     @StateObject private var nativeHomeStore = NativeHomeStore(
         service: NativeFleetClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
-    @StateObject private var nativeChatStore = NativeChatStore(
-        service: NativeChatClient(cookieProvider: ZeroLoadSessionCookieProvider())
-    )
-    @StateObject private var nativeNotesStore = NativeNotesBrowserStore(
-        service: NativeNotesClient(cookieProvider: ZeroLoadSessionCookieProvider()),
-        offlineCache: OfflineNotesStore.shared.cache
+    /// Per-window session tab coordinator shared with macOS (PA-445).
+    /// Owns bounded LRU pools for chats, PTY terminals, Notes vaults, annotations,
+    /// and document workspaces, plus idle fallback stores used on iPhone / compact iPad.
+    @StateObject private var sessionTabStore = MacSessionTabStore(
+        cookieProvider: ZeroLoadSessionCookieProvider(),
+        offlineNotesCache: OfflineNotesStore.shared.cache,
+        isLocked: false,
+        networkOnlineProvider: { NetworkPathObserver.shared.isOnline }
     )
     @StateObject private var studyDeckStore = NativeStudyDeckStore(
         service: NativeStudyDeckClient(cookieProvider: ZeroLoadSessionCookieProvider()),
@@ -53,9 +55,6 @@ public struct RootShellView: View {
     )
     @StateObject private var opsConsoleStore = NativeOpsConsoleStore(
         service: NativeOpsClient(cookieProvider: ZeroLoadSessionCookieProvider())
-    )
-    @StateObject private var nativeTerminalStore = NativeTerminalStore(
-        service: NativeTerminalClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
     @StateObject private var sessionLauncherStore = NativeSessionLauncherStore(
         service: NativeSessionLauncherClient(cookieProvider: ZeroLoadSessionCookieProvider())
@@ -75,14 +74,8 @@ public struct RootShellView: View {
     @StateObject private var noteEditorStore = NativeNoteEditorStore(
         service: NativeNoteEditorClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
-    @StateObject private var annotationsStore = NativeAnnotationsStore(
-        service: NativeAnnotationsClient(cookieProvider: ZeroLoadSessionCookieProvider())
-    )
     @StateObject private var importTriageStore = NativeImportTriageStore(
         service: NativeImportTriageClient(cookieProvider: ZeroLoadSessionCookieProvider())
-    )
-    @StateObject private var docWorkspacesStore = NativeDocWorkspacesStore(
-        service: NativeDocWorkspacesClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
     @StateObject private var workspaceInspectorStore = WorkspaceInspectorStore()
     @StateObject private var inspectorDiffStore = NativeDiffViewerStore(
@@ -235,6 +228,14 @@ public struct RootShellView: View {
     @State private var shellBounds: CGSize = .zero
     @State private var webContainerBounds: CGSize = .zero
     @State private var wideIPadDockedLeadingInset: CGFloat = 0
+    @State private var wideIPadDockedTrailingInset: CGFloat = 0
+
+    // Convenience accessors delegating to the per-window `sessionTabStore`.
+    private var nativeChatStore: NativeChatStore { sessionTabStore.activeChatStore }
+    private var nativeNotesStore: NativeNotesBrowserStore { sessionTabStore.activeNotesStore }
+    private var nativeTerminalStore: NativeTerminalStore { sessionTabStore.activeTerminalStore }
+    private var annotationsStore: NativeAnnotationsStore { sessionTabStore.activeAnnotationsStore }
+    private var docWorkspacesStore: NativeDocWorkspacesStore { sessionTabStore.fallbackDocWorkspacesStore }
 
     public init(
         store: ServerStore,
@@ -782,22 +783,18 @@ public struct RootShellView: View {
                                     onAuthenticatedChanged: { authenticated in
                                         attentionInboxStore.setAuthenticated(authenticated)
                                         nativeHomeStore.setAuthenticated(authenticated)
-                                        nativeChatStore.setAuthenticated(authenticated)
-                                        nativeNotesStore.setAuthenticated(authenticated)
+                                        sessionTabStore.setAuthenticated(authenticated)
                                         studyDeckStore.setAuthenticated(authenticated)
                                         fileBrowserStore.setAuthenticated(authenticated)
                                         ciLogStore.setAuthenticated(authenticated)
                                         opsConsoleStore.setAuthenticated(authenticated)
-                                        nativeTerminalStore.setAuthenticated(authenticated)
                                         sessionLauncherStore.setAuthenticated(authenticated)
                                         missionControlStore.setAuthenticated(authenticated)
                                         usageStore.setAuthenticated(authenticated)
                                         deviceApprovalStore.setAuthenticated(authenticated)
                                         fleetAdminStore.setAuthenticated(authenticated)
                                         noteEditorStore.setAuthenticated(authenticated)
-                                        annotationsStore.setAuthenticated(authenticated)
                                         importTriageStore.setAuthenticated(authenticated)
-                                        docWorkspacesStore.setAuthenticated(authenticated)
                                         worktreeManagerStore.setAuthenticated(authenticated)
                                         browserStore.setAuthenticated(authenticated)
                                         globalSearchStore.setAuthenticated(authenticated)
@@ -828,6 +825,7 @@ public struct RootShellView: View {
                                             chatScrollMemory.clearAll()
                                             wipeSharedChatCaches(reason: .dismissed)
                                             shellState.windowTitle = nil
+                                            wideIPadDockedTrailingInset = 0
                                             diffViewerStore.clearAll()
                                             inspectorDiffStore.clearAll()
                                             fileBrowserStore.clearAll()
@@ -843,9 +841,7 @@ public struct RootShellView: View {
                                             deviceApprovalStore.clearAll()
                                             fleetAdminStore.clearAll()
                                             noteEditorStore.clearAll()
-                                            annotationsStore.clearAll()
                                             importTriageStore.clearAll()
-                                            docWorkspacesStore.clearAll()
                                         } else if fastPathRouter.shouldShowNativeSurface {
                                             Task { @MainActor in
                                                 await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
@@ -976,6 +972,7 @@ public struct RootShellView: View {
                     }
                     .padding(.top, (isWideIPadFrameActive && !isShowingNativeFastPath) ? IPadWideLayoutPolicy.toolbarHeight : 0)
                     .padding(.leading, (isWideIPadFrameActive && !isShowingNativeFastPath) ? wideIPadDockedLeadingInset : 0)
+                    .padding(.trailing, (isWideIPadFrameActive && !isShowingNativeFastPath) ? wideIPadDockedTrailingInset : 0)
 
                     if isWideIPadFrameActive {
                         IPadWideShellView(
@@ -983,12 +980,8 @@ public struct RootShellView: View {
                             appLock: appLock,
                             router: fastPathRouter,
                             homeStore: nativeHomeStore,
-                            chatStore: nativeChatStore,
-                            notesStore: nativeNotesStore,
+                            tabStore: sessionTabStore,
                             noteEditorStore: noteEditorStore,
-                            annotationsStore: annotationsStore,
-                            docWorkspacesStore: docWorkspacesStore,
-                            terminalStore: nativeTerminalStore,
                             pairedTerminalStore: pairedTerminalStore,
                             inspectorStore: workspaceInspectorStore,
                             inspectorDiffStore: inspectorDiffStore,
@@ -1007,6 +1000,11 @@ public struct RootShellView: View {
                             onDockedLeadingInsetChanged: { inset in
                                 if wideIPadDockedLeadingInset != inset {
                                     wideIPadDockedLeadingInset = inset
+                                }
+                            },
+                            onDockedTrailingInsetChanged: { inset in
+                                if wideIPadDockedTrailingInset != inset {
+                                    wideIPadDockedTrailingInset = inset
                                 }
                             },
                             onReloadWebView: {
@@ -2234,7 +2232,7 @@ public struct RootShellView: View {
                         )
                     },
                     onHelpResolved: { helpID, outcome in
-                        nativeChatStore.markBrowserHelpResolvedLocally(helpID: helpID, outcome: outcome)
+                        sessionTabStore.markBrowserHelpResolvedLocally(helpID: helpID, outcome: outcome)
                         attentionInboxStore.removeBrowserHelp(helpID: helpID, browserID: browserReq.browserID)
                         Task { @MainActor in
                             await nativeHomeStore.refresh(for: profile)
@@ -2259,22 +2257,18 @@ public struct RootShellView: View {
             attentionInboxStore.setLocked(newLocked)
             fastPathRouter.setLocked(newLocked)
             nativeHomeStore.setLocked(newLocked)
-            nativeChatStore.setLocked(newLocked)
-            nativeNotesStore.setLocked(newLocked)
+            sessionTabStore.setLocked(newLocked)
             studyDeckStore.setLocked(newLocked)
             fileBrowserStore.setLocked(newLocked)
             ciLogStore.setLocked(newLocked)
             opsConsoleStore.setLocked(newLocked)
-            nativeTerminalStore.setLocked(newLocked)
             sessionLauncherStore.setLocked(newLocked)
             missionControlStore.setLocked(newLocked)
             usageStore.setLocked(newLocked)
             deviceApprovalStore.setLocked(newLocked)
             fleetAdminStore.setLocked(newLocked)
             noteEditorStore.setLocked(newLocked)
-            annotationsStore.setLocked(newLocked)
             importTriageStore.setLocked(newLocked)
-            docWorkspacesStore.setLocked(newLocked)
             workspaceInspectorStore.setLocked(newLocked)
             worktreeManagerStore.setLocked(newLocked)
             browserStore.setLocked(newLocked)
@@ -2298,6 +2292,7 @@ public struct RootShellView: View {
                 wipeSharedChatCaches(reason: .locked)
                 shellState.windowTitle = nil
                 wideIPadDockedLeadingInset = 0
+                wideIPadDockedTrailingInset = 0
                 diffViewerStore.clearAll()
                 inspectorDiffStore.clearAll()
                 inspectorFileBrowserStore.clearAll()
@@ -2358,22 +2353,20 @@ public struct RootShellView: View {
         .onChange(of: fastPathRouter.isFastPathEnabled) { _, enabled in
             if !enabled {
                 nativeHomeStore.clearAll()
-                nativeChatStore.clearAll()
+                sessionTabStore.clearAll()
                 wipeSharedChatCaches(reason: .dismissed)
-                nativeNotesStore.clearAll()
                 noteEditorStore.clearAll()
-                annotationsStore.clearAll()
                 importTriageStore.clearAll()
-                docWorkspacesStore.clearAll()
                 inspectorDiffStore.clearAll()
                 inspectorFileBrowserStore.clearAll()
                 pairedTerminalStore.disconnectAndWipe()
                 workspaceInspectorStore.clearTransientState()
                 worktreeManagerStore.clearAll()
-                nativeTerminalStore.disconnectAndWipe()
                 sessionLauncherStore.clearAll()
                 missionControlStore.clearAll()
                 usageStore.clearAll()
+                wideIPadDockedLeadingInset = 0
+                wideIPadDockedTrailingInset = 0
             } else if let profile = activeProfile, !appLock.isLocked {
                 Task { @MainActor in
                     await nativeHomeStore.refresh(for: profile)
@@ -2388,6 +2381,7 @@ public struct RootShellView: View {
         }
         .onChange(of: fastPathRouter.isNativeTerminalEnabled) { _, enabled in
             if !enabled {
+                _ = sessionTabStore.closeTerminalTabs()
                 nativeTerminalStore.disconnectAndWipe()
             }
         }
@@ -2403,22 +2397,18 @@ public struct RootShellView: View {
             if oldID != store.activeProfileID {
                 fastPathRouter.handleServerSwitched()
                 nativeHomeStore.handleServerSwitched()
-                nativeChatStore.handleServerSwitched()
-                nativeNotesStore.handleServerSwitched()
+                sessionTabStore.handleServerSwitched()
                 studyDeckStore.handleServerSwitched()
                 fileBrowserStore.handleServerSwitched()
                 ciLogStore.handleServerSwitched()
                 opsConsoleStore.handleServerSwitched()
-                nativeTerminalStore.handleServerSwitched()
                 sessionLauncherStore.handleServerSwitched()
                 missionControlStore.handleServerSwitched()
                 usageStore.handleServerSwitched()
                 deviceApprovalStore.handleServerSwitched()
                 fleetAdminStore.handleServerSwitched()
                 noteEditorStore.handleServerSwitched()
-                annotationsStore.handleServerSwitched()
                 importTriageStore.handleServerSwitched()
-                docWorkspacesStore.handleServerSwitched()
                 inspectorDiffStore.clearAll()
                 inspectorFileBrowserStore.clearAll()
                 pairedTerminalStore.handleServerSwitched()
@@ -2429,6 +2419,7 @@ public struct RootShellView: View {
                 chatScrollMemory.clearAll()
                 wipeSharedChatCaches(reason: .dismissed)
                 shellState.windowTitle = nil
+                wideIPadDockedTrailingInset = 0
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -2469,22 +2460,18 @@ public struct RootShellView: View {
                 attentionInboxStore.handleServerDeleted()
                 fastPathRouter.handleServerDeleted(remainingEmpty: true)
                 nativeHomeStore.handleServerDeleted()
-                nativeChatStore.handleServerDeleted()
-                nativeNotesStore.handleServerDeleted()
+                sessionTabStore.handleServerDeleted()
                 studyDeckStore.handleServerDeleted()
                 fileBrowserStore.handleServerDeleted()
                 ciLogStore.handleServerDeleted()
                 opsConsoleStore.handleServerDeleted()
-                nativeTerminalStore.handleServerDeleted()
                 sessionLauncherStore.handleServerDeleted()
                 missionControlStore.handleServerDeleted()
                 usageStore.handleServerDeleted()
                 deviceApprovalStore.handleServerDeleted()
                 fleetAdminStore.handleServerDeleted()
                 noteEditorStore.handleServerDeleted()
-                annotationsStore.handleServerDeleted()
                 importTriageStore.handleServerDeleted()
-                docWorkspacesStore.handleServerDeleted()
                 inspectorDiffStore.clearAll()
                 inspectorFileBrowserStore.clearAll()
                 pairedTerminalStore.handleServerDeleted()
@@ -2495,6 +2482,7 @@ public struct RootShellView: View {
                 chatScrollMemory.clearAll()
                 wipeSharedChatCaches(reason: .dismissed)
                 shellState.windowTitle = nil
+                wideIPadDockedTrailingInset = 0
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -2527,7 +2515,7 @@ public struct RootShellView: View {
                 flushCookiesToken &+= 1
                 deferredUnlock.clear()
                 toastPresenter.dismiss()
-                nativeChatStore.handleSceneDidEnterBackground()
+                sessionTabStore.handleSceneDidEnterBackground()
                 appLock.lockIfEnabled()
                 if appLock.isLocked {
                     dismissPresentedSwiftUISheets()
@@ -2562,9 +2550,9 @@ public struct RootShellView: View {
                 if let profile = activeProfile {
                     offlineNotesStore.refresh(for: profile)
                     if fastPathRouter.shouldShowNativeSurface && !appLock.isLocked {
-                        nativeChatStore.handleSceneDidBecomeActive(profile: profile)
+                        sessionTabStore.handleSceneDidBecomeActive(profile: profile)
                         if nativeTerminalStore.activeSessionID != nil {
-                            nativeTerminalStore.handleNetworkPathChanged(
+                            sessionTabStore.handleNetworkPathChanged(
                                 isOnline: NetworkPathObserver.shared.isOnline,
                                 profile: profile
                             )
@@ -2592,12 +2580,10 @@ public struct RootShellView: View {
             guard !appLock.isLocked, fastPathRouter.shouldShowNativeSurface else {
                 // Record true OS reachability without treating App Lock or WebView
                 // handoff as offline, and strictly perform zero network activity.
-                nativeChatStore.recordNetworkReachability(isOnline: isOnline)
-                nativeTerminalStore.recordNetworkReachability(isOnline: isOnline)
+                sessionTabStore.recordNetworkReachability(isOnline: isOnline)
                 return
             }
-            nativeChatStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
-            nativeTerminalStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
+            sessionTabStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
             if isOnline, let profile = activeProfile {
                 browserStore.handleNetworkPathRecovered()
                 Task { @MainActor in
@@ -2621,12 +2607,6 @@ public struct RootShellView: View {
         meetingRecorder.configureActiveProfileProvider { [weak storeRef] in
             storeRef?.activeProfile
         }
-        nativeChatStore.configureNetworkOnlineProvider {
-            NetworkPathObserver.shared.isOnline
-        }
-        nativeTerminalStore.configureNetworkOnlineProvider {
-            NetworkPathObserver.shared.isOnline
-        }
         studyDeckStore.configureNetworkOnlineProvider {
             NetworkPathObserver.shared.isOnline
         }
@@ -2634,19 +2614,15 @@ public struct RootShellView: View {
         attentionInboxStore.setLocked(appLock.isLocked)
         fastPathRouter.setLocked(appLock.isLocked)
         nativeHomeStore.setLocked(appLock.isLocked)
-        nativeChatStore.setLocked(appLock.isLocked)
-        nativeNotesStore.setLocked(appLock.isLocked)
+        sessionTabStore.setLocked(appLock.isLocked)
         studyDeckStore.setLocked(appLock.isLocked)
-        nativeTerminalStore.setLocked(appLock.isLocked)
         sessionLauncherStore.setLocked(appLock.isLocked)
         missionControlStore.setLocked(appLock.isLocked)
         usageStore.setLocked(appLock.isLocked)
         deviceApprovalStore.setLocked(appLock.isLocked)
         fleetAdminStore.setLocked(appLock.isLocked)
         noteEditorStore.setLocked(appLock.isLocked)
-        annotationsStore.setLocked(appLock.isLocked)
         importTriageStore.setLocked(appLock.isLocked)
-        docWorkspacesStore.setLocked(appLock.isLocked)
         workspaceInspectorStore.setLocked(appLock.isLocked)
         worktreeManagerStore.setLocked(appLock.isLocked)
         browserStore.setLocked(appLock.isLocked)
@@ -2656,26 +2632,14 @@ public struct RootShellView: View {
         noteEditorStore.onUnauthorized = {
             fastPathRouter.handleUnauthorizedHandoff()
         }
-        annotationsStore.onUnauthorized = {
-            fastPathRouter.handleUnauthorizedHandoff()
-        }
         importTriageStore.onUnauthorized = {
             activeImportTriageRequest = nil
-            fastPathRouter.handleUnauthorizedHandoff()
-        }
-        docWorkspacesStore.onUnauthorized = {
             fastPathRouter.handleUnauthorizedHandoff()
         }
         nativeHomeStore.onUnauthorized = {
             fastPathRouter.handleUnauthorizedHandoff()
         }
-        nativeChatStore.onUnauthorized = {
-            fastPathRouter.handleUnauthorizedHandoff()
-        }
-        nativeNotesStore.onUnauthorized = {
-            fastPathRouter.handleUnauthorizedHandoff()
-        }
-        nativeTerminalStore.onUnauthorized = {
+        sessionTabStore.configureUnauthorizedHandler {
             fastPathRouter.handleUnauthorizedHandoff()
         }
         sessionLauncherStore.onUnauthorized = {
@@ -3343,7 +3307,7 @@ public struct RootShellView: View {
             )
             return
         }
-        nativeChatStore.requestJumpToTurn(
+        sessionTabStore.requestJumpToTurn(
             profileID: profile.id,
             targetID: target.id,
             turnIndex: hit.turnIndex,
@@ -3424,7 +3388,7 @@ public struct RootShellView: View {
 
         if let planner = matchingPlanner {
             let target = planner.nativeChatTarget
-            nativeChatStore.prefillDraftInMemory(
+            sessionTabStore.prefillDraftInMemory(
                 promptText,
                 profileID: profile.id,
                 targetID: target.id
@@ -3499,7 +3463,7 @@ public struct RootShellView: View {
         switch dest {
         case .nativeChat(let target, let initialPrompt):
             if let initialPrompt, !initialPrompt.isEmpty {
-                nativeChatStore.queueInitialPromptForLaunch(
+                sessionTabStore.queueInitialPromptForLaunch(
                     initialPrompt,
                     profileID: profile.id,
                     targetID: target.id
@@ -3806,7 +3770,7 @@ public struct RootShellView: View {
                $0.sessionID == payload.sessionId && $0.hostID == payload.hostId && !$0.isTerminal
            }),
            let nativeTarget = matchedSession.nativeChatTarget {
-            nativeChatStore.prefillDraftInMemory(
+            sessionTabStore.prefillDraftInMemory(
                 payload.promptText,
                 profileID: profile.id,
                 targetID: nativeTarget.id

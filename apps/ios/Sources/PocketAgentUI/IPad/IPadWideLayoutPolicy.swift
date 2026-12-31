@@ -14,12 +14,20 @@ public enum IPadWideLayoutPolicy {
     /// Fixed height of the single-row iPad toolbar (accommodates 44x44 pt touch targets
     /// with balanced vertical breathing room and never overlaps the status bar).
     public static let toolbarHeight: CGFloat = 56
+    public static let tabBarHeight: CGFloat = 52
     public static let sidebarLeadingPadding: CGFloat = 10
     public static let sidebarTopPadding: CGFloat = 6
     public static let sidebarBottomPadding: CGFloat = 10
     public static let sidebarDetailGap: CGFloat = 6
     public static let sidebarCornerRadius: CGFloat = 18
     public static let minTapTargetSize: CGFloat = 44
+    /// Minimum landscape window width for the sidebar to dock beside detail content
+    /// (PA-445). Below this width even in landscape, the sidebar yields to an overlay
+    /// (after the inspector has already yielded to a sheet at `wideIPadMinDockedDetailWidth`).
+    public static let minSidebarDockedWindowWidth: CGFloat = 760
+    /// Interactive horizontal drag target width centered on the 1 pt inspector seam (PA-445).
+    public static let inspectorDividerHitWidth: CGFloat = 44
+    public static let inspectorDividerVisualWidth: CGFloat = 1
     public static let edgeSwipeActivationWidth: CGFloat = 24
     public static let edgeSwipeCommitDistance: CGFloat = 60
     public static let edgeSwipeCommitPredictedDistance: CGFloat = 120
@@ -55,6 +63,12 @@ public enum IPadWideLayoutPolicy {
         size.width > size.height
     }
 
+    /// True when the window is in landscape and wide enough to dock the sidebar
+    /// alongside detail content without squeezing chat below a readable column (PA-445).
+    public static func canDockSidebar(containerSize: CGSize) -> Bool {
+        isLandscape(size: containerSize) && containerSize.width >= minSidebarDockedWindowWidth
+    }
+
     /// Sidebar width matching macOS's 280 pt ideal width, adapting cleanly on narrower
     /// regular-width iPad Split View windows (e.g. 678 pt) while staying roomy on 11"/13".
     public static func sidebarWidth(forContainerWidth containerWidth: CGFloat) -> CGFloat {
@@ -63,14 +77,39 @@ public enum IPadWideLayoutPolicy {
         return min(288, max(252, proportional.rounded()))
     }
 
-    /// Horizontal inset reserved for the docked sidebar in landscape when open.
-    /// In portrait (or when the sidebar is hidden), returns 0 so content uses full width.
+    /// Horizontal inset reserved for the docked sidebar in landscape when open and wide
+    /// enough to dock. In portrait, narrow windows, or when hidden, returns 0.
     public static func dockedLeadingInset(
         containerSize: CGSize,
         isSidebarOpen: Bool
     ) -> CGFloat {
-        guard isLandscape(size: containerSize), isSidebarOpen else { return 0 }
+        guard canDockSidebar(containerSize: containerSize), isSidebarOpen else { return 0 }
         return sidebarLeadingPadding + sidebarWidth(forContainerWidth: containerSize.width) + sidebarDetailGap
+    }
+
+    /// Resolves whether the Workspace Inspector docks beside detail content or presents
+    /// as a sheet in the wide iPad layout (PA-445).
+    ///
+    /// Responsive priority:
+    /// 1. 11-inch iPad landscape (1180 pt): sidebar docked (~304 pt) + detail (~876 pt >= 660 pt)
+    ///    -> sidebar, chat, and inspector all fit together at default widths.
+    /// 2. Smaller landscape windows (e.g. 760–950 pt): detail shrinks below 660 pt while
+    ///    sidebar stays docked -> **inspector gives way first** (sheet).
+    /// 3. Even smaller landscape windows (< 760 pt) or portrait: **sidebar gives way next**
+    ///    (overlay), and portrait always uses a sheet for the inspector.
+    public static func inspectorPresentationMode(
+        containerSize: CGSize,
+        isSidebarOpen: Bool
+    ) -> WorkspaceSplitPresentationMode {
+        let leadingInset = dockedLeadingInset(
+            containerSize: containerSize,
+            isSidebarOpen: isSidebarOpen
+        )
+        let detailWidth = max(0, containerSize.width - leadingInset)
+        return WorkspaceSplitLayoutCalculator.wideIPadPresentationMode(
+            isLandscape: isLandscape(size: containerSize),
+            detailWidth: Double(detailWidth)
+        )
     }
 
     /// Left-edge swipe to reveal the hidden sidebar is enabled only on safe native views
@@ -99,11 +138,13 @@ public enum IPadWideLayoutPolicy {
     }
 
     /// Surfaces that host a Workspace Inspector in the wide iPad toolbar.
+    /// Includes Full Web so the inspector and resizable divider work cleanly across
+    /// chat, terminal, and web content (PA-445).
     public static func supportsInspector(for surface: MacToolbarSurfaceKind) -> Bool {
         switch surface {
-        case .codingSession, .plannerChat, .conversation, .terminal:
+        case .codingSession, .plannerChat, .conversation, .terminal, .fullWeb:
             return true
-        case .notes, .docWorkspace, .missionControl, .home, .fullWeb, .onboarding:
+        case .notes, .docWorkspace, .missionControl, .home, .onboarding:
             return false
         }
     }
@@ -132,14 +173,19 @@ public struct IPadSidebarVisibilityState: Equatable, Sendable {
         self.lastOrientationWasLandscape = nil
     }
 
-    /// Updates visibility when the container transitions between landscape and portrait.
-    /// Same-orientation resizes preserve the user's current open/closed choice.
+    /// Updates visibility when the container transitions between docked-capable
+    /// landscape and overlay-only (portrait or narrow landscape) states.
+    /// Same-mode resizes preserve the user's current open/closed choice.
     public mutating func applyOrientation(isLandscape: Bool) {
+        applyDockCapability(canDockSidebar: isLandscape)
+    }
+
+    public mutating func applyDockCapability(canDockSidebar: Bool) {
         if let previous = lastOrientationWasLandscape {
-            guard previous != isLandscape else { return }
+            guard previous != canDockSidebar else { return }
         }
-        lastOrientationWasLandscape = isLandscape
-        isOpen = isLandscape
+        lastOrientationWasLandscape = canDockSidebar
+        isOpen = canDockSidebar
     }
 
     public mutating func toggle() {
