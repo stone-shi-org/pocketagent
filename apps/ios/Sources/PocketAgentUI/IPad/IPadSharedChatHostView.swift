@@ -338,6 +338,7 @@ public struct IPadSharedChatHostView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .pocketPointerEffect(.highlight, in: Circle())
         .disabled(isDisabled)
         .accessibilityLabel("Attach photos, files, scan document, Live Text OCR, or Voice Mode")
         .accessibilityIdentifier("macNativeChat.attachButton")

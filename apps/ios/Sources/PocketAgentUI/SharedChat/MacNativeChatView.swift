@@ -85,9 +85,23 @@ public struct MacNativeChatView: View {
     @State private var transcriptViewportHeight: Double = 0
     @State private var bottomDockHeight: Double = 0
     @State private var measuredContentWidth: CGFloat = 0
-    @State private var headerHeights: [String: Double] = [:]
+    /// Non-observable cache for high-frequency 120 Hz scroll geometry and header height
+    /// measurements so scrolling a long transcript never triggers SwiftUI `body` re-evaluations
+    /// unless `stickyOverlay` actually changes (PA-446).
+    private final class StickyMeasurementCache {
+        var headerHeights: [String: Double] = [:]
+        var lastScrollGeometry: TranscriptScrollGeometry = .empty
+        var lastStreamingScrollUptime: TimeInterval = 0
+
+        func reset() {
+            headerHeights.removeAll()
+            lastScrollGeometry = .empty
+            lastStreamingScrollUptime = 0
+        }
+    }
+
+    @State private var stickyCache = StickyMeasurementCache()
     @State private var stickyOverlay: NativeChatStickyOverlayState = .empty
-    @State private var lastScrollGeometry: TranscriptScrollGeometry = .empty
     @State private var isTranscriptPinnedToBottom: Bool
     @State private var jumpHighlightedTurnID: String?
     @State private var jumpHighlightIntensity: Double = 0
@@ -551,9 +565,8 @@ public struct MacNativeChatView: View {
         expandedPageDeltaIDs.removeAll()
         pendingUndoConfirmation = nil
         rateLimitScheduledSuccess = false
-        headerHeights.removeAll()
+        stickyCache.reset()
         stickyOverlay = .empty
-        lastScrollGeometry = .empty
         isTranscriptPinnedToBottom = initialScrollState?.isPinnedToBottom ?? true
         editingQueuedItem = nil
         editingQueuedDraftText = ""
@@ -703,47 +716,54 @@ public struct MacNativeChatView: View {
                     }
                 }
                 .onPreferenceChange(TranscriptScrollGeometryKey.self) { geometry in
-                    lastScrollGeometry = geometry
+                    stickyCache.lastScrollGeometry = geometry
                     recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: geometry)
                 }
                 .onPreferenceChange(DockedHeaderHeightsKey.self) { dockedHeights in
                     var changed = false
                     for (id, height) in dockedHeights where height.isFinite && height > 1 {
-                        if let existing = headerHeights[id] {
+                        if let existing = stickyCache.headerHeights[id] {
                             if abs(existing - height) > 0.5 {
-                                headerHeights[id] = height
+                                stickyCache.headerHeights[id] = height
                                 changed = true
                             }
                         } else {
-                            headerHeights[id] = height
+                            stickyCache.headerHeights[id] = height
                             changed = true
                         }
                     }
                     if changed {
-                        recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: lastScrollGeometry)
+                        recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: stickyCache.lastScrollGeometry)
                     }
                 }
                 .onChange(of: Double(viewportGeo.size.height), initial: true) { _, newHeight in
                     guard abs(newHeight - transcriptViewportHeight) > 0.5 else { return }
                     transcriptViewportHeight = newHeight
-                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: lastScrollGeometry)
+                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: stickyCache.lastScrollGeometry)
                 }
                 .onChange(of: bottomDockHeight) { _, _ in
-                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: lastScrollGeometry)
+                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: stickyCache.lastScrollGeometry)
                 }
                 .onChange(of: windowHeight) { _, _ in
-                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: lastScrollGeometry)
+                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: stickyCache.lastScrollGeometry)
                 }
                 .onChange(of: promptTurnIDs) { _, updatedIDs in
                     let liveSet = Set(updatedIDs)
-                    headerHeights = headerHeights.filter { liveSet.contains($0.key) }
-                    recomputeStickyOverlay(promptTurnIDs: updatedIDs, geometry: lastScrollGeometry)
+                    stickyCache.headerHeights = stickyCache.headerHeights.filter { liveSet.contains($0.key) }
+                    recomputeStickyOverlay(promptTurnIDs: updatedIDs, geometry: stickyCache.lastScrollGeometry)
                 }
                 .onChange(of: chatStore.streamTick) { _, _ in
                     guard isTranscriptPinnedToBottom,
                           chatStore.highlightedTimelineItemID == nil,
                           jumpHighlightedTurnID == nil else { return }
-                    if reduceMotion {
+                    if ChatPlatformCapabilities.isTouchPlatform {
+                        let now = ProcessInfo.processInfo.systemUptime
+                        guard !chatStore.isStreaming || (now - stickyCache.lastStreamingScrollUptime) >= 0.05 else {
+                            return
+                        }
+                        stickyCache.lastStreamingScrollUptime = now
+                        proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
+                    } else if reduceMotion {
                         proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
                     } else {
                         withAnimation(.easeOut(duration: 0.12)) {
@@ -904,12 +924,12 @@ public struct MacNativeChatView: View {
         geometry: TranscriptScrollGeometry
     ) {
         for (id, frame) in geometry.headerFrames where frame.height.isFinite && frame.height > 1 {
-            if let existing = headerHeights[id] {
+            if let existing = stickyCache.headerHeights[id] {
                 if abs(existing - frame.height) > 0.5 {
-                    headerHeights[id] = frame.height
+                    stickyCache.headerHeights[id] = frame.height
                 }
             } else {
-                headerHeights[id] = frame.height
+                stickyCache.headerHeights[id] = frame.height
             }
         }
 
@@ -942,7 +962,7 @@ public struct MacNativeChatView: View {
             promptTurnIDs: promptTurnIDs,
             headerRelTops: headerRelTops,
             firstMountedTurnID: firstMountedTurnID,
-            headerHeights: headerHeights,
+            headerHeights: stickyCache.headerHeights,
             scrollTop: scrollTop,
             effectiveWindow: effectiveWindow
         )
@@ -968,7 +988,7 @@ public struct MacNativeChatView: View {
         let dockHeight = NativeChatStickyPromptLayout.expectedDockHeight(
             for: groupID,
             promptTurnIDs: promptTurnIDs,
-            headerHeights: headerHeights,
+            headerHeights: stickyCache.headerHeights,
             effectiveWindow: effectiveWindow
         )
         let unitY = NativeChatStickyPromptLayout.jumpToReplyUnitY(
@@ -2436,6 +2456,7 @@ public struct MacNativeChatView: View {
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .chatPlatformPointerEffect(lift: true, in: Capsule())
         .help("Jump to the latest output")
         .accessibilityLabel("Jump to latest")
         .accessibilityIdentifier("macNativeChat.latestButton")

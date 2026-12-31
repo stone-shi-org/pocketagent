@@ -54,6 +54,7 @@ public struct IPadWorkspaceInspectorInfoView: View {
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     public init(
         snapshot: WorkspaceInspectorInfoSnapshot,
@@ -793,6 +794,7 @@ public struct IPadWorkspaceInspectorInfoView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Circle())
                 .disabled(isLocked)
                 .accessibilityLabel("Copy background command")
             }
@@ -822,6 +824,7 @@ public struct IPadWorkspaceInspectorInfoView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .pocketPointerEffect(.highlight, in: Capsule())
                     .disabled(isLocked || isCancellingWakeTimer)
                     .accessibilityIdentifier("ipadInspector.info.cancelWakeTimerButton")
                 }
@@ -859,6 +862,7 @@ public struct IPadWorkspaceInspectorInfoView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .disabled(isLocked || onSelectTarget == nil)
         }
     }
@@ -916,6 +920,7 @@ public struct IPadWorkspaceInspectorInfoView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .disabled(isLocked)
 
             Button {
@@ -933,6 +938,7 @@ public struct IPadWorkspaceInspectorInfoView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .pocketPointerEffect(.highlight, in: Circle())
             .disabled(isLocked)
             .accessibilityLabel("Open \(file.displayName) in Code Reader")
         }
@@ -959,32 +965,58 @@ public struct IPadWorkspaceInspectorInfoView: View {
         Text(title)
             .font(.caption.weight(.semibold))
             .foregroundStyle(.secondary)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func detailRow(_ row: WorkspaceInspectorDetailRow) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
+            if dynamicTypeSize.isAccessibilitySize {
                 Text(row.label)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
                 Text(row.value)
                     .font(row.monospacedValue ? .callout.monospacedDigit() : .callout)
                     .foregroundStyle(valueColor(row.tone))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
                     .textSelection(.enabled)
-            }
-            if let detail = row.detail, !detail.isEmpty {
-                HStack {
-                    Spacer(minLength: 8)
+                if let detail = row.detail, !detail.isEmpty {
                     Text(detail)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(row.label)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(row.value)
+                        .font(row.monospacedValue ? .callout.monospacedDigit() : .callout)
+                        .foregroundStyle(valueColor(row.tone))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .textSelection(.enabled)
                 }
+                if let detail = row.detail, !detail.isEmpty {
+                    HStack {
+                        Spacer(minLength: 8)
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+            }
+        }
+        .contextMenu {
+            Button {
+                guard !isLocked else { return }
+                UIPasteboard.general.string = row.value
+                HapticsManager.shared.trigger(.light, isLocked: isLocked)
+                onToast(NativeToastPayload(kind: .clipboard, message: "Copied \(row.label)"))
+            } label: {
+                Label("Copy \(row.label)", systemImage: "doc.on.doc")
             }
         }
         .accessibilityElement(children: .combine)

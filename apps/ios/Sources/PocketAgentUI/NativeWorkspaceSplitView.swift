@@ -503,6 +503,9 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: isActive)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            IPadResizePointerOverlay(isEnabled: !appLock.isLocked)
+        }
         .contentShape(Rectangle())
         .onHover { hovering in
             isHoveringDivider = hovering
@@ -732,6 +735,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .pocketPointerEffect(.highlight, in: Capsule())
                     .disabled(!AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked))
                     .accessibilityLabel("Manage Git Worktrees")
                     .accessibilityIdentifier("workspaceSplit.worktreesButton")
@@ -778,7 +782,8 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                 }
             }
             .padding(.horizontal, 14)
-            .frame(height: IPadWideLayoutPolicy.toolbarHeight)
+            .padding(.vertical, 4)
+            .frame(minHeight: IPadWideLayoutPolicy.toolbarHeight)
 
             // 5-tab Mac-parity pill segmented strip (Info, Changes, Files, Artifacts, Terminal)
             ScrollViewReader { proxy in
@@ -821,6 +826,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .pocketPointerEffect(.highlight, in: Capsule(style: .continuous))
                             .id(tab)
                             .accessibilityLabel(tab.macTitle)
                             .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -1144,6 +1150,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                             .background(cardBg, in: RoundedRectangle(cornerRadius: 10))
                         }
                         .buttonStyle(.plain)
+                        .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                 }
                 .padding(.horizontal, 16)
@@ -1174,6 +1181,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color.accentColor)
+                .pocketPointerEffect(.lift, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .disabled(inspectorStore.isStartingPairedTerminal || appLock.isLocked)
                 .accessibilityIdentifier("workspaceSplit.startPairedShellButton")
             }
@@ -1463,6 +1471,55 @@ private struct InspectorScrollOffsetTracker: UIViewRepresentable {
                 for: parent.tab,
                 scopeID: parent.scopeID
             )
+        }
+    }
+}
+
+// MARK: - iPadOS Trackpad / Mouse Column-Resize Pointer on Divider (PA-446)
+
+/// Attaches a `UIPointerInteraction` to the wide iPad split divider so hovering with
+/// a trackpad or mouse displays the native horizontal column-resize pointer (`<|>`),
+/// matching macOS's `NSCursor.resizeLeftRight` while staying disabled under App Lock.
+private struct IPadResizePointerOverlay: UIViewRepresentable {
+    let isEnabled: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isEnabled: isEnabled)
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView(frame: .zero)
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = isEnabled
+        let interaction = UIPointerInteraction(delegate: context.coordinator)
+        view.addInteraction(interaction)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        uiView.isUserInteractionEnabled = isEnabled
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIPointerInteractionDelegate {
+        var isEnabled: Bool
+
+        init(isEnabled: Bool) {
+            self.isEnabled = isEnabled
+        }
+
+        func pointerInteraction(
+            _ interaction: UIPointerInteraction,
+            styleFor region: UIPointerRegion
+        ) -> UIPointerStyle? {
+            guard isEnabled else { return nil }
+            let style = UIPointerStyle(
+                shape: .verticalBeam(length: 24),
+                constrainedAxes: .vertical
+            )
+            style.accessories = [.arrow(.left), .arrow(.right)]
+            return style
         }
     }
 }

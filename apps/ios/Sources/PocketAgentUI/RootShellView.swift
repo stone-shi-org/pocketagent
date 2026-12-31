@@ -229,6 +229,7 @@ public struct RootShellView: View {
     @State private var webContainerBounds: CGSize = .zero
     @State private var wideIPadDockedLeadingInset: CGFloat = 0
     @State private var wideIPadDockedTrailingInset: CGFloat = 0
+    @State private var wideIPadKeyCommand: IPadWideShellKeyCommand?
 
     // Convenience accessors delegating to the per-window `sessionTabStore`.
     private var nativeChatStore: NativeChatStore { sessionTabStore.activeChatStore }
@@ -862,6 +863,9 @@ public struct RootShellView: View {
                                     onRequestNewWindow: {
                                         guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
                                         openNewWindow(for: activeProfile)
+                                    },
+                                    onShellHardwareKeyAction: { action in
+                                        handleMenuHardwareKeyAction(action)
                                     }
                                 )
                                 .opacity(isShowingNativeFastPath ? 0 : 1)
@@ -997,6 +1001,7 @@ public struct RootShellView: View {
                             isMultiWindowSupported: isMultiWindowSupported,
                             hasModalOverlay: hasPresentedModalSheet || showingCommandPalette || chromeStore.isVoiceModePresented,
                             isShowingFullWeb: !isShowingNativeFastPath,
+                            externalKeyCommand: wideIPadKeyCommand,
                             onDockedLeadingInsetChanged: { inset in
                                 if wideIPadDockedLeadingInset != inset {
                                     wideIPadDockedLeadingInset = inset
@@ -2038,13 +2043,20 @@ public struct RootShellView: View {
             \.pocketAgentSceneActions,
             appLock.isLocked || activeProfile == nil
                 ? nil
-                : PocketAgentSceneActions(
-                    canOpenNewWindow: isMultiWindowSupported,
-                    performAction: { action in
-                        handleMenuHardwareKeyAction(action)
-                    }
-                )
+                : currentSceneActions
         )
+        .onChange(of: fastPathRouter.selectedTarget) { _, newTarget in
+            // Keep `sessionTabStore` aligned even when navigating in compact/narrow iPad
+            // Split View or Slide Over so moving between wide and narrow while a turn is
+            // running never overwrites another tab's live pooled `NativeChatStore` (PA-446).
+            guard !appLock.isLocked,
+                  !isWideIPadFrameActive,
+                  let newTarget,
+                  sessionTabStore.activeTarget != newTarget else {
+                return
+            }
+            _ = sessionTabStore.openPreview(newTarget)
+        }
         .sheet(item: worktreeManagerBinding, onDismiss: {
             worktreeManagerStore.clearAll()
             promotePendingNextSheetIfAllowed()
@@ -3969,15 +3981,85 @@ public struct RootShellView: View {
         )
     }
 
+    private var activeWideIPadToolbarSurface: MacToolbarSurfaceKind {
+        MacToolbarModel.resolveSurface(
+            hasActiveProfile: activeProfile != nil,
+            isShowingNativeFastPath: isShowingNativeFastPath,
+            isShowingMissionControl: fastPathRouter.isShowingMissionControl,
+            selectedTarget: fastPathRouter.selectedTarget
+        )
+    }
+
+    private var activeWideIPadToolbarCapabilities: MacToolbarCapabilities {
+        MacToolbarModel.resolveCapabilities(
+            isLocked: appLock.isLocked,
+            hasActiveProfile: activeProfile != nil,
+            isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+            isShowingNativeFastPath: isShowingNativeFastPath,
+            canReturnToNativeHome: fastPathRouter.canReturnToNativeHome,
+            isShowingMissionControl: fastPathRouter.isShowingMissionControl,
+            selectedTarget: fastPathRouter.selectedTarget,
+            effectiveInspectorURL: shellState.currentURL,
+            sessionMetadata: nativeChatStore.sessionMetadata,
+            sessionIsLive: nativeChatStore.sessionIsLive,
+            plannerMetadata: nativeChatStore.plannerMetadata,
+            sharedBrowser: nativeChatStore.sharedBrowser,
+            artifactsSupported: nativeChatStore.artifactsSupported,
+            artifactsTotalCount: nativeChatStore.artifactsTotalCount,
+            primaryArtifactCount: nativeChatStore.primaryArtifactCount,
+            terminalSessionID: nativeTerminalStore.activeSessionID,
+            terminalIsAlive: nativeTerminalStore.isSessionAlive
+        )
+    }
+
+    private var currentSceneActions: PocketAgentSceneActions {
+        let caps = activeWideIPadToolbarCapabilities
+        let inspectorSupported: Bool = {
+            if isWideIPadFrameActive {
+                return IPadWideLayoutPolicy.supportsInspector(for: caps.surface)
+            }
+            return isShowingNativeFastPath && fastPathRouter.selectedTarget != nil
+        }()
+        let tabState = sessionTabStore.state
+        let canUseTabs = isWideIPadFrameActive && isShowingNativeFastPath && !fastPathRouter.isShowingMissionControl
+        return PocketAgentSceneActions(
+            canOpenNewWindow: isMultiWindowSupported,
+            isWideIPadActive: isWideIPadFrameActive,
+            canToggleInspector: inspectorSupported,
+            canOpenDiff: caps.canShowDiff,
+            canOpenFiles: caps.canBrowseFiles,
+            canCloseTab: canUseTabs && tabState.activeTabID != nil,
+            canCycleTabs: canUseTabs && tabState.tabs.count >= 2,
+            canPinActivePreviewTab: canUseTabs && (tabState.activeTab?.isPreview == true),
+            canCloseOtherTabs: canUseTabs && tabState.tabs.count >= 2,
+            canToggleFullWeb: fastPathRouter.isFastPathEnabled && (caps.canOpenFullWeb || caps.canReturnToNativeHome),
+            isShowingFullWeb: !isShowingNativeFastPath,
+            canStopSession: caps.canStopSession,
+            stopSessionLabel: caps.stopSessionLabel,
+            performAction: { action in
+                handleMenuHardwareKeyAction(action)
+            }
+        )
+    }
+
     private func handleMenuHardwareKeyAction(_ action: HardwareKeyAction) {
         guard AppLockPolicy.allows(.keyCommand, isLocked: appLock.isLocked) else { return }
+        let hostID = fastPathRouter.selectedTarget?.hostID ?? nativeHomeStore.selectedHostID
         switch action {
         case .openCommandPalette:
             toggleCommandPaletteIfUnlocked()
         case .openGlobalSearch:
             openGlobalSearchIfUnlocked(initialQuery: nil)
         case .reload:
-            reloadToken &+= 1
+            if isShowingNativeFastPath, let profile = activeProfile {
+                Task {
+                    await nativeHomeStore.refresh(for: profile)
+                    await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
+                    await attentionInboxStore.refresh(for: profile, activeHostID: nativeHomeStore.selectedHostID)
+                }
+            } else {
+                reloadToken &+= 1
+            }
         case .openServerSwitcher:
             openServerSwitcherIfUnlocked()
         case .newWindow:
@@ -3985,10 +4067,70 @@ public struct RootShellView: View {
                   let profile = activeProfile else { return }
             openNewWindow(for: profile)
         case .toggleWorkspaceInspector:
-            guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked),
-                  isShowingNativeFastPath,
-                  fastPathRouter.selectedTarget != nil else { return }
-            workspaceInspectorStore.toggleInspector(isLocked: appLock.isLocked)
+            guard AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked) else { return }
+            if isWideIPadFrameActive {
+                guard IPadWideLayoutPolicy.supportsInspector(for: activeWideIPadToolbarSurface) else { return }
+                workspaceInspectorStore.toggleInspector(isLocked: appLock.isLocked)
+            } else if isShowingNativeFastPath, fastPathRouter.selectedTarget != nil {
+                workspaceInspectorStore.toggleInspector(isLocked: appLock.isLocked)
+            }
+        case .toggleSidebar,
+             .closeTab,
+             .previousTab,
+             .nextTab,
+             .pinActivePreviewTab,
+             .closeOtherTabs,
+             .stopActiveSession:
+            guard isWideIPadFrameActive else { return }
+            wideIPadKeyCommand = IPadWideShellKeyCommand(action: action)
+        case .newTab, .newCodingSession:
+            openNewSessionLauncherIfUnlocked(kind: .codingSession, hostID: hostID, prefillCwd: nil)
+        case .newPocketAgentChat:
+            openNewSessionLauncherIfUnlocked(kind: .pocketAgent, hostID: hostID, prefillCwd: nil)
+        case .openQuickCapture:
+            openNativeQuickCaptureIfUnlocked(hostID: hostID)
+        case .openVoiceMode:
+            if let profile = activeProfile {
+                openVoiceModeOverlay(for: profile, triggerWebStart: !chromeStore.voice.voice.active)
+            }
+        case .openMeetingRecorder:
+            openMeetingRecorderIfUnlocked(hostID: hostID)
+        case .openDiff:
+            if isWideIPadFrameActive {
+                wideIPadKeyCommand = IPadWideShellKeyCommand(action: .openDiff)
+            } else if let diffReq = activeWideIPadToolbarCapabilities.diffRequest {
+                openDiffViewerIfUnlocked(diffReq)
+            }
+        case .openFiles:
+            if isWideIPadFrameActive {
+                wideIPadKeyCommand = IPadWideShellKeyCommand(action: .openFiles)
+            } else if let fileReq = activeWideIPadToolbarCapabilities.fileBrowserRequest {
+                openFileBrowserIfUnlocked(fileReq)
+            }
+        case .openAttentionInbox:
+            openAttentionInboxIfUnlocked(section: nil)
+        case .openActivity:
+            if fastPathRouter.isFastPathEnabled {
+                fastPathRouter.openMissionControl()
+            } else if let profile = activeProfile {
+                let route = FastPathRouteBuilder.agentsHash(serverKind: profile.kind, hostID: hostID)
+                handoffFromFastPathToWebView(hashRoute: route, reason: .route, profile: profile)
+            }
+        case .openOpsConsole:
+            openOpsConsoleIfUnlocked(tab: .cron, hostID: hostID)
+        case .openWorktreeManager:
+            openWorktreeManagerIfUnlocked(hostID: hostID, focusedProjectCwd: nil)
+        case .toggleFullWeb:
+            guard fastPathRouter.isFastPathEnabled else { return }
+            if isWideIPadFrameActive {
+                wideIPadKeyCommand = IPadWideShellKeyCommand(action: .toggleFullWeb)
+            } else if isShowingNativeFastPath, let profile = activeProfile {
+                let route = fastPathRouter.selectedTarget?.fullWebHashRoute
+                    ?? FastPathRouteBuilder.homeHash(hostID: hostID)
+                handoffFromFastPathToWebView(hashRoute: route, reason: .fullWebView, profile: profile)
+            } else if fastPathRouter.canReturnToNativeHome {
+                fastPathRouter.returnToNativeHome()
+            }
         case .lockApp:
             appLock.lockIfEnabled()
         case .forwardToWeb(let payload):

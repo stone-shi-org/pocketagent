@@ -288,7 +288,8 @@ public struct IPadWideToolbarView: View {
             }
         }
         .padding(.horizontal, 14)
-        .frame(height: IPadWideLayoutPolicy.toolbarHeight)
+        .padding(.vertical, 4)
+        .frame(minHeight: IPadWideLayoutPolicy.toolbarHeight)
         .background(Color(.systemBackground))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ipadWide.toolbar")
@@ -309,6 +310,7 @@ public struct IPadWideToolbarView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("ipadWide.toolbar.title")
 
                 if let badge = hostColorBadge, !isLocked {
@@ -373,6 +375,7 @@ public struct IPadWideToolbarView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Capsule())
                 .accessibilityLabel(item.label)
                 .accessibilityHint(item.detail)
                 .accessibilityIdentifier("ipadWide.toolbar.attention.\(item.id)")
@@ -798,6 +801,7 @@ public struct IPadWideToolbarView: View {
         .pocketPointerEffect(.lift, in: Circle())
         .disabled(!isInspectorSupported)
         .accessibilityLabel(isActive ? "Hide Inspector" : "Show Inspector")
+        .accessibilityValue(isActive ? "Shown" : "Hidden")
         .accessibilityIdentifier("ipadWide.toolbar.inspectorButton")
     }
 }

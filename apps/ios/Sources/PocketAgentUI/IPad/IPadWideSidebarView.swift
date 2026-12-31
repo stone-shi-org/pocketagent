@@ -24,6 +24,7 @@ public struct IPadWideSidebarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @ObservedObject public var profileStore: ServerStore
     @ObservedObject public var appLock: AppLockManager
@@ -634,6 +635,7 @@ public struct IPadWideSidebarView: View {
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(true)
                 .disabled(appLock.isLocked)
+                .accessibilityLabel("Filter sidebar")
                 .accessibilityIdentifier("ipadWide.sidebar.searchField")
 
             if !homeStore.searchQuery.isEmpty {
@@ -643,10 +645,14 @@ public struct IPadWideSidebarView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 30)
+                        .frame(
+                            width: IPadWideLayoutPolicy.minTapTargetSize,
+                            height: IPadWideLayoutPolicy.minTapTargetSize
+                        )
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .pocketPointerEffect(.highlight, in: Circle())
                 .accessibilityLabel("Clear search")
                 .accessibilityIdentifier("ipadWide.sidebar.clearSearchButton")
             }
@@ -913,10 +919,19 @@ public struct IPadWideSidebarView: View {
 
     private func toggleSection(_ section: SidebarSection) {
         HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-        if collapsedSections.contains(section) {
-            collapsedSections.remove(section)
+        let update = {
+            if collapsedSections.contains(section) {
+                collapsedSections.remove(section)
+            } else {
+                collapsedSections.insert(section)
+            }
+        }
+        if reduceMotion {
+            update()
         } else {
-            collapsedSections.insert(section)
+            withAnimation(.easeInOut(duration: 0.16)) {
+                update()
+            }
         }
     }
 
@@ -925,7 +940,8 @@ public struct IPadWideSidebarView: View {
         section: SidebarSection,
         showAutoApproveShield: Bool = false
     ) -> some View {
-        Button {
+        let expanded = isSectionExpanded(section)
+        return Button {
             toggleSection(section)
         } label: {
             HStack(spacing: 6) {
@@ -936,7 +952,7 @@ public struct IPadWideSidebarView: View {
                 if showAutoApproveShield {
                     quietAutoApproveShield(accessibilityLabel: "Auto-approve enabled for \(title)")
                 }
-                if !isSectionExpanded(section) {
+                if !expanded {
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
@@ -945,9 +961,14 @@ public struct IPadWideSidebarView: View {
             .padding(.horizontal, 14)
             .padding(.top, 14)
             .padding(.bottom, 4)
+            .frame(minHeight: 36)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        .accessibilityHint(expanded ? "Double-tap to collapse section" : "Double-tap to expand section")
         .listRowInsets(EdgeInsets())
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)

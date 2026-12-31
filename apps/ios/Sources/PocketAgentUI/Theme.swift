@@ -79,6 +79,7 @@ public enum AppMetadata {
 /// Reduce Transparency is enabled.
 public struct PocketGlassSurfaceModifier<S: Shape>: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let shape: S
     private let interactive: Bool
@@ -90,28 +91,44 @@ public struct PocketGlassSurfaceModifier<S: Shape>: ViewModifier {
         self.isDarkSurface = isDarkSurface
     }
 
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
     @ViewBuilder
     public func body(content: Content) -> some View {
         if reduceTransparency {
             content
                 .background(
-                    isDarkSurface ? Color(white: 0.14) : PocketTheme.elevated,
+                    isDarkSurface ? Color(white: isIncreaseContrast ? 0.10 : 0.14) : (isIncreaseContrast ? Color(.systemBackground) : PocketTheme.elevated),
                     in: shape
                 )
                 .overlay(
                     shape.stroke(
-                        isDarkSurface ? Color.white.opacity(0.28) : PocketTheme.borderStrong,
-                        lineWidth: 0.75
+                        isDarkSurface
+                            ? Color.white.opacity(isIncreaseContrast ? 0.65 : 0.28)
+                            : (isIncreaseContrast ? Color(.label).opacity(0.45) : PocketTheme.borderStrong),
+                        lineWidth: isIncreaseContrast ? 1.25 : 0.75
                     )
                 )
                 .shadow(color: .black.opacity(isDarkSurface ? 0.30 : 0.10), radius: 10, x: 0, y: 4)
         } else {
             #if compiler(>=6.2) && os(iOS)
             if #available(iOS 26, *) {
-                if interactive {
-                    content.glassEffect(.regular.interactive(), in: shape)
-                } else {
-                    content.glassEffect(.regular, in: shape)
+                Group {
+                    if interactive {
+                        content.glassEffect(.regular.interactive(), in: shape)
+                    } else {
+                        content.glassEffect(.regular, in: shape)
+                    }
+                }
+                .overlay {
+                    if isIncreaseContrast {
+                        shape.stroke(
+                            isDarkSurface ? Color.white.opacity(0.55) : Color(.label).opacity(0.38),
+                            lineWidth: 1.0
+                        )
+                    }
                 }
             } else {
                 ultraThinFallback(content)
@@ -127,8 +144,10 @@ public struct PocketGlassSurfaceModifier<S: Shape>: ViewModifier {
             .background(.ultraThinMaterial, in: shape)
             .overlay(
                 shape.stroke(
-                    isDarkSurface ? Color.white.opacity(0.24) : Color.white.opacity(0.72),
-                    lineWidth: 0.75
+                    isDarkSurface
+                        ? Color.white.opacity(isIncreaseContrast ? 0.55 : 0.24)
+                        : (isIncreaseContrast ? Color(.label).opacity(0.42) : Color.white.opacity(0.72)),
+                    lineWidth: isIncreaseContrast ? 1.25 : 0.75
                 )
             )
             .overlay(

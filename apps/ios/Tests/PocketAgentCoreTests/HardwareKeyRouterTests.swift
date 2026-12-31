@@ -25,33 +25,61 @@ final class HardwareKeyRouterTests: XCTestCase {
             XCTAssertTrue(spec.wantsPriorityOverSystemBehavior, "Command \(spec.id) should prioritize over system behavior")
         }
 
-        // Verify required Navigation shortcuts: ⌘K, ⌘⇧F, ⌘R, ⌘⇧S, ⌘[
-        let navSpecs = HardwareKeyCatalog.specs(in: .navigation, isPad: true, isLocked: false)
-        XCTAssertEqual(navSpecs.map(\.id), ["cmd-k", "cmd-shift-f", "cmd-r", "cmd-shift-s", "cmd-left-bracket"])
-        XCTAssertEqual(navSpecs.map(\.discoverabilityTitle), [
-            "Quick Search / Command",
-            "Global Search",
-            "Reload",
-            "Server Switcher",
-            "Back",
+        // Verify required Navigation shortcuts: universal (⌘K, ⌘⇧F, ⌘R, ⌘⇧S, ⌘[) + iPad Mac parity
+        let navPhone = HardwareKeyCatalog.specs(in: .navigation, isPad: false, isLocked: false)
+        XCTAssertEqual(navPhone.map(\.id), ["cmd-k", "cmd-shift-f", "cmd-r", "cmd-shift-s", "cmd-left-bracket"])
+        let navPad = HardwareKeyCatalog.specs(in: .navigation, isPad: true, isLocked: false)
+        XCTAssertEqual(navPad.map(\.id), [
+            "cmd-k",
+            "cmd-shift-f",
+            "cmd-r",
+            "cmd-shift-s",
+            "cmd-left-bracket",
+            "cmd-ctrl-s",
+            "cmd-shift-d",
+            "cmd-shift-o",
+            "cmd-shift-i",
+            "cmd-shift-m",
+            "cmd-opt-o",
+            "cmd-opt-w",
         ])
 
-        // Verify required Window shortcuts (iPad only): ⌘N, ⌥⌘I
+        // Verify required Window & Tab shortcuts (iPad only): ⌘N, ⌘T, ⌘W, ⌘⇧[, ⌘⇧], ⌥⌘I
         let windowPad = HardwareKeyCatalog.specs(in: .window, isPad: true, isLocked: false)
-        XCTAssertEqual(windowPad.map(\.id), ["cmd-n", "cmd-opt-i"])
-        XCTAssertEqual(windowPad.map(\.discoverabilityTitle), ["New Window", "Toggle Inspector"])
+        XCTAssertEqual(windowPad.map(\.id), [
+            "cmd-n",
+            "cmd-t",
+            "cmd-w",
+            "cmd-shift-left-bracket",
+            "cmd-shift-right-bracket",
+            "cmd-opt-i",
+        ])
+        XCTAssertEqual(windowPad.map(\.discoverabilityTitle), [
+            "New Window",
+            "New Tab",
+            "Close Tab",
+            "Show Previous Tab",
+            "Show Next Tab",
+            "Toggle Inspector",
+        ])
         XCTAssertTrue(HardwareKeyCatalog.specs(in: .window, isPad: false, isLocked: false).isEmpty)
 
-        // Verify required Session / Terminal shortcuts: Esc, Ctrl+C/D/Z/L/R
-        let sessionSpecs = HardwareKeyCatalog.specs(in: .session, isPad: true, isLocked: false)
-        XCTAssertEqual(sessionSpecs.map(\.id), ["esc", "ctrl-c", "ctrl-d", "ctrl-z", "ctrl-l", "ctrl-r"])
-        XCTAssertEqual(sessionSpecs.map(\.discoverabilityTitle), [
-            "Escape",
-            "Interrupt",
-            "EOF",
-            "Suspend",
-            "Clear",
-            "History Search",
+        // Verify required Session / Terminal shortcuts: universal Esc, Ctrl+C/D/Z/L/R + iPad New actions
+        let sessionPhone = HardwareKeyCatalog.specs(in: .session, isPad: false, isLocked: false)
+        XCTAssertEqual(sessionPhone.map(\.id), ["esc", "ctrl-c", "ctrl-d", "ctrl-z", "ctrl-l", "ctrl-r"])
+        let sessionPad = HardwareKeyCatalog.specs(in: .session, isPad: true, isLocked: false)
+        XCTAssertEqual(sessionPad.map(\.id), [
+            "esc",
+            "ctrl-c",
+            "ctrl-d",
+            "ctrl-z",
+            "ctrl-l",
+            "ctrl-r",
+            "cmd-shift-n",
+            "cmd-opt-n",
+            "cmd-opt-k",
+            "cmd-opt-v",
+            "cmd-opt-r",
         ])
 
         // Verify all 4 native menu groups carry non-empty titles and unique identifiers.
@@ -121,11 +149,13 @@ final class HardwareKeyRouterTests: XCTestCase {
         XCTAssertNil(cmdShiftF.flatMap { router.resolve($0, isLocked: true) })
         XCTAssertEqual(cmdShiftF.flatMap { router.menuGroup(for: $0) }, .navigation)
 
-        // iPhone omits iPad-only Window commands (⌘N, ⌥⌘I).
+        // iPhone omits all iPad-only commands while keeping every universal shortcut intact.
         let phoneCommands = router.keyCommands(action: dummySelector, isPad: false, isLocked: false)
-        XCTAssertFalse(phoneCommands.contains { ($0.propertyList as? String) == "cmd-n" })
-        XCTAssertFalse(phoneCommands.contains { ($0.propertyList as? String) == "cmd-opt-i" })
-        XCTAssertEqual(phoneCommands.count, HardwareKeyCatalog.allSpecs.count - 2)
+        let expectedPhoneCount = HardwareKeyCatalog.allSpecs.filter { !$0.iPadOnly }.count
+        XCTAssertEqual(phoneCommands.count, expectedPhoneCount)
+        for spec in HardwareKeyCatalog.allSpecs where spec.iPadOnly {
+            XCTAssertFalse(phoneCommands.contains { ($0.propertyList as? String) == spec.id })
+        }
 
         // Grouped UIMenus expose PocketAgent, Navigation, Session, and Window cleanly.
         let menus = router.menus(

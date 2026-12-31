@@ -48,6 +48,26 @@ public enum HardwareKeyAction: Equatable, Hashable, Sendable {
     case navigateBack
     case newWindow
     case toggleWorkspaceInspector
+    case toggleSidebar
+    case newTab
+    case closeTab
+    case previousTab
+    case nextTab
+    case pinActivePreviewTab
+    case closeOtherTabs
+    case newCodingSession
+    case newPocketAgentChat
+    case openQuickCapture
+    case openVoiceMode
+    case openMeetingRecorder
+    case openDiff
+    case openFiles
+    case openAttentionInbox
+    case openActivity
+    case openOpsConsole
+    case openWorktreeManager
+    case toggleFullWeb
+    case stopActiveSession
     case openServerSwitcher
     case lockApp
 }
@@ -142,8 +162,71 @@ public enum HardwareKeyCatalog {
             menuGroup: .navigation,
             action: .navigateBack
         ),
+        HardwareKeyCommandSpec(
+            id: "cmd-ctrl-s",
+            input: .character("s"),
+            modifiers: [.command, .control],
+            discoverabilityTitle: "Toggle Sidebar",
+            menuGroup: .navigation,
+            action: .toggleSidebar,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-shift-d",
+            input: .character("d"),
+            modifiers: [.command, .shift],
+            discoverabilityTitle: "View Git Diff",
+            menuGroup: .navigation,
+            action: .openDiff,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-shift-o",
+            input: .character("o"),
+            modifiers: [.command, .shift],
+            discoverabilityTitle: "Browse Workspace Files",
+            menuGroup: .navigation,
+            action: .openFiles,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-shift-i",
+            input: .character("i"),
+            modifiers: [.command, .shift],
+            discoverabilityTitle: "Attention Inbox",
+            menuGroup: .navigation,
+            action: .openAttentionInbox,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-shift-m",
+            input: .character("m"),
+            modifiers: [.command, .shift],
+            discoverabilityTitle: "Activity",
+            menuGroup: .navigation,
+            action: .openActivity,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-opt-o",
+            input: .character("o"),
+            modifiers: [.command, .alternate],
+            discoverabilityTitle: "Ops Console",
+            menuGroup: .navigation,
+            action: .openOpsConsole,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-opt-w",
+            input: .character("w"),
+            modifiers: [.command, .alternate],
+            discoverabilityTitle: "Toggle Full Web View",
+            menuGroup: .navigation,
+            action: .toggleFullWeb,
+            iPadOnly: true
+        ),
 
-        // MARK: Window (iPad)
+        // MARK: Window & Tabs (iPad)
         HardwareKeyCommandSpec(
             id: "cmd-n",
             input: .character("n"),
@@ -151,6 +234,42 @@ public enum HardwareKeyCatalog {
             discoverabilityTitle: "New Window",
             menuGroup: .window,
             action: .newWindow,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-t",
+            input: .character("t"),
+            modifiers: [.command],
+            discoverabilityTitle: "New Tab",
+            menuGroup: .window,
+            action: .newTab,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-w",
+            input: .character("w"),
+            modifiers: [.command],
+            discoverabilityTitle: "Close Tab",
+            menuGroup: .window,
+            action: .closeTab,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-shift-left-bracket",
+            input: .character("["),
+            modifiers: [.command, .shift],
+            discoverabilityTitle: "Show Previous Tab",
+            menuGroup: .window,
+            action: .previousTab,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-shift-right-bracket",
+            input: .character("]"),
+            modifiers: [.command, .shift],
+            discoverabilityTitle: "Show Next Tab",
+            menuGroup: .window,
+            action: .nextTab,
             iPadOnly: true
         ),
         HardwareKeyCommandSpec(
@@ -240,6 +359,51 @@ public enum HardwareKeyCatalog {
                 ctrlKey: true,
                 sequence: "\u{12}"
             ))
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-shift-n",
+            input: .character("n"),
+            modifiers: [.command, .shift],
+            discoverabilityTitle: "New Coding Session",
+            menuGroup: .session,
+            action: .newCodingSession,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-opt-n",
+            input: .character("n"),
+            modifiers: [.command, .alternate],
+            discoverabilityTitle: "New Pocket Agent Chat",
+            menuGroup: .session,
+            action: .newPocketAgentChat,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-opt-k",
+            input: .character("k"),
+            modifiers: [.command, .alternate],
+            discoverabilityTitle: "Quick Capture",
+            menuGroup: .session,
+            action: .openQuickCapture,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-opt-v",
+            input: .character("v"),
+            modifiers: [.command, .alternate],
+            discoverabilityTitle: "Voice Mode",
+            menuGroup: .session,
+            action: .openVoiceMode,
+            iPadOnly: true
+        ),
+        HardwareKeyCommandSpec(
+            id: "cmd-opt-r",
+            input: .character("r"),
+            modifiers: [.command, .alternate],
+            discoverabilityTitle: "Meeting Recorder",
+            menuGroup: .session,
+            action: .openMeetingRecorder,
+            iPadOnly: true
         ),
     ]
 

@@ -262,6 +262,7 @@ public struct IPadUsageDetailPopover: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.primary)
+                .pocketPointerEffect(.highlight, in: Circle())
                 .disabled(appLock.isLocked || usageStore.isLoading)
                 .accessibilityLabel("Refresh Usage")
                 .accessibilityIdentifier("ipadWide.usagePopover.refreshButton")
@@ -269,6 +270,7 @@ public struct IPadUsageDetailPopover: View {
                 Button("Done", action: onDismiss)
                     .font(.body.weight(.semibold))
                     .frame(minHeight: IPadWideLayoutPolicy.minTapTargetSize)
+                    .pocketPointerEffect(.highlight, in: Capsule())
                     .accessibilityIdentifier("ipadWide.usagePopover.doneButton")
             }
             .padding(.horizontal, 16)
@@ -365,7 +367,7 @@ public struct IPadUsageDetailPopover: View {
             }
         }
         .background(Color(.systemBackground))
-        .frame(width: 360, height: 420)
+        .frame(minWidth: 340, idealWidth: 380, maxWidth: 460, minHeight: 380, idealHeight: 440, maxHeight: 560)
         .accessibilityIdentifier("ipadWide.usagePopover")
         .task(id: profile.id) {
             guard AppLockPolicy.allowsUsagePresentation(isLocked: appLock.isLocked) else {

@@ -219,6 +219,7 @@ public final class PocketWebViewController: UIViewController {
     private var onAuthenticatedChanged: ((Bool) -> Void)?
     private var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     private var onRequestNewWindow: (() -> Void)?
+    private var onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)?
 
     private var progressObservation: NSKeyValueObservation?
     private var loadingObservation: NSKeyValueObservation?
@@ -287,7 +288,8 @@ public final class PocketWebViewController: UIViewController {
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
-        onRequestNewWindow: (() -> Void)? = nil
+        onRequestNewWindow: (() -> Void)? = nil,
+        onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)? = nil
     ) {
         self.shellState = shellState
         self.chromeStore = chromeStore
@@ -303,6 +305,7 @@ public final class PocketWebViewController: UIViewController {
         self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
+        self.onShellHardwareKeyAction = onShellHardwareKeyAction
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
@@ -498,7 +501,8 @@ public final class PocketWebViewController: UIViewController {
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)?,
-        onRequestNewWindow: (() -> Void)?
+        onRequestNewWindow: (() -> Void)?,
+        onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)? = nil
     ) {
         if let isLockedProvider {
             self.isLockedProvider = isLockedProvider
@@ -512,6 +516,7 @@ public final class PocketWebViewController: UIViewController {
         self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
+        self.onShellHardwareKeyAction = onShellHardwareKeyAction
     }
 
     /// Releases the script message handler, active downloads, and audio session lease.
@@ -807,8 +812,30 @@ public final class PocketWebViewController: UIViewController {
             navigateBackSafely()
         case .newWindow:
             onRequestNewWindow?()
-        case .toggleWorkspaceInspector:
-            break
+        case .toggleWorkspaceInspector,
+             .toggleSidebar,
+             .newTab,
+             .closeTab,
+             .previousTab,
+             .nextTab,
+             .pinActivePreviewTab,
+             .closeOtherTabs,
+             .newCodingSession,
+             .newPocketAgentChat,
+             .openQuickCapture,
+             .openVoiceMode,
+             .openMeetingRecorder,
+             .openDiff,
+             .openFiles,
+             .openAttentionInbox,
+             .openActivity,
+             .openOpsConsole,
+             .openWorktreeManager,
+             .toggleFullWeb,
+             .stopActiveSession:
+            if !isPresentedAsSheet {
+                onShellHardwareKeyAction?(action)
+            }
         case .openServerSwitcher:
             onOpenServerSwitcher?()
         case .lockApp:

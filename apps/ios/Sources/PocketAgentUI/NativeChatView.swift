@@ -339,9 +339,7 @@ public struct NativeChatView: View {
             let alreadyLoadedSameTarget = chatStore.target?.id == target.id
                 && (!chatStore.timeline.isEmpty || chatStore.isConnectedStream || chatStore.isStreaming)
             if alreadyLoadedSameTarget {
-                if !chatStore.isConnectedStream {
-                    chatStore.handleSceneDidBecomeActive(profile: profile)
-                }
+                await chatStore.resumeOrOpen(target: target, profile: profile)
             } else {
                 await chatStore.open(target: target, profile: profile)
             }

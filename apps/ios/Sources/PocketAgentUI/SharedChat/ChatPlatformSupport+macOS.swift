@@ -63,6 +63,10 @@ extension View {
         buttonStyle(.link)
     }
 
+    func chatPlatformPointerEffect<S: Shape>(lift: Bool = false, in shape: S) -> some View {
+        self
+    }
+
     func chatPlatformFloatingKeyboardLift(composerMaxWidth: CGFloat) -> some View {
         self
     }

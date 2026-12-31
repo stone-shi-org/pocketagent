@@ -32,6 +32,12 @@
  *     `.pa-selection-bar`, `.pa-selection-dock`) mapped via the `WKWebView` screen frame,
  *     exiting non-zero on any collision (PA-397). Pass `--self-test` to verify the engine.
  *
+ *   check-ipad-wide --native=<snapshot.json> --orientation=<portrait|landscape> [--viewport=WxH] [--expect-sidebar=docked|hidden|overlay|any] [--expect-inspector=docked|hidden|any] [--expect-tabs=true|false]
+ *     Validates the redesigned wide iPad layout (PA-442..PA-446) in portrait and landscape:
+ *     zero overlapping toolbar/tab/pane controls, zero clipped or status-bar-colliding
+ *     controls, >= 44x44 pt touch targets on interactive chrome buttons, and clean
+ *     sidebar/inspector docking invariants. Pass `--self-test` to verify the engine.
+ *
  *   write-report --input=<results.json> [--output=apps/ios/build/qa-report/report.json]
  *     Writes the deterministic JSON pass/fail QA report and exits non-zero on failure.
  *
@@ -1245,6 +1251,441 @@ function runOverlapSelfTests() {
 }
 
 // ---------------------------------------------------------------------------
+// Redesigned Wide iPad Layout QA Engine (PA-446)
+// ---------------------------------------------------------------------------
+
+const IPAD_WIDE_TOOLBAR_BUTTON_IDS = new Set([
+  'ipadWide.toolbar.sidebarButton',
+  'ipadWide.toolbar.returnNativeButton',
+  'ipadWide.toolbar.newMenu',
+  'ipadWide.toolbar.diffButton',
+  'ipadWide.toolbar.moreMenu',
+  'ipadWide.toolbar.inspectorButton',
+]);
+
+const IPAD_WIDE_MIN_TAP_PT = 43.5; // 44 pt minus 0.5 pt rounding tolerance
+const IPAD_STATUS_BAR_MIN_Y = 16.0;
+
+function extractIPadWideElements(snapshot) {
+  const byID = new Map();
+  let rootViewport = null;
+
+  function walk(node) {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+
+    const id = String(node.identifier || node.accessibilityIdentifier || node.id || '').trim();
+    const role = String(node.role || node.type || node.elementType || '').toLowerCase();
+    const label = String(node.label || node.name || node.title || '').trim();
+    const rect = extractNodeRect(node);
+
+    if (rect && (role.includes('application') || role.includes('window') || id === 'ipadWide.shell')) {
+      if (!rootViewport || (rect.width * rect.height) > (rootViewport.width * rootViewport.height)) {
+        rootViewport = { width: rect.right, height: rect.bottom };
+      }
+    }
+
+    if (rect && id && (id.startsWith('ipadWide.') || id.startsWith('workspaceSplit.') || id.startsWith('macNativeChat.'))) {
+      const existing = byID.get(id);
+      if (!existing || (rect.width * rect.height) > (existing.rect.width * existing.rect.height)) {
+        byID.set(id, { id, role, label, rect });
+      }
+    }
+
+    const childKeys = ['children', 'elements', 'nodes', 'items', 'subviews'];
+    for (const key of childKeys) {
+      if (Array.isArray(node[key])) {
+        for (const child of node[key]) walk(child);
+      }
+    }
+    if (node.tree) walk(node.tree);
+    if (node.root) walk(node.root);
+  }
+
+  walk(snapshot);
+  return { byID, rootViewport };
+}
+
+function parseViewportFlag(raw, orientation) {
+  if (raw && typeof raw === 'string') {
+    const m = raw.match(/^\s*(\d+(?:\.\d+)?)\s*[xX,]\s*(\d+(?:\.\d+)?)\s*$/);
+    if (m) {
+      return { width: Number(m[1]), height: Number(m[2]) };
+    }
+  }
+  return orientation === 'landscape'
+    ? { width: 1180, height: 820 }
+    : { width: 820, height: 1180 };
+}
+
+function checkIPadWideLayout({
+  nativeSnapshot,
+  orientation = 'portrait',
+  viewport = null,
+  expectSidebar = 'auto',
+  expectInspector = 'any',
+  expectTabs = false,
+  tolerancePx = 1.0,
+}) {
+  const parsedNative = typeof nativeSnapshot === 'string'
+    ? { children: parseAxInspectText(nativeSnapshot) }
+    : (nativeSnapshot || {});
+  const { byID, rootViewport } = extractIPadWideElements(parsedNative);
+  const resolvedViewport = viewport || rootViewport || parseViewportFlag(null, orientation);
+
+  const resolvedExpectSidebar = expectSidebar === 'auto'
+    ? (orientation === 'landscape' ? 'docked' : 'hidden')
+    : expectSidebar;
+
+  const errors = [];
+  const collisions = [];
+  const clipped = [];
+  const undersizedTargets = [];
+
+  // 1. Required toolbar controls
+  const requiredToolbar = [
+    'ipadWide.toolbar.title',
+    'ipadWide.toolbar.newMenu',
+    'ipadWide.toolbar.diffButton',
+    'ipadWide.toolbar.moreMenu',
+  ];
+  for (const id of requiredToolbar) {
+    if (!byID.has(id)) {
+      errors.push(`Missing required wide iPad toolbar element: ${id}`);
+    }
+  }
+  const hasInspectorToggle = byID.has('ipadWide.toolbar.inspectorButton') || byID.has('workspaceSplit.closeButton');
+  if (!hasInspectorToggle) {
+    errors.push('Missing inspector toggle/close control (ipadWide.toolbar.inspectorButton or workspaceSplit.closeButton)');
+  }
+
+  // 2. Orientation-specific sidebar & inspector expectations
+  const sidebarEl = byID.get('ipadWide.sidebar') || null;
+  const sidebarBtn = byID.get('ipadWide.toolbar.sidebarButton') || null;
+  const toolbarEl = byID.get('ipadWide.toolbar') || null;
+  const tabBarEl = byID.get('ipadWide.sessionTabBar') || null;
+  const dockedInspectorEl = byID.get('workspaceSplit.dockedInspector') || null;
+
+  if (resolvedExpectSidebar === 'docked') {
+    if (!sidebarEl) {
+      errors.push('Expected docked sidebar (ipadWide.sidebar) in landscape, but it was not found');
+    }
+  } else if (resolvedExpectSidebar === 'hidden') {
+    if (sidebarEl) {
+      errors.push('Expected sidebar hidden in portrait, but ipadWide.sidebar is visible');
+    }
+    if (!sidebarBtn) {
+      errors.push('Expected sidebar toggle button (ipadWide.toolbar.sidebarButton) when sidebar is hidden');
+    }
+  }
+
+  if (expectInspector === 'docked' && !dockedInspectorEl) {
+    errors.push('Expected docked inspector (workspaceSplit.dockedInspector), but it was not found');
+  } else if (expectInspector === 'hidden' && dockedInspectorEl) {
+    errors.push('Expected inspector hidden, but workspaceSplit.dockedInspector is visible');
+  }
+
+  if (expectTabs && !tabBarEl) {
+    errors.push('Expected session tab bar (ipadWide.sessionTabBar) when 2+ tabs are open');
+  }
+
+  // 3. Collect toolbar sibling controls and check pairwise overlaps
+  const toolbarSiblings = [];
+  for (const [id, entry] of byID.entries()) {
+    if (
+      id.startsWith('ipadWide.toolbar.') &&
+      id !== 'ipadWide.toolbar' &&
+      id !== 'ipadWide.toolbar.subtitle'
+    ) {
+      toolbarSiblings.push(entry);
+    }
+  }
+
+  for (let i = 0; i < toolbarSiblings.length; i++) {
+    for (let j = i + 1; j < toolbarSiblings.length; j++) {
+      const a = toolbarSiblings[i];
+      const b = toolbarSiblings[j];
+      const inter = rectIntersection(a.rect, b.rect, tolerancePx);
+      if (inter) {
+        collisions.push({
+          category: 'toolbar-overlap',
+          firstId: a.id,
+          firstRect: a.rect,
+          secondId: b.id,
+          secondRect: b.rect,
+          overlap: inter,
+        });
+      }
+    }
+  }
+
+  // 4. Docked sidebar vs toolbar controls & docked inspector
+  if (resolvedExpectSidebar === 'docked' && sidebarEl) {
+    for (const ctrl of toolbarSiblings) {
+      const inter = rectIntersection(sidebarEl.rect, ctrl.rect, tolerancePx);
+      if (inter) {
+        collisions.push({
+          category: 'sidebar-vs-toolbar',
+          firstId: sidebarEl.id,
+          firstRect: sidebarEl.rect,
+          secondId: ctrl.id,
+          secondRect: ctrl.rect,
+          overlap: inter,
+        });
+      }
+    }
+    if (dockedInspectorEl) {
+      const inter = rectIntersection(sidebarEl.rect, dockedInspectorEl.rect, tolerancePx);
+      if (inter) {
+        collisions.push({
+          category: 'sidebar-vs-inspector',
+          firstId: sidebarEl.id,
+          firstRect: sidebarEl.rect,
+          secondId: dockedInspectorEl.id,
+          secondRect: dockedInspectorEl.rect,
+          overlap: inter,
+        });
+      }
+    }
+  }
+
+  // 5. Tab bar positioning & tab pill pairwise overlap checks
+  const tabPills = [];
+  for (const [id, entry] of byID.entries()) {
+    if (id.startsWith('ipadWide.sessionTabBar.tab.')) {
+      tabPills.push(entry);
+    }
+  }
+  if (tabBarEl && toolbarEl) {
+    const inter = rectIntersection(toolbarEl.rect, tabBarEl.rect, tolerancePx);
+    if (inter) {
+      collisions.push({
+        category: 'toolbar-vs-tabbar',
+        firstId: toolbarEl.id,
+        firstRect: toolbarEl.rect,
+        secondId: tabBarEl.id,
+        secondRect: tabBarEl.rect,
+        overlap: inter,
+      });
+    }
+  }
+  for (let i = 0; i < tabPills.length; i++) {
+    for (let j = i + 1; j < tabPills.length; j++) {
+      const a = tabPills[i];
+      const b = tabPills[j];
+      const inter = rectIntersection(a.rect, b.rect, tolerancePx);
+      if (inter) {
+        collisions.push({
+          category: 'tab-overlap',
+          firstId: a.id,
+          firstRect: a.rect,
+          secondId: b.id,
+          secondRect: b.rect,
+          overlap: inter,
+        });
+      }
+    }
+  }
+
+  // 6. Viewport clipping & status bar clearance & >= 44x44 pt touch target checks
+  const boundsChecked = [];
+  for (const [id, entry] of byID.entries()) {
+    const r = entry.rect;
+    boundsChecked.push({ id, rect: r });
+
+    const outLeft = r.left < -1.0;
+    const outRight = r.right > resolvedViewport.width + 1.0;
+    const outTop = r.top < -1.0;
+    const outBottom = r.bottom > resolvedViewport.height + 1.0;
+    const hitsStatusBar =
+      (id.startsWith('ipadWide.toolbar.') || id === 'ipadWide.sidebar') &&
+      r.top < IPAD_STATUS_BAR_MIN_Y;
+
+    if (outLeft || outRight || outTop || outBottom || hitsStatusBar) {
+      clipped.push({
+        id,
+        rect: r,
+        viewport: resolvedViewport,
+        reasons: [
+          outLeft ? 'clipped-left' : null,
+          outRight ? 'clipped-right' : null,
+          outTop ? 'clipped-top' : null,
+          outBottom ? 'clipped-bottom' : null,
+          hitsStatusBar ? 'status-bar-overlap' : null,
+        ].filter(Boolean),
+      });
+    }
+
+    const isTapTargetChecked =
+      IPAD_WIDE_TOOLBAR_BUTTON_IDS.has(id) ||
+      id === 'workspaceSplit.closeButton' ||
+      id.startsWith('ipadWide.sessionTabBar.close.');
+
+    if (isTapTargetChecked && (r.width < IPAD_WIDE_MIN_TAP_PT || r.height < IPAD_WIDE_MIN_TAP_PT)) {
+      undersizedTargets.push({
+        id,
+        width: r.width,
+        height: r.height,
+        minRequired: 44,
+      });
+    }
+  }
+
+  return {
+    passed: errors.length === 0 && collisions.length === 0 && clipped.length === 0 && undersizedTargets.length === 0,
+    orientation,
+    viewport: resolvedViewport,
+    expectSidebar: resolvedExpectSidebar,
+    expectInspector,
+    expectTabs,
+    checkedCount: boundsChecked.length,
+    errors,
+    collisions,
+    clipped,
+    undersizedTargets,
+  };
+}
+
+function runIPadWideSelfTests() {
+  // 1. Clean landscape 11-inch iPad (1180x820): docked sidebar + toolbar + tab bar + docked inspector
+  const landscapeClean = checkIPadWideLayout({
+    orientation: 'landscape',
+    viewport: { width: 1180, height: 820 },
+    expectSidebar: 'docked',
+    expectInspector: 'docked',
+    expectTabs: true,
+    nativeSnapshot: {
+      children: [
+        { identifier: 'ipadWide.sidebar', frame: { x: 10, y: 30, width: 288, height: 780 } },
+        { identifier: 'ipadWide.toolbar', frame: { x: 304, y: 24, width: 540, height: 56 } },
+        { identifier: 'ipadWide.toolbar.title', frame: { x: 318, y: 34, width: 220, height: 22 } },
+        { identifier: 'ipadWide.toolbar.newMenu', frame: { x: 640, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.diffButton', frame: { x: 694, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.moreMenu', frame: { x: 740, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.sessionTabBar', frame: { x: 304, y: 80, width: 540, height: 52 } },
+        { identifier: 'ipadWide.sessionTabBar.tab.s1', frame: { x: 320, y: 84, width: 248, height: 44 } },
+        { identifier: 'ipadWide.sessionTabBar.close.s1', frame: { x: 524, y: 84, width: 44, height: 44 } },
+        { identifier: 'ipadWide.sessionTabBar.tab.s2', frame: { x: 572, y: 84, width: 248, height: 44 } },
+        { identifier: 'workspaceSplit.divider', frame: { x: 822, y: 24, width: 44, height: 796 } },
+        { identifier: 'workspaceSplit.dockedInspector', frame: { x: 845, y: 24, width: 335, height: 796 } },
+        { identifier: 'workspaceSplit.closeButton', frame: { x: 1122, y: 30, width: 44, height: 44 } },
+      ],
+    },
+  });
+
+  // 2. Clean portrait 11-inch iPad (820x1180): hidden sidebar + sidebar button + toolbar
+  const portraitClean = checkIPadWideLayout({
+    orientation: 'portrait',
+    viewport: { width: 820, height: 1180 },
+    expectSidebar: 'hidden',
+    expectInspector: 'hidden',
+    nativeSnapshot: {
+      children: [
+        { identifier: 'ipadWide.toolbar', frame: { x: 0, y: 24, width: 820, height: 56 } },
+        { identifier: 'ipadWide.toolbar.sidebarButton', frame: { x: 14, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.title', frame: { x: 68, y: 34, width: 280, height: 22 } },
+        { identifier: 'ipadWide.toolbar.newMenu', frame: { x: 604, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.diffButton', frame: { x: 658, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.moreMenu', frame: { x: 704, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.inspectorButton', frame: { x: 762, y: 30, width: 44, height: 44 } },
+      ],
+    },
+  });
+
+  // 3. Regression: clipped inspector button past right viewport edge -> MUST FAIL
+  const clippedToolbar = checkIPadWideLayout({
+    orientation: 'portrait',
+    viewport: { width: 820, height: 1180 },
+    nativeSnapshot: {
+      children: [
+        { identifier: 'ipadWide.toolbar.sidebarButton', frame: { x: 14, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.title', frame: { x: 68, y: 34, width: 280, height: 22 } },
+        { identifier: 'ipadWide.toolbar.newMenu', frame: { x: 660, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.diffButton', frame: { x: 710, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.moreMenu', frame: { x: 756, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.inspectorButton', frame: { x: 790, y: 30, width: 44, height: 44 } },
+      ],
+    },
+  });
+
+  // 4. Regression: overlapping toolbar controls -> MUST FAIL
+  const overlappingToolbar = checkIPadWideLayout({
+    orientation: 'portrait',
+    viewport: { width: 820, height: 1180 },
+    nativeSnapshot: {
+      children: [
+        { identifier: 'ipadWide.toolbar.sidebarButton', frame: { x: 14, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.title', frame: { x: 68, y: 34, width: 560, height: 22 } },
+        { identifier: 'ipadWide.toolbar.newMenu', frame: { x: 604, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.diffButton', frame: { x: 658, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.moreMenu', frame: { x: 704, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.inspectorButton', frame: { x: 762, y: 30, width: 44, height: 44 } },
+      ],
+    },
+  });
+
+  // 5. Regression: undersized (< 44 pt) tap target -> MUST FAIL
+  const undersizedTap = checkIPadWideLayout({
+    orientation: 'portrait',
+    viewport: { width: 820, height: 1180 },
+    nativeSnapshot: {
+      children: [
+        { identifier: 'ipadWide.toolbar.sidebarButton', frame: { x: 14, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.title', frame: { x: 68, y: 34, width: 240, height: 22 } },
+        { identifier: 'ipadWide.toolbar.newMenu', frame: { x: 604, y: 34, width: 32, height: 32 } },
+        { identifier: 'ipadWide.toolbar.diffButton', frame: { x: 658, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.moreMenu', frame: { x: 704, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.inspectorButton', frame: { x: 762, y: 30, width: 44, height: 44 } },
+      ],
+    },
+  });
+
+  // 6. Regression: docked sidebar colliding with toolbar title -> MUST FAIL
+  const sidebarCollision = checkIPadWideLayout({
+    orientation: 'landscape',
+    viewport: { width: 1180, height: 820 },
+    expectSidebar: 'docked',
+    nativeSnapshot: {
+      children: [
+        { identifier: 'ipadWide.sidebar', frame: { x: 10, y: 30, width: 288, height: 780 } },
+        { identifier: 'ipadWide.toolbar.title', frame: { x: 260, y: 34, width: 220, height: 22 } },
+        { identifier: 'ipadWide.toolbar.newMenu', frame: { x: 960, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.diffButton', frame: { x: 1014, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.moreMenu', frame: { x: 1060, y: 30, width: 44, height: 44 } },
+        { identifier: 'ipadWide.toolbar.inspectorButton', frame: { x: 1120, y: 30, width: 44, height: 44 } },
+      ],
+    },
+  });
+
+  const ok =
+    landscapeClean.passed === true &&
+    portraitClean.passed === true &&
+    clippedToolbar.passed === false &&
+    clippedToolbar.clipped.some((c) => c.id === 'ipadWide.toolbar.inspectorButton' && c.reasons.includes('clipped-right')) &&
+    overlappingToolbar.passed === false &&
+    overlappingToolbar.collisions.some((c) => c.category === 'toolbar-overlap') &&
+    undersizedTap.passed === false &&
+    undersizedTap.undersizedTargets.some((u) => u.id === 'ipadWide.toolbar.newMenu') &&
+    sidebarCollision.passed === false &&
+    sidebarCollision.collisions.some((c) => c.category === 'sidebar-vs-toolbar');
+
+  return {
+    passed: ok,
+    cases: {
+      landscapeClean: landscapeClean.passed,
+      portraitClean: portraitClean.passed,
+      clippedToolbarDetected: !clippedToolbar.passed,
+      overlappingToolbarDetected: !overlappingToolbar.passed,
+      undersizedTapDetected: !undersizedTap.passed,
+      sidebarCollisionDetected: !sidebarCollision.passed,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Zero-dependency 8-bit PNG Decoder & Pixel Region Inspector
 // ---------------------------------------------------------------------------
 
@@ -1499,7 +1940,15 @@ PocketAgent x86sim Automated Visual & UI Regression Runbook (PA-365)
         asserting ZERO bounding-box collisions between shell.returnToNativeHomePill / dock.container,
         web .topbar, .tab-bar, detached .floating-sidebar-panel, and Notes .pa-selection-bar/.pa-selection-dock
         across iphone and ipad (portrait & landscape). Then toggle Fast-Path back OFF.
-   g) App Lock ON (with sim_biometric enroll/match):
+   g) Redesigned Wide iPad Layout Checks in Both Orientations (PA-446):
+      - On ipad (portrait 820x1180 and landscapeLeft 1180x820 -> return to portrait):
+        * Verify fresh iPad install lands in the native wide layout (Fast-Path on by default on iPad only).
+        * Capture snapshot(json=true) in portrait (sidebar hidden) and landscape (sidebar docked,
+          and with docked inspector + 2+ open session tabs) and run:
+            node apps/ios/scripts/x86sim-qa.mjs check-ipad-wide --native=<snap.json> --orientation=<portrait|landscape> [--expect-inspector=docked] [--expect-tabs=true]
+          asserting ZERO overlapping controls, ZERO clipped or status-bar-colliding controls,
+          and >= 44x44 pt touch targets on every toolbar & tab close control.
+   h) App Lock ON (with sim_biometric enroll/match):
       - sim_biometric(action="enroll"), enable switcher.appLockToggle, confirm with sim_biometric(action="match").
       - Background/relaunch app -> assert lock.screen covers full viewport (inspect-png --expect=lock-screen),
         chrome overlays hidden, window title redacted to "PocketAgent".
@@ -1629,6 +2078,33 @@ async function main() {
       break;
     }
 
+    case 'check-ipad-wide': {
+      if (flags['self-test']) {
+        const result = runIPadWideSelfTests();
+        console.log(JSON.stringify(result, null, 2));
+        if (!result.passed) process.exitCode = 1;
+        break;
+      }
+      if (!flags.native) {
+        throw new Error(
+          'Usage: x86sim-qa.mjs check-ipad-wide --native=<snapshot.json> --orientation=<portrait|landscape> [--viewport=WxH] [--expect-sidebar=docked|hidden|overlay|any] [--expect-inspector=docked|hidden|any] [--expect-tabs=true|false] OR --self-test'
+        );
+      }
+      const orientation = flags.orientation || 'portrait';
+      const result = checkIPadWideLayout({
+        nativeSnapshot: loadNativeSnapshotFile(flags.native),
+        orientation,
+        viewport: flags.viewport ? parseViewportFlag(flags.viewport, orientation) : null,
+        expectSidebar: flags['expect-sidebar'] || 'auto',
+        expectInspector: flags['expect-inspector'] || 'any',
+        expectTabs: flags['expect-tabs'] === 'true' || flags['expect-tabs'] === true,
+        tolerancePx: flags.tolerance ? Number(flags.tolerance) : 1.0,
+      });
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.passed) process.exitCode = 1;
+      break;
+    }
+
     case 'write-report':
       writeReport(flags);
       break;
@@ -1657,7 +2133,7 @@ async function main() {
     }
 
     default:
-      throw new Error(`Unknown subcommand "${command}". Use: start-server | probes | inspect-png | check-leaks | check-overlaps | write-report | runbook | run`);
+      throw new Error(`Unknown subcommand "${command}". Use: start-server | probes | inspect-png | check-leaks | check-overlaps | check-ipad-wide | write-report | runbook | run`);
   }
 }
 

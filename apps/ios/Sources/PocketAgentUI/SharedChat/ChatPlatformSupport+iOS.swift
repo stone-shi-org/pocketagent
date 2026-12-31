@@ -68,6 +68,12 @@ extension View {
             .foregroundStyle(Color.accentColor)
     }
 
+    func chatPlatformPointerEffect<S: Shape>(lift: Bool = false, in shape: S) -> some View {
+        self
+            .contentShape(.hoverEffect, shape)
+            .hoverEffect(lift ? .lift : .highlight)
+    }
+
     /// Adds extra bottom clearance strictly when an undocked (floating or split) iPad
     /// keyboard overlaps the bottom composer area. When a standard docked keyboard is
     /// shown, SwiftUI's `.safeAreaInset(edge: .bottom)` already lifts the composer so
@@ -309,13 +315,23 @@ enum ChatPlatformFilePanels {
 
         let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
         if let popover = activity.popoverPresentationController {
+            let safeInsets = presenter.view.safeAreaInsets
+            let anchor = ExternalDisplayLayout.centeredPopoverAnchor(
+                boundsWidth: Double(presenter.view.bounds.width),
+                boundsHeight: Double(presenter.view.bounds.height),
+                safeTop: Double(safeInsets.top),
+                safeBottom: Double(safeInsets.bottom),
+                safeLeading: Double(safeInsets.left),
+                safeTrailing: Double(safeInsets.right)
+            )
             popover.sourceView = presenter.view
             popover.sourceRect = CGRect(
-                x: presenter.view.bounds.midX,
-                y: presenter.view.bounds.minY + 60,
-                width: 1,
-                height: 1
+                x: anchor.x,
+                y: anchor.y,
+                width: anchor.width,
+                height: anchor.height
             )
+            popover.permittedArrowDirections = []
         }
         activity.completionWithItemsHandler = { _, completed, _, error in
             try? FileManager.default.removeItem(at: tempDir)

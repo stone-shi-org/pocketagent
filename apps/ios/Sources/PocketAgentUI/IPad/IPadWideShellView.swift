@@ -6,6 +6,18 @@ import UIKit
 
 // MARK: - Wide iPad Mac-Style Shell Frame (PA-443)
 
+/// One-shot hardware keyboard command routed from `RootShellView` / `PocketAgentMenuCommands`
+/// into `IPadWideShellView` (sidebar toggle, tab cycling/closing, Diff/Files, Full Web, Stop).
+public struct IPadWideShellKeyCommand: Equatable, Sendable {
+    public let id: UUID
+    public let action: HardwareKeyAction
+
+    public init(id: UUID = UUID(), action: HardwareKeyAction) {
+        self.id = id
+        self.action = action
+    }
+}
+
 /// Top-level frame for regular-width iPad windows when Native Fast-Path is active
 /// (PA-443).
 ///
@@ -53,6 +65,7 @@ public struct IPadWideShellView: View {
     public let isMultiWindowSupported: Bool
     public let hasModalOverlay: Bool
     public let isShowingFullWeb: Bool
+    public let externalKeyCommand: IPadWideShellKeyCommand?
 
     public let onDockedLeadingInsetChanged: (CGFloat) -> Void
     public let onDockedTrailingInsetChanged: (CGFloat) -> Void
@@ -104,6 +117,7 @@ public struct IPadWideShellView: View {
     @State private var rateLimitScheduledSuccess = false
     @State private var isCancellingWakeTimer = false
     @State private var isUpdatingDocWorkspace = false
+    @State private var lastHandledExternalKeyCommandID: UUID?
 
     // Coordination tokens forwarded into embedded views when triggered from the one-row More menu
     @State private var chatCopyTranscriptToken = 0
@@ -137,6 +151,7 @@ public struct IPadWideShellView: View {
         isMultiWindowSupported: Bool,
         hasModalOverlay: Bool,
         isShowingFullWeb: Bool,
+        externalKeyCommand: IPadWideShellKeyCommand? = nil,
         onDockedLeadingInsetChanged: @escaping (CGFloat) -> Void,
         onDockedTrailingInsetChanged: @escaping (CGFloat) -> Void = { _ in },
         onReloadWebView: @escaping () -> Void,
@@ -187,6 +202,7 @@ public struct IPadWideShellView: View {
         self.isMultiWindowSupported = isMultiWindowSupported
         self.hasModalOverlay = hasModalOverlay
         self.isShowingFullWeb = isShowingFullWeb
+        self.externalKeyCommand = externalKeyCommand
         self.onDockedLeadingInsetChanged = onDockedLeadingInsetChanged
         self.onDockedTrailingInsetChanged = onDockedTrailingInsetChanged
         self.onReloadWebView = onReloadWebView
@@ -562,6 +578,8 @@ public struct IPadWideShellView: View {
                 }
                 .padding(.leading, dockedInset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilitySortPriority(1)
+                .accessibilityHidden(isOverlayMode && isSidebarOpen)
                 .animation(
                     reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.88),
                     value: dockedInset
@@ -677,6 +695,7 @@ public struct IPadWideShellView: View {
                             : nil
                     )
                     .transition(reduceMotion ? .opacity : .move(edge: .leading))
+                    .accessibilitySortPriority(2)
                     .zIndex(20)
                 }
             }
@@ -699,9 +718,17 @@ public struct IPadWideShellView: View {
                 containerSize = size
                 sidebarVisibility.applyDockCapability(canDockSidebar: canDockSidebar)
                 reportDockedInset(containerSize: size)
-                if tabStore.activeTab == nil, let existing = router.selectedTarget, !appLock.isLocked {
-                    _ = tabStore.openPreview(existing)
+                if let existing = router.selectedTarget, !appLock.isLocked {
+                    if tabStore.activeTarget != existing {
+                        _ = tabStore.openPermanent(existing)
+                    }
                 }
+            }
+            .onChange(of: externalKeyCommand) { _, command in
+                guard let command,
+                      command.id != lastHandledExternalKeyCommandID else { return }
+                lastHandledExternalKeyCommandID = command.id
+                handleExternalKeyAction(command.action)
             }
             .onChange(of: size) { _, newSize in
                 containerSize = newSize
@@ -1334,6 +1361,7 @@ public struct IPadWideShellView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .frame(minHeight: IPadWideLayoutPolicy.minTapTargetSize)
+                .pocketPointerEffect(.lift, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityIdentifier("ipadWide.emptyDetail.newSessionButton")
 
                 Button {
@@ -1343,6 +1371,7 @@ public struct IPadWideShellView: View {
                 }
                 .buttonStyle(.bordered)
                 .frame(minHeight: IPadWideLayoutPolicy.minTapTargetSize)
+                .pocketPointerEffect(.lift, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityIdentifier("ipadWide.emptyDetail.activityButton")
 
                 Button {
@@ -1352,6 +1381,7 @@ public struct IPadWideShellView: View {
                 }
                 .buttonStyle(.bordered)
                 .frame(minHeight: IPadWideLayoutPolicy.minTapTargetSize)
+                .pocketPointerEffect(.lift, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityIdentifier("ipadWide.emptyDetail.inboxButton")
             }
         }
@@ -1406,6 +1436,79 @@ public struct IPadWideShellView: View {
     }
 
     // MARK: - Helpers
+
+    private func handleExternalKeyAction(_ action: HardwareKeyAction) {
+        guard AppLockPolicy.allows(.keyCommand, isLocked: appLock.isLocked) else { return }
+        let caps = toolbarCapabilities
+        let inspectorSupported = IPadWideLayoutPolicy.supportsInspector(for: caps.surface)
+        switch action {
+        case .toggleSidebar:
+            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+            toggleSidebarAnimated()
+        case .closeTab:
+            guard let activeID = tabStore.state.activeTabID else { return }
+            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+            requestCloseTab(id: activeID)
+        case .closeOtherTabs:
+            guard let activeID = tabStore.state.activeTabID,
+                  tabStore.state.tabs.count >= 2 else { return }
+            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+            requestCloseOtherTabs(keeping: activeID)
+        case .previousTab:
+            guard tabStore.state.tabs.count >= 2 else { return }
+            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+            _ = tabStore.selectPreviousTab()
+            syncRouterToActiveTab()
+        case .nextTab:
+            guard tabStore.state.tabs.count >= 2 else { return }
+            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+            _ = tabStore.selectNextTab()
+            syncRouterToActiveTab()
+        case .pinActivePreviewTab:
+            guard let activeTab = tabStore.state.activeTab, activeTab.isPreview else { return }
+            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+            _ = tabStore.pinPreviewTab(id: activeTab.id)
+        case .openDiff:
+            guard let diffReq = caps.diffRequest else { return }
+            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+            if inspectorSupported {
+                inspectorStore.openInspector(
+                    tab: diffReq.initialTab == .artifacts ? .artifacts : .diff,
+                    isLocked: appLock.isLocked
+                )
+            } else {
+                onOpenDiffViewer(diffReq)
+            }
+        case .openFiles:
+            guard let fileReq = caps.fileBrowserRequest else { return }
+            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+            if inspectorSupported {
+                inspectorStore.openInspector(tab: .code, isLocked: appLock.isLocked)
+            } else {
+                onOpenFileBrowser(fileReq)
+            }
+        case .toggleFullWeb:
+            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+            if caps.canOpenFullWeb {
+                let reason: WebViewHandoffReason = {
+                    switch caps.surface {
+                    case .terminal: return .terminal
+                    case .notes: return .notes
+                    default: return .fullWebView
+                    }
+                }()
+                onOpenWebRoute(currentFullWebRoute, reason)
+            } else if caps.canReturnToNativeHome {
+                router.returnToNativeHome()
+            }
+        case .stopActiveSession:
+            guard caps.canStopSession,
+                  !(chatStore.isStoppingSession || terminalStore.isStopping) else { return }
+            confirmingStopActiveSession = true
+        default:
+            break
+        }
+    }
 
     private func toggleSidebarAnimated() {
         if reduceMotion {

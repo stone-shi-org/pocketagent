@@ -937,7 +937,7 @@ public final class MacSessionTabStore: ObservableObject {
             )
         }
         chatStores[tabID] = store
-        observeStore(store, for: tabID)
+        observeChatStore(store, for: tabID)
         let resumeToken = store.$isResumingSession
             .removeDuplicates()
             .dropFirst()
@@ -1018,7 +1018,7 @@ public final class MacSessionTabStore: ObservableObject {
         store.configureNetworkOnlineProvider(networkOnlineProvider)
         store.onUnauthorized = onUnauthorized
         terminalStores[tabID] = store
-        observeStore(store, for: tabID)
+        observeTerminalStore(store, for: tabID)
         return store
     }
 
@@ -1063,6 +1063,38 @@ public final class MacSessionTabStore: ObservableObject {
         return store
     }
 
+    private func observeChatStore(_ store: NativeChatStore, for tabID: String) {
+        let lastBox = MacTabChromeSignatureBox(MacTabChatChromeSignature(store: store))
+        let token = store.objectWillChange.sink { [weak self, weak store] _ in
+            guard let self, let store else { return }
+            Task { @MainActor [weak self, weak store] in
+                guard let self, let store else { return }
+                let next = MacTabChatChromeSignature(store: store)
+                if next != lastBox.value {
+                    lastBox.value = next
+                    self.objectWillChange.send()
+                }
+            }
+        }
+        storeCancellables[tabID, default: []].append(token)
+    }
+
+    private func observeTerminalStore(_ store: NativeTerminalStore, for tabID: String) {
+        let lastBox = MacTabChromeSignatureBox(MacTabTerminalChromeSignature(store: store))
+        let token = store.objectWillChange.sink { [weak self, weak store] _ in
+            guard let self, let store else { return }
+            Task { @MainActor [weak self, weak store] in
+                guard let self, let store else { return }
+                let next = MacTabTerminalChromeSignature(store: store)
+                if next != lastBox.value {
+                    lastBox.value = next
+                    self.objectWillChange.send()
+                }
+            }
+        }
+        storeCancellables[tabID, default: []].append(token)
+    }
+
     private func observeStore<Store: ObservableObject>(_ store: Store, for tabID: String)
     where Store.ObjectWillChangePublisher == ObservableObjectPublisher {
         let token = store.objectWillChange.sink { [weak self] _ in
@@ -1072,12 +1104,130 @@ public final class MacSessionTabStore: ObservableObject {
     }
 
     private func bindFallbackStoreObservations() {
+        let lastFallbackChat = MacTabChromeSignatureBox(MacTabChatChromeSignature(store: fallbackChatStore))
+        let lastFallbackTerminal = MacTabChromeSignatureBox(MacTabTerminalChromeSignature(store: fallbackTerminalStore))
         fallbackCancellables = [
-            fallbackChatStore.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
-            fallbackTerminalStore.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
+            fallbackChatStore.objectWillChange.sink { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let next = MacTabChatChromeSignature(store: self.fallbackChatStore)
+                    if next != lastFallbackChat.value {
+                        lastFallbackChat.value = next
+                        self.objectWillChange.send()
+                    }
+                }
+            },
+            fallbackTerminalStore.objectWillChange.sink { [weak self] _ in
+                guard let self else { return }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let next = MacTabTerminalChromeSignature(store: self.fallbackTerminalStore)
+                    if next != lastFallbackTerminal.value {
+                        lastFallbackTerminal.value = next
+                        self.objectWillChange.send()
+                    }
+                }
+            },
             fallbackNotesStore.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
             fallbackAnnotationsStore.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
             fallbackDocWorkspacesStore.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() },
         ]
+    }
+}
+
+@MainActor
+private final class MacTabChromeSignatureBox<Value: Equatable> {
+    var value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+/// Lightweight chrome-only fingerprint for pooled `NativeChatStore`s so high-frequency
+/// streaming tokens (`streamTick` / `timeline` text deltas) and composer keystrokes
+/// (`draftText`) do not trigger outer shell, toolbar, or tab-bar re-renders when up to
+/// 10 tabs are open (PA-446).
+private struct MacTabChatChromeSignature: Equatable, Sendable {
+    let targetID: String?
+    let isStreaming: Bool
+    let pendingApprovalsCount: Int
+    let pendingBrowserHelpsCount: Int
+    let isConnectedStream: Bool
+    let isReconnecting: Bool
+    let sessionIsLive: Bool
+    let isLoadingHistory: Bool
+    let isStoppingSession: Bool
+    let isResumingSession: Bool
+    let sessionMetadata: NativeChatSessionMetadata?
+    let plannerMetadata: NativeChatPlannerMetadata?
+    let effectiveModeID: String?
+    let availableModesCount: Int
+    let availableModelsCount: Int
+    let activeModelID: String?
+    let sharedBrowser: NativeChatSharedBrowserScope?
+    let artifactsSupported: Bool
+    let artifactsTotalCount: Int
+    let primaryArtifactCount: Int
+    let observedSpendSummary: NativeUsageSpendBreakdown?
+    let hasTimelineItems: Bool
+    let contextUsage: NativeContextUsage?
+    let backgroundTasksCount: Int
+    let touchedFilesCount: Int
+    let attachedDocWorkspace: NativeChatAttachedDocWorkspace?
+    let effectiveRateLimit: NativeRateLimitInfo?
+
+    @MainActor
+    init(store: NativeChatStore) {
+        self.targetID = store.target?.id
+        self.isStreaming = store.isStreaming
+        self.pendingApprovalsCount = store.pendingApprovals.count
+        self.pendingBrowserHelpsCount = store.pendingBrowserHelps.count
+        self.isConnectedStream = store.isConnectedStream
+        self.isReconnecting = store.isReconnecting
+        self.sessionIsLive = store.sessionIsLive
+        self.isLoadingHistory = store.isLoadingHistory
+        self.isStoppingSession = store.isStoppingSession
+        self.isResumingSession = store.isResumingSession
+        self.sessionMetadata = store.sessionMetadata
+        self.plannerMetadata = store.plannerMetadata
+        self.effectiveModeID = store.effectiveModeID
+        self.availableModesCount = store.availableModes.count
+        self.availableModelsCount = store.availableModels.count
+        self.activeModelID = store.activeModelID
+        self.sharedBrowser = store.sharedBrowser
+        self.artifactsSupported = store.artifactsSupported
+        self.artifactsTotalCount = store.artifactsTotalCount
+        self.primaryArtifactCount = store.primaryArtifactCount
+        self.observedSpendSummary = store.observedSpendSummary
+        self.hasTimelineItems = !store.timeline.isEmpty
+        self.contextUsage = store.contextUsage
+        self.backgroundTasksCount = store.backgroundTasks.count
+        self.touchedFilesCount = store.touchedFiles.count
+        self.attachedDocWorkspace = store.attachedDocWorkspace
+        self.effectiveRateLimit = store.effectiveRateLimit
+    }
+}
+
+/// Lightweight chrome-only fingerprint for pooled `NativeTerminalStore`s so 60-120 Hz
+/// PTY `bufferRevision` updates never re-render the outer shell or tab strip (PA-446).
+private struct MacTabTerminalChromeSignature: Equatable, Sendable {
+    let activeSessionID: String?
+    let title: String
+    let cwd: String
+    let sessionStatus: String
+    let isStopping: Bool
+    let skipPermissionsEnabled: Bool
+    let isSelectionModeActive: Bool
+    let connectionState: NativeTerminalConnectionState
+
+    @MainActor
+    init(store: NativeTerminalStore) {
+        self.activeSessionID = store.activeSessionID
+        self.title = store.title
+        self.cwd = store.cwd
+        self.sessionStatus = store.sessionStatus
+        self.isStopping = store.isStopping
+        self.skipPermissionsEnabled = store.skipPermissionsEnabled
+        self.isSelectionModeActive = store.isSelectionModeActive
+        self.connectionState = store.connectionState
     }
 }

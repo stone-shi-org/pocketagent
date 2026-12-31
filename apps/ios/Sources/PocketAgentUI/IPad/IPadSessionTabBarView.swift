@@ -33,6 +33,7 @@ public struct IPadSessionTabBarView: View {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @ObservedObject public var tabStore: MacSessionTabStore
     @ObservedObject public var homeStore: NativeHomeStore
@@ -128,9 +129,12 @@ public struct IPadSessionTabBarView: View {
         let showHostLabels = tabStore.state.spansMultipleHosts
         let unsaved = unsavedNoteSnapshot
 
+        let tabTrackHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 54 : 44
+        let barTotalHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 62 : IPadWideLayoutPolicy.tabBarHeight
+
         VStack(spacing: 0) {
             GeometryReader { geo in
-                let useEqualDistribution = tabs.count <= 3 && geo.size.width >= 360
+                let useEqualDistribution = tabs.count <= 3 && geo.size.width >= 360 && !dynamicTypeSize.isAccessibilitySize
 
                 Group {
                     if useEqualDistribution {
@@ -196,7 +200,7 @@ public struct IPadSessionTabBarView: View {
                         .strokeBorder(trackBorderColor, lineWidth: isIncreaseContrast ? 1.0 : 0.5)
                 )
             }
-            .frame(height: 44)
+            .frame(height: tabTrackHeight)
             .padding(.horizontal, 14)
             .padding(.top, 2)
             .padding(.bottom, 5)
@@ -205,8 +209,9 @@ public struct IPadSessionTabBarView: View {
             Divider()
                 .opacity(isIncreaseContrast ? 0.9 : 0.45)
         }
-        .frame(height: IPadWideLayoutPolicy.tabBarHeight)
+        .frame(height: barTotalHeight)
         .accessibilityElement(children: .contain)
+        .accessibilityLabel("Open tabs")
         .accessibilityIdentifier("ipadWide.sessionTabBar")
         .onChange(of: isLocked) { _, locked in
             if locked {
@@ -304,6 +309,7 @@ public struct IPadSessionTabBarView: View {
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(a11yLabel)
+            .accessibilityValue("Tab \(index + 1) of \(allTabs.count)")
             .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
             .accessibilityHint(tab.isPreview ? "Double-tap to keep tab open" : "Switch to tab")
 
@@ -335,6 +341,7 @@ public struct IPadSessionTabBarView: View {
                     width: IPadWideLayoutPolicy.minTapTargetSize,
                     height: IPadWideLayoutPolicy.minTapTargetSize
                 )
+                .pocketPointerEffect(.highlight, in: Circle())
                 .accessibilityLabel(isDirty ? "Close \(title), unsaved edits" : "Close \(title)")
                 .accessibilityIdentifier("ipadWide.sessionTabBar.close.\(tab.id)")
             }

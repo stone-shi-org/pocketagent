@@ -39,6 +39,7 @@ public struct WebShellView: View {
     public var onAuthenticatedChanged: ((Bool) -> Void)?
     public var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     public var onRequestNewWindow: (() -> Void)?
+    public var onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)?
 
     public init(
         profile: ServerProfile,
@@ -67,7 +68,8 @@ public struct WebShellView: View {
         onTerminalTextCaptured: ((String) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
-        onRequestNewWindow: (() -> Void)? = nil
+        onRequestNewWindow: (() -> Void)? = nil,
+        onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)? = nil
     ) {
         self.profile = profile
         self.initialURL = initialURL
@@ -96,6 +98,7 @@ public struct WebShellView: View {
         self.onAuthenticatedChanged = onAuthenticatedChanged
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
+        self.onShellHardwareKeyAction = onShellHardwareKeyAction
     }
 
     private var shouldShowLaunchSkeleton: Bool {
@@ -131,7 +134,8 @@ public struct WebShellView: View {
                 onTerminalTextCaptured: onTerminalTextCaptured,
                 onAuthenticatedChanged: onAuthenticatedChanged,
                 onOpenWindow: onOpenWindow,
-                onRequestNewWindow: onRequestNewWindow
+                onRequestNewWindow: onRequestNewWindow,
+                onShellHardwareKeyAction: onShellHardwareKeyAction
             )
             .ignoresSafeArea(.keyboard)
 
@@ -177,6 +181,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let onAuthenticatedChanged: ((Bool) -> Void)?
     let onOpenWindow: ((WindowLaunchRequest) -> Void)?
     let onRequestNewWindow: (() -> Void)?
+    let onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)?
 
     final class Coordinator {
         var lastProfileID: UUID?
@@ -232,7 +237,8 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onOpenDiffViewer: onOpenDiffViewer,
             onAuthenticatedChanged: onAuthenticatedChanged,
             onOpenWindow: onOpenWindow,
-            onRequestNewWindow: onRequestNewWindow
+            onRequestNewWindow: onRequestNewWindow,
+            onShellHardwareKeyAction: onShellHardwareKeyAction
         )
         controller.setLocked(isLocked)
         context.coordinator.lastProfileID = profile.id
@@ -267,7 +273,8 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onOpenDiffViewer: onOpenDiffViewer,
             onAuthenticatedChanged: onAuthenticatedChanged,
             onOpenWindow: onOpenWindow,
-            onRequestNewWindow: onRequestNewWindow
+            onRequestNewWindow: onRequestNewWindow,
+            onShellHardwareKeyAction: onShellHardwareKeyAction
         )
 
         if context.coordinator.lastIsLocked != isLocked {
