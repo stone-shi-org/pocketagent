@@ -2517,7 +2517,7 @@ extension PocketWebViewController: WKNavigationDelegate {
         if let activeProfileID {
             onDidFinishLoad?(activeProfileID, Date())
         }
-        syncNativeDockAttribute(visible: chromeStore?.dock.shouldReserveBottomInset ?? false)
+        syncNativeDockAttribute(visible: chromeStore?.shouldReserveDockBottomInset ?? false)
         syncTerminalMacroBarAttribute(visible: chromeStore?.isTerminalMacroBarVisible ?? false)
         applyWindowSceneTitle()
         revealAfterFirstPaint()

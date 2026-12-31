@@ -1,6 +1,8 @@
 #if canImport(UIKit)
 import CoreGraphics
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 @testable import PocketAgentCore
 @testable import PocketAgentUI
@@ -481,6 +483,93 @@ final class IPadWideShellTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(IPadWideLayoutPolicy.minTapTargetSize, 44)
         XCTAssertGreaterThanOrEqual(IPadWideLayoutPolicy.toolbarHeight, 44)
         XCTAssertGreaterThan(IPadWideLayoutPolicy.sidebarTopPadding, 0)
+    }
+
+    // MARK: - Round 1 Rework Invariants (Wide Dock Suppression & Adaptive Theme)
+
+    func testWideLayoutDockSuppressionClearsEffectiveDockAndNotifiesWebBridge() {
+        let store = NativeChromeStore(isIPad: true, isPresentedAsSheet: false, isLocked: false)
+        defer { store.teardown() }
+
+        var emittedVisibility: [Bool] = []
+        store.onDockVisibilityChanged = { visible in
+            emittedVisibility.append(visible)
+        }
+
+        store.setAuthenticated(true)
+        store.applyNavState(NavStateSyncPayload(
+            routeKind: .home,
+            isHub: false,
+            activeTab: .home,
+            pendingApprovals: 0,
+            runningAgents: 0,
+            showDock: true
+        ))
+        XCTAssertTrue(store.isEffectiveDockVisible)
+        XCTAssertTrue(store.shouldReserveDockBottomInset)
+        XCTAssertEqual(emittedVisibility, [true])
+
+        // Entering wide iPad layout suppresses dock visibility and clears data-native-dock
+        store.setDockSuppressedForWideLayout(true)
+        XCTAssertFalse(store.isEffectiveDockVisible)
+        XCTAssertFalse(store.shouldReserveDockBottomInset)
+        XCTAssertEqual(emittedVisibility, [true, false])
+
+        // Subsequent web nav syncs while wide must NOT re-enable the bottom dock inset
+        store.applyNavState(NavStateSyncPayload(
+            routeKind: .agents,
+            isHub: false,
+            activeTab: .agents,
+            pendingApprovals: 1,
+            runningAgents: 2,
+            showDock: true
+        ))
+        XCTAssertFalse(store.isEffectiveDockVisible)
+        XCTAssertFalse(store.shouldReserveDockBottomInset)
+        XCTAssertEqual(emittedVisibility, [true, false])
+
+        // Leaving wide layout (e.g. Slide Over / compact) restores bottom dock + inset
+        store.setDockSuppressedForWideLayout(false)
+        XCTAssertTrue(store.isEffectiveDockVisible)
+        XCTAssertTrue(store.shouldReserveDockBottomInset)
+        XCTAssertEqual(emittedVisibility, [true, false, true])
+    }
+
+    func testPocketThemeAdaptsBetweenLightAndDarkWithoutChangingLightPalette() {
+        let lightTraits = UITraitCollection(userInterfaceStyle: .light)
+        let darkTraits = UITraitCollection(userInterfaceStyle: .dark)
+
+        func rgba(_ color: UIColor, traits: UITraitCollection) -> (CGFloat, CGFloat, CGFloat) {
+            var r: CGFloat = 0
+            var g: CGFloat = 0
+            var b: CGFloat = 0
+            var a: CGFloat = 0
+            color.resolvedColor(with: traits).getRed(&r, green: &g, blue: &b, alpha: &a)
+            return (r, g, b)
+        }
+
+        // Light mode preserves exact pre-redesign hex values (iPhone & compact iPad unchanged)
+        let lightBg = rgba(UIColor(PocketTheme.background), traits: lightTraits)
+        XCTAssertEqual(lightBg.0, 1.0, accuracy: 0.005)
+        XCTAssertEqual(lightBg.1, 1.0, accuracy: 0.005)
+        XCTAssertEqual(lightBg.2, 1.0, accuracy: 0.005)
+
+        let lightText = rgba(UIColor(PocketTheme.text), traits: lightTraits)
+        XCTAssertLessThan(lightText.0, 0.1)
+
+        // Dark mode uses dark surfaces and high-contrast light text
+        let darkBg = rgba(UIColor(PocketTheme.background), traits: darkTraits)
+        XCTAssertLessThan(darkBg.0, 0.2)
+        XCTAssertLessThan(darkBg.1, 0.2)
+        XCTAssertLessThan(darkBg.2, 0.2)
+
+        let darkElevated = rgba(UIColor(PocketTheme.elevated), traits: darkTraits)
+        XCTAssertLessThan(darkElevated.0, darkBg.0)
+
+        let darkText = rgba(UIColor(PocketTheme.text), traits: darkTraits)
+        XCTAssertGreaterThan(darkText.0, 0.9)
+        XCTAssertGreaterThan(darkText.1, 0.9)
+        XCTAssertGreaterThan(darkText.2, 0.9)
     }
 }
 #endif

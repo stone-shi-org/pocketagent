@@ -19,6 +19,7 @@ public final class NativeChromeStore: ObservableObject {
     @Published public private(set) var voiceMode = VoiceModeState()
     @Published public private(set) var livePill: NativeLiveStatusPillStateMachine
     @Published public private(set) var isLocked: Bool
+    @Published public private(set) var isDockSuppressedForWideLayout = false
     @Published public private(set) var terminalTrackpadEnabled = false
     @Published public private(set) var terminalTrackpadMode: TerminalTrackpadScrollMode = .arrows
 
@@ -77,6 +78,25 @@ public final class NativeChromeStore: ObservableObject {
         voiceMode.isPresented && !isLocked
     }
 
+    /// True only when the floating bottom dock is active in `NativeDockStateMachine`
+    /// AND not suppressed by the wide iPad shell (where the sidebar and toolbar replace it).
+    public var isEffectiveDockVisible: Bool {
+        !isDockSuppressedForWideLayout && dock.isVisible
+    }
+
+    /// Mirrors `isEffectiveDockVisible` so the web page clears `data-native-dock`
+    /// whenever the wide iPad layout hides the bottom dock.
+    public var shouldReserveDockBottomInset: Bool {
+        !isDockSuppressedForWideLayout && dock.shouldReserveBottomInset
+    }
+
+    public func setDockSuppressedForWideLayout(_ suppressed: Bool) {
+        guard isDockSuppressedForWideLayout != suppressed else { return }
+        let oldDockVisible = shouldReserveDockBottomInset
+        isDockSuppressedForWideLayout = suppressed
+        notifyDockVisibilityIfChanged(previous: oldDockVisible)
+    }
+
     /// True strictly on PTY terminal routes while authenticated, loaded, and unlocked (PA-362).
     public var isTerminalMacroBarVisible: Bool {
         dock.nav.routeKind == .terminal
@@ -128,7 +148,7 @@ public final class NativeChromeStore: ObservableObject {
     public func setLocked(_ locked: Bool) {
         let wasLocked = isLocked
         guard wasLocked != locked else { return }
-        let oldDockVisible = dock.isVisible
+        let oldDockVisible = shouldReserveDockBottomInset
         let oldMacroVisible = isTerminalMacroBarVisible
 
         isLocked = locked
@@ -151,7 +171,7 @@ public final class NativeChromeStore: ObservableObject {
     }
 
     public func setHasLoadError(_ hasError: Bool) {
-        let oldDockVisible = dock.isVisible
+        let oldDockVisible = shouldReserveDockBottomInset
         let oldMacroVisible = isTerminalMacroBarVisible
         dock.hasLoadError = hasError
         livePill.hasLoadError = hasError
@@ -163,7 +183,7 @@ public final class NativeChromeStore: ObservableObject {
     }
 
     public func setAuthenticated(_ authenticated: Bool) {
-        let oldDockVisible = dock.isVisible
+        let oldDockVisible = shouldReserveDockBottomInset
         let oldMacroVisible = isTerminalMacroBarVisible
         if authenticated {
             dock.isAuthenticated = true
@@ -176,7 +196,7 @@ public final class NativeChromeStore: ObservableObject {
     }
 
     public func applyNavState(_ payload: NavStateSyncPayload) {
-        let oldDockVisible = dock.isVisible
+        let oldDockVisible = shouldReserveDockBottomInset
         let oldMacroVisible = isTerminalMacroBarVisible
         if payload.showDock || payload.routeKind != .other || payload.pendingApprovals > 0 || payload.runningAgents > 0 {
             dock.isAuthenticated = true
@@ -237,7 +257,7 @@ public final class NativeChromeStore: ObservableObject {
     }
 
     public func resetStateOnLogoutOrServerSwitch() {
-        let oldDockVisible = dock.isVisible
+        let oldDockVisible = shouldReserveDockBottomInset
         let oldMacroVisible = isTerminalMacroBarVisible
         dock.clearOnLogoutOrServerSwitch()
         approvals.clearAll()
@@ -252,7 +272,7 @@ public final class NativeChromeStore: ObservableObject {
     }
 
     private func notifyDockVisibilityIfChanged(previous: Bool) {
-        let current = dock.isVisible
+        let current = shouldReserveDockBottomInset
         if current != previous {
             onDockVisibilityChanged?(current)
         }
@@ -267,7 +287,7 @@ public final class NativeChromeStore: ObservableObject {
 
     private func setKeyboardVisible(_ visible: Bool) {
         guard dock.isKeyboardVisible != visible else { return }
-        let oldDockVisible = dock.isVisible
+        let oldDockVisible = shouldReserveDockBottomInset
         dock.isKeyboardVisible = visible
         notifyDockVisibilityIfChanged(previous: oldDockVisible)
     }

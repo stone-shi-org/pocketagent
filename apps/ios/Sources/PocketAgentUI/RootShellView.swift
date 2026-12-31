@@ -296,6 +296,16 @@ public struct RootShellView: View {
         return isDarkSurfaceActive ? .dark : .light
     }
 
+    private var resolvedWindowInterfaceStyle: UIUserInterfaceStyle {
+        if chromeStore.isVoiceModePresented {
+            return .dark
+        }
+        if isWideIPadFrameActive {
+            return .unspecified
+        }
+        return isDarkSurfaceActive ? .dark : .light
+    }
+
     private var isNativeTerminalFullScreenCompact: Bool {
         isShowingNativeFastPath
             && fastPathRouter.selectedTarget?.isTerminalSession == true
@@ -962,7 +972,7 @@ public struct RootShellView: View {
                                                     summarizeTerminalToken &+= 1
                                                 }
                                             )
-                                            .padding(.bottom, 57)
+                                            .padding(.bottom, isWideIPadFrameActive ? 0 : 57)
                                         }
                                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                                         .transition(.opacity)
@@ -1180,7 +1190,7 @@ public struct RootShellView: View {
                             profile: activeProfile,
                             launcherService: workspaceLauncherService,
                             isMultiWindowSupported: isMultiWindowSupported,
-                            scrollMemory: chatScrollMemory,
+                            scrollMemory: UIDevice.current.userInterfaceIdiom == .pad ? chatScrollMemory : nil,
                             shouldKeepChatStreamOnDisappear: { targetID in
                                 fastPathRouter.selectedTarget?.id == targetID
                                     && !appLock.isLocked
@@ -1443,7 +1453,20 @@ public struct RootShellView: View {
                 onWindowOverlayChanged: { hasLockWindow = $0 }
             )
         )
+        .background(
+            SceneAppearanceWindowHost(
+                interfaceStyle: resolvedWindowInterfaceStyle
+            )
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+        )
         .preferredColorScheme(resolvedPreferredColorScheme)
+        .onAppear {
+            chromeStore.setDockSuppressedForWideLayout(isWideIPadFrameActive)
+        }
+        .onChange(of: isWideIPadFrameActive) { _, isWide in
+            chromeStore.setDockSuppressedForWideLayout(isWide)
+        }
         .sheet(isPresented: switcherPresentedBinding, onDismiss: {
             promotePendingNextSheetIfAllowed()
         }) {
@@ -2875,7 +2898,7 @@ public struct RootShellView: View {
             // and strictly hidden in the wide iPad layout where the sidebar and toolbar replace it).
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                if !isWideIPadFrameActive && chromeStore.dock.isVisible {
+                if chromeStore.isEffectiveDockVisible {
                     NativeBottomDockView(
                         state: chromeStore.dock,
                         isDarkSurface: isDarkSurfaceActive,
@@ -2920,7 +2943,7 @@ public struct RootShellView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .animation(springAnim, value: chromeStore.dock.isVisible)
+            .animation(springAnim, value: chromeStore.isEffectiveDockVisible)
 
             // iPad Breakout Live Status Pill (draggable, collapsible corner capsule).
             if chromeStore.livePill.isVisible {
@@ -4400,6 +4423,49 @@ private struct FloatingShellMenuButton: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .opacity(width > 0 && height > 0 ? 1 : 0)
         .ignoresSafeArea(.keyboard)
+    }
+}
+
+/// Applies per-window `UIUserInterfaceStyle` so iPhone and compact iPad windows
+/// stay explicitly light (except dark Voice Mode / terminal surfaces) even when
+/// iOS system Dark Mode is enabled, while wide iPad windows follow the system
+/// appearance (`.unspecified`).
+private struct SceneAppearanceWindowHost: UIViewRepresentable {
+    let interfaceStyle: UIUserInterfaceStyle
+
+    func makeUIView(context: Context) -> AppearanceObserverView {
+        let view = AppearanceObserverView()
+        view.desiredInterfaceStyle = interfaceStyle
+        return view
+    }
+
+    func updateUIView(_ uiView: AppearanceObserverView, context: Context) {
+        uiView.desiredInterfaceStyle = interfaceStyle
+        uiView.applyToWindowIfNeeded()
+    }
+
+    final class AppearanceObserverView: UIView {
+        var desiredInterfaceStyle: UIUserInterfaceStyle = .light
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            applyToWindowIfNeeded()
+        }
+
+        func applyToWindowIfNeeded() {
+            guard let window else { return }
+            if window.overrideUserInterfaceStyle != desiredInterfaceStyle {
+                window.overrideUserInterfaceStyle = desiredInterfaceStyle
+            }
+            let desiredBackground: UIColor = switch desiredInterfaceStyle {
+            case .light: .white
+            case .dark: .black
+            default: .systemBackground
+            }
+            if window.backgroundColor != desiredBackground {
+                window.backgroundColor = desiredBackground
+            }
+        }
     }
 }
 #endif

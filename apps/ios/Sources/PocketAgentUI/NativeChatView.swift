@@ -54,6 +54,7 @@ public struct NativeChatView: View {
     @State private var visibleTimelineItemIDs: Set<String> = []
     @State private var isBottomAnchorVisible = true
     @State private var didRestoreScrollForTarget = false
+    @State private var restoredScrolledUpAnchor = false
     @FocusState private var isComposerFocused: Bool
 
     public init(
@@ -588,6 +589,7 @@ public struct NativeChatView: View {
                         .id(NativeChatScrollMemory.bottomAnchorID)
                         .onAppear {
                             isBottomAnchorVisible = true
+                            restoredScrolledUpAnchor = false
                             recordScrollAnchor()
                         }
                         .onDisappear {
@@ -601,13 +603,16 @@ public struct NativeChatView: View {
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: chatStore.streamTick) { _, _ in
                 guard chatStore.highlightedTimelineItemID == nil else { return }
-                guard isBottomAnchorVisible || !didRestoreScrollForTarget else { return }
+                if scrollMemory != nil && restoredScrolledUpAnchor && !isBottomAnchorVisible {
+                    return
+                }
                 withAnimation(.easeOut(duration: 0.12)) {
                     proxy.scrollTo(NativeChatScrollMemory.bottomAnchorID, anchor: .bottom)
                 }
             }
             .onAppear {
                 didRestoreScrollForTarget = false
+                restoredScrolledUpAnchor = false
                 if let jumpID = chatStore.highlightedTimelineItemID {
                     proxy.scrollTo(jumpID, anchor: .center)
                     didRestoreScrollForTarget = true
@@ -661,6 +666,7 @@ public struct NativeChatView: View {
             return
         }
         didRestoreScrollForTarget = true
+        restoredScrolledUpAnchor = savedAnchor != NativeChatScrollMemory.bottomAnchorID
         let anchor: UnitPoint = (savedAnchor == NativeChatScrollMemory.bottomAnchorID) ? .bottom : .top
         DispatchQueue.main.async {
             proxy.scrollTo(savedAnchor, anchor: anchor)
@@ -2115,6 +2121,7 @@ public struct NativeChatView: View {
                 } else {
                     Button {
                         speechRecognizer.stop()
+                        restoredScrolledUpAnchor = false
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                         Task { await chatStore.sendDraft(profile: profile) }
                     } label: {

@@ -560,7 +560,7 @@ public struct NativeDocWorkspacesView: View {
                 }
             }
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme(isEmbeddedInWideFrame ? nil : .light)
     }
 
     // MARK: - Formatting Helpers

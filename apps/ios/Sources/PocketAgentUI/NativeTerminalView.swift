@@ -934,8 +934,15 @@ public struct NativeTerminalView: View {
             }
             return "Terminal session is not running."
         }
-        if terminalStore.connectionState == .reconnecting {
+        switch terminalStore.connectionState {
+        case .reconnecting:
             return "Reconnecting to terminal…"
+        case .connecting where isEmbeddedInWideFrame:
+            return "Connecting to terminal…"
+        case .disconnected where isEmbeddedInWideFrame:
+            return "Disconnected from terminal."
+        case .connecting, .connected, .disconnected:
+            break
         }
         if let trunc = terminalStore.truncationNotice {
             return trunc
@@ -944,14 +951,24 @@ public struct NativeTerminalView: View {
     }
 
     private func statusNoticeBar(_ text: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: terminalStore.fatalMessage != nil ? "exclamationmark.triangle.fill" : "info.circle")
-                .font(.caption2)
-                .foregroundStyle(
-                    terminalStore.fatalMessage != nil
-                        ? Color(red: 0xFF / 255.0, green: 0x7B / 255.0, blue: 0x72 / 255.0)
-                        : Color(red: 0xD2 / 255.0, green: 0x99 / 255.0, blue: 0x22 / 255.0)
-                )
+        let isPendingConnection = terminalStore.fatalMessage == nil
+            && terminalStore.errorMessage == nil
+            && terminalStore.isSessionAlive
+            && (terminalStore.connectionState == .connecting || terminalStore.connectionState == .reconnecting)
+        return HStack(spacing: 8) {
+            if isPendingConnection {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(Color(red: 0xD2 / 255.0, green: 0x99 / 255.0, blue: 0x22 / 255.0))
+            } else {
+                Image(systemName: terminalStore.fatalMessage != nil ? "exclamationmark.triangle.fill" : "info.circle")
+                    .font(.caption2)
+                    .foregroundStyle(
+                        terminalStore.fatalMessage != nil
+                            ? Color(red: 0xFF / 255.0, green: 0x7B / 255.0, blue: 0x72 / 255.0)
+                            : Color(red: 0xD2 / 255.0, green: 0x99 / 255.0, blue: 0x22 / 255.0)
+                    )
+            }
             Text(text)
                 .font(.caption2)
                 .foregroundStyle(NativeTerminalTheme.foreground.opacity(0.9))
@@ -963,6 +980,10 @@ public struct NativeTerminalView: View {
                 }
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(Color(red: 0x58 / 255.0, green: 0xA6 / 255.0, blue: 0xFF / 255.0))
+                .padding(.horizontal, 6)
+                .frame(minHeight: isEmbeddedInWideFrame ? 32 : 20)
+                .contentShape(Rectangle())
+                .accessibilityIdentifier("nativeTerminal.reconnectButton")
             }
             if terminalStore.fatalMessage != nil {
                 Button("Web Terminal") {

@@ -230,7 +230,7 @@ public struct IPadWideToolbarView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if !isSidebarOpen {
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: isLocked)
@@ -249,6 +249,7 @@ public struct IPadWideToolbarView: View {
                 .pocketGlassSurface(in: Circle(), interactive: true, isDarkSurface: isDark)
                 .pocketPointerEffect(.lift, in: Circle())
                 .disabled(isLocked)
+                .layoutPriority(3)
                 .accessibilityLabel("Show Sidebar")
                 .accessibilityIdentifier("ipadWide.toolbar.sidebarButton")
             }
@@ -270,21 +271,23 @@ public struct IPadWideToolbarView: View {
                 .buttonStyle(.plain)
                 .pocketGlassSurface(in: Circle(), interactive: true, isDarkSurface: isDark)
                 .pocketPointerEffect(.lift, in: Circle())
+                .layoutPriority(3)
                 .accessibilityLabel("Return to Native Home")
                 .accessibilityIdentifier("ipadWide.toolbar.returnNativeButton")
             }
 
             titleBlock
-                .layoutPriority(1)
-
-            Spacer(minLength: 8)
+                .frame(minWidth: 72, maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(0)
 
             if !attentionItems.isEmpty && !isLocked {
                 attentionStrip
+                    .layoutPriority(2)
             }
 
             if !isLocked {
                 trailingControlGroups
+                    .layoutPriority(3)
             }
         }
         .padding(.horizontal, 14)
@@ -339,74 +342,100 @@ public struct IPadWideToolbarView: View {
     // MARK: - Always-Visible Notices & Live Mic / Recording Badges
 
     private var attentionStrip: some View {
-        HStack(spacing: 6) {
-            ForEach(attentionItems) { item in
-                let tint: Color = item.tone == .red ? Color(.systemRed) : Color(.systemOrange)
-                Button {
-                    HapticsManager.shared.trigger(.light, isLocked: isLocked)
-                    switch item.kind {
-                    case .meetingRecording, .meetingRecordingPaused:
-                        onOpenMeetingRecorder()
-                    case .liveVoiceMic:
-                        onOpenVoiceMode()
-                    case .autoApprove, .editsAutoApproved, .desktopControl, .providerNotice:
-                        inspectedNoticeItem = item
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: item.systemImage)
-                            .font(.caption.weight(.semibold))
-                        Text(item.label)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(tint)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 34)
-                    .background(
-                        tint.opacity(isIncreaseContrast ? 0.22 : 0.14),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(tint.opacity(isIncreaseContrast ? 0.75 : 0.35), lineWidth: isIncreaseContrast ? 1 : 0.75)
-                    )
-                    .frame(minHeight: IPadWideLayoutPolicy.minTapTargetSize)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .pocketPointerEffect(.highlight, in: Capsule())
-                .accessibilityLabel(item.label)
-                .accessibilityHint(item.detail)
-                .accessibilityIdentifier("ipadWide.toolbar.attention.\(item.id)")
-                .popover(
-                    isPresented: Binding(
-                        get: { inspectedNoticeItem?.id == item.id && !isLocked },
-                        set: { if !$0 { inspectedNoticeItem = nil } }
-                    ),
-                    arrowEdge: .top
-                ) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label(item.label, systemImage: item.systemImage)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(tint)
-                        Text(item.detail)
-                            .font(.callout)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(16)
-                    .frame(maxWidth: 320, alignment: .leading)
+        // Degrade gracefully when sidebar + inspector + several standing notices compete
+        // for horizontal room: keep every standing notice and live mic/recording indicator
+        // visible without ever pushing trailing toolbar controls off-screen.
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 6) {
+                ForEach(attentionItems) { item in
+                    attentionPill(for: item, compact: false)
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
+
+            HStack(spacing: 4) {
+                ForEach(attentionItems) { item in
+                    attentionPill(for: item, compact: true)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(attentionItems) { item in
+                        attentionPill(for: item, compact: true)
+                    }
+                }
+            }
+            .frame(minWidth: 120)
         }
-        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func attentionPill(for item: MacToolbarAttentionItem, compact: Bool) -> some View {
+        let tint: Color = item.tone == .red ? Color(.systemRed) : Color(.systemOrange)
+        return Button {
+            HapticsManager.shared.trigger(.light, isLocked: isLocked)
+            switch item.kind {
+            case .meetingRecording, .meetingRecordingPaused:
+                onOpenMeetingRecorder()
+            case .liveVoiceMic:
+                onOpenVoiceMode()
+            case .autoApprove, .editsAutoApproved, .desktopControl, .providerNotice:
+                inspectedNoticeItem = item
+            }
+        } label: {
+            HStack(spacing: compact ? 3 : 5) {
+                Image(systemName: item.systemImage)
+                    .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
+                Text(item.label)
+                    .font((compact ? Font.caption2 : Font.caption).weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(compact ? 0.85 : 1.0)
+            }
+            .foregroundStyle(tint)
+            .padding(.horizontal, compact ? 7 : 10)
+            .frame(minHeight: compact ? 30 : 34)
+            .background(
+                tint.opacity(isIncreaseContrast ? 0.22 : 0.14),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(tint.opacity(isIncreaseContrast ? 0.75 : 0.35), lineWidth: isIncreaseContrast ? 1 : 0.75)
+            )
+            .frame(minHeight: IPadWideLayoutPolicy.minTapTargetSize)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .pocketPointerEffect(.highlight, in: Capsule())
+        .accessibilityLabel(item.label)
+        .accessibilityHint(item.detail)
+        .accessibilityIdentifier("ipadWide.toolbar.attention.\(item.id)")
+        .popover(
+            isPresented: Binding(
+                get: { inspectedNoticeItem?.id == item.id && !isLocked },
+                set: { if !$0 { inspectedNoticeItem = nil } }
+            ),
+            arrowEdge: .top
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(item.label, systemImage: item.systemImage)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(item.detail)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(16)
+            .frame(maxWidth: 320, alignment: .leading)
+        }
     }
 
     // MARK: - Trailing Floating Glass Groups (New, Diff+More, Inspector)
 
     private var trailingControlGroups: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             newMenuButton
             diffAndMoreCapsule
             if showsInspectorToggleButton {

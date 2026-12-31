@@ -822,7 +822,6 @@ public struct NativeNoteReaderView: View {
                 emptyReaderState
             }
         }
-        .preferredColorScheme(.light)
         .accessibilityIdentifier("nativeNotes.readerView")
         .task(id: "\(profile.id.uuidString):\(notesStore.activeDocument?.id ?? ""):\(notesStore.activeDocument?.version ?? "")") {
             guard !appLock.isLocked,

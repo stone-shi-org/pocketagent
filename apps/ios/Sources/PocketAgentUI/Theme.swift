@@ -1,20 +1,63 @@
 #if canImport(UIKit)
 import PocketAgentCore
 import SwiftUI
+import UIKit
 
-/// Light-only visual tokens mirroring `apps/web/src/styles.css`.
+/// Visual tokens mirroring `apps/web/src/styles.css` in light mode and adapting
+/// cleanly to dark mode whenever a window allows system appearance (such as the
+/// wide iPad shell). On iPhone and compact iPad, `RootShellView` forces `.light`
+/// so every token resolves to its exact light-mode hex value.
 public enum PocketTheme {
-    public static let background = Color.white
-    public static let elevated = Color(red: 0xF4 / 255.0, green: 0xF4 / 255.0, blue: 0xF6 / 255.0)
-    public static let border = Color(red: 0xE6 / 255.0, green: 0xE6 / 255.0, blue: 0xEB / 255.0)
-    public static let borderStrong = Color(red: 0xD3 / 255.0, green: 0xD3 / 255.0, blue: 0xD9 / 255.0)
-    public static let text = Color(red: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0)
-    public static let textDim = Color(red: 0x86 / 255.0, green: 0x86 / 255.0, blue: 0x8B / 255.0)
-    public static let accent = Color(red: 0x0A / 255.0, green: 0x66 / 255.0, blue: 0xFF / 255.0)
-    public static let ok = Color(red: 0x1F / 255.0, green: 0xA8 / 255.0, blue: 0x55 / 255.0)
-    public static let warn = Color(red: 0xB2 / 255.0, green: 0x6A / 255.0, blue: 0x00 / 255.0)
-    public static let danger = Color(red: 0xE0 / 255.0, green: 0x2D / 255.0, blue: 0x23 / 255.0)
-    public static let ink = Color(red: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0)
+    private static func adaptive(light: UIColor, dark: UIColor) -> Color {
+        Color(uiColor: UIColor { traits in
+            traits.userInterfaceStyle == .dark ? dark : light
+        })
+    }
+
+    public static let background = adaptive(
+        light: UIColor.white,
+        dark: UIColor(red: 0x1C / 255.0, green: 0x1C / 255.0, blue: 0x1E / 255.0, alpha: 1.0)
+    )
+    public static let elevated = adaptive(
+        light: UIColor(red: 0xF4 / 255.0, green: 0xF4 / 255.0, blue: 0xF6 / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0x12 / 255.0, green: 0x12 / 255.0, blue: 0x14 / 255.0, alpha: 1.0)
+    )
+    public static let border = adaptive(
+        light: UIColor(red: 0xE6 / 255.0, green: 0xE6 / 255.0, blue: 0xEB / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0x32 / 255.0, green: 0x32 / 255.0, blue: 0x36 / 255.0, alpha: 1.0)
+    )
+    public static let borderStrong = adaptive(
+        light: UIColor(red: 0xD3 / 255.0, green: 0xD3 / 255.0, blue: 0xD9 / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0x48 / 255.0, green: 0x48 / 255.0, blue: 0x4E / 255.0, alpha: 1.0)
+    )
+    public static let text = adaptive(
+        light: UIColor(red: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0xF2 / 255.0, green: 0xF2 / 255.0, blue: 0xF7 / 255.0, alpha: 1.0)
+    )
+    public static let textDim = adaptive(
+        light: UIColor(red: 0x86 / 255.0, green: 0x86 / 255.0, blue: 0x8B / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0x98 / 255.0, green: 0x98 / 255.0, blue: 0x9F / 255.0, alpha: 1.0)
+    )
+    public static let accent = adaptive(
+        light: UIColor(red: 0x0A / 255.0, green: 0x66 / 255.0, blue: 0xFF / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0x40 / 255.0, green: 0x9C / 255.0, blue: 0xFF / 255.0, alpha: 1.0)
+    )
+    public static let ok = adaptive(
+        light: UIColor(red: 0x1F / 255.0, green: 0xA8 / 255.0, blue: 0x55 / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0x32 / 255.0, green: 0xD7 / 255.0, blue: 0x4B / 255.0, alpha: 1.0)
+    )
+    public static let warn = adaptive(
+        light: UIColor(red: 0xB2 / 255.0, green: 0x6A / 255.0, blue: 0x00 / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0xFF / 255.0, green: 0x9F / 255.0, blue: 0x0A / 255.0, alpha: 1.0)
+    )
+    public static let danger = adaptive(
+        light: UIColor(red: 0xE0 / 255.0, green: 0x2D / 255.0, blue: 0x23 / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0xFF / 255.0, green: 0x45 / 255.0, blue: 0x3A / 255.0, alpha: 1.0)
+    )
+    public static let ink = adaptive(
+        light: UIColor(red: 0x0B / 255.0, green: 0x0B / 255.0, blue: 0x0D / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0x2C / 255.0, green: 0x2C / 255.0, blue: 0x2E / 255.0, alpha: 1.0)
+    )
 }
 
 public extension Color {

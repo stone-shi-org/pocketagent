@@ -81,6 +81,8 @@ public struct NativeMissionControlView: View {
         Group {
             if isEmbeddedInWideFrame {
                 VStack(spacing: 0) {
+                    embeddedControlsBar
+
                     if profile.kind == .hub && !missionStore.hosts.isEmpty {
                         hostFilterStrip
                     }
@@ -91,7 +93,7 @@ public struct NativeMissionControlView: View {
 
                     regularThreeColumnBoard
                 }
-                .background(Color(.systemBackground))
+                .background(PocketTheme.elevated)
             } else {
                 NavigationStack {
                     VStack(spacing: 0) {
@@ -252,6 +254,81 @@ public struct NativeMissionControlView: View {
     }
 
     // MARK: - Header & Host Filter Strip
+
+    private var embeddedControlsBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.subheadline)
+                    .foregroundStyle(PocketTheme.textDim)
+                TextField("Filter agents, projects, models", text: $missionStore.searchQuery)
+                    .font(.subheadline)
+                    .foregroundStyle(PocketTheme.text)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .accessibilityIdentifier("missionControl.embeddedSearchField")
+                if !missionStore.searchQuery.isEmpty {
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        missionStore.searchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.subheadline)
+                            .foregroundStyle(PocketTheme.textDim)
+                            .frame(minWidth: 32, minHeight: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search filter")
+                    .accessibilityIdentifier("missionControl.embeddedClearSearchButton")
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 40)
+            .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(PocketTheme.border, lineWidth: 0.75)
+            )
+            .frame(maxWidth: 360)
+
+            Spacer(minLength: 8)
+
+            Button {
+                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                Task {
+                    await missionStore.refresh(for: profile, knownHosts: knownHosts)
+                }
+            } label: {
+                Group {
+                    if missionStore.isLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.medium))
+                    }
+                }
+                .foregroundStyle(PocketTheme.text)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(missionStore.isLoading)
+            .accessibilityLabel("Refresh Activity")
+            .accessibilityIdentifier("missionControl.embeddedRefreshButton")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(PocketTheme.background)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(PocketTheme.border)
+                .frame(height: 0.5)
+        }
+        .accessibilityIdentifier("missionControl.embeddedControlsBar")
+    }
 
     private var headerStrip: some View {
         HStack(spacing: 10) {

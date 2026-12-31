@@ -19,6 +19,9 @@ public final class PocketAgentAppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            UIWindow.appearance().overrideUserInterfaceStyle = .light
+        }
         WebCacheManager.shared.configureSharedCache()
         LocalNotificationService.shared.configure()
         WatchConnectivityBridge.shared.activate()
