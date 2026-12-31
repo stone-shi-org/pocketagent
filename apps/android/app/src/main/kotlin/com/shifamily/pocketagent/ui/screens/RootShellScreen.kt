@@ -746,65 +746,148 @@ fun RootShellScreen(
     }
     val downloadBanner by downloadManager.bannerState.collectAsState()
 
-    var showingSwitcher by remember { mutableStateOf(false) }
-    var showingDiagnostics by remember { mutableStateOf(false) }
-    var showingShortcutHud by remember { mutableStateOf(false) }
-    var showingCommandPalette by remember { mutableStateOf(false) }
-    var showingOfflineReader by remember { mutableStateOf(false) }
-    var showingQuickCapture by remember { mutableStateOf(false) }
-    var quickCaptureAutoScan by remember { mutableStateOf(false) }
-    var showingMeetingRecorder by remember { mutableStateOf(false) }
-    var meetingRecorderInitialHostId by remember { mutableStateOf<String?>(null) }
-    var meetingRecorderInitialVaultId by remember { mutableStateOf<String?>(null) }
-    var showingAttentionInbox by remember { mutableStateOf(false) }
-    var attentionInboxSection by remember { mutableStateOf<AttentionInboxSection?>(null) }
+    val showingSwitcherState = remember { mutableStateOf(false) }
+    var showingSwitcher by showingSwitcherState
+    val showingDiagnosticsState = remember { mutableStateOf(false) }
+    var showingDiagnostics by showingDiagnosticsState
+    val showingShortcutHudState = remember { mutableStateOf(false) }
+    var showingShortcutHud by showingShortcutHudState
+    val showingCommandPaletteState = remember { mutableStateOf(false) }
+    var showingCommandPalette by showingCommandPaletteState
+    val showingOfflineReaderState = remember { mutableStateOf(false) }
+    var showingOfflineReader by showingOfflineReaderState
+    val showingQuickCaptureState = remember { mutableStateOf(false) }
+    var showingQuickCapture by showingQuickCaptureState
+    val quickCaptureAutoScanState = remember { mutableStateOf(false) }
+    var quickCaptureAutoScan by quickCaptureAutoScanState
+    val showingMeetingRecorderState = remember { mutableStateOf(false) }
+    var showingMeetingRecorder by showingMeetingRecorderState
+    val meetingRecorderInitialHostIdState = remember { mutableStateOf<String?>(null) }
+    var meetingRecorderInitialHostId by meetingRecorderInitialHostIdState
+    val meetingRecorderInitialVaultIdState = remember { mutableStateOf<String?>(null) }
+    var meetingRecorderInitialVaultId by meetingRecorderInitialVaultIdState
+    val showingAttentionInboxState = remember { mutableStateOf(false) }
+    var showingAttentionInbox by showingAttentionInboxState
+    val attentionInboxSectionState = remember { mutableStateOf<AttentionInboxSection?>(null) }
+    var attentionInboxSection by attentionInboxSectionState
     var pendingInboxOpenForProfileId by remember { mutableStateOf<String?>(null) }
     val dropOverlayState = remember { NativeDropOverlayState() }
-    var quickCaptureInitialHostId by remember { mutableStateOf<String?>(null) }
-    var onboardingMode by remember { mutableStateOf<ServerOnboardingMode?>(null) }
-    var inAppSheetUrl by remember { mutableStateOf<String?>(null) }
-    var activeInkRequest by remember { mutableStateOf<NativeInkRequest?>(null) }
-    var activeQuickLookRequest by remember { mutableStateOf<QuickLookRequest?>(null) }
-    var activeLiveTextRequest by remember { mutableStateOf<LiveTextScanRequest?>(null) }
-    var liveTextForFastPathComposer by remember { mutableStateOf(false) }
-    var activeDiffViewerRequest by remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
+    val quickCaptureInitialHostIdState = remember { mutableStateOf<String?>(null) }
+    var quickCaptureInitialHostId by quickCaptureInitialHostIdState
+    val onboardingModeState = remember { mutableStateOf<ServerOnboardingMode?>(null) }
+    var onboardingMode by onboardingModeState
+    val inAppSheetUrlState = remember { mutableStateOf<String?>(null) }
+    var inAppSheetUrl by inAppSheetUrlState
+    val activeInkRequestState = remember { mutableStateOf<NativeInkRequest?>(null) }
+    var activeInkRequest by activeInkRequestState
+    val activeQuickLookRequestState = remember { mutableStateOf<QuickLookRequest?>(null) }
+    var activeQuickLookRequest by activeQuickLookRequestState
+    val activeLiveTextRequestState = remember { mutableStateOf<LiveTextScanRequest?>(null) }
+    var activeLiveTextRequest by activeLiveTextRequestState
+    val liveTextForFastPathComposerState = remember { mutableStateOf(false) }
+    var liveTextForFastPathComposer by liveTextForFastPathComposerState
+    val activeDiffViewerRequestState = remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
+    var activeDiffViewerRequest by activeDiffViewerRequestState
     val codeOpsState = remember { RootShellCodeOpsState() }
-    var activeFlashcardStudyRequest by remember { mutableStateOf<FlashcardStudyRequest?>(null) }
-    var activeRouteHandoffPayload by remember { mutableStateOf<RouteHandoffQRPayload?>(null) }
-    var showingOnDeviceSummary by remember { mutableStateOf(false) }
-    var showingMacroEditor by remember { mutableStateOf(false) }
-    var isTrackpadEnabled by remember { mutableStateOf(false) }
-    var trackpadMode by remember { mutableStateOf(TerminalTrackpadScrollMode.ARROWS) }
-    var windowTitleMachine by remember {
+    val activeFlashcardStudyRequestState = remember { mutableStateOf<FlashcardStudyRequest?>(null) }
+    var activeFlashcardStudyRequest by activeFlashcardStudyRequestState
+    val activeRouteHandoffPayloadState = remember { mutableStateOf<RouteHandoffQRPayload?>(null) }
+    var activeRouteHandoffPayload by activeRouteHandoffPayloadState
+    val showingOnDeviceSummaryState = remember { mutableStateOf(false) }
+    var showingOnDeviceSummary by showingOnDeviceSummaryState
+    val showingMacroEditorState = remember { mutableStateOf(false) }
+    var showingMacroEditor by showingMacroEditorState
+    val isTrackpadEnabledState = remember { mutableStateOf(false) }
+    var isTrackpadEnabled by isTrackpadEnabledState
+    val trackpadModeState = remember { mutableStateOf(TerminalTrackpadScrollMode.ARROWS) }
+    var trackpadMode by trackpadModeState
+    val windowTitleMachineState = remember {
         mutableStateOf(WindowTitleStateMachine(isLocked = appLockManager.isLocked))
     }
-    var pendingSafSource by remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
-    var pendingEnableLiveConnection by remember { mutableStateOf(false) }
-    var pendingEnableUnifiedPush by remember { mutableStateOf(false) }
-    var pendingEnableFcm by remember { mutableStateOf(false) }
-    var pendingEnableFloatingBubbles by remember { mutableStateOf(false) }
+    var windowTitleMachine by windowTitleMachineState
+    val pendingSafSourceState = remember { mutableStateOf<DownloadBannerState.Completed?>(null) }
+    var pendingSafSource by pendingSafSourceState
+    val pendingEnableLiveConnectionState = remember { mutableStateOf(false) }
+    var pendingEnableLiveConnection by pendingEnableLiveConnectionState
+    val pendingEnableUnifiedPushState = remember { mutableStateOf(false) }
+    var pendingEnableUnifiedPush by pendingEnableUnifiedPushState
+    val pendingEnableFcmState = remember { mutableStateOf(false) }
+    var pendingEnableFcm by pendingEnableFcmState
+    val pendingEnableFloatingBubblesState = remember { mutableStateOf(false) }
+    var pendingEnableFloatingBubbles by pendingEnableFloatingBubblesState
     val desktopChromeMode = remember(layoutProfile, externalDisplayMetrics) {
         DesktopChromePolicy.resolveChromeMode(layoutProfile, externalDisplayMetrics)
     }
-    var desktopSidebarCollapsed by remember {
+    val desktopSidebarCollapsedState = remember {
         mutableStateOf(DesktopChromePolicy.defaultSidebarCollapsed(layoutProfile, externalDisplayMetrics))
     }
-    var didUserToggleSidebar by remember { mutableStateOf(false) }
+    var desktopSidebarCollapsed by desktopSidebarCollapsedState
+    val didUserToggleSidebarState = remember { mutableStateOf(false) }
+    var didUserToggleSidebar by didUserToggleSidebarState
     LaunchedEffect(desktopChromeMode, layoutProfile.windowWidthDp) {
         if (!didUserToggleSidebar) {
             desktopSidebarCollapsed = DesktopChromePolicy.defaultSidebarCollapsed(layoutProfile, externalDisplayMetrics)
         }
     }
-    var reloadToken by remember { mutableIntStateOf(0) }
+    val reloadTokenState = remember { mutableIntStateOf(0) }
+    var reloadToken by reloadTokenState
     var didAutoPromptUnlock by remember { mutableStateOf(false) }
     var previousActiveProfileId by remember { mutableStateOf<String?>(null) }
     var previousActiveProfileUrl by remember { mutableStateOf<String?>(null) }
     var webControllerRef by remember { mutableStateOf<PocketWebViewController?>(null) }
     var predictiveBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
-    var tabletopExpandedFullScreen by remember { mutableStateOf(false) }
-    var pendingBackupExportUri by remember { mutableStateOf<Uri?>(null) }
-    var pendingBackupImportUri by remember { mutableStateOf<Uri?>(null) }
-    var backupPassphraseInput by remember { mutableStateOf("") }
+    val tabletopExpandedFullScreenState = remember { mutableStateOf(false) }
+    var tabletopExpandedFullScreen by tabletopExpandedFullScreenState
+    val pendingBackupExportUriState = remember { mutableStateOf<Uri?>(null) }
+    var pendingBackupExportUri by pendingBackupExportUriState
+    val pendingBackupImportUriState = remember { mutableStateOf<Uri?>(null) }
+    var pendingBackupImportUri by pendingBackupImportUriState
+    val backupPassphraseInputState = remember { mutableStateOf("") }
+    var backupPassphraseInput by backupPassphraseInputState
+
+    val viewportState = remember {
+        RootShellViewportState(
+            showingSwitcherState = showingSwitcherState,
+            showingDiagnosticsState = showingDiagnosticsState,
+            showingShortcutHudState = showingShortcutHudState,
+            showingCommandPaletteState = showingCommandPaletteState,
+            showingOfflineReaderState = showingOfflineReaderState,
+            showingQuickCaptureState = showingQuickCaptureState,
+            quickCaptureAutoScanState = quickCaptureAutoScanState,
+            quickCaptureInitialHostIdState = quickCaptureInitialHostIdState,
+            showingMeetingRecorderState = showingMeetingRecorderState,
+            meetingRecorderInitialHostIdState = meetingRecorderInitialHostIdState,
+            meetingRecorderInitialVaultIdState = meetingRecorderInitialVaultIdState,
+            showingAttentionInboxState = showingAttentionInboxState,
+            attentionInboxSectionState = attentionInboxSectionState,
+            onboardingModeState = onboardingModeState,
+            inAppSheetUrlState = inAppSheetUrlState,
+            activeInkRequestState = activeInkRequestState,
+            activeQuickLookRequestState = activeQuickLookRequestState,
+            activeLiveTextRequestState = activeLiveTextRequestState,
+            liveTextForFastPathComposerState = liveTextForFastPathComposerState,
+            activeDiffViewerRequestState = activeDiffViewerRequestState,
+            activeFlashcardStudyRequestState = activeFlashcardStudyRequestState,
+            activeRouteHandoffPayloadState = activeRouteHandoffPayloadState,
+            showingOnDeviceSummaryState = showingOnDeviceSummaryState,
+            showingMacroEditorState = showingMacroEditorState,
+            isTrackpadEnabledState = isTrackpadEnabledState,
+            trackpadModeState = trackpadModeState,
+            windowTitleMachineState = windowTitleMachineState,
+            pendingSafSourceState = pendingSafSourceState,
+            pendingEnableLiveConnectionState = pendingEnableLiveConnectionState,
+            pendingEnableUnifiedPushState = pendingEnableUnifiedPushState,
+            pendingEnableFcmState = pendingEnableFcmState,
+            pendingEnableFloatingBubblesState = pendingEnableFloatingBubblesState,
+            desktopSidebarCollapsedState = desktopSidebarCollapsedState,
+            didUserToggleSidebarState = didUserToggleSidebarState,
+            reloadTokenState = reloadTokenState,
+            tabletopExpandedFullScreenState = tabletopExpandedFullScreenState,
+            pendingBackupExportUriState = pendingBackupExportUriState,
+            pendingBackupImportUriState = pendingBackupImportUriState,
+            backupPassphraseInputState = backupPassphraseInputState,
+        )
+    }
 
     LaunchedEffect(layoutProfile.isTabletopPosture) {
         if (!layoutProfile.isTabletopPosture) {
@@ -3163,1961 +3246,116 @@ fun RootShellScreen(
         )
     }
 
+    val viewportDeps = RootShellViewportDeps(
+        activity = activity,
+        context = context,
+        coroutineScope = coroutineScope,
+        windowInstanceId = windowInstanceId,
+        services = overlayServices,
+        shellState = shellState,
+        controller = controller,
+        dropOverlayState = dropOverlayState,
+        hardwareKeyRouter = hardwareKeyRouter,
+        hapticsManager = hapticsManager,
+        spokenCueService = spokenCueService,
+        clientIdentityStore = clientIdentityStore,
+        profileBackupManager = profileBackupManager,
+        bubbleNotificationManager = bubbleNotificationManager,
+        desktopWindowRegistry = desktopWindowRegistry,
+        meetingRecorderCoordinator = meetingRecorderCoordinator,
+        entityCoordinator = entityCoordinator,
+        externalAutomationManager = externalAutomationManager,
+        watchDataLayerBridge = watchDataLayerBridge,
+        pipStatusCoordinator = pipStatusCoordinator,
+        downloadManager = downloadManager,
+        safCreateDocLauncher = safCreateDocLauncher,
+        backupExportLauncher = backupExportLauncher,
+        backupImportLauncher = backupImportLauncher,
+    )
+    val viewportSnapshots = RootShellViewportSnapshots(
+        storeSnapshot = storeSnapshot,
+        activeProfile = activeProfile,
+        appLockState = appLockState,
+        appSearchState = appSearchState,
+        keepAwakeState = keepAwakeState,
+        spokenCueState = spokenCueState,
+        offlineNotesState = offlineNotesState,
+        externalAutomationState = externalAutomationState,
+        profileBackupState = profileBackupState,
+        bubbleState = bubbleState,
+        meetingRecorderState = meetingRecorderState,
+        pipState = pipState,
+        liveConnectionState = liveConnectionState,
+        remotePushState = remotePushState,
+        captureQueueCounts = captureQueueCounts,
+        fastPathState = fastPathState,
+        connectivityState = connectivityState,
+        onDeviceSummaryState = onDeviceSummaryState,
+        downloadBanner = downloadBanner,
+        layoutProfile = layoutProfile,
+        latestLayoutProfile = latestLayoutProfile,
+        externalDisplayMetrics = externalDisplayMetrics,
+        desktopChromeMode = desktopChromeMode,
+        effectiveSurface = effectiveSurface,
+        backgroundColor = backgroundColor,
+        postureLabel = postureLabel,
+        activeOriginGuard = activeOriginGuard,
+        hasNativeModal = hasNativeModal,
+        isInPictureInPictureMode = isInPictureInPictureMode,
+        webControllerRef = webControllerRef,
+        predictiveBackProgress = predictiveBackProgress,
+    )
+    val viewportActions = RootShellViewportActions(
+        currentHardwareFocusTarget = ::currentHardwareFocusTarget,
+        handleHardwareAction = ::handleHardwareAction,
+        tryOpenNativeAgentsTabInFastPath = { tryOpenNativeAgentsTabInFastPath() },
+        tryOpenNativeNotesTabInFastPath = ::tryOpenNativeNotesTabInFastPath,
+        openAttentionInboxIfUnlocked = { section, profile ->
+            openAttentionInboxIfUnlocked(
+                section = section,
+                profile = profile ?: store.activeProfile ?: latestActiveProfile,
+            )
+        },
+        openVoiceModeOverlay = { profile, mode, hostLabel, hostId, triggerWebStart ->
+            openVoiceModeOverlay(
+                profile = profile,
+                mode = mode,
+                hostLabel = hostLabel,
+                hostId = hostId,
+                triggerWebStart = triggerWebStart,
+            )
+        },
+        launchNewAdjacentWindowForCurrentPage = ::launchNewAdjacentWindowForCurrentPage,
+        launchIndependentDesktopWindow = ::launchIndependentDesktopWindow,
+        dispatchResolvedRoute = { hashRoute, action, prefersAdjacentWindow, notificationTag, targetProfile ->
+            dispatchResolvedRoute(
+                hashRoute = hashRoute,
+                action = action,
+                prefersAdjacentWindow = prefersAdjacentWindow,
+                notificationTag = notificationTag,
+                targetProfile = targetProfile,
+            )
+        },
+        openFileBrowserIfUnlocked = ::openFileBrowserIfUnlocked,
+        openCiLogViewerIfUnlocked = ::openCiLogViewerIfUnlocked,
+        openOpsConsoleIfUnlocked = ::openOpsConsoleIfUnlocked,
+        openFleetAdminIfUnlocked = ::openFleetAdminIfUnlocked,
+        openDeviceApprovalIfUnlocked = ::openDeviceApprovalIfUnlocked,
+        openFlashcardStudyIfUnlocked = ::openFlashcardStudyIfUnlocked,
+        handleDownloadStart = ::handleDownloadStart,
+        handleCommandPaletteSelection = ::handleCommandPaletteSelection,
+        routeIncomingEvent = ::routeIncomingEvent,
+        canAcceptNativeDropNow = ::canAcceptNativeDropNow,
+        requestPostNotificationsOnce = ::requestPostNotificationsOnce,
+    )
+
     ExternalDisplayScaleWrapper(metrics = externalDisplayMetrics) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(backgroundColor)
-            .onPreviewKeyEvent { keyEvent ->
-                if (onboardingMode != null ||
-                    showingSwitcher ||
-                    showingShortcutHud ||
-                    showingCommandPalette ||
-                    showingOfflineReader ||
-                    showingQuickCapture ||
-                    showingMeetingRecorder ||
-                    showingAttentionInbox ||
-                    activeInkRequest != null ||
-                    activeQuickLookRequest != null ||
-                    activeLiveTextRequest != null ||
-                    activeDiffViewerRequest != null ||
-                    codeOpsState.hasAny ||
-                    activeFlashcardStudyRequest != null ||
-                    activeRouteHandoffPayload != null ||
-                    showingOnDeviceSummary ||
-                    showingMacroEditor
-                ) {
-                    false
-                } else {
-                    hardwareKeyRouter.handleComposeKeyEvent(
-                        composeEvent = keyEvent,
-                        supportsMultiWindow = latestLayoutProfile.supportsMultiWindow,
-                        isTerminalFocused = HardwareKeyRouterPolicy.isTerminalFocused(currentHardwareFocusTarget()),
-                        isLocked = appLockManager.isLocked,
-                        isAppLockEnabled = appLockManager.isEnabled,
-                        onAction = { action -> handleHardwareAction(action) },
-                    )
-                }
-            },
-    ) {
-        if (activeProfile != null) {
-            val isDarkChrome = effectiveSurface.prefersLightStatusBarContent
-            val barFg = if (isDarkChrome) PocketColors.ConsoleText else PocketColors.Text
-            val barSubFg = if (isDarkChrome) PocketColors.ConsoleText.copy(alpha = 0.72f) else PocketColors.TextDim
-            val barBorder = if (isDarkChrome) Color.White.copy(alpha = 0.12f) else PocketColors.Border
-
-            val triggerChromeHaptic: (NativeHapticStyle) -> Unit = { style ->
-                hapticsManager.trigger(
-                    style = style,
-                    isLocked = appLockManager.isLocked,
-                    view = webControllerRef?.webView,
-                )
-            }
-            val handleDockTabTap: (com.shifamily.pocketagent.core.NativeDockTab) -> Unit = { tab ->
-                if (tab == com.shifamily.pocketagent.core.NativeDockTab.AGENTS && tryOpenNativeAgentsTabInFastPath()) {
-                    triggerChromeHaptic(NativeHapticStyle.LIGHT)
-                } else if (tab == com.shifamily.pocketagent.core.NativeDockTab.NOTES && tryOpenNativeNotesTabInFastPath()) {
-                    triggerChromeHaptic(NativeHapticStyle.LIGHT)
-                } else {
-                    chromeStore.dock.actionForTabTap(tab)?.let { action ->
-                        controller.dispatchNativeChromeAction(action)
-                    }
-                }
-            }
-            val handleDockInboxTap: () -> Unit = {
-                openAttentionInboxIfUnlocked(section = null)
-            }
-            val handleDockVoiceTap: () -> Unit = {
-                openVoiceModeOverlay(
-                    profile = activeProfile,
-                    triggerWebStart = !chromeStore.voice.voice.active,
-                )
-            }
-            val handleDockQuickCaptureTap: () -> Unit = {
-                if (!appLockManager.isLocked) {
-                    quickCaptureInitialHostId = null
-                    showingQuickCapture = true
-                }
-            }
-            val handleDockSwitcherTap: () -> Unit = {
-                if (!appLockManager.isLocked) {
-                    showingSwitcher = true
-                }
-            }
-            val handleLiveStatusPillOpenAgents: () -> Unit = {
-                val action = chromeStore.livePill.actionForTapOpenAgents()
-                if (action != null) {
-                    val targetHash = action.url ?: chromeStore.livePill.agentsTargetHashRoute
-                    var launchedAdjacent = false
-                    if (latestLayoutProfile.supportsMultiWindow) {
-                        val fullUrl = DeepLinkRouter.buildUrl(activeProfile.urlString, targetHash)
-                        val guard = webControllerRef?.currentOriginGuard
-                            ?: OriginGuard.fromUrlString(activeProfile.urlString)
-                        if (fullUrl != null) {
-                            launchedAdjacent = MultiWindowLauncher.launchAdjacentWindow(
-                                activity = activity,
-                                request = WindowLaunchRequest(
-                                    profileId = activeProfile.id,
-                                    urlString = fullUrl,
-                                    isBreakout = false,
-                                ),
-                                originGuard = guard,
-                                isLocked = appLockManager.isLocked,
-                            )
-                        }
-                    }
-                    if (!launchedAdjacent) {
-                        controller.dispatchNativeChromeAction(action)
-                    }
-                }
-            }
-
-            val isTabletopSplitActive = layoutProfile.isTabletopPosture &&
-                !tabletopExpandedFullScreen &&
-                !appLockState.isLocked &&
-                !hasNativeModal &&
-                !fastPathState.shouldShowNativeSurface
-            val isBottomDockEffectivelyVisible = chromeStore.dock.isBottomDockVisible &&
-                !hasNativeModal &&
-                !isTabletopSplitActive &&
-                !fastPathState.shouldShowNativeSurface
-            LaunchedEffect(isBottomDockEffectivelyVisible, controller) {
-                controller.syncNativeDockVisibilityAttribute(isBottomDockEffectivelyVisible)
-            }
-
-            val currentActiveHashRoute = remember(shellState.currentUrl, activeProfile.origin) {
-                shellState.currentUrl?.let {
-                    DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
-                }
-            }
-            val currentActiveHostId = remember(
-                currentActiveHashRoute,
-                activeProfile.id,
-                fastPathState.shouldShowNativeSurface,
-                fastPathState.selectedTarget,
-            ) {
-                if (fastPathState.shouldShowNativeSurface) {
-                    fastPathState.selectedTarget?.hostId
-                        ?: nativeHomeStore.currentState.selectedHostId
-                        ?: lastRouteStore.snapshot(activeProfile.id).lastHostId
-                } else {
-                    currentActiveHashRoute?.let { DeepLinkRouter.extractHostId(it) }
-                        ?: lastRouteStore.snapshot(activeProfile.id).lastHostId
-                }
-            }
-            val activeColorBadge: HostColorBadgeInfo? = remember(activeProfile, currentActiveHostId) {
-                HostColorTagResolver.resolveBadge(
-                    profile = activeProfile,
-                    hostId = currentActiveHostId,
-                )
-            }
-            val showSummarizeActionNow = onDeviceSummaryManager != null &&
-                onDeviceSummaryState.shouldShowAction(appLockState.isLocked)
-
-            fun presentRouteHandoffResult(result: RouteHandoffQRResult) {
-                if (!AppLockPolicy.allowsRouteHandoffQR(isLocked = appLockManager.isLocked)) return
-                when (result) {
-                    is RouteHandoffQRResult.Success -> {
-                        activeRouteHandoffPayload = result.payload
-                    }
-
-                    is RouteHandoffQRResult.Failure -> {
-                        toastPresenter.show(
-                            NativeToastPayload(NativeToastKind.INFO, result.error.userMessage),
-                            isLocked = appLockManager.isLocked,
-                        )
-                    }
-                }
-            }
-
-            fun presentRouteHandoffForCurrentView() {
-                if (!AppLockPolicy.allowsRouteHandoffQR(isLocked = appLockManager.isLocked)) return
-                val result = if (fastPathState.shouldShowNativeSurface) {
-                    val hash = fastPathState.selectedTarget?.fullWebHashRoute
-                        ?: FastPathRouteBuilder.homeHash(nativeHomeStore.currentState.selectedHostId)
-                    RouteHandoffQRBuilder.build(activeProfile, hash)
-                } else {
-                    val liveUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl
-                    if (!liveUrl.isNullOrBlank()) {
-                        RouteHandoffQRBuilder.buildFromCurrentUrl(currentUrl = liveUrl, profile = activeProfile)
-                    } else {
-                        RouteHandoffQRBuilder.build(activeProfile, "#/")
-                    }
-                }
-                presentRouteHandoffResult(result)
-            }
-
-            fun triggerOnDeviceSummaryNow(
-                rawText: String,
-                kind: OnDeviceSummaryKind,
-                sourceTitle: String,
-            ) {
-                val mgr = onDeviceSummaryManager ?: return
-                if (!mgr.current.shouldShowAction(appLockManager.isLocked)) return
-                showingOnDeviceSummary = true
-                mgr.summarize(
-                    rawText = rawText,
-                    kind = kind,
-                    sourceTitle = sourceTitle,
-                    isLocked = appLockManager.isLocked,
-                )
-            }
-
-            fun triggerTerminalLogSummaryNow() {
-                if (!showSummarizeActionNow || appLockManager.isLocked) return
-                controller.extractVisibleTerminalTextForSummary { text ->
-                    triggerOnDeviceSummaryNow(
-                        rawText = text,
-                        kind = OnDeviceSummaryKind.TERMINAL_ERROR_LOG,
-                        sourceTitle = "Terminal Output",
-                    )
-                }
-            }
-
-            val isTerminalControlsEligibleNow = !fastPathState.shouldShowNativeSurface &&
-                TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
-                isLocked = appLockState.isLocked,
-                hasActiveServer = true,
-                hasLoadError = shellState.loadError != null,
-                hasNativeModal = hasNativeModal,
-                isTerminalFocused = shellState.isTerminalFocused,
-                navRouteKind = chromeStore.dock.nav.routeKind,
-                currentUrl = shellState.currentUrl,
-                originGuard = activeOriginGuard,
-            )
-            val foldingFeature = layoutProfile.foldingFeature
-            val tabletopTopWeight = if (isTabletopSplitActive) {
-                if (foldingFeature != null &&
-                    foldingFeature.hasValidHorizontalHingeBounds &&
-                    layoutProfile.windowHeightDp > 0
-                ) {
-                    (foldingFeature.hingeTopDp.toFloat() / layoutProfile.windowHeightDp.toFloat())
-                        .coerceIn(0.38f, 0.62f)
-                } else {
-                    0.55f
-                }
-            } else {
-                1f
-            }
-            val tabletopBottomWeight = (1f - tabletopTopWeight).coerceIn(0.38f, 0.62f)
-            val sharedTabletopNav = NativeTerminalTabletopNav(
-                dockState = chromeStore.dock,
-                isVoiceActive = chromeStore.isVoiceHudVisible,
-                onSelectTab = handleDockTabTap,
-                onOpenInbox = handleDockInboxTap,
-                onTriggerVoice = handleDockVoiceTap,
-                onOpenCommandPalette = {
-                    if (!appLockManager.isLocked) {
-                        showingSwitcher = false
-                        showingShortcutHud = false
-                        showingCommandPalette = true
-                    }
-                },
-                onOpenServerSwitcher = handleDockSwitcherTap,
-                onQuickCapture = handleDockQuickCaptureTap,
-                onOpenAdjacentWindow = { launchNewAdjacentWindowForCurrentPage() },
-            )
-            val toggleTrackpadModeNow = {
-                trackpadMode = if (trackpadMode == TerminalTrackpadScrollMode.ARROWS) {
-                    TerminalTrackpadScrollMode.TMUX_SCROLL
-                } else {
-                    TerminalTrackpadScrollMode.ARROWS
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .then(
-                        if (appLockState.isLocked) {
-                            Modifier
-                                .alpha(0f)
-                                .clearAndSetSemantics { hideFromAccessibility() }
-                        } else {
-                            Modifier
-                        },
-                    ),
-            ) {
-                // Expanded screens (tablet / unfolded fold / DeX / ChromeOS): persistent collapsible desktop sidebar
-                AnimatedVisibility(
-                    visible = chromeStore.dock.isNavigationRailVisible &&
-                        !hasNativeModal &&
-                        !isTabletopSplitActive &&
-                        !fastPathState.shouldShowNativeSurface,
-                    enter = if (reducedMotion) EnterTransition.None else expandHorizontally() + fadeIn(),
-                    exit = if (reducedMotion) ExitTransition.None else shrinkHorizontally() + fadeOut(),
-                ) {
-                    DesktopCollapsibleSidebar(
-                        state = chromeStore.dock,
-                        collapsed = desktopSidebarCollapsed,
-                        isDarkSurface = isDarkChrome,
-                        isVoiceActive = chromeStore.isVoiceHudVisible,
-                        supportsMultiWindow = layoutProfile.supportsMultiWindow,
-                        isBubblesEnabled = bubbleState.isEnabled,
-                        reducedMotion = reducedMotion,
-                        onSelectTab = handleDockTabTap,
-                        onOpenTabInNewWindow = { tab ->
-                            val launchTarget = when (tab) {
-                                com.shifamily.pocketagent.core.NativeDockTab.HOME -> DesktopWindowLaunchTarget.CURRENT_PAGE
-                                com.shifamily.pocketagent.core.NativeDockTab.AGENTS -> DesktopWindowLaunchTarget.AGENTS
-                                com.shifamily.pocketagent.core.NativeDockTab.NOTES -> DesktopWindowLaunchTarget.NOTES
-                                com.shifamily.pocketagent.core.NativeDockTab.HUB -> DesktopWindowLaunchTarget.HUB
-                            }
-                            launchIndependentDesktopWindow(launchTarget)
-                        },
-                        onPinTabAsBubble = { tab ->
-                            val isHub = chromeStore.dock.nav.isHub || activeProfile.kind == ServerKind.HUB
-                            val hash = DesktopChromePolicy.hashRouteForTab(tab, isHub = isHub)
-                            bubbleNotificationManager?.pinPocketAgentChatBubble(
-                                profile = activeProfile,
-                                hashRoute = hash,
-                                hostId = lastRouteStore.snapshot(activeProfile.id).lastHostId,
-                                label = "${activeProfile.name} · ${tab.title}",
-                                autoExpand = true,
-                            )
-                        },
-                        onOpenInbox = handleDockInboxTap,
-                        onTriggerVoice = handleDockVoiceTap,
-                        onOpenCommandPalette = {
-                            if (!appLockManager.isLocked) {
-                                showingSwitcher = false
-                                showingShortcutHud = false
-                                showingCommandPalette = true
-                            }
-                        },
-                        onOpenNewWindow = { launchIndependentDesktopWindow(DesktopWindowLaunchTarget.CURRENT_PAGE) },
-                        onOpenServerSwitcher = handleDockSwitcherTap,
-                        onQuickCapture = handleDockQuickCaptureTap,
-                        onHaptic = triggerChromeHaptic,
-                    )
-                }
-
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight(),
-                ) {
-                    if (desktopChromeMode != DesktopChromeMode.COMPACT &&
-                        !isTabletopSplitActive &&
-                        !fastPathState.shouldShowNativeSurface
-                    ) {
-                        val headerDiffTarget = remember(shellState.currentUrl, activeProfile.origin) {
-                            val currentHash = shellState.currentUrl?.let {
-                                DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
-                            }
-                            SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
-                        }
-                        DesktopWindowHeaderBar(
-                            chromeMode = desktopChromeMode,
-                            serverName = activeProfile.name,
-                            serverKindLabel = activeProfile.kind.displayName,
-                            colorBadge = activeColorBadge,
-                            hasLoadError = shellState.loadError != null,
-                            isAppLockEnabled = appLockState.isEnabled,
-                            isLocked = appLockState.isLocked,
-                            isDarkSurface = isDarkChrome,
-                            supportsMultiWindow = layoutProfile.supportsMultiWindow,
-                            isBubblesEnabled = bubbleState.isEnabled,
-                            isSidebarCollapsed = desktopSidebarCollapsed,
-                            isSecondaryWindow = false,
-                            hasDiffTarget = headerDiffTarget != null,
-                            onToggleSidebar = {
-                                didUserToggleSidebar = true
-                                desktopSidebarCollapsed = !desktopSidebarCollapsed
-                                desktopWindowRegistry?.setSidebarCollapsed(windowInstanceId, desktopSidebarCollapsed)
-                            },
-                            onOpenServerSwitcher = handleDockSwitcherTap,
-                            onQuickCapture = handleDockQuickCaptureTap,
-                            onOpenCommandPalette = {
-                                if (!appLockManager.isLocked) {
-                                    showingSwitcher = false
-                                    showingShortcutHud = false
-                                    showingCommandPalette = true
-                                }
-                            },
-                            onOpenDiff = {
-                                if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = appLockManager.isLocked)) {
-                                    val nativeDiffReq = if (fastPathState.shouldShowNativeSurface) {
-                                        nativeChatStore.currentState.target?.diffViewerRequest
-                                    } else {
-                                        null
-                                    }
-                                    val sessionDiffReq = nativeDiffReq ?: run {
-                                        val currentHash = (webControllerRef?.currentLiveUrl ?: shellState.currentUrl)?.let {
-                                            DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
-                                        }
-                                        SessionRouteExtractor.extractDiffRequestFromHash(currentHash)
-                                    }
-                                    if (sessionDiffReq != null) {
-                                        activeDiffViewerRequest = sessionDiffReq
-                                    } else {
-                                        toastPresenter.show(
-                                            NativeToastPayload(
-                                                NativeToastKind.INFO,
-                                                "Open a session or chat to view diff",
-                                            ),
-                                            isLocked = appLockManager.isLocked,
-                                        )
-                                    }
-                                }
-                            },
-                            onReload = {
-                                if (!appLockManager.isLocked) {
-                                    reloadToken += 1
-                                }
-                            },
-                            onOpenNewWindow = { target -> launchIndependentDesktopWindow(target) },
-                            onPinFloatingBubble = {
-                                val currentHash = shellState.currentUrl?.let {
-                                    DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProfile.origin)
-                                }
-                                bubbleNotificationManager?.pinPocketAgentChatBubble(
-                                    profile = activeProfile,
-                                    hashRoute = currentHash,
-                                    hostId = lastRouteStore.snapshot(activeProfile.id).lastHostId,
-                                    label = activeProfile.name,
-                                    autoExpand = true,
-                                )
-                            },
-                            onOpenKeyboardShortcuts = {
-                                if (!appLockManager.isLocked) {
-                                    showingSwitcher = false
-                                    showingShortcutHud = true
-                                }
-                            },
-                            onHaptic = triggerChromeHaptic,
-                        )
-                    } else if (chromeStore.dock.shouldShowTopServerBar &&
-                        !isTabletopSplitActive &&
-                        !fastPathState.shouldShowNativeSurface
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(36.dp)
-                                .pocketHoverAndFocusRing(
-                                    shape = androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
-                                    isDarkSurface = isDarkChrome,
-                                    enabled = !appLockState.isLocked,
-                                )
-                                .clickable(enabled = !appLockState.isLocked) {
-                                    if (!appLockManager.isLocked) {
-                                        showingSwitcher = true
-                                    }
-                                }
-                                .padding(horizontal = 14.dp)
-                                .testTag("shell.serverSwitcherButton")
-                                .semantics { contentDescription = "Open Server Switcher" },
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(7.dp),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .background(
-                                            if (shellState.loadError != null) PocketColors.Danger else PocketColors.Ok,
-                                            CircleShape,
-                                        ),
-                                )
-                                Text(
-                                    text = activeProfile.name,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = barFg,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false),
-                                )
-                                if (activeColorBadge != null) {
-                                    HostColorBadgePill(
-                                        badge = activeColorBadge,
-                                        isDarkSurface = isDarkChrome,
-                                        compact = true,
-                                    )
-                                }
-                                Icon(
-                                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                                    contentDescription = null,
-                                    tint = barSubFg,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                if (appLockState.isEnabled) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = "App Lock enabled",
-                                        tint = barSubFg,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                }
-                                Text(
-                                    text = activeProfile.kind.displayName,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = barSubFg,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                        HorizontalDivider(color = barBorder)
-                    }
-
-                    // PA-387 / PA-410: Dedicated non-overlapping "Native Home" return bar when viewing
-                    // a terminal, Notes/Ink, or Full Web View handed off from Native Fast-Path.
-                    if (fastPathState.canReturnToNativeHome && !isTabletopSplitActive) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(38.dp)
-                                .background(if (isDarkChrome) PocketColors.Console else PocketColors.Elevated)
-                                .padding(horizontal = 10.dp)
-                                .testTag("shell.nativeHomeReturnBar"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            androidx.compose.material3.Surface(
-                                shape = androidx.compose.foundation.shape.RoundedCornerShape(999.dp),
-                                color = if (isDarkChrome) Color.White.copy(alpha = 0.14f) else PocketColors.Background,
-                                border = androidx.compose.foundation.BorderStroke(
-                                    1.dp,
-                                    if (isDarkChrome) Color.White.copy(alpha = 0.18f) else PocketColors.BorderStrong,
-                                ),
-                                onClick = {
-                                    fastPathRouter.returnToNativeHome()
-                                    hapticsManager.trigger(
-                                        style = NativeHapticStyle.LIGHT,
-                                        isLocked = appLockManager.isLocked,
-                                        view = webControllerRef?.webView,
-                                    )
-                                },
-                                modifier = Modifier
-                                    .testTag("shell.nativeHomeReturnPill")
-                                    .semantics { contentDescription = "Return to Native Home" },
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                        contentDescription = null,
-                                        tint = barFg,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Rounded.Home,
-                                        contentDescription = null,
-                                        tint = PocketColors.Accent,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Text(
-                                        text = "Native Home",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = barFg,
-                                    )
-                                }
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                if (activeColorBadge != null) {
-                                    HostColorBadgePill(
-                                        badge = activeColorBadge,
-                                        isDarkSurface = isDarkChrome,
-                                        compact = true,
-                                    )
-                                }
-                                Text(
-                                    text = activeProfile.name,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = barSubFg,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        HorizontalDivider(color = barBorder)
-                    }
-
-                    Box(
-                        modifier = Modifier
-                            .weight(tabletopTopWeight)
-                            .fillMaxWidth()
-                            .then(
-                                if (isTabletopSplitActive) {
-                                    Modifier.testTag("shell.tabletopSplitTopPane")
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .pocketAgentDropTarget(
-                                activity = activity,
-                                coroutineScope = coroutineScope,
-                                overlayState = dropOverlayState,
-                                isEligibleProvider = { canAcceptNativeDropNow() },
-                                onDropValidated = { batch ->
-                                    if (!batch.isEmpty) {
-                                        val dispatched = controller.dispatchNativeDrop(batch.eventPayload)
-                                        if (dispatched) {
-                                            triggerChromeHaptic(NativeHapticStyle.SUCCESS)
-                                        }
-                                        batch.warningMessage?.let { warn ->
-                                            toastPresenter.show(
-                                                NativeToastPayload(NativeToastKind.INFO, warn),
-                                                isLocked = appLockManager.isLocked,
-                                            )
-                                        }
-                                    } else {
-                                        batch.warningMessage?.let { warn ->
-                                            triggerChromeHaptic(NativeHapticStyle.WARNING)
-                                            toastPresenter.show(
-                                                NativeToastPayload(NativeToastKind.INFO, warn),
-                                                isLocked = appLockManager.isLocked,
-                                            )
-                                        }
-                                    }
-                                },
-                            ),
-                    ) {
-                        if (fastPathState.shouldMountWebView) {
-                            PocketWebViewHost(
-                                controller = controller,
-                                profile = activeProfile,
-                                layoutProfile = layoutProfile,
-                                reloadToken = reloadToken,
-                                supportsNativeInk = supportsNativeInk,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .then(
-                                        if (fastPathState.isPrewarmingOffscreen) {
-                                            Modifier
-                                                .alpha(0f)
-                                                .clearAndSetSemantics { hideFromAccessibility() }
-                                        } else {
-                                            Modifier.testTag("shell.webViewContainer")
-                                        },
-                                    ),
-                            )
-                        }
-
-                        if (fastPathState.shouldShowNativeSurface) {
-                            RootShellNativeHomeSlot(
-                                activity = activity,
-                                windowInstanceId = windowInstanceId,
-                                services = overlayServices,
-                                activeProfile = activeProfile,
-                                fastPathState = fastPathState,
-                                layoutProfile = layoutProfile,
-                                isDesktopOrFreeform = externalDisplayMetrics.environment ==
-                                    com.shifamily.pocketagent.core.DisplayEnvironmentKind.EXTERNAL_OR_DESKTOP_DISPLAY,
-                                controller = controller,
-                                offlineNotesState = offlineNotesState,
-                                onDeviceSummaryState = onDeviceSummaryState,
-                                isOnline = connectivityState.isOnline,
-                                isLocked = appLockState.isLocked,
-                                isLockedLiveProvider = { appLockManager.isLocked },
-                                originGuardProvider = { webControllerRef?.currentOriginGuard },
-                                onOpenServerSwitcher = {
-                                    if (!appLockManager.isLocked) showingSwitcher = true
-                                },
-                                onOpenInbox = {
-                                    openAttentionInboxIfUnlocked(section = null, profile = activeProfile)
-                                },
-                                onOpenWebRoute = { hashRoute, prof ->
-                                    dispatchResolvedRoute(
-                                        hashRoute = hashRoute,
-                                        action = null,
-                                        prefersAdjacentWindow = false,
-                                        targetProfile = prof,
-                                    )
-                                },
-                                onOpenDiffViewer = { activeDiffViewerRequest = it },
-                                onOpenFileBrowser = ::openFileBrowserIfUnlocked,
-                                onOpenOpsConsole = ::openOpsConsoleIfUnlocked,
-                                onOpenVoiceMode = {
-                                    openVoiceModeOverlay(
-                                        profile = activeProfile,
-                                        triggerWebStart = !chromeStore.voice.voice.active,
-                                    )
-                                },
-                                onStartLiveTextForComposer = { req ->
-                                    liveTextForFastPathComposer = true
-                                    activeLiveTextRequest = req
-                                },
-                                onStartFlashcardStudy = ::openFlashcardStudyIfUnlocked,
-                                onShareRouteQrResult = ::presentRouteHandoffResult,
-                                onShowOnDeviceSummary = { showingOnDeviceSummary = true },
-                                onOpenMacroEditor = { if (!appLockManager.isLocked) showingMacroEditor = true },
-                                tabletopNav = sharedTabletopNav,
-                                onHaptic = triggerChromeHaptic,
-                            )
-                        }
-
-                        LaunchedEffect(isTerminalControlsEligibleNow) {
-                            if (!isTerminalControlsEligibleNow && isTrackpadEnabled) {
-                                isTrackpadEnabled = false
-                            }
-                        }
-                        if (isTerminalControlsEligibleNow && isTrackpadEnabled && !isTabletopSplitActive) {
-                            TerminalTouchTrackpadOverlay(
-                                mode = trackpadMode,
-                                isLocked = appLockState.isLocked,
-                                onEmitStep = { step ->
-                                    controller.dispatchNativeKey(step.nativeKeyPayload)
-                                },
-                                onToggleMode = {
-                                    trackpadMode = if (trackpadMode == TerminalTrackpadScrollMode.ARROWS) {
-                                        TerminalTrackpadScrollMode.TMUX_SCROLL
-                                    } else {
-                                        TerminalTrackpadScrollMode.ARROWS
-                                    }
-                                },
-                                onDisable = { isTrackpadEnabled = false },
-                                onHaptic = triggerChromeHaptic,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-
-                        DropZoneOverlay(
-                            visible = dropOverlayState.isHovering && canAcceptNativeDropNow(),
-                            itemCount = dropOverlayState.hoveringItemCount,
-                            reducedMotion = reducedMotion,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-
-                        if (!appLockState.isLocked && shellState.loadError == null && !fastPathState.shouldShowNativeSurface) {
-                            LaunchSkeletonOverlay(
-                                visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
-                                    hasActiveProfile = true,
-                                    isLocked = appLockState.isLocked,
-                                    hasLoadError = shellState.loadError != null,
-                                    hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
-                                ),
-                                isSplitLayout = layoutProfile.supportsMultiWindow,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-
-                        if (shellState.isLoading &&
-                            shellState.hasFinishedInitialPaint &&
-                            !appLockState.isLocked &&
-                            !fastPathState.shouldShowNativeSurface
-                        ) {
-                            LinearProgressIndicator(
-                                progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
-                                color = PocketColors.Accent,
-                                trackColor = Color.Transparent,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(2.dp)
-                                    .align(Alignment.TopCenter),
-                            )
-                        }
-
-                        val loadError = shellState.loadError
-                        if (loadError != null && !appLockState.isLocked && !fastPathState.shouldShowNativeSurface) {
-                            ConnectionBanner(
-                                failure = loadError,
-                                serverName = activeProfile.name,
-                                serverUrl = if (shellState.hasLoadedOnce) {
-                                    shellState.currentUrl ?: activeProfile.urlString
-                                } else {
-                                    activeProfile.urlString
-                                },
-                                onRetry = {
-                                    if (!appLockManager.isLocked) {
-                                        reloadToken += 1
-                                    }
-                                },
-                                onSwitchServer = {
-                                    if (!appLockManager.isLocked) {
-                                        showingSwitcher = true
-                                    }
-                                },
-                                onQuickCapture = {
-                                    if (!appLockManager.isLocked) {
-                                        quickCaptureInitialHostId = null
-                                        showingQuickCapture = true
-                                    }
-                                },
-                                onOpenOfflineReader = if (offlineNotesState.isEnabled && offlineNotesState.stats.noteCount > 0) {
-                                    {
-                                        if (!appLockManager.isLocked) {
-                                            showingOfflineReader = true
-                                        }
-                                    }
-                                } else {
-                                    null
-                                },
-                                offlineNotesCount = offlineNotesState.stats.noteCount,
-                            )
-                        }
-
-                        // Top native chrome overlays: ApprovalBanner + VoiceHUD (hidden under lock/error)
-                        if (!appLockState.isLocked && loadError == null && !hasNativeModal) {
-                            Column(
-                                modifier = Modifier
-                                    .align(Alignment.TopCenter)
-                                    .padding(top = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                ToastOverlay(
-                                    toast = toastPresenter.currentToast,
-                                    isDarkSurface = isDarkChrome,
-                                    reducedMotion = reducedMotion,
-                                )
-
-                                AnimatedVisibility(
-                                    visible = chromeStore.currentApprovalBanner != null,
-                                    enter = if (reducedMotion) EnterTransition.None else slideInVertically { -it } + fadeIn(),
-                                    exit = if (reducedMotion) ExitTransition.None else slideOutVertically { -it } + fadeOut(),
-                                ) {
-                                    val banner = chromeStore.currentApprovalBanner
-                                    if (banner != null) {
-                                        ApprovalBanner(
-                                            banner = banner,
-                                            additionalQueuedCount = chromeStore.additionalApprovalCount,
-                                            isLocked = appLockState.isLocked,
-                                            isDarkSurface = isDarkChrome,
-                                            colorBadge = HostColorTagResolver.resolveBadge(
-                                                profile = activeProfile,
-                                                hostId = banner.hostId,
-                                            ),
-                                            onOpen = {
-                                                chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.OPEN)
-                                                    ?.let { controller.dispatchNativeChromeAction(it) }
-                                            },
-                                            onAllow = {
-                                                chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.ALLOW)
-                                                    ?.let { controller.dispatchNativeChromeAction(it) }
-                                            },
-                                            onDeny = {
-                                                chromeStore.triggerApprovalDecision(NativeApprovalBannerDecision.DENY)
-                                                    ?.let { controller.dispatchNativeChromeAction(it) }
-                                            },
-                                            onHideLocally = { chromeStore.dismissCurrentApprovalLocally() },
-                                            onHaptic = triggerChromeHaptic,
-                                            windowWidthDp = layoutProfile.windowWidthDp,
-                                        )
-                                    }
-                                }
-
-                                AnimatedVisibility(
-                                    visible = chromeStore.isVoiceHudVisible,
-                                    enter = if (reducedMotion) EnterTransition.None else slideInVertically { -it } + fadeIn(),
-                                    exit = if (reducedMotion) ExitTransition.None else slideOutVertically { -it } + fadeOut(),
-                                ) {
-                                    VoiceHUD(
-                                        voice = chromeStore.voice.voice,
-                                        isExpanded = chromeStore.isVoiceExpanded,
-                                        isLocked = appLockState.isLocked,
-                                        isDarkSurface = isDarkChrome,
-                                        reducedMotion = reducedMotion,
-                                        audioOutputRouteLabel = audioFocusManager.currentOutputRouteLabel,
-                                        onToggleMute = {
-                                            chromeStore.voice.actionForHudToggleMute(isLocked = appLockManager.isLocked)
-                                                ?.let { controller.dispatchNativeChromeAction(it) }
-                                        },
-                                        onStop = {
-                                            chromeStore.voice.actionForHudStop(isLocked = appLockManager.isLocked)
-                                                ?.let { controller.dispatchNativeChromeAction(it) }
-                                        },
-                                        onToggleExpanded = {
-                                            openVoiceModeOverlay(
-                                                profile = activeProfile,
-                                                triggerWebStart = false,
-                                            )
-                                        },
-                                        onHaptic = triggerChromeHaptic,
-                                    )
-                                }
-                            }
-                        }
-
-                        // Tablet / Foldable Breakout LiveStatusPill
-                        if (chromeStore.livePill.isVisible && !hasNativeModal) {
-                            LiveStatusPill(
-                                state = chromeStore.livePill,
-                                isDarkSurface = isDarkChrome,
-                                onOpenAgents = handleLiveStatusPillOpenAgents,
-                                onToggleCollapsed = {
-                                    chromeStore.setLivePillCollapsed(!chromeStore.livePill.isCollapsed)
-                                },
-                                onHaptic = triggerChromeHaptic,
-                                canStartPiP = pipState.canEnterPiP,
-                                onPopOutPiP = {
-                                    if (!appLockManager.isLocked) {
-                                        pipStatusCoordinator.requestExplicitPiP(true)
-                                    }
-                                },
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-
-                        // Compact floating Material 3 Bottom Dock (pixel / closed fold / narrow split-screen)
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = isBottomDockEffectivelyVisible,
-                            enter = if (reducedMotion) EnterTransition.None else slideInVertically { it } + fadeIn(),
-                            exit = if (reducedMotion) ExitTransition.None else slideOutVertically { it } + fadeOut(),
-                            modifier = Modifier.align(Alignment.BottomCenter),
-                        ) {
-                            NativeBottomDock(
-                                state = chromeStore.dock,
-                                isDarkSurface = isDarkChrome,
-                                isVoiceActive = chromeStore.isVoiceHudVisible,
-                                onSelectTab = handleDockTabTap,
-                                onOpenInbox = handleDockInboxTap,
-                                onTriggerVoice = handleDockVoiceTap,
-                                onOpenServerSwitcher = handleDockSwitcherTap,
-                                onQuickCapture = handleDockQuickCaptureTap,
-                                onHaptic = triggerChromeHaptic,
-                            )
-                        }
-
-                        if (!appLockState.isLocked) {
-                            PredictiveBackEdgeIndicator(
-                                state = predictiveBackProgress,
-                                reducedMotion = reducedMotion,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                    }
-
-                    if (isTerminalControlsEligibleNow && !isTabletopSplitActive) {
-                        RootShellWebTerminalMacroBar(
-                            services = overlayServices,
-                            currentUrl = shellState.currentUrl,
-                            isTrackpadEnabled = isTrackpadEnabled,
-                            trackpadMode = trackpadMode,
-                            isLocked = appLockState.isLocked,
-                            isLockedLiveProvider = { appLockManager.isLocked },
-                            colorBadge = activeColorBadge,
-                            showSummarizeAction = showSummarizeActionNow,
-                            controller = controller,
-                            onOpenFileBrowser = ::openFileBrowserIfUnlocked,
-                            onShareRouteQr = { presentRouteHandoffForCurrentView() },
-                            onSummarizeTerminalLog = { triggerTerminalLogSummaryNow() },
-                            onToggleTrackpad = { isTrackpadEnabled = !isTrackpadEnabled },
-                            onToggleTrackpadMode = toggleTrackpadModeNow,
-                            onOpenEditor = { showingMacroEditor = true },
-                            onHaptic = triggerChromeHaptic,
-                        )
-                    }
-
-                    if (isTabletopSplitActive) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(tabletopBottomWeight),
-                        ) {
-                            RootShellTabletopDeckSlot(
-                                services = overlayServices,
-                                activeProfile = activeProfile,
-                                currentUrl = shellState.currentUrl,
-                                isDarkSurface = isDarkChrome,
-                                isLocked = appLockState.isLocked,
-                                isLockedLiveProvider = { appLockManager.isLocked },
-                                isTerminalActive = isTerminalControlsEligibleNow,
-                                colorBadge = activeColorBadge,
-                                canReturnToNativeHome = fastPathState.canReturnToNativeHome,
-                                showSummarizeAction = showSummarizeActionNow,
-                                trackpadMode = trackpadMode,
-                                controller = controller,
-                                tabletopNav = sharedTabletopNav,
-                                onShareRouteQr = { presentRouteHandoffForCurrentView() },
-                                onSummarizeTerminalLog = { triggerTerminalLogSummaryNow() },
-                                onToggleTrackpadMode = toggleTrackpadModeNow,
-                                onOpenEditor = { showingMacroEditor = true },
-                                onOpenDiff = { activeDiffViewerRequest = it },
-                                onExpandFullScreen = { tabletopExpandedFullScreen = true },
-                                onHaptic = triggerChromeHaptic,
-                            )
-                        }
-                    }
-                }
-            }
-        } else if (!appLockState.isLocked) {
-            ServerOnboardingScreen(
-                mode = ServerOnboardingMode.Initial,
-                store = store,
-                sessionCookieMirror = sessionCookieMirror,
-                clientIdentityStore = clientIdentityStore,
-                isLocked = appLockState.isLocked,
-                onHaptic = { style ->
-                    hapticsManager.trigger(
-                        style = style,
-                        isLocked = appLockManager.isLocked,
-                        view = webControllerRef?.webView,
-                    )
-                },
-                onPairingCookiesInjected = { reloadToken += 1 },
-                onComplete = { /* activeProfile automatically switches to the newly added server */ },
-            )
-        }
-
-        // Phone / closed-foldable in-app sheet for same-origin breakouts or raw artifacts.
-        val sheetTarget = inAppSheetUrl
-        if (sheetTarget != null && activeProfile != null && !appLockState.isLocked) {
-            InAppWebSheet(
-                profile = activeProfile,
-                targetUrl = sheetTarget,
-                layoutProfile = layoutProfile,
-                webCacheManager = webCacheManager,
-                hapticsManager = hapticsManager,
-                connectivityObserver = connectivityObserver,
-                keepAwakeManager = keepAwakeManager,
-                supportsNativeInk = supportsNativeInk,
-                isLockedProvider = { appLockManager.isLocked },
-                onDownloadRequest = { url, userAgent, disposition, mime, sheetController ->
-                    handleDownloadStart(
-                        url = url,
-                        userAgent = userAgent,
-                        contentDisposition = disposition,
-                        mimeType = mime,
-                        sourceController = sheetController,
-                    )
-                },
-                onBridgeMessage = { message ->
-                    if (message is BridgeMessage.SetAudioActive) {
-                        audioFocusManager.setWebVoiceActive("sheet-$windowInstanceId", message.active)
-                    }
-                },
-                onOpenVoiceMode = { req ->
-                    inAppSheetUrl = null
-                    openVoiceModeOverlay(
-                        profile = activeProfile,
-                        mode = req.mode,
-                        hostLabel = req.hostLabel,
-                        triggerWebStart = false,
-                    )
-                },
-                onAnnounceStatusCue = { req ->
-                    spokenCueService.announce(req)
-                },
-                onOpenAttentionInbox = { req ->
-                    inAppSheetUrl = null
-                    openAttentionInboxIfUnlocked(section = req.section)
-                },
-                onDeepLink = { link ->
-                    inAppSheetUrl = null
-                    routeIncomingEvent(DeferredUnlockEvent.DeepLink(link))
-                },
-                onDismiss = {
-                    audioFocusManager.releaseInstance("sheet-$windowInstanceId")
-                    inAppSheetUrl = null
-                },
-            )
-        }
-
-        val activeBanner = downloadBanner
-        if (activeBanner != null && !appLockState.isLocked) {
-            val isTerminalBarVisibleForBanner = activeProfile != null &&
-                !layoutProfile.isTabletopPosture &&
-                !hasNativeModal &&
-                TerminalTrackpadEligibilityPolicy.shouldEnableTerminalControls(
-                    isLocked = appLockState.isLocked,
-                    hasActiveServer = true,
-                    hasLoadError = shellState.loadError != null,
-                    hasNativeModal = hasNativeModal,
-                    isTerminalFocused = shellState.isTerminalFocused,
-                    navRouteKind = chromeStore.dock.nav.routeKind,
-                    currentUrl = shellState.currentUrl,
-                    originGuard = activeOriginGuard,
-                )
-            DownloadBanner(
-                state = activeBanner,
-                onSaveAsSaf = { completed ->
-                    pendingSafSource = completed
-                    if (!safCreateDocLauncher.launch(completed.filename to completed.mimeType)) {
-                        pendingSafSource = null
-                    }
-                },
-                onDismiss = { downloadManager.dismissBanner() },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(
-                        bottom = when {
-                            inAppSheetUrl != null -> 0.dp
-                            chromeStore.dock.isBottomDockVisible && !fastPathState.shouldShowNativeSurface -> 76.dp
-                            isTerminalBarVisibleForBanner -> 52.dp
-                            else -> 0.dp
-                        },
-                    ),
-            )
-        }
-
-        // Modal Add / Pair / Edit Server onboarding sheet when triggered from Switcher or deep link.
-        val activeOnboarding = onboardingMode
-        if (activeOnboarding != null && !appLockState.isLocked) {
-            ServerOnboardingScreen(
-                mode = activeOnboarding,
-                store = store,
-                sessionCookieMirror = sessionCookieMirror,
-                clientIdentityStore = clientIdentityStore,
-                isLocked = appLockState.isLocked,
-                onHaptic = { style ->
-                    hapticsManager.trigger(
-                        style = style,
-                        isLocked = appLockManager.isLocked,
-                        view = webControllerRef?.webView,
-                    )
-                },
-                onPairingCookiesInjected = { reloadToken += 1 },
-                onComplete = { saved ->
-                    if (activeOnboarding is ServerOnboardingMode.Edit) {
-                        val mutation = ServerLifecycleCleanupPolicy.classifyEdit(activeOnboarding.profile, saved)
-                        val cleanupPlan = ServerLifecycleCleanupPolicy.plan(mutation)
-                        if (cleanupPlan.revokeMtlsIdentity) {
-                            clientIdentityStore?.handleServerOriginChanged(
-                                profileId = activeOnboarding.profile.id,
-                                oldOrigin = activeOnboarding.profile.origin,
-                                newOrigin = saved.origin,
-                            )
-                        }
-                        if (cleanupPlan.clearWebCaches) {
-                            webCacheManager.evictCacheForProfile(
-                                profile = activeOnboarding.profile,
-                                remainingProfiles = store.profiles,
-                                clearWebViewCache = { controller.clearWebCachePreservingCookies() },
-                            )
-                        }
-                        if (cleanupPlan.clearSessionState) {
-                            diagnosticsHealthTracker.remove(activeOnboarding.profile.id)
-                            nativePushCoordinator.onServerDetaching(activeOnboarding.profile)
-                            captureQueueCoordinator.onServerOriginChanged(activeOnboarding.profile)
-                            meetingRecorderCoordinator?.handleServerOriginChanged(activeOnboarding.profile, saved)
-                            entityCoordinator?.onServerDeletedOrOriginChanged(activeOnboarding.profile.id)
-                            appSearchIndexManager.handleServerDeleted(activeOnboarding.profile)
-                            commandPaletteStore.handleServerDeleted(activeOnboarding.profile)
-                            wipeAllNativeStoresOnServerDeleted(overlayServices)
-                            activeDiffViewerRequest = null
-                            codeOpsState.clearAll()
-                            activeFlashcardStudyRequest = null
-                            offlineNotesCoordinator.handleServerOriginChanged(activeOnboarding.profile, saved)
-                            keepAwakeManager.handleServerDeleted(
-                                profileId = activeOnboarding.profile.id,
-                                wasActiveProfile = true,
-                                remainingProfilesEmpty = false,
-                            )
-                            appLockManager.clearExpectedExternalActivityLease()
-                            windowTitleMachine = windowTitleMachine.resetForServerSwitch()
-                            toastPresenter.dismiss()
-                            pipStatusCoordinator.resetOnServerSwitchOrDelete()
-                            liveUpdateNotificationManager.clearAll()
-                            bubbleNotificationManager?.onActiveProfileChanged(saved)
-                            widgetCoordinator.onServerSwitchedOrCleared()
-                            watchDataLayerBridge?.handleServerSwitched(
-                                toProfile = saved,
-                                isLocked = appLockManager.isLocked,
-                            )
-                            val oldOrigin = activeOnboarding.profile.origin
-                            if (oldOrigin != null &&
-                                OriginCookieExpiryPlanner.shouldExpireOriginCookies(oldOrigin, store.profiles)
-                            ) {
-                                controller.clearSessionCookiesForOrigin(
-                                    origin = oldOrigin,
-                                    profileUrlString = activeOnboarding.profile.urlString,
-                                )
-                                sessionCookieMirror.clearOrigin(oldOrigin)
-                            }
-                            lastRouteStore.clear(saved.id)
-                            localNotificationManager.cancelAll()
-                        }
-                    }
-                    onboardingMode = null
-                },
-                onCancel = { onboardingMode = null },
-            )
-        }
-
-        fun runCleanupForMergeDiff(diff: ServerStoreMergeDiff) {
-            for (removed in diff.removedProfiles) {
-                clientIdentityStore?.handleServerDeleted(removed)
-                diagnosticsHealthTracker.remove(removed.id)
-                nativePushCoordinator.onServerDetaching(removed)
-                bubbleNotificationManager?.onServerDeleted(removed.id)
-                desktopWindowRegistry?.detachWindowsForDeletedProfile(removed.id)
-                captureQueueCoordinator.onServerDeleted(removed)
-                meetingRecorderCoordinator?.handleServerDeleted(removed)
-                entityCoordinator?.onServerDeletedOrOriginChanged(removed.id)
-                appSearchIndexManager.handleServerDeleted(removed)
-                commandPaletteStore.handleServerDeleted(removed)
-                offlineNotesCoordinator.handleServerDeleted(removed)
-                lastRouteStore.clear(removed.id)
-                val origin = removed.origin
-                if (origin != null && OriginCookieExpiryPlanner.shouldExpireOriginCookies(origin, store.profiles)) {
-                    PocketWebViewController.expireCookiesForOrigin(origin = origin, profileUrlString = removed.urlString)
-                    sessionCookieMirror.clearOrigin(origin)
-                }
-                webCacheManager.evictCacheForProfile(
-                    profile = removed,
-                    remainingProfiles = store.profiles,
-                    clearWebViewCache = { controller.clearWebCachePreservingCookies() },
-                )
-            }
-            for ((previous, updated) in diff.originChangedProfiles) {
-                clientIdentityStore?.handleServerOriginChanged(
-                    profileId = previous.id,
-                    oldOrigin = previous.origin,
-                    newOrigin = updated.origin,
-                )
-                diagnosticsHealthTracker.remove(previous.id)
-                nativePushCoordinator.onServerDetaching(previous)
-                bubbleNotificationManager?.onServerDeleted(previous.id)
-                desktopWindowRegistry?.detachWindowsForDeletedProfile(previous.id)
-                captureQueueCoordinator.onServerOriginChanged(previous)
-                meetingRecorderCoordinator?.handleServerOriginChanged(previous, updated)
-                entityCoordinator?.onServerDeletedOrOriginChanged(previous.id)
-                appSearchIndexManager.handleServerDeleted(previous)
-                commandPaletteStore.handleServerDeleted(previous)
-                offlineNotesCoordinator.handleServerOriginChanged(previous, updated)
-                lastRouteStore.clear(previous.id)
-                val oldOrigin = previous.origin
-                if (oldOrigin != null && OriginCookieExpiryPlanner.shouldExpireOriginCookies(oldOrigin, store.profiles)) {
-                    PocketWebViewController.expireCookiesForOrigin(origin = oldOrigin, profileUrlString = previous.urlString)
-                    sessionCookieMirror.clearOrigin(oldOrigin)
-                }
-                webCacheManager.evictCacheForProfile(
-                    profile = previous,
-                    remainingProfiles = store.profiles,
-                    clearWebViewCache = { controller.clearWebCachePreservingCookies() },
-                )
-            }
-            if (diff.activeProfileWasRemoved) {
-                wipeAllNativeStoresOnServerDeleted(overlayServices)
-                activeDiffViewerRequest = null
-                codeOpsState.clearAll()
-                activeFlashcardStudyRequest = null
-                windowTitleMachine = windowTitleMachine.resetForServerSwitch()
-                toastPresenter.dismiss()
-                chromeStore.resetStateOnLogoutOrServerSwitch()
-                pipStatusCoordinator.resetOnServerSwitchOrDelete()
-                spokenCueService.handleServerSwitched()
-                liveUpdateNotificationManager.clearAll()
-                widgetCoordinator.onServerSwitchedOrCleared()
-                localNotificationManager.cancelAll()
-            }
-        }
-
-        if (showingSwitcher && !appLockState.isLocked) {
-            LaunchedEffect(Unit) {
-                nativePushCoordinator.refreshRemotePushStatus()
-                profileBackupManager?.refreshBackendAvailability()
-            }
-            val mtlsProfileIds = remember(storeSnapshot.profiles, clientIdentityStore, showingSwitcher) {
-                clientIdentityStore?.allMetadata()?.map { it.profileId }?.toSet().orEmpty()
-            }
-            ServerSwitcherSheet(
-                profiles = storeSnapshot.profiles,
-                activeProfileId = storeSnapshot.activeProfileId,
-                currentUrl = shellState.currentUrl,
-                appLockState = appLockState,
-                liveConnectionState = liveConnectionState,
-                remotePushState = remotePushState,
-                captureQueueCounts = captureQueueCounts,
-                canPostPromotedLiveUpdates = liveUpdateNotificationManager.canPostPromotedNotifications(),
-                supportsMultiWindow = layoutProfile.supportsMultiWindow,
-                layoutPostureLabel = postureLabel,
-                appSearchEnabled = appSearchState.isEnabled,
-                keepAwakeState = keepAwakeState,
-                spokenCueState = spokenCueState,
-                offlineNotesState = offlineNotesState,
-                externalAutomationState = externalAutomationState,
-                profileBackupState = profileBackupState,
-                mtlsProfileIds = mtlsProfileIds,
-                floatingBubblesEnabled = bubbleState.isEnabled,
-                osBubblesAllowed = bubbleNotificationManager?.areOsBubblesAllowed() != false,
-                fastPathEnabled = fastPathState.isFastPathEnabled,
-                onToggleFastPath = { requested ->
-                    if (!appLockManager.isLocked) {
-                        activeProfile?.origin?.let { sessionCookieMirror.syncFromCookieManager(it) }
-                        overlayServices.fastPathRouter.setFastPathEnabled(requested)
-                        if (!requested) {
-                            overlayServices.nativeTerminalStore.disconnectAndWipe()
-                        } else {
-                            showingSwitcher = false
-                        }
-                    }
-                },
-                nativeTerminalEnabled = fastPathState.isNativeTerminalEnabled,
-                onToggleNativeTerminal = { requested ->
-                    if (!appLockManager.isLocked) {
-                        overlayServices.fastPathRouter.setNativeTerminalEnabled(requested)
-                        if (!requested) overlayServices.nativeTerminalStore.disconnectAndWipe()
-                    }
-                },
-                onShareRouteQr = if (activeProfile != null) {
-                    {
-                        if (AppLockPolicy.allowsRouteHandoffQR(isLocked = appLockManager.isLocked)) {
-                            val result = if (fastPathState.shouldShowNativeSurface) {
-                                val hash = fastPathState.selectedTarget?.fullWebHashRoute
-                                    ?: FastPathRouteBuilder.homeHash(nativeHomeStore.currentState.selectedHostId)
-                                RouteHandoffQRBuilder.build(activeProfile, hash)
-                            } else {
-                                val liveUrl = webControllerRef?.currentLiveUrl ?: shellState.currentUrl
-                                if (!liveUrl.isNullOrBlank()) {
-                                    RouteHandoffQRBuilder.buildFromCurrentUrl(currentUrl = liveUrl, profile = activeProfile)
-                                } else {
-                                    RouteHandoffQRBuilder.build(activeProfile, "#/")
-                                }
-                            }
-                            when (result) {
-                                is RouteHandoffQRResult.Success -> activeRouteHandoffPayload = result.payload
-                                is RouteHandoffQRResult.Failure -> toastPresenter.show(
-                                    NativeToastPayload(NativeToastKind.INFO, result.error.userMessage),
-                                    isLocked = appLockManager.isLocked,
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    null
-                },
-                onDeviceSummaryState = onDeviceSummaryState,
-                onToggleOnDeviceSummaries = { requested ->
-                    onDeviceSummaryManager?.setEnabled(requested, isLocked = appLockManager.isLocked)
-                },
-                onToggleFloatingBubbles = { requested ->
-                    if (!requested) {
-                        pendingEnableFloatingBubbles = false
-                        bubbleNotificationManager?.setEnabled(false)
-                    } else if (localNotificationManager.hasNotificationPermission()) {
-                        bubbleNotificationManager?.setEnabled(true)
-                    } else {
-                        pendingEnableFloatingBubbles = true
-                        localNotificationManager.markPermissionRequested()
-                        requestPostNotificationsOnce()
-                    }
-                },
-                onOpenFloatingBubbleNow = {
-                    val active = activeProfile
-                    if (active != null && !appLockManager.isLocked) {
-                        val currentHash = shellState.currentUrl?.let {
-                            DeepLinkRouter.extractHashRoute(it, allowedOrigin = active.origin)
-                        }
-                        bubbleNotificationManager?.pinPocketAgentChatBubble(
-                            profile = active,
-                            hashRoute = currentHash,
-                            hostId = lastRouteStore.snapshot(active.id).lastHostId,
-                            label = active.name,
-                            autoExpand = true,
-                        )
-                    }
-                },
-                onOpenBubbleSettings = {
-                    bubbleNotificationManager?.buildBubbleSettingsIntent()?.let { intent ->
-                        try {
-                            appLockManager.markOneShotExternalActivityLaunched()
-                            context.startActivity(intent)
-                        } catch (_: Exception) {
-                        }
-                    }
-                },
-                onOpenNewWindow = { launchNewAdjacentWindowForCurrentPage() },
-                onOpenCommandPalette = {
-                    if (!appLockManager.isLocked) {
-                        showingCommandPalette = true
-                    }
-                },
-                onOpenMeetingRecorder = if (meetingRecorderCoordinator != null && entityCoordinator != null) {
-                    {
-                        if (AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockManager.isLocked)) {
-                            meetingRecorderInitialHostId = activeProfile?.let { lastRouteStore.snapshot(it.id).lastHostId }
-                            meetingRecorderInitialVaultId = null
-                            showingMeetingRecorder = true
-                        }
-                    }
-                } else {
-                    null
-                },
-                meetingRecorderActive = meetingRecorderState.isRecording || meetingRecorderState.isPaused,
-                meetingRecorderPendingCount = meetingRecorderState.pendingUploadCountFor(activeProfile?.id),
-                onOpenOpsConsole = if (activeProfile != null) {
-                    { openOpsConsoleIfUnlocked(NativeOpsConsoleTab.CRON, null) }
-                } else {
-                    null
-                },
-                onOpenFleetAdmin = if (activeProfile != null) {
-                    { openFleetAdminIfUnlocked(NativeFleetAdminTab.HOSTS, null) }
-                } else {
-                    null
-                },
-                onOpenDeviceApproval = if (activeProfile != null) {
-                    { openDeviceApprovalIfUnlocked() }
-                } else {
-                    null
-                },
-                onOpenKeyboardShortcuts = {
-                    if (!appLockManager.isLocked) {
-                        showingShortcutHud = true
-                    }
-                },
-                onOpenDiagnostics = {
-                    if (AppLockPolicy.allowsDiagnosticsPresentation(isLocked = appLockManager.isLocked)) {
-                        showingDiagnostics = true
-                    }
-                },
-                onToggleAppSearch = { requested ->
-                    appSearchIndexManager.setEnabled(
-                        enabled = requested,
-                        profiles = store.profiles,
-                        isLocked = appLockManager.isLocked,
-                    )
-                },
-                onToggleKeepAwake = { requested ->
-                    keepAwakeManager.setUserToggle(requested)
-                },
-                onToggleSpokenCues = { requested ->
-                    spokenCueService.setEnabled(requested)
-                },
-                onToggleSpokenCuesWhileLocked = { requested ->
-                    spokenCueService.setAllowWhileLocked(requested)
-                },
-                onToggleOfflineNotes = { requested ->
-                    offlineNotesCoordinator.setEnabled(
-                        enabled = requested,
-                        activeProfile = activeProfile,
-                        isLocked = appLockManager.isLocked,
-                    )
-                },
-                onOpenOfflineReader = {
-                    if (!appLockManager.isLocked && offlineNotesCoordinator.isEnabled) {
-                        showingOfflineReader = true
-                    }
-                },
-                onClearOfflineNotes = {
-                    offlineNotesCoordinator.clearCachedNotes(activeProfile)
-                },
-                onDiscardDetachedStudyUpdates = {
-                    offlineNotesCoordinator.discardDetachedStudyUpdates()
-                },
-                onToggleExternalAutomation = { requested ->
-                    externalAutomationManager.setEnabled(
-                        enabled = requested,
-                        isLocked = appLockManager.isLocked,
-                    )
-                },
-                onCopyExternalAutomationKey = {
-                    externalAutomationManager.secretForCopy(isLocked = appLockManager.isLocked)
-                },
-                onRotateExternalAutomationKey = {
-                    externalAutomationManager.rotateSecret(isLocked = appLockManager.isLocked)
-                },
-                onToggleProfileBackupSync = { requested ->
-                    profileBackupManager?.setEnabled(requested)
-                },
-                onExportEncryptedBackup = {
-                    if (AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockManager.isLocked)) {
-                        backupExportLauncher.launch("pocketagent-profiles-backup.json" to "application/json")
-                    }
-                },
-                onImportEncryptedBackup = {
-                    if (AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockManager.isLocked)) {
-                        backupImportLauncher.launch(arrayOf("application/json", "application/octet-stream"))
-                    }
-                },
-                onSyncProfilesNow = {
-                    if (profileBackupManager != null && AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockManager.isLocked)) {
-                        coroutineScope.launch {
-                            profileBackupManager.syncWithBackendNow(onMergeCleanup = { diff ->
-                                runCleanupForMergeDiff(diff)
-                            })
-                        }
-                    }
-                },
-                onSelectServer = { selected ->
-                    store.select(selected.id)
-                },
-                onAddServer = {
-                    showingSwitcher = false
-                    onboardingMode = ServerOnboardingMode.Add()
-                },
-                onEditServer = { target ->
-                    showingSwitcher = false
-                    onboardingMode = ServerOnboardingMode.Edit(target)
-                },
-                onDeleteServer = { target ->
-                    val wasActive = target.id == store.activeProfileId
-                    clientIdentityStore?.handleServerDeleted(target)
-                    profileBackupManager?.recordProfileDeleted(target.id)
-                    diagnosticsHealthTracker.remove(target.id)
-                    nativePushCoordinator.onServerDetaching(target)
-                    bubbleNotificationManager?.onServerDeleted(target.id)
-                    desktopWindowRegistry?.detachWindowsForDeletedProfile(target.id)
-                    captureQueueCoordinator.onServerDeleted(target)
-                    meetingRecorderCoordinator?.handleServerDeleted(target)
-                    entityCoordinator?.onServerDeletedOrOriginChanged(target.id)
-                    appSearchIndexManager.handleServerDeleted(target)
-                    commandPaletteStore.handleServerDeleted(target)
-                    wipeAllNativeStoresOnServerDeleted(overlayServices)
-                    overlayServices.fastPathRouter.handleServerDeleted(remainingEmpty = store.profiles.size <= 1)
-                    overlayServices.nativeHomeStore.handleServerDeleted()
-                    overlayServices.nativeChatStore.handleServerDeleted()
-                    activeDiffViewerRequest = null
-                    codeOpsState.clearAll()
-                    activeFlashcardStudyRequest = null
-                    activeRouteHandoffPayload = null
-                    showingOnDeviceSummary = false
-                    onDeviceSummaryManager?.clearAll()
-                    showingMacroEditor = false
-                    isTrackpadEnabled = false
-                    offlineNotesCoordinator.handleServerDeleted(target)
-                    store.delete(target.id)
-                    appLockManager.clearExpectedExternalActivityLease()
-                    val deletedOrigin = target.origin
-                    if (deletedOrigin != null &&
-                        OriginCookieExpiryPlanner.shouldExpireOriginCookies(deletedOrigin, store.profiles)
-                    ) {
-                        PocketWebViewController.expireCookiesForOrigin(
-                            origin = deletedOrigin,
-                            profileUrlString = target.urlString,
-                        )
-                        sessionCookieMirror.clearOrigin(deletedOrigin)
-                    }
-                    watchDataLayerBridge?.handleServerDeleted(
-                        deletedProfile = target,
-                        remainingActiveProfile = store.activeProfile,
-                    )
-                    keepAwakeManager.handleServerDeleted(
-                        profileId = target.id,
-                        wasActiveProfile = wasActive,
-                        remainingProfilesEmpty = store.profiles.isEmpty(),
-                    )
-                    lastRouteStore.clear(target.id)
-                    webCacheManager.evictCacheForProfile(
-                        profile = target,
-                        remainingProfiles = store.profiles,
-                        clearWebViewCache = { controller.clearWebCachePreservingCookies() },
-                    )
-                    if (wasActive) {
-                        windowTitleMachine = windowTitleMachine.resetForServerSwitch()
-                        toastPresenter.dismiss()
-                        chromeStore.resetStateOnLogoutOrServerSwitch()
-                        pipStatusCoordinator.resetOnServerSwitchOrDelete()
-                        spokenCueService.handleServerSwitched()
-                        liveUpdateNotificationManager.clearAll()
-                        widgetCoordinator.onServerSwitchedOrCleared()
-                        localNotificationManager.cancelAll()
-                    }
-                    if (store.profiles.isEmpty()) {
-                        externalAutomationManager.handleAllServersDeleted()
-                    }
-                    if (store.activeProfile == null) {
-                        showingSwitcher = false
-                    }
-                },
-                onReload = {
-                    reloadToken += 1
-                },
-                onClearWebCache = {
-                    webCacheManager.clearAllWebCache {
-                        controller.clearWebCachePreservingCookies()
-                    }
-                },
-                onRetryCapturesNow = {
-                    captureQueueCoordinator.retryActiveServerNow()
-                },
-                onDiscardDetachedCaptures = {
-                    captureQueueCoordinator.discardDetachedItems()
-                },
-                onOpenLiveUpdateSettings = {
-                    liveUpdateNotificationManager.buildPromotionSettingsIntent()?.let { intent ->
-                        try {
-                            appLockManager.markOneShotExternalActivityLaunched()
-                            context.startActivity(intent)
-                        } catch (_: Exception) {
-                        }
-                    }
-                },
-                onToggleLiveConnection = { requested ->
-                    if (!requested) {
-                        pendingEnableLiveConnection = false
-                        nativePushCoordinator.setBackgroundLiveConnectionEnabled(false)
-                    } else if (localNotificationManager.hasNotificationPermission()) {
-                        nativePushCoordinator.setBackgroundLiveConnectionEnabled(true)
-                    } else {
-                        pendingEnableLiveConnection = true
-                        localNotificationManager.markPermissionRequested()
-                        requestPostNotificationsOnce()
-                    }
-                },
-                onToggleUnifiedPush = { requested ->
-                    if (!requested) {
-                        pendingEnableUnifiedPush = false
-                        nativePushCoordinator.setUnifiedPushEnabled(false)
-                    } else if (localNotificationManager.hasNotificationPermission()) {
-                        nativePushCoordinator.setUnifiedPushEnabled(true)
-                    } else {
-                        pendingEnableUnifiedPush = true
-                        localNotificationManager.markPermissionRequested()
-                        requestPostNotificationsOnce()
-                    }
-                },
-                onToggleFcm = { requested ->
-                    if (!requested) {
-                        pendingEnableFcm = false
-                        nativePushCoordinator.setFcmEnabled(false)
-                    } else if (localNotificationManager.hasNotificationPermission()) {
-                        nativePushCoordinator.setFcmEnabled(true)
-                    } else {
-                        pendingEnableFcm = true
-                        localNotificationManager.markPermissionRequested()
-                        requestPostNotificationsOnce()
-                    }
-                },
-                onToggleAppLock = { requested ->
-                    appLockManager.requestToggle(activity, requested)
-                },
-                onLockNow = {
-                    appLockManager.lockIfEnabled()
-                },
-                onDismiss = { showingSwitcher = false },
-            )
-        }
-
-        val exportUri = pendingBackupExportUri
-        val importUri = pendingBackupImportUri
-        if ((exportUri != null || importUri != null) &&
-            profileBackupManager != null &&
-            AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockState.isLocked)
-        ) {
-            val isExport = exportUri != null
-            AlertDialog(
-                onDismissRequest = {
-                    pendingBackupExportUri = null
-                    pendingBackupImportUri = null
-                    backupPassphraseInput = ""
-                },
-                title = {
-                    Text(if (isExport) "Encrypt Profile Backup" else "Decrypt Profile Backup")
-                },
-                text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            text = if (isExport) {
-                                "Choose a passphrase (at least 8 characters) to encrypt ONLY normalized server URLs, labels, and non-secret terminal macros (AES-256-GCM). Zero cookies, tokens, or .p12 certs are included."
-                            } else {
-                                "Enter the backup passphrase to decrypt and merge server URLs, labels, and non-secret macros. Secret-tainted fields are rejected automatically."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.TextDim,
-                        )
-                        OutlinedTextField(
-                            value = backupPassphraseInput,
-                            onValueChange = { backupPassphraseInput = it },
-                            label = { Text("Backup Passphrase") },
-                            singleLine = true,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                autoCorrectEnabled = false,
-                                imeAction = ImeAction.Done,
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("backup.passphraseField"),
-                        )
-                    }
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            val passChars = backupPassphraseInput.toCharArray()
-                            backupPassphraseInput = ""
-                            val targetExport = exportUri
-                            val targetImport = importUri
-                            pendingBackupExportUri = null
-                            pendingBackupImportUri = null
-                            coroutineScope.launch {
-                                try {
-                                    if (targetExport != null) {
-                                        profileBackupManager.exportEncryptedBackupToUri(
-                                            destinationUri = targetExport,
-                                            passphrase = passChars,
-                                        )
-                                    } else if (targetImport != null) {
-                                        profileBackupManager.importEncryptedBackupFromUri(
-                                            sourceUri = targetImport,
-                                            passphrase = passChars,
-                                            onMergeCleanup = { diff -> runCleanupForMergeDiff(diff) },
-                                        )
-                                    }
-                                } finally {
-                                    MTLSPassphraseZeroizer.zeroize(passChars)
-                                }
-                            }
-                        },
-                        modifier = Modifier.testTag("backup.confirmButton"),
-                    ) {
-                        Text(if (isExport) "Encrypt & Export" else "Decrypt & Import", fontWeight = FontWeight.SemiBold)
-                    }
-                },
-                dismissButton = {
-                    TextButton(
-                        onClick = {
-                            pendingBackupExportUri = null
-                            pendingBackupImportUri = null
-                            backupPassphraseInput = ""
-                        },
-                        modifier = Modifier.testTag("backup.cancelButton"),
-                    ) {
-                        Text("Cancel")
-                    }
-                },
-            )
-        }
-
-        val inkRequest = activeInkRequest
-        if (inkRequest != null && activeProfile != null && !appLockState.isLocked) {
-            NativeInkSheet(
-                request = inkRequest,
-                onDone = { result ->
-                    if (activeInkRequest?.requestId == inkRequest.requestId) {
-                        activeInkRequest = null
-                        controller.dispatchNativeInkResult(result)
-                    }
-                },
-                onCancel = { reason ->
-                    if (activeInkRequest?.requestId == inkRequest.requestId) {
-                        activeInkRequest = null
-                        controller.dispatchNativeInkResult(
-                            NativeInkResultPayload.cancelled(inkRequest.requestId, reason),
-                        )
-                    }
-                },
-            )
-        }
-
-        val qlRequest = activeQuickLookRequest
-        val qlOriginGuard = activeProfile?.urlString?.let { OriginGuard.fromUrlString(it) }
-        if (qlRequest != null && qlOriginGuard != null && !appLockState.isLocked) {
-            NativeArtifactViewerScreen(
-                request = qlRequest,
-                originGuard = qlOriginGuard,
-                staging = quickLookTempStaging,
-                cookieHeaderProvider = { origin ->
-                    sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
-                },
-                isLocked = appLockState.isLocked,
-                onResult = { payload ->
-                    if (activeQuickLookRequest?.requestId == qlRequest.requestId) {
-                        activeQuickLookRequest = null
-                        controller.dispatchNativeQuickLookResult(payload)
-                    }
-                },
-            )
-        }
-
-        val liveTextRequest = activeLiveTextRequest
-        if (liveTextRequest != null && !appLockState.isLocked) {
-            LiveTextScannerScreen(
-                request = liveTextRequest,
-                isLocked = appLockState.isLocked,
-                onComplete = { payload ->
-                    if (activeLiveTextRequest?.requestId == liveTextRequest.requestId) {
-                        activeLiveTextRequest = null
-                        val forComposer = liveTextForFastPathComposer
-                        liveTextForFastPathComposer = false
-                        if (forComposer) {
-                            val extracted = payload.text?.trim()
-                            if (payload.status == "ok" && !extracted.isNullOrEmpty() && !appLockManager.isLocked) {
-                                nativeChatStore.appendCapturedText(extracted)
-                            }
-                        } else {
-                            controller.dispatchNativeLiveTextResult(payload)
-                        }
-                    }
-                },
-                onHaptic = { style ->
-                    hapticsManager.trigger(
-                        style = style,
-                        isLocked = appLockManager.isLocked,
-                        view = webControllerRef?.webView,
-                    )
-                },
-            )
-        }
-
-        if (showingQuickCapture && !appLockState.isLocked) {
-            NativeQuickCaptureSheet(
-                activity = activity,
-                profile = activeProfile,
-                initialHostId = quickCaptureInitialHostId,
-                autoOpenDocumentScanner = quickCaptureAutoScan,
-                isLocked = appLockState.isLocked,
-                isOfflineHintInitial = shellState.loadError != null,
-                captureQueueCoordinator = captureQueueCoordinator,
-                audioFocusManager = audioFocusManager,
-                showSummarizeAction = onDeviceSummaryManager != null &&
-                    onDeviceSummaryState.shouldShowAction(appLockState.isLocked),
-                onSummarizeVoiceNote = { text, sourceTitle ->
-                    val mgr = onDeviceSummaryManager
-                    if (mgr != null && mgr.current.shouldShowAction(appLockManager.isLocked)) {
-                        showingOnDeviceSummary = true
-                        mgr.summarize(
-                            rawText = text,
-                            kind = OnDeviceSummaryKind.VOICE_NOTE,
-                            sourceTitle = sourceTitle,
-                            isLocked = appLockManager.isLocked,
-                        )
-                    }
-                },
-                onHaptic = { style ->
-                    hapticsManager.trigger(
-                        style = style,
-                        isLocked = appLockManager.isLocked,
-                        view = webControllerRef?.webView,
-                    )
-                },
-                onDismiss = {
-                    quickCaptureAutoScan = false
-                    showingQuickCapture = false
-                },
-                onCompleted = { toastMessage ->
-                    quickCaptureAutoScan = false
-                    showingQuickCapture = false
-                    toastPresenter.show(
-                        NativeToastPayload(NativeToastKind.SUCCESS, toastMessage),
-                        isLocked = appLockManager.isLocked,
-                    )
-                },
-            )
-        }
-
-        if (showingMeetingRecorder &&
-            meetingRecorderCoordinator != null &&
-            entityCoordinator != null &&
-            !appLockState.isLocked
-        ) {
-            MeetingRecorderScreen(
-                coordinator = meetingRecorderCoordinator,
-                entityCoordinator = entityCoordinator,
-                captureQueueCoordinator = captureQueueCoordinator,
-                appLockManager = appLockManager,
-                hapticsManager = hapticsManager,
-                profile = activeProfile,
-                initialHostId = meetingRecorderInitialHostId,
-                initialVaultId = meetingRecorderInitialVaultId,
-                showSummarizeAction = onDeviceSummaryManager != null &&
-                    onDeviceSummaryState.shouldShowAction(appLockState.isLocked),
-                onSummarizeVoiceNote = { text, sourceTitle ->
-                    val mgr = onDeviceSummaryManager
-                    if (mgr != null && mgr.current.shouldShowAction(appLockManager.isLocked)) {
-                        showingOnDeviceSummary = true
-                        mgr.summarize(
-                            rawText = text,
-                            kind = OnDeviceSummaryKind.VOICE_NOTE,
-                            sourceTitle = sourceTitle,
-                            isLocked = appLockManager.isLocked,
-                        )
-                    }
-                },
-                onDismiss = { showingMeetingRecorder = false },
-            )
-        }
-
-        RootShellSecondaryOverlays(
-            windowInstanceId = windowInstanceId,
-            services = overlayServices,
-            activeProfile = activeProfile,
-            allProfiles = storeSnapshot.profiles,
-            shellState = shellState,
-            controller = controller,
-            layoutProfile = layoutProfile,
-            externalDisplayMetrics = externalDisplayMetrics,
-            isDarkSurface = effectiveSurface.prefersLightStatusBarContent,
-            isOnline = connectivityState.isOnline,
-            isLocked = appLockState.isLocked,
-            isAppLockEnabled = appLockState.isEnabled,
-            isLockedLiveProvider = { appLockManager.isLocked },
-            fastPathState = fastPathState,
-            offlineNotesState = offlineNotesState,
-            onDeviceSummaryState = onDeviceSummaryState,
-            showingAttentionInbox = showingAttentionInbox,
-            attentionInboxSection = attentionInboxSection,
-            onDismissAttentionInbox = {
-                showingAttentionInbox = false
-                attentionInboxSection = null
-            },
-            showingCommandPalette = showingCommandPalette,
-            onDismissCommandPalette = { showingCommandPalette = false },
-            onSelectCommandPaletteItem = ::handleCommandPaletteSelection,
-            showingOfflineReader = showingOfflineReader,
-            onDismissOfflineReader = { showingOfflineReader = false },
-            activeFlashcardStudyRequest = activeFlashcardStudyRequest,
-            onDismissFlashcardStudy = { activeFlashcardStudyRequest = null },
-            onStartFlashcardStudy = ::openFlashcardStudyIfUnlocked,
-            activeDiffViewerRequest = activeDiffViewerRequest,
-            onSetDiffViewerRequest = { activeDiffViewerRequest = it },
-            onOpenFileBrowser = ::openFileBrowserIfUnlocked,
-            onOpenCiLogViewer = ::openCiLogViewerIfUnlocked,
-            onOpenOpsConsole = ::openOpsConsoleIfUnlocked,
-            showingMacroEditor = showingMacroEditor,
-            onDismissMacroEditor = { showingMacroEditor = false },
-            showingShortcutHud = showingShortcutHud,
-            onDismissShortcutHud = { showingShortcutHud = false },
-            showingDiagnostics = showingDiagnostics,
-            onDismissDiagnostics = { showingDiagnostics = false },
-            activeRouteHandoffPayload = activeRouteHandoffPayload,
-            onRouteHandoffResult = { res ->
-                when (res) {
-                    is RouteHandoffQRResult.Success -> activeRouteHandoffPayload = res.payload
-                    is RouteHandoffQRResult.Failure -> toastPresenter.show(
-                        NativeToastPayload(NativeToastKind.INFO, res.error.userMessage),
-                        isLocked = appLockManager.isLocked,
-                    )
-                }
-            },
-            onDismissRouteHandoff = { activeRouteHandoffPayload = null },
-            showingOnDeviceSummary = showingOnDeviceSummary,
-            onShowOnDeviceSummary = { showingOnDeviceSummary = true },
-            onDismissOnDeviceSummary = { showingOnDeviceSummary = false },
-            onDispatchResolvedRoute = { hashRoute, action, adjacent, prof ->
-                dispatchResolvedRoute(
-                    hashRoute = hashRoute,
-                    action = action,
-                    prefersAdjacentWindow = adjacent,
-                    targetProfile = prof,
-                )
-            },
-            coroutineScope = coroutineScope,
-            onHaptic = { style ->
-                hapticsManager.trigger(
-                    style = style,
-                    isLocked = appLockManager.isLocked,
-                    view = webControllerRef?.webView,
-                )
-            },
+        RootShellViewport(
+            deps = viewportDeps,
+            snapshots = viewportSnapshots,
+            uiState = viewportState,
+            actions = viewportActions,
         )
-
-        if (isInPictureInPictureMode) {
-            PiPStatusScreen(
-                state = pipState,
-                modifier = Modifier.fillMaxSize(),
-            )
-        } else if (appLockState.isLocked) {
-            LockScreenOverlay(
-                appLockState = appLockState,
-                onUnlockClick = { appLockManager.requestUnlock(activity) },
-            )
-        }
-    }
     }
 }
 
