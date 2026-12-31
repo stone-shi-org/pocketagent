@@ -1487,9 +1487,7 @@ public struct ActiveServerContextKey: Equatable, Hashable, Sendable {
     }
 
     /// Returns `true` strictly when the same profile stays active in this window and its
-    /// configured `urlString` changed, so editing the active server's URL runs the full
-    /// server-switch wipe without firing a spurious wipe when a handoff/deep link merely
-    /// clears `pinnedProfileID` right before opening a route.
+    /// configured `urlString` changed.
     public static func requiresURLEditWipe(
         from previous: ActiveServerContextKey,
         to next: ActiveServerContextKey
@@ -1499,6 +1497,134 @@ public struct ActiveServerContextKey: Equatable, Hashable, Sendable {
             return false
         }
         return previous.urlString != next.urlString
+    }
+}
+
+/// Minimal Foundation-only server endpoint summary used by `ActiveServerContextTransition`
+/// to resolve a window's effective server context and reconcile stale window pins.
+public struct ActiveServerProfileSummary: Equatable, Hashable, Sendable {
+    public let id: UUID
+    public let urlString: String
+
+    public init(id: UUID, urlString: String) {
+        self.id = id
+        self.urlString = urlString
+    }
+}
+
+/// Action a window must execute when its effective server context changes.
+public enum ActiveServerContextTransitionAction: Equatable, Sendable {
+    /// Same effective server ID and URL (e.g. rename, non-active server edited/deleted, or
+    /// duplicate SwiftUI `onChange` after an already-handled synchronous wipe).
+    case none
+    /// Transitioned from no active server (`nil`) to a first configured server (`non-nil`):
+    /// restore `.native` via `fastPathRouter.handleServerSwitched()` when Fast-Path is enabled,
+    /// without dismissing sheets or wiping caches.
+    case activateFirstServer
+    /// Effective server ID or URL changed (or all servers were removed when `remainingEmpty == true`):
+    /// run the full fail-closed server-switch/delete wipe using `previous` for teardown
+    /// (e.g. `LiveActivityManager.endAll(forServerURL:)`, Spotlight, command palette, KeepAwake).
+    case wipeAndReset(previous: ActiveServerContextKey, remainingEmpty: Bool)
+}
+
+/// Result of evaluating a window's effective server-context transition.
+public struct ActiveServerContextDecision: Equatable, Sendable {
+    public let action: ActiveServerContextTransitionAction
+    /// Reconciled `pinnedProfileID` for this window (`nil` if the pinned profile was deleted).
+    public let reconciledPinnedProfileID: UUID?
+    /// Updated `lastHandledContext` to store so subsequent triggers for the same context are no-ops.
+    public let nextHandledContext: ActiveServerContextKey
+
+    public init(
+        action: ActiveServerContextTransitionAction,
+        reconciledPinnedProfileID: UUID?,
+        nextHandledContext: ActiveServerContextKey
+    ) {
+        self.action = action
+        self.reconciledPinnedProfileID = reconciledPinnedProfileID
+        self.nextHandledContext = nextHandledContext
+    }
+}
+
+/// Pure, Foundation-only decision engine shared by `RootShellView` and unit tests so every
+/// unpinned and pinned window applies identical wipe, pin-reconciliation, and first-server
+/// activation rules without double-wiping (PA-445).
+public enum ActiveServerContextTransition {
+    public static func resolveEffectiveContext(
+        pinnedProfileID: UUID?,
+        globalActiveProfileID: UUID?,
+        availableProfiles: [ActiveServerProfileSummary]
+    ) -> (context: ActiveServerContextKey, reconciledPinnedProfileID: UUID?) {
+        let reconciledPin: UUID? = pinnedProfileID.flatMap { pin in
+            availableProfiles.contains(where: { $0.id == pin }) ? pin : nil
+        }
+        let effectiveProfile: ActiveServerProfileSummary?
+        if let reconciledPin,
+           let pinned = availableProfiles.first(where: { $0.id == reconciledPin }) {
+            effectiveProfile = pinned
+        } else if let globalActiveProfileID,
+                  let global = availableProfiles.first(where: { $0.id == globalActiveProfileID }) {
+            effectiveProfile = global
+        } else {
+            effectiveProfile = nil
+        }
+        return (
+            ActiveServerContextKey(
+                profileID: effectiveProfile?.id,
+                urlString: effectiveProfile?.urlString
+            ),
+            reconciledPin
+        )
+    }
+
+    public static func evaluate(
+        previousHandledContext: ActiveServerContextKey,
+        pinnedProfileID: UUID?,
+        globalActiveProfileID: UUID?,
+        availableProfiles: [ActiveServerProfileSummary]
+    ) -> ActiveServerContextDecision {
+        let resolved = resolveEffectiveContext(
+            pinnedProfileID: pinnedProfileID,
+            globalActiveProfileID: globalActiveProfileID,
+            availableProfiles: availableProfiles
+        )
+        return evaluate(
+            previousHandledContext: previousHandledContext,
+            newEffectiveContext: resolved.context,
+            reconciledPinnedProfileID: resolved.reconciledPinnedProfileID
+        )
+    }
+
+    public static func evaluate(
+        previousHandledContext: ActiveServerContextKey,
+        newEffectiveContext: ActiveServerContextKey,
+        reconciledPinnedProfileID: UUID?
+    ) -> ActiveServerContextDecision {
+        if previousHandledContext == newEffectiveContext {
+            return ActiveServerContextDecision(
+                action: .none,
+                reconciledPinnedProfileID: reconciledPinnedProfileID,
+                nextHandledContext: newEffectiveContext
+            )
+        }
+        if ActiveServerContextKey.requiresInitialServerActivation(
+            from: previousHandledContext,
+            to: newEffectiveContext
+        ) {
+            return ActiveServerContextDecision(
+                action: .activateFirstServer,
+                reconciledPinnedProfileID: reconciledPinnedProfileID,
+                nextHandledContext: newEffectiveContext
+            )
+        }
+        return ActiveServerContextDecision(
+            action: .wipeAndReset(
+                previous: previousHandledContext,
+                remainingEmpty: newEffectiveContext.profileID == nil
+            ),
+            reconciledPinnedProfileID: reconciledPinnedProfileID,
+            nextHandledContext: newEffectiveContext
+        )
     }
 }
 

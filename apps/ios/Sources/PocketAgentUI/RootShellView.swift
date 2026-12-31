@@ -110,7 +110,7 @@ public struct RootShellView: View {
     private let lastRouteStore = LastRouteStore()
 
     @State private var pinnedProfileID: UUID?
-    @State private var lastKnownActiveServerURL: String?
+    @State private var lastHandledServerContext: ActiveServerContextKey
     @State private var initialURL: URL?
     @State private var navigationCommand: WebNavigationCommand?
     @State private var hardwareKeyCommand: WebHardwareKeyCommand?
@@ -291,7 +291,15 @@ public struct RootShellView: View {
                 )
             )
         )
-        _pinnedProfileID = State(initialValue: launchRequest?.profileID)
+        let initialResolved = ActiveServerContextTransition.resolveEffectiveContext(
+            pinnedProfileID: launchRequest?.profileID,
+            globalActiveProfileID: store.activeProfileID,
+            availableProfiles: store.profiles.map {
+                ActiveServerProfileSummary(id: $0.id, urlString: $0.urlString)
+            }
+        )
+        _pinnedProfileID = State(initialValue: initialResolved.reconciledPinnedProfileID)
+        _lastHandledServerContext = State(initialValue: initialResolved.context)
         _initialURL = State(initialValue: launchRequest?.url)
     }
 
@@ -1485,6 +1493,7 @@ public struct RootShellView: View {
                         shellState.loadError = nil
                         reloadToken &+= 1
                         flushCookiesToken &+= 1
+                        reconcileActiveServerContextIfNeeded()
                     }
                 )
                 .preferredColorScheme(.light)
@@ -1539,10 +1548,11 @@ public struct RootShellView: View {
                 },
                 onDismiss: {
                     // When switching servers inside a pinned breakout window,
-                    // follow the newly selected active server.
+                    // follow the newly selected active server and wipe prior server state.
                     if pinnedProfileID != nil && store.activeProfileID != pinnedProfileID {
                         pinnedProfileID = nil
                         initialURL = nil
+                        reconcileActiveServerContextIfNeeded()
                     }
                     showingSwitcher = false
                 },
@@ -1653,6 +1663,7 @@ public struct RootShellView: View {
                         reloadToken &+= 1
                         flushCookiesToken &+= 1
                     }
+                    reconcileActiveServerContextIfNeeded()
                 },
                 onCancel: {
                     onboardingSheetMode = nil
@@ -2488,54 +2499,30 @@ public struct RootShellView: View {
             guard newRequest != nil, scenePhase == .active else { return }
             consumePendingIntentIfReady()
         }
-        .onChange(of: store.activeProfileID) { oldID, newID in
+        .onChange(of: store.activeProfileID) { _, _ in
             if launchRequest == nil {
                 pinnedProfileID = nil
                 initialURL = nil
             }
-            // Only act on global active-profile changes when this window actually shows
-            // the global active profile (not a secondary window pinned to another server).
-            if pinnedProfileID == nil, oldID != newID {
-                let previousKey = ActiveServerContextKey(
-                    profileID: oldID,
-                    urlString: oldID.flatMap { store.profile(id: $0)?.urlString ?? lastKnownActiveServerURL }
-                )
-                let nextKey = ActiveServerContextKey(
-                    profileID: newID,
-                    urlString: activeProfile?.urlString
-                )
-                if ActiveServerContextKey.requiresInitialServerActivation(from: previousKey, to: nextKey) {
-                    // Adding the first server (including after deleting the last server)
-                    // restores `.native` when Fast-Path is enabled, without dismissing sheets.
-                    fastPathRouter.handleServerSwitched()
-                } else if ActiveServerContextKey.requiresServerSwitchWipe(from: previousKey, to: nextKey) {
-                    handleActiveServerContextWipe(
-                        previousProfileID: previousKey.profileID,
-                        previousServerURL: previousKey.urlString
-                    )
-                }
-            }
-            lastKnownActiveServerURL = activeProfile?.urlString
-            offlineNotesStore.refresh(for: activeProfile)
+            let action = reconcileActiveServerContextIfNeeded()
             SharedContainerCoordinator.shared.syncServers(
                 profiles: store.profiles,
                 activeProfileID: store.activeProfileID
             )
+            // Avoid duplicating per-window refresh/push/Watch sync when `.wipeAndReset`
+            // just executed it above.
+            if case .wipeAndReset = action {
+                return
+            }
+            offlineNotesStore.refresh(for: activeProfile)
             RemotePushManager.shared.syncRegistration(for: activeProfile, force: true)
             WatchConnectivityBridge.shared.handleServerSwitched(
                 to: activeProfile,
                 isLocked: appLock.isLocked
             )
         }
-        .onChange(of: activeServerContextKey) { oldContext, newContext in
-            lastKnownActiveServerURL = newContext.urlString
-            guard ActiveServerContextKey.requiresURLEditWipe(from: oldContext, to: newContext) else {
-                return
-            }
-            handleActiveServerContextWipe(
-                previousProfileID: oldContext.profileID,
-                previousServerURL: oldContext.urlString
-            )
+        .onChange(of: activeServerContextKey) { _, _ in
+            reconcileActiveServerContextIfNeeded()
         }
         .onChange(of: store.profiles) { _, newProfiles in
             SharedContainerCoordinator.shared.syncServers(
@@ -2544,49 +2531,16 @@ public struct RootShellView: View {
             )
             SpotlightIndexManager.shared.syncServerProfiles(newProfiles)
             ICloudProfileSyncManager.shared.pushLocalChangesIfEligible()
-            if newProfiles.isEmpty {
-                dismissAllNativeSheets(clearInboxStore: true)
-                attentionInboxStore.handleServerDeleted()
+            reconcileActiveServerContextIfNeeded()
+            if newProfiles.isEmpty && fastPathRouter.activeSurface != .webView(.fastPathDisabled) {
                 fastPathRouter.handleServerDeleted(remainingEmpty: true)
-                nativeHomeStore.handleServerDeleted()
-                sessionTabStore.handleServerDeleted()
-                studyDeckStore.handleServerDeleted()
-                fileBrowserStore.handleServerDeleted()
-                ciLogStore.handleServerDeleted()
-                opsConsoleStore.handleServerDeleted()
-                sessionLauncherStore.handleServerDeleted()
-                missionControlStore.handleServerDeleted()
-                usageStore.handleServerDeleted()
-                deviceApprovalStore.handleServerDeleted()
-                fleetAdminStore.handleServerDeleted()
-                noteEditorStore.handleServerDeleted()
-                importTriageStore.handleServerDeleted()
-                inspectorDiffStore.clearAll()
-                inspectorFileBrowserStore.clearAll()
-                pairedTerminalStore.handleServerDeleted()
-                workspaceInspectorStore.clearTransientState()
-                worktreeManagerStore.clearAll()
-                browserStore.handleServerDeleted()
-                globalSearchStore.handleServerDeleted()
-                chatScrollMemory.clearAll()
-                wipeSharedChatCaches(reason: .dismissed)
-                shellState.windowTitle = nil
-                wideIPadDockedTrailingInset = 0
-                OnDeviceSummaryManager.shared.clearAll()
-                diffViewerStore.clearAll()
-                HandoffManager.shared.handleServerSwitched()
-                pipMonitor.resetOnServerSwitchOrDelete()
-                WatchConnectivityBridge.shared.handleServerSwitched(
-                    to: nil,
-                    isLocked: appLock.isLocked
-                )
             }
         }
         .onChange(of: terminalMacroStore.lastUpdatedAtEpochMs) { _, _ in
             ICloudProfileSyncManager.shared.pushLocalChangesIfEligible()
         }
         .onAppear {
-            lastKnownActiveServerURL = activeProfile?.urlString
+            reconcileActiveServerContextIfNeeded()
             let lockRef = appLock
             ICloudProfileSyncManager.shared.bind(
                 serverStore: store,
@@ -3075,6 +3029,7 @@ public struct RootShellView: View {
         dismissAllNativeSheets(dismissVoiceMode: true)
         if let profileID = request.profileID, store.profile(id: profileID) != nil {
             pinnedProfileID = profileID
+            reconcileActiveServerContextIfNeeded()
         }
         if let url = request.url {
             initialURL = url
@@ -3115,33 +3070,114 @@ public struct RootShellView: View {
             || activeGlobalSearchTarget != nil
     }
 
-    /// Shared fail-closed memory wipe run whenever the profile shown by this window
-    /// switches to another server or has its configured URL edited (PA-445).
+    /// Evaluates this window's effective server context via `ActiveServerContextTransition`,
+    /// clears stale `pinnedProfileID` references when their profile was deleted, updates
+    /// `lastHandledServerContext` (preventing double wipes across `onChange` triggers and
+    /// synchronous handoff wipes), and executes either first-server activation or a full
+    /// fail-closed memory wipe.
+    @discardableResult
+    private func reconcileActiveServerContextIfNeeded() -> ActiveServerContextTransitionAction {
+        let availableProfiles = store.profiles.map {
+            ActiveServerProfileSummary(id: $0.id, urlString: $0.urlString)
+        }
+        let decision = ActiveServerContextTransition.evaluate(
+            previousHandledContext: lastHandledServerContext,
+            pinnedProfileID: pinnedProfileID,
+            globalActiveProfileID: store.activeProfileID,
+            availableProfiles: availableProfiles
+        )
+        if pinnedProfileID != decision.reconciledPinnedProfileID {
+            pinnedProfileID = decision.reconciledPinnedProfileID
+            if decision.reconciledPinnedProfileID == nil {
+                initialURL = nil
+            }
+        }
+        lastHandledServerContext = decision.nextHandledContext
+        switch decision.action {
+        case .none:
+            break
+        case .activateFirstServer:
+            // Adding the first server (including after deleting the last server)
+            // restores `.native` when Fast-Path is enabled, without dismissing sheets.
+            fastPathRouter.handleServerSwitched()
+        case .wipeAndReset(let previous, let remainingEmpty):
+            handleActiveServerContextWipe(
+                previousProfileID: previous.profileID,
+                previousServerURL: previous.urlString,
+                remainingEmpty: remainingEmpty
+            )
+        }
+        return decision.action
+    }
+
+    /// Selects `targetProfile`, clears any window pin, and synchronously reconciles/wipes
+    /// the previous server context BEFORE callers dispatch a route (handoff, Spotlight,
+    /// notification, deep link, or command palette). Subsequent `onChange` triggers see the
+    /// already-recorded `lastHandledServerContext` and become no-ops so the dispatched route
+    /// is never discarded.
+    private func switchWindowToProfileAndWipeIfNeeded(_ targetProfile: ServerProfile) {
+        store.select(id: targetProfile.id)
+        pinnedProfileID = nil
+        initialURL = nil
+        reconcileActiveServerContextIfNeeded()
+    }
+
+    /// Shared fail-closed memory wipe run whenever the effective server shown by this window
+    /// changes (server switch, unpin, URL edit, or server deletion) (PA-445).
     private func handleActiveServerContextWipe(
         previousProfileID: UUID?,
-        previousServerURL: String?
+        previousServerURL: String?,
+        remainingEmpty: Bool
     ) {
-        fastPathRouter.handleServerSwitched()
-        nativeHomeStore.handleServerSwitched()
-        sessionTabStore.handleServerSwitched()
-        studyDeckStore.handleServerSwitched()
-        fileBrowserStore.handleServerSwitched()
-        ciLogStore.handleServerSwitched()
-        opsConsoleStore.handleServerSwitched()
-        sessionLauncherStore.handleServerSwitched()
-        missionControlStore.handleServerSwitched()
-        usageStore.handleServerSwitched()
-        deviceApprovalStore.handleServerSwitched()
-        fleetAdminStore.handleServerSwitched()
-        noteEditorStore.handleServerSwitched()
-        importTriageStore.handleServerSwitched()
-        inspectorDiffStore.clearAll()
-        inspectorFileBrowserStore.clearAll()
-        pairedTerminalStore.handleServerSwitched()
-        workspaceInspectorStore.clearTransientState()
-        worktreeManagerStore.clearAll()
-        browserStore.disconnectAndWipe()
-        globalSearchStore.handleServerSwitched()
+        if remainingEmpty {
+            dismissAllNativeSheets(clearInboxStore: true)
+            attentionInboxStore.handleServerDeleted()
+            fastPathRouter.handleServerDeleted(remainingEmpty: true)
+            nativeHomeStore.handleServerDeleted()
+            sessionTabStore.handleServerDeleted()
+            studyDeckStore.handleServerDeleted()
+            fileBrowserStore.handleServerDeleted()
+            ciLogStore.handleServerDeleted()
+            opsConsoleStore.handleServerDeleted()
+            sessionLauncherStore.handleServerDeleted()
+            missionControlStore.handleServerDeleted()
+            usageStore.handleServerDeleted()
+            deviceApprovalStore.handleServerDeleted()
+            fleetAdminStore.handleServerDeleted()
+            noteEditorStore.handleServerDeleted()
+            importTriageStore.handleServerDeleted()
+            inspectorDiffStore.clearAll()
+            inspectorFileBrowserStore.clearAll()
+            pairedTerminalStore.handleServerDeleted()
+            workspaceInspectorStore.clearTransientState()
+            worktreeManagerStore.clearAll()
+            browserStore.handleServerDeleted()
+            globalSearchStore.handleServerDeleted()
+        } else {
+            fastPathRouter.handleServerSwitched()
+            nativeHomeStore.handleServerSwitched()
+            sessionTabStore.handleServerSwitched()
+            studyDeckStore.handleServerSwitched()
+            fileBrowserStore.handleServerSwitched()
+            ciLogStore.handleServerSwitched()
+            opsConsoleStore.handleServerSwitched()
+            sessionLauncherStore.handleServerSwitched()
+            missionControlStore.handleServerSwitched()
+            usageStore.handleServerSwitched()
+            deviceApprovalStore.handleServerSwitched()
+            fleetAdminStore.handleServerSwitched()
+            noteEditorStore.handleServerSwitched()
+            importTriageStore.handleServerSwitched()
+            inspectorDiffStore.clearAll()
+            inspectorFileBrowserStore.clearAll()
+            pairedTerminalStore.handleServerSwitched()
+            workspaceInspectorStore.clearTransientState()
+            worktreeManagerStore.clearAll()
+            browserStore.disconnectAndWipe()
+            globalSearchStore.handleServerSwitched()
+            dismissAllNativeSheets()
+            attentionInboxStore.handleServerSwitched()
+        }
         chatScrollMemory.clearAll()
         wipeSharedChatCaches(reason: .dismissed)
         shellState.windowTitle = nil
@@ -3156,8 +3192,6 @@ public struct RootShellView: View {
             commandPaletteStore.handleServerSwitched(from: previousProfileID)
             KeepAwakeManager.shared.handleServerSwitched(from: previousProfileID)
         }
-        dismissAllNativeSheets()
-        attentionInboxStore.handleServerSwitched()
         diffViewerStore.clearAll()
         chromeStore.resetStateOnLogoutOrServerSwitch()
         SpokenCueService.shared.handleServerSwitched()
@@ -3166,10 +3200,11 @@ public struct RootShellView: View {
         toastPresenter.dismiss()
         SharedContainerCoordinator.shared.clearEntityCache()
 
-        offlineNotesStore.refresh(for: activeProfile)
-        RemotePushManager.shared.syncRegistration(for: activeProfile, force: true)
+        let effectiveProfile = remainingEmpty ? nil : activeProfile
+        offlineNotesStore.refresh(for: effectiveProfile)
+        RemotePushManager.shared.syncRegistration(for: effectiveProfile, force: true)
         WatchConnectivityBridge.shared.handleServerSwitched(
-            to: activeProfile,
+            to: effectiveProfile,
             isLocked: appLock.isLocked
         )
     }
@@ -3764,9 +3799,7 @@ public struct RootShellView: View {
                     )
                 )
             } else if targetProfile.id != activeProfile.id {
-                store.select(id: targetProfile.id)
-                pinnedProfileID = nil
-                initialURL = nil
+                switchWindowToProfileAndWipeIfNeeded(targetProfile)
             }
             return
         }
@@ -4009,8 +4042,7 @@ public struct RootShellView: View {
         if let expectedOrigin = request.expectedOrigin {
             if let matching = store.profiles.first(where: { $0.origin == expectedOrigin }) {
                 if matching.id != activeProfile?.id {
-                    store.select(id: matching.id)
-                    pinnedProfileID = nil
+                    switchWindowToProfileAndWipeIfNeeded(matching)
                 }
             } else {
                 // Drop notifications whose originating server was deleted.
@@ -4069,9 +4101,7 @@ public struct RootShellView: View {
             return
         }
         if matching.id != activeProfile?.id {
-            store.select(id: matching.id)
-            pinnedProfileID = nil
-            initialURL = nil
+            switchWindowToProfileAndWipeIfNeeded(matching)
         }
         let context = deepLinkContext(for: matching)
         guard let resolved = DeepLinkRouter.resolve(handoffTarget: target, context: context) else {
@@ -4102,9 +4132,7 @@ public struct RootShellView: View {
             return
         }
         if matching.id != activeProfile?.id {
-            store.select(id: matching.id)
-            pinnedProfileID = nil
-            initialURL = nil
+            switchWindowToProfileAndWipeIfNeeded(matching)
         }
         let context = deepLinkContext(for: matching)
         guard let resolved = DeepLinkRouter.resolve(spotlightTarget: target, context: context) else {
@@ -4309,8 +4337,14 @@ public struct RootShellView: View {
 
         case .prefillServer(let urlString, let name):
             if let existing = store.profile(matchingURL: urlString) {
-                store.select(id: existing.id)
-                pinnedProfileID = nil
+                if existing.id != activeProfile?.id {
+                    switchWindowToProfileAndWipeIfNeeded(existing)
+                } else {
+                    store.select(id: existing.id)
+                    pinnedProfileID = nil
+                    initialURL = nil
+                    reconcileActiveServerContextIfNeeded()
+                }
                 dismissAllNativeSheets(dismissVoiceMode: true)
             } else {
                 presentNativeSheet(.onboarding(.add(prefillURL: urlString, prefillName: name)))
@@ -4327,9 +4361,7 @@ public struct RootShellView: View {
             // Never auto-connect to unknown servers — prefill onboarding for explicit confirmation.
             if let existing = store.profiles.first(where: { $0.origin == payload.origin }) {
                 if existing.id != activeProfile?.id {
-                    store.select(id: existing.id)
-                    pinnedProfileID = nil
-                    initialURL = nil
+                    switchWindowToProfileAndWipeIfNeeded(existing)
                 }
                 let context = deepLinkContext(for: existing)
                 if let resolved = DeepLinkRouter.resolve(rawRoute: payload.hashRoute, context: context) {

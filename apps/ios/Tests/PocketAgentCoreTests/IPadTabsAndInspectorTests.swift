@@ -869,30 +869,39 @@ final class IPadTabsAndInspectorTests: XCTestCase {
         XCTAssertFalse(pooledChat.requiresWebLogin)
     }
 
-    // MARK: - Round 3 Rework Tests (PA-445)
+    // MARK: - Round 3 & Round 4 Rework Tests (PA-445)
 
     func testDeleteAllServersThenAddOneRestoresNativeHomeForIPadDefaultOnAndIPhoneOptInWhileRespectingExplicitOff() {
         let profileA = UUID()
-        let profileB = UUID()
+        let profileP = UUID()
+        let profileN = UUID()
         let emptyKey = ActiveServerContextKey(profileID: nil, urlString: nil)
         let firstServerKey = ActiveServerContextKey(profileID: profileA, urlString: "https://first.example.com")
-        let editedURLKey = ActiveServerContextKey(profileID: profileA, urlString: "https://edited.example.com")
-        let secondServerKey = ActiveServerContextKey(profileID: profileB, urlString: "https://second.example.com")
+        let serverP = ActiveServerProfileSummary(id: profileP, urlString: "https://pinned.example.com")
+        let serverN = ActiveServerProfileSummary(id: profileN, urlString: "https://added.example.com")
 
         // Adding the first server does NOT trigger a server-switch wipe (so sheets are not dismissed),
-        // but DOES trigger initial server activation so `FastPathRouter.handleServerSwitched()` runs.
+        // but DOES trigger initial server activation via `ActiveServerContextTransition.evaluate`.
         XCTAssertFalse(ActiveServerContextKey.requiresServerSwitchWipe(from: emptyKey, to: firstServerKey))
         XCTAssertTrue(ActiveServerContextKey.requiresInitialServerActivation(from: emptyKey, to: firstServerKey))
-        XCTAssertFalse(ActiveServerContextKey.requiresInitialServerActivation(from: firstServerKey, to: secondServerKey))
 
-        // URL-edit wipe triggers ONLY when the same profile stays active and its URL changes
-        // (never when a pinned window clears `pinnedProfileID` to another profile during handoff).
-        XCTAssertTrue(ActiveServerContextKey.requiresURLEditWipe(from: firstServerKey, to: editedURLKey))
-        XCTAssertFalse(ActiveServerContextKey.requiresURLEditWipe(from: firstServerKey, to: secondServerKey))
-        XCTAssertFalse(ActiveServerContextKey.requiresURLEditWipe(from: emptyKey, to: firstServerKey))
+        func applyDecision(_ decision: ActiveServerContextDecision, _ router: FastPathRouter) {
+            switch decision.action {
+            case .none:
+                break
+            case .activateFirstServer:
+                router.handleServerSwitched()
+            case .wipeAndReset(_, let remainingEmpty):
+                if remainingEmpty {
+                    router.handleServerDeleted(remainingEmpty: true)
+                } else {
+                    router.handleServerSwitched()
+                }
+            }
+        }
 
-        // 1. iPad default-on install: delete all servers -> add first server -> returns to .native.
-        let ipadSuite = "test-pa445-r3-ipad-default-\(UUID().uuidString)"
+        // 1. iPad default-on install (unpinned): delete all servers -> add first server -> returns to .native.
+        let ipadSuite = "test-pa445-r4-ipad-default-\(UUID().uuidString)"
         let ipadDefaults = UserDefaults(suiteName: ipadSuite)!
         let ipadRouter = FastPathRouter(
             defaults: ipadDefaults,
@@ -901,18 +910,66 @@ final class IPadTabsAndInspectorTests: XCTestCase {
         XCTAssertTrue(ipadRouter.isFastPathEnabled)
         XCTAssertEqual(ipadRouter.activeSurface, .native)
 
-        ipadRouter.handleServerDeleted(remainingEmpty: true)
+        let deleteAllUnpinned = ActiveServerContextTransition.evaluate(
+            previousHandledContext: firstServerKey,
+            pinnedProfileID: nil,
+            globalActiveProfileID: nil,
+            availableProfiles: []
+        )
+        XCTAssertEqual(deleteAllUnpinned.action, .wipeAndReset(previous: firstServerKey, remainingEmpty: true))
+        XCTAssertEqual(deleteAllUnpinned.nextHandledContext, emptyKey)
+        applyDecision(deleteAllUnpinned, ipadRouter)
         XCTAssertEqual(ipadRouter.activeSurface, .webView(.fastPathDisabled))
         XCTAssertFalse(ipadRouter.shouldShowNativeSurface)
 
-        if ActiveServerContextKey.requiresInitialServerActivation(from: emptyKey, to: firstServerKey) {
-            ipadRouter.handleServerSwitched()
-        }
+        let addFirstUnpinned = ActiveServerContextTransition.evaluate(
+            previousHandledContext: deleteAllUnpinned.nextHandledContext,
+            pinnedProfileID: deleteAllUnpinned.reconciledPinnedProfileID,
+            globalActiveProfileID: profileN,
+            availableProfiles: [serverN]
+        )
+        XCTAssertEqual(addFirstUnpinned.action, .activateFirstServer)
+        XCTAssertNil(addFirstUnpinned.reconciledPinnedProfileID)
+        applyDecision(addFirstUnpinned, ipadRouter)
         XCTAssertEqual(ipadRouter.activeSurface, .native, "iPad default-on must return to native Home after delete-all + add-server")
         XCTAssertTrue(ipadRouter.shouldShowNativeSurface)
 
-        // 2. iPhone user who opted into Fast-Path: delete all servers -> add first server -> returns to .native.
-        let iphoneSuite = "test-pa445-r3-iphone-optin-\(UUID().uuidString)"
+        // 2. Second iPad window with a stale pin `profileP`: delete all servers -> add first server ->
+        // clears stale pin and restores `.native` (even if the stale pin were still passed on add-one).
+        let pinnedWindowSuite = "test-pa445-r4-ipad-stale-pin-\(UUID().uuidString)"
+        let pinnedWindowDefaults = UserDefaults(suiteName: pinnedWindowSuite)!
+        let pinnedWindowRouter = FastPathRouter(
+            defaults: pinnedWindowDefaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        let pinnedContext = ActiveServerContextKey(profileID: profileP, urlString: serverP.urlString)
+        let deleteAllPinned = ActiveServerContextTransition.evaluate(
+            previousHandledContext: pinnedContext,
+            pinnedProfileID: profileP,
+            globalActiveProfileID: nil,
+            availableProfiles: []
+        )
+        XCTAssertEqual(deleteAllPinned.action, .wipeAndReset(previous: pinnedContext, remainingEmpty: true))
+        XCTAssertNil(deleteAllPinned.reconciledPinnedProfileID, "Deleting all servers must clear a window's stale pinnedProfileID")
+        XCTAssertEqual(deleteAllPinned.nextHandledContext, emptyKey)
+        applyDecision(deleteAllPinned, pinnedWindowRouter)
+        XCTAssertEqual(pinnedWindowRouter.activeSurface, .webView(.fastPathDisabled))
+
+        // Even if a stale `pinnedProfileID` were still present when the new server is added,
+        // `evaluate` reconciles it to nil and still activates the first server.
+        let addAfterStalePin = ActiveServerContextTransition.evaluate(
+            previousHandledContext: emptyKey,
+            pinnedProfileID: profileP,
+            globalActiveProfileID: profileN,
+            availableProfiles: [serverN]
+        )
+        XCTAssertNil(addAfterStalePin.reconciledPinnedProfileID)
+        XCTAssertEqual(addAfterStalePin.action, .activateFirstServer)
+        applyDecision(addAfterStalePin, pinnedWindowRouter)
+        XCTAssertEqual(pinnedWindowRouter.activeSurface, .native, "Second window with stale pin must return to native Home after delete-all + add-one")
+
+        // 3. iPhone user who opted into Fast-Path: delete all servers -> add first server -> returns to .native.
+        let iphoneSuite = "test-pa445-r4-iphone-optin-\(UUID().uuidString)"
         let iphoneDefaults = UserDefaults(suiteName: iphoneSuite)!
         let iphoneRouter = FastPathRouter(
             defaults: iphoneDefaults,
@@ -922,17 +979,15 @@ final class IPadTabsAndInspectorTests: XCTestCase {
         iphoneRouter.setFastPathEnabled(true)
         XCTAssertEqual(iphoneRouter.activeSurface, .native)
 
-        iphoneRouter.handleServerDeleted(remainingEmpty: true)
+        applyDecision(deleteAllUnpinned, iphoneRouter)
         XCTAssertEqual(iphoneRouter.activeSurface, .webView(.fastPathDisabled))
 
-        if ActiveServerContextKey.requiresInitialServerActivation(from: emptyKey, to: firstServerKey) {
-            iphoneRouter.handleServerSwitched()
-        }
+        applyDecision(addFirstUnpinned, iphoneRouter)
         XCTAssertEqual(iphoneRouter.activeSurface, .native, "Opted-in iPhone must return to native Home after delete-all + add-server")
         XCTAssertTrue(iphoneRouter.shouldShowNativeSurface)
 
-        // 3. Stored explicit Fast-Path OFF on iPad is still respected after delete-all + add-server.
-        let explicitOffSuite = "test-pa445-r3-explicit-off-\(UUID().uuidString)"
+        // 4. Stored explicit Fast-Path OFF on iPad is still respected after delete-all + add-server.
+        let explicitOffSuite = "test-pa445-r4-explicit-off-\(UUID().uuidString)"
         let explicitOffDefaults = UserDefaults(suiteName: explicitOffSuite)!
         explicitOffDefaults.set(false, forKey: FastPathRouter.enabledPreferenceKey)
         let offRouter = FastPathRouter(
@@ -942,12 +997,203 @@ final class IPadTabsAndInspectorTests: XCTestCase {
         XCTAssertFalse(offRouter.isFastPathEnabled)
         XCTAssertEqual(offRouter.activeSurface, .webView(.fastPathDisabled))
 
-        offRouter.handleServerDeleted(remainingEmpty: true)
-        if ActiveServerContextKey.requiresInitialServerActivation(from: emptyKey, to: firstServerKey) {
-            offRouter.handleServerSwitched()
-        }
+        applyDecision(deleteAllUnpinned, offRouter)
+        applyDecision(addFirstUnpinned, offRouter)
         XCTAssertFalse(offRouter.isFastPathEnabled)
         XCTAssertEqual(offRouter.activeSurface, .webView(.fastPathDisabled), "Explicit Fast-Path OFF must remain respected")
         XCTAssertFalse(offRouter.shouldShowNativeSurface)
+    }
+
+    func testActiveServerContextTransitionCoversPinnedAndUnpinnedWipesWithoutDoubleWipe() {
+        let idA = UUID()
+        let idB = UUID()
+        let idP = UUID()
+        let idG = UUID()
+        let idX = UUID()
+
+        let serverA = ActiveServerProfileSummary(id: idA, urlString: "https://a.example.com")
+        let serverB = ActiveServerProfileSummary(id: idB, urlString: "https://b.example.com")
+        let serverP = ActiveServerProfileSummary(id: idP, urlString: "https://p.example.com")
+        let serverPEdited = ActiveServerProfileSummary(id: idP, urlString: "https://p-new.example.com")
+        let serverG = ActiveServerProfileSummary(id: idG, urlString: "https://g.example.com")
+        let serverX = ActiveServerProfileSummary(id: idX, urlString: "https://x.example.com")
+
+        let ctxA = ActiveServerContextKey(profileID: idA, urlString: serverA.urlString)
+        let ctxB = ActiveServerContextKey(profileID: idB, urlString: serverB.urlString)
+        let ctxP = ActiveServerContextKey(profileID: idP, urlString: serverP.urlString)
+        let ctxPEdited = ActiveServerContextKey(profileID: idP, urlString: serverPEdited.urlString)
+        let ctxG = ActiveServerContextKey(profileID: idG, urlString: serverG.urlString)
+        let ctxX = ActiveServerContextKey(profileID: idX, urlString: serverX.urlString)
+
+        // 1. Unpinned A -> B wipes once, and a second onChange trigger for the same context is a no-op.
+        let switchAB = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxA,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idB,
+            availableProfiles: [serverA, serverB]
+        )
+        XCTAssertEqual(switchAB.action, .wipeAndReset(previous: ctxA, remainingEmpty: false))
+        XCTAssertEqual(switchAB.nextHandledContext, ctxB)
+        let duplicateAB = ActiveServerContextTransition.evaluate(
+            previousHandledContext: switchAB.nextHandledContext,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idB,
+            availableProfiles: [serverA, serverB]
+        )
+        XCTAssertEqual(duplicateAB.action, .none, "Second trigger for the already-handled context must not double-wipe")
+
+        // 2. Renaming server A (same ID and URL) does not wipe.
+        let renameA = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxA,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idA,
+            availableProfiles: [serverA, serverB]
+        )
+        XCTAssertEqual(renameA.action, .none)
+
+        // 3. Pinned P -> G via switcher (global was already G; onDismiss clears pin): must wipe P using old urlP.
+        let pinnedToGSwitcher = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxP,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idG,
+            availableProfiles: [serverP, serverG]
+        )
+        XCTAssertEqual(pinnedToGSwitcher.action, .wipeAndReset(previous: ctxP, remainingEmpty: false))
+        XCTAssertEqual(pinnedToGSwitcher.nextHandledContext, ctxG)
+
+        // 4. Pinned P -> G via handoff/Spotlight/deep link/notification:
+        // synchronous wipe runs BEFORE dispatchResolvedRoute, then SwiftUI onChange sees `.none` (route preserved).
+        let handoffPToG = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxP,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idG,
+            availableProfiles: [serverP, serverG]
+        )
+        XCTAssertEqual(handoffPToG.action, .wipeAndReset(previous: ctxP, remainingEmpty: false))
+        let postDispatchOnChangeG = ActiveServerContextTransition.evaluate(
+            previousHandledContext: handoffPToG.nextHandledContext,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idG,
+            availableProfiles: [serverP, serverG]
+        )
+        XCTAssertEqual(postDispatchOnChangeG.action, .none, "onChange after synchronous handoff wipe must not wipe the dispatched route")
+
+        // 5. Handoff from pinned P to server X (other than global G):
+        // synchronous select(X) + unpin wipes P before dispatchResolvedRoute; subsequent global & context onChange are no-ops.
+        let handoffPToX = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxP,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idX,
+            availableProfiles: [serverP, serverG, serverX]
+        )
+        XCTAssertEqual(handoffPToX.action, .wipeAndReset(previous: ctxP, remainingEmpty: false))
+        XCTAssertEqual(handoffPToX.nextHandledContext, ctxX)
+        let postDispatchGlobalOnChange = ActiveServerContextTransition.evaluate(
+            previousHandledContext: handoffPToX.nextHandledContext,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idX,
+            availableProfiles: [serverP, serverG, serverX]
+        )
+        XCTAssertEqual(postDispatchGlobalOnChange.action, .none, "No second wipe after handoff to a non-global server")
+
+        // 6. Pinned P deleted (while global is G): clears stale pin, wipes P with old urlP,
+        // and subsequent global switch G -> X works cleanly because pin is nil.
+        let deletePinnedP = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxP,
+            pinnedProfileID: idP,
+            globalActiveProfileID: idG,
+            availableProfiles: [serverG, serverX]
+        )
+        XCTAssertNil(deletePinnedP.reconciledPinnedProfileID, "Deleting pinned server P must clear pinnedProfileID")
+        XCTAssertEqual(deletePinnedP.action, .wipeAndReset(previous: ctxP, remainingEmpty: false))
+        XCTAssertEqual(deletePinnedP.nextHandledContext, ctxG)
+        let followUpGlobalSwitch = ActiveServerContextTransition.evaluate(
+            previousHandledContext: deletePinnedP.nextHandledContext,
+            pinnedProfileID: deletePinnedP.reconciledPinnedProfileID,
+            globalActiveProfileID: idX,
+            availableProfiles: [serverG, serverX]
+        )
+        XCTAssertEqual(followUpGlobalSwitch.action, .wipeAndReset(previous: ctxG, remainingEmpty: false))
+
+        // 7. Pinned P deleted while P was ALSO the global server (and G takes over):
+        // clears stale pin and wipes using OLD urlP (not urlG!) so LiveActivityManager targets P.
+        let deletePinnedAndGlobalP = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxP,
+            pinnedProfileID: idP,
+            globalActiveProfileID: idG,
+            availableProfiles: [serverG]
+        )
+        XCTAssertNil(deletePinnedAndGlobalP.reconciledPinnedProfileID)
+        XCTAssertEqual(deletePinnedAndGlobalP.action, .wipeAndReset(previous: ctxP, remainingEmpty: false))
+        if case .wipeAndReset(let prev, let empty) = deletePinnedAndGlobalP.action {
+            XCTAssertEqual(prev.profileID, idP)
+            XCTAssertEqual(prev.urlString, serverP.urlString, "Teardown must use the OLD server URL, not the newly active G URL")
+            XCTAssertFalse(empty)
+        } else {
+            XCTFail("Expected wipeAndReset when pinned+global server P is deleted")
+        }
+
+        // 8. URL edit from pinned window:
+        // (a) onboarding onComplete clears pin while global is G -> P to G wipes P.
+        let urlEditClearedPinToG = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxP,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idG,
+            availableProfiles: [serverPEdited, serverG]
+        )
+        XCTAssertEqual(urlEditClearedPinToG.action, .wipeAndReset(previous: ctxP, remainingEmpty: false))
+        // (b) onboarding onComplete clears pin while global is P (with edited URL) -> P(old) to P(new) wipes P.
+        let urlEditClearedPinSameID = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxP,
+            pinnedProfileID: nil,
+            globalActiveProfileID: idP,
+            availableProfiles: [serverPEdited, serverG]
+        )
+        XCTAssertEqual(urlEditClearedPinSameID.action, .wipeAndReset(previous: ctxP, remainingEmpty: false))
+        XCTAssertEqual(urlEditClearedPinSameID.nextHandledContext, ctxPEdited)
+        // (c) URL edit of P from another window while THIS window stays pinned to P -> wipes P and keeps pin.
+        let urlEditExternalWhilePinned = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxP,
+            pinnedProfileID: idP,
+            globalActiveProfileID: idG,
+            availableProfiles: [serverPEdited, serverG]
+        )
+        XCTAssertEqual(urlEditExternalWhilePinned.reconciledPinnedProfileID, idP)
+        XCTAssertEqual(urlEditExternalWhilePinned.action, .wipeAndReset(previous: ctxP, remainingEmpty: false))
+        XCTAssertEqual(urlEditExternalWhilePinned.nextHandledContext, ctxPEdited)
+
+        // 9. Unrelated global switch G -> X while THIS window remains pinned to P -> no wipe.
+        let unrelatedGlobalSwitch = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ctxP,
+            pinnedProfileID: idP,
+            globalActiveProfileID: idX,
+            availableProfiles: [serverP, serverG, serverX]
+        )
+        XCTAssertEqual(unrelatedGlobalSwitch.reconciledPinnedProfileID, idP)
+        XCTAssertEqual(unrelatedGlobalSwitch.action, .none)
+
+        // 10. End-to-end wipe check on MacSessionTabStore + WorkspaceInspectorStore when decision is `.wipeAndReset`.
+        let tabStore = makeTabStore(isLocked: false, enablesMacNativeChatOptIns: false)
+        let chatTarget = codingTarget("s-pinned-wipe")
+        let termTarget = terminalTarget("sh-pinned-wipe")
+        tabStore.openPermanent(chatTarget)
+        tabStore.openPermanent(termTarget)
+        tabStore.prefillDraftInMemory("secret pinned draft", profileID: idP, targetID: chatTarget.id)
+        let pooledTerm = tabStore.terminalStore(for: termTarget.id)
+        pooledTerm.engine.feed("pinned-server-secret-output\r\n")
+        let inspectorPrefs = WorkspaceSplitPreferencesStore(
+            defaults: UserDefaults(suiteName: "test-pa445-r4-insp-\(UUID().uuidString)")!
+        )
+        let inspectorStore = WorkspaceInspectorStore(preferences: inspectorPrefs)
+        inspectorStore.openInspector(tab: .code, isLocked: false)
+
+        if case .wipeAndReset = deletePinnedP.action {
+            tabStore.handleServerSwitched()
+            inspectorStore.clearTransientState()
+        }
+        XCTAssertTrue(tabStore.state.tabs.isEmpty)
+        XCTAssertNil(tabStore.draftText(forProfileID: idP, targetID: chatTarget.id))
+        XCTAssertTrue(pooledTerm.engine.exportRecentPlainText(maxLines: 20, maxChars: 2048).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertFalse(inspectorStore.isInspectorOpen)
     }
 }
