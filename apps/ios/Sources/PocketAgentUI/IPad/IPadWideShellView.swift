@@ -511,8 +511,8 @@ public struct IPadWideShellView: View {
                         isSidebarOpen: isSidebarOpen
                     ),
                     isInspectorSupported: inspectorSupported,
-                    infoTabContent: {
-                        AnyView(inspectorInfoTabView)
+                    infoTabContent: { isSheet in
+                        AnyView(inspectorInfoTabView(isSheet: isSheet))
                     },
                     onDockedInspectorInsetChanged: { trailingInset in
                         onDockedTrailingInsetChanged(trailingInset)
@@ -521,6 +521,9 @@ public struct IPadWideShellView: View {
                         if isInspectorDocked != docked {
                             isInspectorDocked = docked
                         }
+                    },
+                    onPerformDeferredInspectorAction: { action in
+                        executeDeferredInspectorAction(action)
                     },
                     onAskAgent: onAskAgentFromInspector,
                     onOpenWorktreeManager: onOpenWorktreeManager,
@@ -1237,6 +1240,11 @@ public struct IPadWideShellView: View {
                         inspectorStore.toggleInspector(isLocked: appLock.isLocked)
                     },
                     isEmbeddedInWideFrame: true,
+                    shouldKeepConnectionOnDisappear: {
+                        tabStore.state.isConnected(tabID)
+                            && !appLock.isLocked
+                            && router.shouldShowNativeSurface
+                    },
                     externalToggleSelectToken: terminalToggleSelectToken,
                     externalToggleTrackpadToken: terminalToggleTrackpadToken,
                     externalSummarizeToken: terminalSummarizeToken,
@@ -1256,6 +1264,7 @@ public struct IPadWideShellView: View {
                     profile: profile,
                     target: target,
                     isManagedByTabPool: true,
+                    isTabBarVisible: tabStore.state.shouldShowTabBar && !appLock.isLocked,
                     initialScrollState: tabStore.scrollState(for: tabID),
                     onScrollStateChanged: { nextScroll in
                         tabStore.updateScrollState(nextScroll, for: tabID)
@@ -1960,7 +1969,58 @@ public struct IPadWideShellView: View {
         }
     }
 
-    private var inspectorInfoTabView: some View {
+    private func performInspectorAction(
+        _ action: WorkspaceInspectorDeferredAction,
+        fromSheet: Bool
+    ) {
+        guard !appLock.isLocked,
+              AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked) else {
+            inspectorStore.clearPendingAction()
+            return
+        }
+        if fromSheet {
+            _ = inspectorStore.requestDeferredActionFromSheet(
+                action,
+                profileID: profile.id,
+                isLocked: appLock.isLocked,
+                isAuthenticated: true
+            )
+        } else {
+            executeDeferredInspectorAction(action)
+        }
+    }
+
+    private func executeDeferredInspectorAction(_ action: WorkspaceInspectorDeferredAction) {
+        guard !appLock.isLocked else { return }
+        switch action {
+        case .openWorktreeManager(let hostID, let cwd):
+            guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) else { return }
+            onOpenWorktreeManager(hostID, cwd)
+        case .openFullDiffViewer(let diffReq):
+            onOpenDiffViewer(diffReq)
+        case .openFullFileBrowser(let fileReq):
+            onOpenFileBrowser(fileReq)
+        case .openRouteInWindow(let hashRoute):
+            let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+            onOpenWebRoute(hashRoute, reason)
+        case .selectTarget(let target):
+            openPermanentTarget(target)
+        case .openDocWorkspace(let wsID, let wsName, let hostID):
+            openPermanentTarget(.docWorkspace(
+                workspaceID: wsID,
+                hostID: hostID,
+                name: wsName
+            ))
+        case .openVoiceMode:
+            onOpenVoiceMode()
+        case .openBrowser(let browserReq):
+            onOpenBrowser(browserReq)
+        case .openMacroEditor:
+            onOpenMacroEditor()
+        }
+    }
+
+    private func inspectorInfoTabView(isSheet: Bool) -> some View {
         let isLiveActiveChat = isShowingNativeFastPath && chatStore.target?.id == activeNativeTarget?.id
         return IPadWorkspaceInspectorInfoView(
             snapshot: inspectorInfoSnapshot,
@@ -2004,15 +2064,16 @@ public struct IPadWideShellView: View {
                 }
             } : nil,
             onSelectTarget: { target in
-                openPermanentTarget(target)
+                performInspectorAction(.selectTarget(target), fromSheet: isSheet)
             },
             onOpenParentChat: { parentChatID in
-                openPermanentTarget(.plannerChat(
+                let parentTarget = FastPathTargetSelection.plannerChat(
                     chatID: parentChatID,
                     hostID: activeWorkspaceSplitContext.hostID,
                     title: "Parent Chat",
                     workspaceName: chatStore.plannerMetadata?.workspaceName
-                ))
+                )
+                performInspectorAction(.selectTarget(parentTarget), fromSheet: isSheet)
             },
             onOpenFileInDiff: { relPath in
                 inspectorStore.openDiffFile(relPath, isLocked: appLock.isLocked)
@@ -2024,11 +2085,14 @@ public struct IPadWideShellView: View {
                 inspectorStore.selectTab(.artifacts)
             },
             onOpenDocWorkspace: { wsID, wsName in
-                openPermanentTarget(.docWorkspace(
-                    workspaceID: wsID,
-                    hostID: activeWorkspaceSplitContext.hostID,
-                    name: wsName
-                ))
+                performInspectorAction(
+                    .openDocWorkspace(
+                        workspaceID: wsID,
+                        workspaceName: wsName,
+                        hostID: activeWorkspaceSplitContext.hostID
+                    ),
+                    fromSheet: isSheet
+                )
             },
             onAttachDocWorkspace: isLiveActiveChat ? { wsID in
                 Task {
@@ -2037,13 +2101,15 @@ public struct IPadWideShellView: View {
                     _ = await chatStore.attachDocWorkspace(wsID, profile: profile)
                 }
             } : nil,
-            onOpenVoiceMode: onOpenVoiceMode,
+            onOpenVoiceMode: {
+                performInspectorAction(.openVoiceMode, fromSheet: isSheet)
+            },
             onOpenSharedBrowser: { browser in
                 let req = browser.openRequest(
                     hostID: activeWorkspaceSplitContext.hostID,
                     hostLabel: resolvedToolbarHostBadge?.label ?? homeStore.selectedHostLabel
                 )
-                onOpenBrowser(req)
+                performInspectorAction(.openBrowser(req), fromSheet: isSheet)
             },
             onToast: onShowToast
         )

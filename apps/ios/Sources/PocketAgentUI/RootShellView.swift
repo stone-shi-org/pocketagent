@@ -40,6 +40,7 @@ public struct RootShellView: View {
         cookieProvider: ZeroLoadSessionCookieProvider(),
         offlineNotesCache: OfflineNotesStore.shared.cache,
         isLocked: false,
+        protectsActiveTurnDraftAndQueueFromEviction: UIDevice.current.userInterfaceIdiom == .pad,
         networkOnlineProvider: { NetworkPathObserver.shared.isOnline }
     )
     @StateObject private var studyDeckStore = NativeStudyDeckStore(
@@ -1193,6 +1194,14 @@ public struct RootShellView: View {
                             scrollMemory: UIDevice.current.userInterfaceIdiom == .pad ? chatScrollMemory : nil,
                             shouldKeepChatStreamOnDisappear: { targetID in
                                 fastPathRouter.selectedTarget?.id == targetID
+                                    && !appLock.isLocked
+                                    && fastPathRouter.shouldShowNativeSurface
+                            },
+                            shouldKeepTerminalConnectionOnDisappear: { targetID in
+                                let isPad = UIDevice.current.userInterfaceIdiom == .pad
+                                let stillSelected = fastPathRouter.selectedTarget?.id == targetID
+                                let stillConnectedTab = isPad && sessionTabStore.state.isConnected(targetID)
+                                return (stillSelected || stillConnectedTab)
                                     && !appLock.isLocked
                                     && fastPathRouter.shouldShowNativeSurface
                             },

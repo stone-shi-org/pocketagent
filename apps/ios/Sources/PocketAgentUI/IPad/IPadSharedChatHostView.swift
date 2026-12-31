@@ -35,6 +35,7 @@ public struct IPadSharedChatHostView: View {
     public let profile: ServerProfile
     public let target: FastPathTargetSelection
     public let isManagedByTabPool: Bool
+    public let isTabBarVisible: Bool
     public let initialScrollState: MacTabScrollState?
     public let onScrollStateChanged: ((MacTabScrollState) -> Void)?
     public let onDraftDidBecomeNonEmpty: (() -> Void)?
@@ -74,6 +75,7 @@ public struct IPadSharedChatHostView: View {
         profile: ServerProfile,
         target: FastPathTargetSelection,
         isManagedByTabPool: Bool = false,
+        isTabBarVisible: Bool = false,
         initialScrollState: MacTabScrollState? = nil,
         onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
         onDraftDidBecomeNonEmpty: (() -> Void)? = nil,
@@ -101,6 +103,7 @@ public struct IPadSharedChatHostView: View {
         self.profile = profile
         self.target = target
         self.isManagedByTabPool = isManagedByTabPool
+        self.isTabBarVisible = isTabBarVisible
         self.initialScrollState = initialScrollState
         self.onScrollStateChanged = onScrollStateChanged
         self.onDraftDidBecomeNonEmpty = onDraftDidBecomeNonEmpty
@@ -134,6 +137,7 @@ public struct IPadSharedChatHostView: View {
             authLogoutSequence: 0,
             cookieProvider: cookieProvider,
             isManagedByTabPool: isManagedByTabPool,
+            isTabBarVisible: isTabBarVisible,
             shouldKeepStreamOnDisappear: shouldKeepStreamOnDisappear,
             initialScrollState: initialScrollState ?? scrollMemory.tabScrollState(for: target.id),
             onScrollStateChanged: { nextScroll in

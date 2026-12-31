@@ -21,14 +21,29 @@ final class IPadTabsAndInspectorTests: XCTestCase {
 
     private func makeTabStore(
         isLocked: Bool = false,
-        maxConnectedTabs: Int = MacSessionTabLimits.defaultMaxConnectedTabs
+        maxConnectedTabs: Int = MacSessionTabLimits.defaultMaxConnectedTabs,
+        protectsActiveTurnDraftAndQueueFromEviction: Bool = true
     ) -> MacSessionTabStore {
         MacSessionTabStore(
             cookieProvider: StubCookieProvider(),
             offlineNotesCache: makeOfflineCache(),
             isLocked: isLocked,
             maxConnectedTabs: maxConnectedTabs,
+            protectsActiveTurnDraftAndQueueFromEviction: protectsActiveTurnDraftAndQueueFromEviction,
             networkOnlineProvider: { true }
+        )
+    }
+
+    private func terminalTarget(_ id: String, title: String? = nil, hostID: String? = nil) -> FastPathTargetSelection {
+        .terminalSession(
+            sessionID: id,
+            hostID: hostID,
+            title: title ?? "Shell \(id)",
+            agentDisplayName: "Shell",
+            cwd: "/workspace/pocketagent",
+            isLive: true,
+            adopted: false,
+            skipPermissionsEnabled: false
         )
     }
 
@@ -331,10 +346,203 @@ final class IPadTabsAndInspectorTests: XCTestCase {
 
         // 5. Divider hit target >= 44 pt and inspector supported over chat, terminal, AND web.
         XCTAssertGreaterThanOrEqual(IPadWideLayoutPolicy.inspectorDividerHitWidth, 44)
+        XCTAssertGreaterThanOrEqual(IPadWideLayoutPolicy.minTapTargetSize, 44)
+        XCTAssertGreaterThanOrEqual(IPadWideLayoutPolicy.tabBarHeight, IPadWideLayoutPolicy.minTapTargetSize)
         XCTAssertTrue(IPadWideLayoutPolicy.supportsInspector(for: .codingSession))
         XCTAssertTrue(IPadWideLayoutPolicy.supportsInspector(for: .plannerChat))
         XCTAssertTrue(IPadWideLayoutPolicy.supportsInspector(for: .terminal))
         XCTAssertTrue(IPadWideLayoutPolicy.supportsInspector(for: .fullWeb))
     }
+
+    func testTabBarScrollCompensationFiresOnlyOnTabBarToggleNotComposerGrowth() {
+        var state = ChatTabBarScrollCompensationState(initialTabBarVisible: false)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Composer grows by 1 or 2 lines (-22 pt / -44 pt) without a tab-bar toggle: MUST NOT fire.
+        XCTAssertFalse(state.shouldCompensate(deltaHeight: -22, now: t0))
+        XCTAssertFalse(state.shouldCompensate(deltaHeight: -44, now: t0))
+
+        // Tab bar appears (false -> true): height shrinks by 52 pt -> fires ONCE.
+        state.recordTabBarVisibility(true, now: t0)
+        XCTAssertFalse(state.shouldCompensate(deltaHeight: 52, now: t0.addingTimeInterval(0.05)), "Wrong sign must not fire")
+        XCTAssertFalse(state.shouldCompensate(deltaHeight: -20, now: t0.addingTimeInterval(0.05)), "Too small for tab bar")
+        XCTAssertTrue(state.shouldCompensate(deltaHeight: -52, now: t0.addingTimeInterval(0.05)))
+        // Subsequent composer line growth right after must NOT fire.
+        XCTAssertFalse(state.shouldCompensate(deltaHeight: -44, now: t0.addingTimeInterval(0.10)))
+
+        // Tab bar disappears (true -> false): height grows by 52 pt -> fires ONCE.
+        let t1 = t0.addingTimeInterval(2.0)
+        state.recordTabBarVisibility(false, now: t1)
+        XCTAssertFalse(state.shouldCompensate(deltaHeight: -52, now: t1.addingTimeInterval(0.05)))
+        XCTAssertTrue(state.shouldCompensate(deltaHeight: 52, now: t1.addingTimeInterval(0.05)))
+
+        // Expired toggle window (> 0.35 s) must NOT fire later when composer resizes.
+        let t2 = t0.addingTimeInterval(5.0)
+        state.recordTabBarVisibility(true, now: t2)
+        XCTAssertFalse(state.shouldCompensate(deltaHeight: -52, now: t2.addingTimeInterval(0.50)))
+    }
     #endif
+
+    // MARK: - Round 1 Rework: Deferred Sheet Actions, Terminal Scrollback Survival & Mac Eviction Isolation
+
+    func testInspectorSheetDefersWorktreeBrowserVoiceParentAndSubagentActionsAndWipesOnLockSwitch() {
+        let suiteName = "com.shifamily.pocketagent.tests.pa445.defer.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = WorkspaceInspectorStore(
+            preferences: WorkspaceSplitPreferencesStore(defaults: defaults),
+            initialDeviceClass: .ipadPortrait
+        )
+        let profileA = UUID()
+        let profileB = UUID()
+
+        let actions: [WorkspaceInspectorDeferredAction] = [
+            .openWorktreeManager(hostID: "homesrv", cwd: "/workspace/pocketagent"),
+            .selectTarget(plannerTarget("parent-1", title: "Parent Chat")),
+            .selectTarget(codingTarget("subagent-1", title: "Subagent")),
+            .openDocWorkspace(workspaceID: "ws-1", workspaceName: "Docs", hostID: "homesrv"),
+            .openBrowser(NativeBrowserOpenRequest(
+                browserID: "b-1",
+                hostID: "homesrv",
+                hostLabel: "homesrv",
+                label: "Shared Browser"
+            )),
+            .openVoiceMode,
+            .openMacroEditor,
+        ]
+
+        for action in actions {
+            store.openInspector(tab: .info, isLocked: false)
+            XCTAssertTrue(store.isInspectorOpen)
+
+            let queued = store.requestDeferredActionFromSheet(
+                action,
+                profileID: profileA,
+                isLocked: false,
+                isAuthenticated: true
+            )
+            XCTAssertTrue(queued)
+            XCTAssertFalse(store.isInspectorOpen, "Sheet must dismiss before executing \(action)")
+            XCTAssertTrue(store.hasPendingSheetAction)
+
+            let ticket = store.takePendingActionOnSheetDismiss(
+                isLocked: false,
+                isAuthenticated: true,
+                activeProfileID: profileA
+            )
+            XCTAssertEqual(ticket?.action, action)
+            XCTAssertFalse(store.hasPendingSheetAction)
+            XCTAssertTrue(
+                ticket.map {
+                    store.shouldExecuteDeferredAction(
+                        $0,
+                        isLocked: false,
+                        isAuthenticated: true,
+                        activeProfileID: profileA
+                    )
+                } == true
+            )
+        }
+
+        // App Lock and server switch invalidate any queued or taken ticket immediately.
+        store.openInspector(tab: .info, isLocked: false)
+        XCTAssertTrue(store.requestDeferredActionFromSheet(
+            .openVoiceMode,
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        store.setLocked(true)
+        XCTAssertFalse(store.hasPendingSheetAction)
+        XCTAssertNil(store.takePendingActionOnSheetDismiss(
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileA
+        ))
+
+        store.setLocked(false)
+        store.openInspector(tab: .info, isLocked: false)
+        XCTAssertTrue(store.requestDeferredActionFromSheet(
+            .openWorktreeManager(hostID: nil, cwd: "/workspace/pocketagent"),
+            profileID: profileA,
+            isLocked: false,
+            isAuthenticated: true
+        ))
+        XCTAssertNil(store.takePendingActionOnSheetDismiss(
+            isLocked: false,
+            isAuthenticated: true,
+            activeProfileID: profileB
+        ))
+    }
+
+    func testPooledTerminalRetainsScrollbackAcrossTabSwitchesAndLayoutSwapsAndWipesOnCloseLockLogoutSwitch() {
+        let store = makeTabStore(maxConnectedTabs: 4)
+        let termTarget = terminalTarget("shell-1", title: "homesrv")
+        let chatTarget = codingTarget("chat-1", title: "Fix sidebar")
+
+        // Open terminal tab and populate scrollback buffer
+        store.openPermanent(termTarget)
+        let termStore = store.terminalStore(for: termTarget.id)
+        for line in 1...40 {
+            termStore.engine.feed("scrollback-line-\(line)\r\n")
+        }
+        XCTAssertTrue(termStore.engine.exportRecentPlainText(maxLines: 100, maxChars: 16_384).contains("scrollback-line-1"))
+        XCTAssertTrue(termStore.engine.exportRecentPlainText(maxLines: 100, maxChars: 16_384).contains("scrollback-line-40"))
+
+        // Switch to chat tab and back: terminal stays connected in pool and scrollback survives.
+        store.openPermanent(chatTarget)
+        XCTAssertTrue(store.state.isConnected(termTarget.id))
+        XCTAssertTrue(store.terminalStore(for: termTarget.id) === termStore)
+        XCTAssertTrue(termStore.engine.exportRecentPlainText(maxLines: 100, maxChars: 16_384).contains("scrollback-line-40"))
+
+        store.selectTab(id: termTarget.id)
+        XCTAssertTrue(store.activeTerminalStore === termStore)
+        XCTAssertTrue(termStore.engine.exportRecentPlainText(maxLines: 100, maxChars: 16_384).contains("scrollback-line-1"))
+
+        // Real close wipes the pooled terminal store's scrollback immediately.
+        store.closeTab(id: termTarget.id)
+        XCTAssertFalse(store.state.isConnected(termTarget.id))
+        XCTAssertTrue(termStore.engine.exportRecentPlainText(maxLines: 100, maxChars: 16_384).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+        // Reopen and verify App Lock, logout, and server switch all wipe terminal scrollback.
+        for wipeAction in [
+            { store.setLocked(true); store.setLocked(false) },
+            { store.setAuthenticated(false); store.setAuthenticated(true) },
+            { store.handleServerSwitched() },
+        ] {
+            store.openPermanent(termTarget)
+            let s = store.terminalStore(for: termTarget.id)
+            s.engine.feed("sensitive-pty-output\r\n")
+            XCTAssertTrue(s.engine.exportRecentPlainText(maxLines: 50, maxChars: 4_096).contains("sensitive-pty-output"))
+            wipeAction()
+            XCTAssertFalse(store.state.isConnected(termTarget.id))
+            XCTAssertTrue(s.engine.exportRecentPlainText(maxLines: 50, maxChars: 4_096).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    func testMacModeTabStorePreservesStrictFourTabLRUEvictionForDraftAndQueuedTabs() throws {
+        let store = makeTabStore(
+            maxConnectedTabs: 4,
+            protectsActiveTurnDraftAndQueueFromEviction: false
+        )
+        let profileID = UUID()
+
+        let targets = (1...5).map { codingTarget("mac-\($0)") }
+        store.openPermanent(targets[0])
+        let key0 = NativePromptSessionKey(profileID: profileID, targetID: targets[0].id)
+        store.prefillDraftInMemory("Mac draft on tab 1", profileID: profileID, targetID: targets[0].id)
+        _ = try store.promptQueueStore.enqueueSessionLocalFollowUp("Mac queued prompt", for: key0)
+
+        // On macOS, drafts and queued prompts do NOT prevent LRU eviction past 4 connected tabs.
+        XCTAssertFalse(store.evictionProtectedTabIDs.contains(targets[0].id))
+
+        for idx in 1...4 {
+            _ = store.openPermanent(targets[idx])
+        }
+        XCTAssertEqual(store.state.connectedTabIDs.count, 4, "Mac keeps strict <= 4 connected tabs")
+        XCTAssertFalse(store.state.isConnected(targets[0].id), "Oldest tab evicts on Mac")
+        // Draft remains safely preserved in shared promptQueueStore even after eviction.
+        XCTAssertEqual(store.draftText(forProfileID: profileID, targetID: targets[0].id), "Mac draft on tab 1")
+    }
 }

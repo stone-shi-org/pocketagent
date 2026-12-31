@@ -1107,6 +1107,54 @@ struct ChatPlatformComposerKeyMonitor: View {
 
 // MARK: - iOS/iPadOS UIScrollView Position Tracker (Pin-to-Bottom & Restore)
 
+/// Pure decision policy scoping `UIScrollView.bounds` scroll compensation strictly to
+/// session tab-bar appearance/disappearance so composer line growth, keyboard resizing,
+/// and unrelated layout changes never shift the transcript offset (PA-445).
+public struct ChatTabBarScrollCompensationState: Equatable, Sendable {
+    public private(set) var lastTabBarVisible: Bool
+    private var pendingTabBarAppeared: Bool?
+    private var pendingDeadline: Date?
+
+    public init(initialTabBarVisible: Bool = false) {
+        self.lastTabBarVisible = initialTabBarVisible
+    }
+
+    public mutating func recordTabBarVisibility(_ isVisible: Bool, now: Date = Date()) {
+        guard isVisible != lastTabBarVisible else { return }
+        lastTabBarVisible = isVisible
+        pendingTabBarAppeared = isVisible
+        pendingDeadline = now.addingTimeInterval(0.35)
+    }
+
+    public mutating func reset(tabBarVisible: Bool) {
+        lastTabBarVisible = tabBarVisible
+        pendingTabBarAppeared = nil
+        pendingDeadline = nil
+    }
+
+    /// Returns `true` ONLY when a `bounds.height` change occurs within the active
+    /// tab-bar toggle window, matches the expected sign (`appeared => deltaH < 0`,
+    /// `disappeared => deltaH > 0`), and falls within the tab-bar height range (`32...76 pt`).
+    public mutating func shouldCompensate(deltaHeight: Double, now: Date = Date()) -> Bool {
+        guard let appeared = pendingTabBarAppeared,
+              let deadline = pendingDeadline else {
+            return false
+        }
+        if now > deadline {
+            pendingTabBarAppeared = nil
+            pendingDeadline = nil
+            return false
+        }
+        let expectedDirection = appeared ? (deltaHeight < 0) : (deltaHeight > 0)
+        guard expectedDirection, abs(deltaHeight) >= 32, abs(deltaHeight) <= 76 else {
+            return false
+        }
+        pendingTabBarAppeared = nil
+        pendingDeadline = nil
+        return true
+    }
+}
+
 struct ChatPlatformScrollTracker: UIViewRepresentable {
     let tabID: String
     let initialScrollState: MacTabScrollState?
@@ -1114,6 +1162,7 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
     let hasActiveJumpTarget: Bool
     var scrollToBottomTrigger: UInt64 = 0
     var reduceMotion: Bool = false
+    var isTabBarVisible: Bool = false
     let onScrollStateChanged: (MacTabScrollState) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1134,6 +1183,7 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
 
     func updateUIView(_ uiView: ObserverUIView, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.recordTabBarVisibilityIfNeeded()
         context.coordinator.attachIfNeeded(to: uiView)
         context.coordinator.handleScrollToBottomTriggerIfNeeded()
         context.coordinator.restoreIfReady()
@@ -1168,6 +1218,7 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
         private var lastTrackedTabID: String?
         private var lastScrollToBottomTrigger: UInt64
         private var lastBoundsHeight: CGFloat?
+        private var tabBarCompensation: ChatTabBarScrollCompensationState
         private var lastPinnedToBottom: Bool = true
         private var hasRestoredCurrentTab = false
         private var isApplyingProgrammaticScroll = false
@@ -1178,6 +1229,13 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             self.parent = parent
             self.lastTrackedTabID = parent.tabID
             self.lastScrollToBottomTrigger = parent.scrollToBottomTrigger
+            self.tabBarCompensation = ChatTabBarScrollCompensationState(
+                initialTabBarVisible: parent.isTabBarVisible
+            )
+        }
+
+        func recordTabBarVisibilityIfNeeded() {
+            tabBarCompensation.recordTabBarVisibility(parent.isTabBarVisible)
         }
 
         func attachIfNeeded(to view: UIView) {
@@ -1186,6 +1244,7 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
                 hasRestoredCurrentTab = false
                 restoreAttempts = 0
                 lastBoundsHeight = nil
+                tabBarCompensation.reset(tabBarVisible: parent.isTabBarVisible)
             }
             guard let found = Self.findEnclosingScrollView(from: view) else { return }
             if scrollView === found {
@@ -1307,9 +1366,9 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             ))
         }
 
-        /// Compensates `contentOffset.y` when top chrome (such as the 46 pt session tab
-        /// bar) appears or disappears above the transcript so visible content does not jump
-        /// vertically on screen (PA-445).
+        /// Compensates `contentOffset.y` strictly when the session tab bar appears or
+        /// disappears above the transcript so visible content does not jump vertically
+        /// on screen, while ignoring composer line growth and other height changes (PA-445).
         private func handleBoundsChanged() {
             guard let scrollView else { return }
             let newHeight = scrollView.bounds.size.height
@@ -1324,7 +1383,9 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
                 return
             }
             let deltaH = newHeight - oldHeight
-            guard abs(deltaH) >= 16, abs(deltaH) <= 72 else { return }
+            guard tabBarCompensation.shouldCompensate(deltaHeight: Double(deltaH)) else {
+                return
+            }
             let insets = scrollView.adjustedContentInset
             let minY = -insets.top
             let viewportHeight = scrollView.bounds.height - insets.top - insets.bottom

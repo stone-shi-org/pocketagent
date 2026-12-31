@@ -54,6 +54,12 @@ public final class MacSessionTabStore: ObservableObject {
     /// atomically on App Lock, logout, server switch, or server deletion.
     public let promptQueueStore: NativePromptQueueStore
 
+    /// When `true` (iPad, PA-445), background tabs with a running turn, unsent draft,
+    /// staged/uploaded attachment, or queued prompt are protected from silent LRU eviction
+    /// until idle/cleared. When `false` (macOS), preserves the original strict 4-tab LRU
+    /// bound (protecting only in-flight resume / initial launch prompts).
+    public let protectsActiveTurnDraftAndQueueFromEviction: Bool
+
     public var onUnauthorized: (@MainActor () -> Void)?
 
     private let cookieProvider: any SessionCookieProvider
@@ -92,10 +98,12 @@ public final class MacSessionTabStore: ObservableObject {
         offlineNotesCache: OfflineNotesCache,
         isLocked: Bool,
         maxConnectedTabs: Int = MacSessionTabLimits.defaultMaxConnectedTabs,
+        protectsActiveTurnDraftAndQueueFromEviction: Bool = true,
         networkOnlineProvider: @escaping @MainActor () -> Bool
     ) {
         self.cookieProvider = cookieProvider
         self.offlineNotesCache = offlineNotesCache
+        self.protectsActiveTurnDraftAndQueueFromEviction = protectsActiveTurnDraftAndQueueFromEviction
         self.networkOnlineProvider = networkOnlineProvider
         self.state = MacSessionTabState(maxConnectedTabs: maxConnectedTabs, isLocked: isLocked)
         let queueStore = NativePromptQueueStore()
@@ -247,22 +255,32 @@ public final class MacSessionTabStore: ObservableObject {
         Array(notesStores.values) + [fallbackNotesStore]
     }
 
-    /// Tab IDs protected from LRU eviction (and from silent preview replacement)
-    /// because they have a running turn, a non-empty draft or staged attachment,
-    /// a queued prompt, or an in-flight resume / launch prompt (PA-440, PA-445).
+    /// Tab IDs protected from LRU eviction (and from silent preview replacement).
+    /// - On macOS (`protectsActiveTurnDraftAndQueueFromEviction == false`): protects only
+    ///   tabs with an in-flight resume or pending initial launch prompt (strict 4-tab LRU).
+    /// - On iPad (`protectsActiveTurnDraftAndQueueFromEviction == true`, PA-445): also
+    ///   protects tabs with a running turn, non-empty draft or staged/uploaded attachment,
+    ///   or queued prompt until they become idle/cleared.
     /// Always empty while locked.
     public var evictionProtectedTabIDs: Set<String> {
         guard !state.isLocked else { return [] }
         var protected = Set(pendingLaunchPrompts.keys)
         for (tabID, store) in chatStores {
-            if store.hasInFlightResumeOrInitialPrompt
-                || store.isStreaming
+            if store.hasInFlightResumeOrInitialPrompt {
+                protected.insert(tabID)
+                continue
+            }
+            if protectsActiveTurnDraftAndQueueFromEviction,
+               store.isStreaming
                 || !store.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 || !store.stagedAttachments.isEmpty
                 || !store.pendingUploadedAttachmentIDs.isEmpty
                 || !store.queuedPrompts.isEmpty {
                 protected.insert(tabID)
             }
+        }
+        guard protectsActiveTurnDraftAndQueueFromEviction else {
+            return protected
         }
         for (key, draft) in promptQueueStore.draftsBySession
             where !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -956,53 +974,55 @@ public final class MacSessionTabStore: ObservableObject {
                     self?.evictExcessConnectedTabsIfNeeded()
                 }
             }
-        let streamingToken = store.$isStreaming
-            .removeDuplicates()
-            .dropFirst()
-            .sink { [weak self] isStreaming in
-                guard !isStreaming else { return }
-                Task { @MainActor [weak self] in
-                    self?.evictExcessConnectedTabsIfNeeded()
+        var extraTokens: [AnyCancellable] = [resumeToken, initialPromptToken]
+        if protectsActiveTurnDraftAndQueueFromEviction {
+            let streamingToken = store.$isStreaming
+                .removeDuplicates()
+                .dropFirst()
+                .sink { [weak self] isStreaming in
+                    guard !isStreaming else { return }
+                    Task { @MainActor [weak self] in
+                        self?.evictExcessConnectedTabsIfNeeded()
+                    }
                 }
-            }
-        let draftToken = store.$draftText
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .removeDuplicates()
-            .dropFirst()
-            .sink { [weak self] isEmpty in
-                guard isEmpty else { return }
-                Task { @MainActor [weak self] in
-                    self?.evictExcessConnectedTabsIfNeeded()
+            let draftToken = store.$draftText
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                .removeDuplicates()
+                .dropFirst()
+                .sink { [weak self] isEmpty in
+                    guard isEmpty else { return }
+                    Task { @MainActor [weak self] in
+                        self?.evictExcessConnectedTabsIfNeeded()
+                    }
                 }
-            }
-        let attachmentsToken = store.$stagedAttachments
-            .map(\.isEmpty)
-            .removeDuplicates()
-            .dropFirst()
-            .sink { [weak self] isEmpty in
-                guard isEmpty else { return }
-                Task { @MainActor [weak self] in
-                    self?.evictExcessConnectedTabsIfNeeded()
+            let attachmentsToken = store.$stagedAttachments
+                .map(\.isEmpty)
+                .removeDuplicates()
+                .dropFirst()
+                .sink { [weak self] isEmpty in
+                    guard isEmpty else { return }
+                    Task { @MainActor [weak self] in
+                        self?.evictExcessConnectedTabsIfNeeded()
+                    }
                 }
-            }
-        let queueToken = store.$queuedPrompts
-            .map(\.isEmpty)
-            .removeDuplicates()
-            .dropFirst()
-            .sink { [weak self] isEmpty in
-                guard isEmpty else { return }
-                Task { @MainActor [weak self] in
-                    self?.evictExcessConnectedTabsIfNeeded()
+            let queueToken = store.$queuedPrompts
+                .map(\.isEmpty)
+                .removeDuplicates()
+                .dropFirst()
+                .sink { [weak self] isEmpty in
+                    guard isEmpty else { return }
+                    Task { @MainActor [weak self] in
+                        self?.evictExcessConnectedTabsIfNeeded()
+                    }
                 }
-            }
-        storeCancellables[tabID, default: []].append(contentsOf: [
-            resumeToken,
-            initialPromptToken,
-            streamingToken,
-            draftToken,
-            attachmentsToken,
-            queueToken,
-        ])
+            extraTokens.append(contentsOf: [
+                streamingToken,
+                draftToken,
+                attachmentsToken,
+                queueToken,
+            ])
+        }
+        storeCancellables[tabID, default: []].append(contentsOf: extraTokens)
         return store
     }
 

@@ -111,9 +111,10 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
     public let isWideIPadLandscape: Bool
     public let wideIPadPresentationModeOverride: WorkspaceSplitPresentationMode?
     public let isInspectorSupported: Bool
-    public let infoTabContent: (() -> AnyView)?
+    public let infoTabContent: ((_ isSheet: Bool) -> AnyView)?
     public let onDockedInspectorInsetChanged: ((CGFloat) -> Void)?
     public let onDockedPresentationChanged: ((Bool) -> Void)?
+    public let onPerformDeferredInspectorAction: ((WorkspaceInspectorDeferredAction) -> Void)?
     public let onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
     public let onOpenWorktreeManager: (String?, String?) -> Void
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
@@ -147,9 +148,10 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
         isWideIPadLandscape: Bool = false,
         wideIPadPresentationModeOverride: WorkspaceSplitPresentationMode? = nil,
         isInspectorSupported: Bool = true,
-        infoTabContent: (() -> AnyView)? = nil,
+        infoTabContent: ((_ isSheet: Bool) -> AnyView)? = nil,
         onDockedInspectorInsetChanged: ((CGFloat) -> Void)? = nil,
         onDockedPresentationChanged: ((Bool) -> Void)? = nil,
+        onPerformDeferredInspectorAction: ((WorkspaceInspectorDeferredAction) -> Void)? = nil,
         onAskAgent: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
         onOpenWorktreeManager: @escaping (String?, String?) -> Void,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
@@ -175,6 +177,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
         self.infoTabContent = infoTabContent
         self.onDockedInspectorInsetChanged = onDockedInspectorInsetChanged
         self.onDockedPresentationChanged = onDockedPresentationChanged
+        self.onPerformDeferredInspectorAction = onPerformDeferredInspectorAction
         self.onAskAgent = onAskAgent
         self.onOpenWorktreeManager = onOpenWorktreeManager
         self.onOpenWebRoute = onOpenWebRoute
@@ -398,6 +401,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                 if !wasProgrammatic && shouldShowSheet {
                     inspectorStore.closeInspector()
                 }
+                consumeAndRunDeferredActionIfNeeded()
             }
         ) {
             inspectorPane(isSheet: true)
@@ -649,7 +653,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                 switch effectiveTab {
                 case .info:
                     if isWideStyle, let infoTabContent {
-                        infoTabContent()
+                        infoTabContent(isSheet)
                             .background(
                                 InspectorScrollOffsetTracker(
                                     tab: .info,
@@ -682,7 +686,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                             )
                         )
                 case .terminal:
-                    embeddedPairedTerminalTab
+                    embeddedPairedTerminalTab(isSheet: isSheet)
                 case .artifacts:
                     embeddedArtifactsTab
                         .background(
@@ -725,7 +729,10 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                     Button {
                         guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) else { return }
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                        onOpenWorktreeManager(context.hostID, cwd)
+                        performOrQueueInspectorAction(
+                            .openWorktreeManager(hostID: context.hostID, cwd: cwd),
+                            fromSheet: isSheet
+                        )
                     } label: {
                         Label("Worktrees", systemImage: "arrow.triangle.branch")
                             .font(.caption.weight(.medium))
@@ -876,7 +883,10 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                 Button {
                     guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) else { return }
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    onOpenWorktreeManager(context.hostID, context.cwd)
+                    performOrQueueInspectorAction(
+                        .openWorktreeManager(hostID: context.hostID, cwd: context.cwd),
+                        fromSheet: isSheet
+                    )
                 } label: {
                     Label("Worktrees", systemImage: "arrow.triangle.branch")
                         .font(.caption.weight(.semibold))
@@ -1007,7 +1017,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
     }
 
     @ViewBuilder
-    private var embeddedPairedTerminalTab: some View {
+    private func embeddedPairedTerminalTab(isSheet: Bool) -> some View {
         if let binding = inspectorStore.pairedTerminal, !appLock.isLocked {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
@@ -1059,7 +1069,10 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                     skipPermissionsEnabled: binding.skipPermissionsEnabled,
                     onBack: nil,
                     onOpenWebFallback: { route in
-                        onOpenWebRoute(route, .terminal)
+                        performOrQueueInspectorAction(
+                            .openRouteInWindow(hashRoute: route),
+                            fromSheet: isSheet
+                        )
                     },
                     onOpenDiffViewer: { _ in
                         inspectorStore.selectTab(.diff)
@@ -1067,7 +1080,9 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                     onOpenFileBrowser: { _ in
                         inspectorStore.selectTab(.code)
                     },
-                    onOpenMacroEditor: onOpenMacroEditor,
+                    onOpenMacroEditor: {
+                        performOrQueueInspectorAction(.openMacroEditor, fromSheet: isSheet)
+                    },
                     onShowToast: onShowToast,
                     onSessionStopped: {
                         pairedTerminalStore.disconnectAndWipe()
@@ -1076,7 +1091,12 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                             await homeStore.refresh(for: profile)
                         }
                     },
-                    isEmbeddedInInspector: true
+                    isEmbeddedInInspector: true,
+                    shouldKeepConnectionOnDisappear: {
+                        inspectorStore.isInspectorOpen
+                            && inspectorStore.pairedTerminal?.sessionID == binding.sessionID
+                            && !appLock.isLocked
+                    }
                 )
                 .id("inspector-pty-\(binding.sessionID)")
             }
@@ -1278,6 +1298,72 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                 isProgrammaticSheetDismiss = true
                 isSheetPresented = false
             }
+        }
+    }
+
+    private func performOrQueueInspectorAction(
+        _ action: WorkspaceInspectorDeferredAction,
+        fromSheet: Bool
+    ) {
+        guard !appLock.isLocked,
+              AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked) else {
+            inspectorStore.clearPendingAction()
+            return
+        }
+        if fromSheet {
+            _ = inspectorStore.requestDeferredActionFromSheet(
+                action,
+                profileID: profile.id,
+                isLocked: appLock.isLocked,
+                isAuthenticated: true
+            )
+        } else {
+            executeInspectorAction(action)
+        }
+    }
+
+    private func consumeAndRunDeferredActionIfNeeded() {
+        guard let ticket = inspectorStore.takePendingActionOnSheetDismiss(
+            isLocked: appLock.isLocked,
+            isAuthenticated: true,
+            activeProfileID: profile.id
+        ) else {
+            return
+        }
+        let expectedProfileID = profile.id
+        Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled,
+                  profile.id == expectedProfileID,
+                  inspectorStore.shouldExecuteDeferredAction(
+                      ticket,
+                      isLocked: appLock.isLocked,
+                      isAuthenticated: true,
+                      activeProfileID: expectedProfileID
+                  ) else {
+                return
+            }
+            executeInspectorAction(ticket.action)
+        }
+    }
+
+    private func executeInspectorAction(_ action: WorkspaceInspectorDeferredAction) {
+        guard !appLock.isLocked else { return }
+        if let onPerformDeferredInspectorAction {
+            onPerformDeferredInspectorAction(action)
+            return
+        }
+        switch action {
+        case .openWorktreeManager(let hostID, let cwd):
+            guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) else { return }
+            onOpenWorktreeManager(hostID, cwd)
+        case .openRouteInWindow(let hashRoute):
+            let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+            onOpenWebRoute(hashRoute, reason)
+        case .openMacroEditor:
+            onOpenMacroEditor()
+        case .openFullDiffViewer, .openFullFileBrowser, .selectTarget, .openDocWorkspace, .openVoiceMode, .openBrowser:
+            break
         }
     }
 

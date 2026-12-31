@@ -433,7 +433,7 @@ public struct WorkspacePairedTerminalBinding: Equatable, Hashable, Sendable {
 /// action runs only after dismissal completes, while staying strictly in memory and
 /// wiping immediately on App Lock, logout, memory wipe, server switch, or close.
 public enum WorkspaceInspectorDeferredAction: Equatable, Hashable, Sendable {
-    case openWorktreeManager(hostID: String?)
+    case openWorktreeManager(hostID: String?, cwd: String? = nil)
     case openFullDiffViewer(DiffViewerOpenRequest)
     case openFullFileBrowser(FileBrowserOpenRequest)
     case openRouteInWindow(hashRoute: String)
@@ -441,6 +441,7 @@ public enum WorkspaceInspectorDeferredAction: Equatable, Hashable, Sendable {
     case openDocWorkspace(workspaceID: String, workspaceName: String, hostID: String?)
     case openVoiceMode
     case openBrowser(NativeBrowserOpenRequest)
+    case openMacroEditor
 }
 
 /// Ticket issued when an inspector sheet finishes dismissing and hands off a previously

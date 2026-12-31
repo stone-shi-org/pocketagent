@@ -45,6 +45,7 @@ public struct MacNativeChatView: View {
     public let authLogoutSequence: UInt64
     public let cookieProvider: SessionCookieProvider
     public let isManagedByTabPool: Bool
+    public let isTabBarVisible: Bool
     public let shouldKeepStreamOnDisappear: (() -> Bool)?
     public let initialScrollState: MacTabScrollState?
     public let onScrollStateChanged: ((MacTabScrollState) -> Void)?
@@ -132,6 +133,7 @@ public struct MacNativeChatView: View {
         authLogoutSequence: UInt64 = 0,
         cookieProvider: SessionCookieProvider,
         isManagedByTabPool: Bool = false,
+        isTabBarVisible: Bool = false,
         shouldKeepStreamOnDisappear: (() -> Bool)? = nil,
         initialScrollState: MacTabScrollState? = nil,
         onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
@@ -159,6 +161,7 @@ public struct MacNativeChatView: View {
         self.authLogoutSequence = authLogoutSequence
         self.cookieProvider = cookieProvider
         self.isManagedByTabPool = isManagedByTabPool
+        self.isTabBarVisible = isTabBarVisible
         self.shouldKeepStreamOnDisappear = shouldKeepStreamOnDisappear
         self.initialScrollState = initialScrollState
         self.onScrollStateChanged = onScrollStateChanged
@@ -677,6 +680,7 @@ public struct MacNativeChatView: View {
                                 hasActiveJumpTarget: chatStore.highlightedTimelineItemID != nil || jumpHighlightedTurnID != nil,
                                 scrollToBottomTrigger: scrollToBottomTrigger,
                                 reduceMotion: reduceMotion,
+                                isTabBarVisible: isTabBarVisible,
                                 onScrollStateChanged: { next in
                                     isTranscriptPinnedToBottom = next.isPinnedToBottom
                                     onScrollStateChanged?(next)

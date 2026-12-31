@@ -124,6 +124,7 @@ public struct NativeTerminalView: View {
     public let onToggleInspector: (() -> Void)?
     public let isEmbeddedInInspector: Bool
     public let isEmbeddedInWideFrame: Bool
+    public let shouldKeepConnectionOnDisappear: (() -> Bool)?
     public let externalToggleSelectToken: Int
     public let externalToggleTrackpadToken: Int
     public let externalSummarizeToken: Int
@@ -174,6 +175,7 @@ public struct NativeTerminalView: View {
         onToggleInspector: (() -> Void)? = nil,
         isEmbeddedInInspector: Bool = false,
         isEmbeddedInWideFrame: Bool = false,
+        shouldKeepConnectionOnDisappear: (() -> Bool)? = nil,
         externalToggleSelectToken: Int = 0,
         externalToggleTrackpadToken: Int = 0,
         externalSummarizeToken: Int = 0,
@@ -204,6 +206,7 @@ public struct NativeTerminalView: View {
         self.onToggleInspector = onToggleInspector
         self.isEmbeddedInInspector = isEmbeddedInInspector
         self.isEmbeddedInWideFrame = isEmbeddedInWideFrame
+        self.shouldKeepConnectionOnDisappear = shouldKeepConnectionOnDisappear
         self.externalToggleSelectToken = externalToggleSelectToken
         self.externalToggleTrackpadToken = externalToggleTrackpadToken
         self.externalSummarizeToken = externalSummarizeToken
@@ -578,14 +581,20 @@ public struct NativeTerminalView: View {
             isTrackpadEnabled = false
             isCtrlLatched = false
             isAltLatched = false
-            // Strictly memory-only invariant: wipe immediately on dismiss, but only when
-            // the shared store is still attached to THIS view's session (SwiftUI may fire
-            // B.onAppear before A.onDisappear when switching terminals on iPad Split View).
-            terminalStore.disconnectAndWipeIfMatching(
-                profileID: profile.id,
-                sessionID: sessionID,
-                hostID: hostID
-            )
+            // Keep the live WebSocket and scrollback intact when the terminal belongs to an
+            // active pooled tab (switching tabs or swapping wide <-> narrow on iPad) or a
+            // rotating paired inspector pane. Real close, LRU eviction, App Lock, logout,
+            // server switch, and server delete wipe unconditionally.
+            let keepConnection = !appLock.isLocked
+                && AppLockPolicy.allowsNativeTerminalPresentation(isLocked: appLock.isLocked)
+                && (shouldKeepConnectionOnDisappear?() ?? false)
+            if !keepConnection {
+                terminalStore.disconnectAndWipeIfMatching(
+                    profileID: profile.id,
+                    sessionID: sessionID,
+                    hostID: hostID
+                )
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             isKeyboardVisible = true

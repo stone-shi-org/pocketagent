@@ -37,6 +37,7 @@ public struct NativeHomeView: View {
     public let isMultiWindowSupported: Bool
     public let scrollMemory: NativeChatScrollMemory?
     public let shouldKeepChatStreamOnDisappear: ((String) -> Bool)?
+    public let shouldKeepTerminalConnectionOnDisappear: ((String) -> Bool)?
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
@@ -91,6 +92,7 @@ public struct NativeHomeView: View {
         isMultiWindowSupported: Bool,
         scrollMemory: NativeChatScrollMemory? = nil,
         shouldKeepChatStreamOnDisappear: ((String) -> Bool)? = nil,
+        shouldKeepTerminalConnectionOnDisappear: ((String) -> Bool)? = nil,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
@@ -137,6 +139,7 @@ public struct NativeHomeView: View {
         self.isMultiWindowSupported = isMultiWindowSupported
         self.scrollMemory = scrollMemory
         self.shouldKeepChatStreamOnDisappear = shouldKeepChatStreamOnDisappear
+        self.shouldKeepTerminalConnectionOnDisappear = shouldKeepTerminalConnectionOnDisappear
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
@@ -2215,6 +2218,9 @@ public struct NativeHomeView: View {
                         isInspectorOpen: inspectorStore.isInspectorOpen,
                         onToggleInspector: {
                             inspectorStore.toggleInspector(isLocked: appLock.isLocked)
+                        },
+                        shouldKeepConnectionOnDisappear: {
+                            shouldKeepTerminalConnectionOnDisappear?(target.id) ?? false
                         }
                     )
                 }
