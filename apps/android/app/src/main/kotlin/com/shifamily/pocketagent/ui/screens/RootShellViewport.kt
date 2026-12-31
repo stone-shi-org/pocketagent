@@ -100,6 +100,7 @@ import com.shifamily.pocketagent.core.FlashcardStudyRequest
 import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HardwareKeyFocusTarget
 import com.shifamily.pocketagent.core.HardwareKeyRouterPolicy
+import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.display.KeepAwakeUiState
@@ -151,6 +152,7 @@ import com.shifamily.pocketagent.meeting.MeetingRecorderScreen
 import com.shifamily.pocketagent.meeting.MeetingRecorderUiState
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.network.ConnectivityUiState
+import com.shifamily.pocketagent.network.LocalNetworkPermission
 import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.pip.PiPStatusCoordinator
 import com.shifamily.pocketagent.pip.PiPStatusScreen
@@ -246,6 +248,7 @@ internal class RootShellViewportSnapshots(
     val postureLabel: String,
     val activeOriginGuard: OriginGuard?,
     val hasNativeModal: Boolean,
+    val hasLocalNetworkPermission: Boolean,
     val isInPictureInPictureMode: Boolean,
     val webControllerRef: PocketWebViewController?,
     val predictiveBackProgress: PredictiveBackProgressState?,
@@ -357,6 +360,8 @@ internal class RootShellViewportActions(
     val routeIncomingEvent: (DeferredUnlockEvent) -> Unit,
     val canAcceptNativeDropNow: () -> Boolean,
     val requestPostNotificationsOnce: () -> Unit,
+    val requestLocalNetworkPermission: () -> Unit,
+    val openAppSettingsForLocalNetwork: () -> Unit,
 )
 
 @Composable
@@ -1438,6 +1443,12 @@ private fun BoxScope.RootShellMainWorkspaceStage(
 
     val loadError = shellState.loadError
     if (loadError != null && !appLockState.isLocked && !fastPathState.shouldShowNativeSurface) {
+        val canRequestLocalNet = LocalNetworkPermission.isRequiredOnThisDevice() &&
+            !snapshots.hasLocalNetworkPermission &&
+            (loadError.kind == HealthProbeErrorKind.LocalNetworkPermission ||
+                loadError.kind == HealthProbeErrorKind.Unreachable ||
+                loadError.kind == HealthProbeErrorKind.Offline ||
+                loadError.kind == HealthProbeErrorKind.Timeout)
         ConnectionBanner(
             failure = loadError,
             serverName = activeProfile.name,
@@ -1455,6 +1466,24 @@ private fun BoxScope.RootShellMainWorkspaceStage(
                 if (!appLockManager.isLocked) {
                     uiState.showingSwitcher = true
                 }
+            },
+            onRequestLocalNetworkPermission = if (canRequestLocalNet) {
+                {
+                    if (!appLockManager.isLocked) {
+                        actions.requestLocalNetworkPermission()
+                    }
+                }
+            } else {
+                null
+            },
+            onOpenAppSettings = if (canRequestLocalNet) {
+                {
+                    if (!appLockManager.isLocked) {
+                        actions.openAppSettingsForLocalNetwork()
+                    }
+                }
+            } else {
+                null
             },
             onQuickCapture = {
                 if (!appLockManager.isLocked) {

@@ -80,6 +80,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.shifamily.pocketagent.PocketAgentApplication
 import com.shifamily.pocketagent.ai.OnDeviceSummaryManager
 import com.shifamily.pocketagent.ai.OnDeviceSummarySheet
@@ -198,6 +201,7 @@ import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HardwareKeyDispatchTarget
 import com.shifamily.pocketagent.core.HardwareKeyFocusTarget
 import com.shifamily.pocketagent.core.HardwareKeyRouterPolicy
+import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.LiveTextPostAuthDecision
 import com.shifamily.pocketagent.core.LiveTextScanCancelReason
@@ -274,6 +278,7 @@ import com.shifamily.pocketagent.ink.rememberHasStylusHardware
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
 import com.shifamily.pocketagent.network.ConnectivityObserver
+import com.shifamily.pocketagent.network.LocalNetworkPermission
 import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.notifications.LiveUpdateNotificationManager
@@ -1040,6 +1045,78 @@ fun RootShellScreen(
     fun requestPostNotificationsOnce() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    val shellLifecycleOwner = LocalLifecycleOwner.current
+    var hasLocalNetworkPermission by remember(context) {
+        mutableStateOf(LocalNetworkPermission.isGranted(context))
+    }
+    var promptedLocalNetworkProfileId by remember { mutableStateOf<String?>(null) }
+    val localNetworkPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
+        kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        val nowGranted = granted || LocalNetworkPermission.isGranted(context)
+        hasLocalNetworkPermission = nowGranted
+        if (nowGranted && !appLockManager.isLocked) {
+            reloadToken += 1
+            activeProfile?.let { prof ->
+                if (fastPathRouter.currentState.isFastPathEnabled) {
+                    coroutineScope.launch { nativeHomeStore.refresh(prof) }
+                }
+            }
+        }
+    }
+
+    fun requestLocalNetworkPermission() {
+        if (!LocalNetworkPermission.isRequiredOnThisDevice()) {
+            hasLocalNetworkPermission = true
+            return
+        }
+        promptedLocalNetworkProfileId = activeProfile?.id ?: "__global__"
+        localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+    }
+
+    fun openAppSettingsForLocalNetwork() {
+        try {
+            appLockManager.markOneShotExternalActivityLaunched()
+            context.startActivity(LocalNetworkPermission.buildAppSettingsIntent(context))
+        } catch (_: Exception) {
+        }
+    }
+
+    DisposableEffect(shellLifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowGranted = LocalNetworkPermission.isGranted(context)
+                if (nowGranted && !hasLocalNetworkPermission) {
+                    hasLocalNetworkPermission = true
+                    if (!appLockManager.isLocked) {
+                        reloadToken += 1
+                        activeProfile?.let { prof ->
+                            if (fastPathRouter.currentState.isFastPathEnabled) {
+                                coroutineScope.launch { nativeHomeStore.refresh(prof) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        shellLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { shellLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(activeProfile?.id, shellState.loadError, hasLocalNetworkPermission, appLockState.isLocked) {
+        val profile = activeProfile ?: return@LaunchedEffect
+        val err = shellState.loadError ?: return@LaunchedEffect
+        if (appLockState.isLocked) return@LaunchedEffect
+        if (!LocalNetworkPermission.isRequiredOnThisDevice() || hasLocalNetworkPermission) return@LaunchedEffect
+        if (err.kind == HealthProbeErrorKind.LocalNetworkPermission &&
+            promptedLocalNetworkProfileId != profile.id
+        ) {
+            promptedLocalNetworkProfileId = profile.id
+            localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
         }
     }
 
@@ -3301,6 +3378,7 @@ fun RootShellScreen(
         postureLabel = postureLabel,
         activeOriginGuard = activeOriginGuard,
         hasNativeModal = hasNativeModal,
+        hasLocalNetworkPermission = hasLocalNetworkPermission,
         isInPictureInPictureMode = isInPictureInPictureMode,
         webControllerRef = webControllerRef,
         predictiveBackProgress = predictiveBackProgress,
@@ -3347,6 +3425,8 @@ fun RootShellScreen(
         routeIncomingEvent = ::routeIncomingEvent,
         canAcceptNativeDropNow = ::canAcceptNativeDropNow,
         requestPostNotificationsOnce = ::requestPostNotificationsOnce,
+        requestLocalNetworkPermission = ::requestLocalNetworkPermission,
+        openAppSettingsForLocalNetwork = ::openAppSettingsForLocalNetwork,
     )
 
     ExternalDisplayScaleWrapper(metrics = externalDisplayMetrics) {

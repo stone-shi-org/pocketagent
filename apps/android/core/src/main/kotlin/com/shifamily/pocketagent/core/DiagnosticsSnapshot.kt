@@ -59,6 +59,7 @@ sealed class DiagnosticsHealthStatus {
             HealthProbeErrorKind.Offline -> Failed("Offline")
             HealthProbeErrorKind.Unreachable -> Failed("Unreachable")
             HealthProbeErrorKind.Timeout -> Failed("Timed out")
+            HealthProbeErrorKind.LocalNetworkPermission -> Failed("Local network permission needed")
             is HealthProbeErrorKind.HttpStatus -> Failed("HTTP ${k.code}")
             HealthProbeErrorKind.UnexpectedResponse -> Failed("Unexpected response")
         }

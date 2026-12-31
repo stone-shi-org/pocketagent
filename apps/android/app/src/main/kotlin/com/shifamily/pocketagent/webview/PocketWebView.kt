@@ -115,6 +115,7 @@ import com.shifamily.pocketagent.core.WebMediaPermissionDecision
 import com.shifamily.pocketagent.core.WebMediaPermissionPolicy
 import com.shifamily.pocketagent.core.WebMediaResource
 import com.shifamily.pocketagent.haptics.HapticsManager
+import com.shifamily.pocketagent.network.LocalNetworkPermission
 import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.scanner.LiveTextScannerCapabilityHelper
 import kotlinx.serialization.encodeToString
@@ -2528,6 +2529,18 @@ class PocketWebViewController(
         val desc = description?.takeIf { it.isNotBlank() } ?: "Unable to load page."
         val isLoopback = failingUrl?.let { Origin.fromUrlString(it)?.host }
             ?.let { LocalNetworkClassifier.isLoopback(it) } == true
+        val hasLocalNetPerm = LocalNetworkPermission.isGranted(webView.context)
+        if (LocalNetworkPermission.isRequiredOnThisDevice() &&
+            HealthProbeFailure.isLocalNetworkPermissionWebError(
+                description = desc,
+                errorCode = errorCode,
+                hasLocalNetworkPermission = hasLocalNetPerm,
+            )
+        ) {
+            return HealthProbeFailure.localNetworkPermissionRequired(
+                detail = "Android blocked access to this local network server ($desc).",
+            )
+        }
 
         return when (errorCode) {
             WebViewClient.ERROR_TIMEOUT -> HealthProbeFailure(

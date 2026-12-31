@@ -24,8 +24,10 @@ import androidx.compose.material.icons.rounded.Book
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.GppMaybe
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
@@ -55,6 +57,8 @@ fun ConnectionBanner(
     serverUrl: String,
     onRetry: () -> Unit,
     onSwitchServer: () -> Unit,
+    onRequestLocalNetworkPermission: (() -> Unit)? = null,
+    onOpenAppSettings: (() -> Unit)? = null,
     onQuickCapture: (() -> Unit)? = null,
     onOpenOfflineReader: (() -> Unit)? = null,
     offlineNotesCount: Int = 0,
@@ -62,6 +66,7 @@ fun ConnectionBanner(
 ) {
     val icon = when (failure.kind) {
         HealthProbeErrorKind.Offline -> Icons.Rounded.WifiOff
+        HealthProbeErrorKind.LocalNetworkPermission -> Icons.Rounded.Radar
         HealthProbeErrorKind.TlsError,
         HealthProbeErrorKind.CrossOriginRedirect,
         -> Icons.Rounded.GppMaybe
@@ -75,6 +80,7 @@ fun ConnectionBanner(
         is HealthProbeErrorKind.HttpStatus,
         -> PocketColors.Danger
 
+        HealthProbeErrorKind.LocalNetworkPermission -> PocketColors.Accent
         else -> PocketColors.Warn
     }
 
@@ -195,12 +201,66 @@ fun ConnectionBanner(
                         modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        if (onRequestLocalNetworkPermission != null) {
+                            Button(
+                                onClick = onRequestLocalNetworkPermission,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = PocketColors.Accent,
+                                    contentColor = PocketColors.OnAccent,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("connection.allowLocalNetworkButton"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Radar,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Allow Local Network Access", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+
+                        if (onOpenAppSettings != null &&
+                            failure.kind == HealthProbeErrorKind.LocalNetworkPermission
+                        ) {
+                            OutlinedButton(
+                                onClick = onOpenAppSettings,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("connection.openAppSettingsButton"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = null,
+                                    tint = PocketColors.Text,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Open App Settings", color = PocketColors.Text, fontWeight = FontWeight.Medium)
+                            }
+                        }
+
                         Button(
                             onClick = onRetry,
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = PocketColors.Accent,
-                                contentColor = PocketColors.OnAccent,
+                                containerColor = if (onRequestLocalNetworkPermission == null) {
+                                    PocketColors.Accent
+                                } else {
+                                    PocketColors.Elevated
+                                },
+                                contentColor = if (onRequestLocalNetworkPermission == null) {
+                                    PocketColors.OnAccent
+                                } else {
+                                    PocketColors.Text
+                                },
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()

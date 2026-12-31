@@ -97,6 +97,7 @@ sealed class HealthProbeErrorKind {
     data object Offline : HealthProbeErrorKind()
     data object Unreachable : HealthProbeErrorKind()
     data object Timeout : HealthProbeErrorKind()
+    data object LocalNetworkPermission : HealthProbeErrorKind()
     data class HttpStatus(val code: Int) : HealthProbeErrorKind()
     data object UnexpectedResponse : HealthProbeErrorKind()
 }
@@ -108,6 +109,67 @@ data class HealthProbeFailure(
     val guidance: String? = null,
 ) {
     companion object {
+        fun localNetworkPermissionRequired(detail: String? = null): HealthProbeFailure =
+            HealthProbeFailure(
+                kind = HealthProbeErrorKind.LocalNetworkPermission,
+                title = "Local network permission required",
+                message = detail?.takeIf { it.isNotBlank() }
+                    ?: "Android blocked access to this local network server.",
+                guidance = "Allow Local Network Access so PocketAgent can reach servers on your home Wi-Fi or private LAN.",
+            )
+
+        fun isLocalNetworkPermissionThrowable(error: Throwable): Boolean {
+            var current: Throwable? = error
+            var depth = 0
+            while (current != null && depth < 6) {
+                if (current is SecurityException) return true
+                val msg = current.message?.lowercase().orEmpty()
+                if (msg.contains("eperm") ||
+                    msg.contains("eacces") ||
+                    msg.contains("operation not permitted") ||
+                    msg.contains("permission denied") ||
+                    msg.contains("missing permission") ||
+                    msg.contains("access_local_network") ||
+                    (msg.contains("local network") &&
+                        (msg.contains("permission") || msg.contains("denied") || msg.contains("blocked")))
+                ) {
+                    return true
+                }
+                val next = current.cause
+                if (next === current) break
+                current = next
+                depth += 1
+            }
+            return false
+        }
+
+        fun isLocalNetworkPermissionWebError(
+            description: String?,
+            errorCode: Int,
+            hasLocalNetworkPermission: Boolean,
+        ): Boolean {
+            val desc = description?.lowercase().orEmpty()
+            if (desc.contains("err_access_denied") ||
+                desc.contains("err_network_access_denied") ||
+                desc.contains("eperm") ||
+                desc.contains("eacces") ||
+                desc.contains("permission")
+            ) {
+                return true
+            }
+            if (hasLocalNetworkPermission) return false
+            // Android WebViewClient error codes: ERROR_UNKNOWN=-1, ERROR_HOST_LOOKUP=-2,
+            // ERROR_CONNECT=-6, ERROR_IO=-7. On Android 17+, missing ACCESS_LOCAL_NETWORK
+            // surfaces as one of these or ERR_ADDRESS_UNREACHABLE / ERR_FAILED.
+            return errorCode == -1 ||
+                errorCode == -2 ||
+                errorCode == -6 ||
+                errorCode == -7 ||
+                desc.contains("err_address_unreachable") ||
+                desc.contains("err_connection_refused") ||
+                desc.contains("err_failed")
+        }
+
         fun fromThrowable(error: Throwable, targetUrlString: String?): HealthProbeFailure {
             val host = targetUrlString?.let { Origin.fromUrlString(it)?.host }
             val isLoopback = host != null && LocalNetworkClassifier.isLoopback(host)
@@ -123,6 +185,10 @@ data class HealthProbeFailure(
                         guidance = "Enter the canonical HTTPS URL of your PocketAgent server directly.",
                     )
                 }
+
+                isLocalNetworkPermissionThrowable(error) -> localNetworkPermissionRequired(
+                    detail = root.message ?: error.message,
+                )
 
                 error is SSLException || root is SSLException -> HealthProbeFailure(
                     kind = HealthProbeErrorKind.TlsError,

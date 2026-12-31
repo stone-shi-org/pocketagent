@@ -70,9 +70,13 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -101,6 +105,7 @@ import com.shifamily.pocketagent.core.DeviceAuthPairingStateMachine
 import com.shifamily.pocketagent.core.DeviceAuthSessionCookie
 import com.shifamily.pocketagent.core.ExpectedExternalActivityKind
 import com.shifamily.pocketagent.core.HealthProbeClient
+import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
 import com.shifamily.pocketagent.core.HealthProbeResult
 import com.shifamily.pocketagent.core.HealthProbeSuccess
@@ -123,6 +128,7 @@ import com.shifamily.pocketagent.core.ServerURLNormalizer
 import com.shifamily.pocketagent.core.ServerURLValidationError
 import com.shifamily.pocketagent.core.TransportNotice
 import com.shifamily.pocketagent.core.TransportNoticeSeverity
+import com.shifamily.pocketagent.network.LocalNetworkPermission
 import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.network.NsdBrowser
 import com.shifamily.pocketagent.network.NsdBrowserStatus
@@ -150,6 +156,12 @@ sealed class ServerOnboardingMode {
     data class Add(val prefillUrl: String? = null, val prefillName: String? = null) : ServerOnboardingMode()
     data class Pair(val payload: QRPairingPayload) : ServerOnboardingMode()
     data class Edit(val profile: ServerProfile) : ServerOnboardingMode()
+}
+
+private sealed interface PendingLocalNetworkAction {
+    data object Probe : PendingLocalNetworkAction
+    data object Save : PendingLocalNetworkAction
+    data class QrPair(val payload: QRPairingPayload) : PendingLocalNetworkAction
 }
 
 private sealed class ProbeUiState {
@@ -195,14 +207,38 @@ fun ServerOnboardingScreen(
     }
 
     val isEditing = mode is ServerOnboardingMode.Edit
+    val lifecycleOwner = LocalLifecycleOwner.current
     var hasLocalNetworkPermission by remember(context, isEditing) {
-        mutableStateOf(hasLocalNetworkDiscoveryPermission(context))
+        mutableStateOf(LocalNetworkPermission.isGranted(context))
     }
+    var didPromptLocalNetwork by remember(mode) { mutableStateOf(false) }
+    var pendingLocalNetworkAction by remember(mode) { mutableStateOf<PendingLocalNetworkAction?>(null) }
+    var localNetworkPromptNonce by remember(mode) { mutableIntStateOf(0) }
     val localNetworkPermissionLauncher = rememberAppLockAwareLauncherForActivityResult(
         kind = ExpectedExternalActivityKind.PERMISSION_PROMPT,
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        hasLocalNetworkPermission = granted || hasLocalNetworkDiscoveryPermission(context)
+        hasLocalNetworkPermission = granted || LocalNetworkPermission.isGranted(context)
+        localNetworkPromptNonce += 1
+    }
+
+    fun requestLocalNetworkPermission(afterAction: PendingLocalNetworkAction? = null) {
+        if (!LocalNetworkPermission.isRequiredOnThisDevice()) {
+            hasLocalNetworkPermission = true
+            return
+        }
+        didPromptLocalNetwork = true
+        if (afterAction != null) {
+            pendingLocalNetworkAction = afterAction
+        }
+        localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+    }
+
+    fun openAppSettingsForLocalNetwork() {
+        try {
+            context.startActivity(LocalNetworkPermission.buildAppSettingsIntent(context))
+        } catch (_: Exception) {
+        }
     }
 
     val nsdBrowser = remember(context, isEditing, nsdStateOverride) {
@@ -338,12 +374,20 @@ fun ServerOnboardingScreen(
         pendingPairingTarget = null
     }
 
-    fun beginQRPairing(payload: QRPairingPayload) {
+    fun beginQRPairing(payload: QRPairingPayload, skipPermissionPrompt: Boolean = false) {
         pairingJob?.cancel()
         probeJob?.cancel()
         validationError = null
         urlInput = payload.normalizedUrlString
         payload.name?.takeIf { it.isNotEmpty() }?.let { nameInput = it }
+        if (!skipPermissionPrompt &&
+            LocalNetworkPermission.isRequiredOnThisDevice() &&
+            !LocalNetworkPermission.isGranted(context) &&
+            !didPromptLocalNetwork
+        ) {
+            requestLocalNetworkPermission(PendingLocalNetworkAction.QrPair(payload))
+            return
+        }
         pairingMachine.receiveScannedPayload(payload)
         pairingState = pairingMachine.state
         probeState = ProbeUiState.Probing
@@ -555,7 +599,7 @@ fun ServerOnboardingScreen(
         liveNormalizedUrl?.let { TransportNotice.forUrlString(it) }
     }
 
-    fun runProbe() {
+    fun runProbe(skipPermissionPrompt: Boolean = false) {
         validationError = null
         val normalized = try {
             ServerURLNormalizer.normalize(urlInput)
@@ -564,6 +608,14 @@ fun ServerOnboardingScreen(
             return
         }
         urlInput = normalized
+        if (!skipPermissionPrompt &&
+            LocalNetworkPermission.isRequiredOnThisDevice() &&
+            !LocalNetworkPermission.isGranted(context) &&
+            !didPromptLocalNetwork
+        ) {
+            requestLocalNetworkPermission(PendingLocalNetworkAction.Probe)
+            return
+        }
         probeJob?.cancel()
         probeState = ProbeUiState.Probing
         probeJob = scope.launch {
@@ -576,7 +628,19 @@ fun ServerOnboardingScreen(
                 }
 
                 is HealthProbeResult.Failure -> {
-                    probeState = ProbeUiState.Failed(result.error)
+                    val failure = if (LocalNetworkPermission.isRequiredOnThisDevice() &&
+                        !LocalNetworkPermission.isGranted(context) &&
+                        result.error.kind != HealthProbeErrorKind.TlsError &&
+                        result.error.kind != HealthProbeErrorKind.CrossOriginRedirect &&
+                        result.error.kind != HealthProbeErrorKind.InvalidUrl &&
+                        result.error.kind !is HealthProbeErrorKind.HttpStatus &&
+                        result.error.kind != HealthProbeErrorKind.UnexpectedResponse
+                    ) {
+                        HealthProbeFailure.localNetworkPermissionRequired(result.error.message)
+                    } else {
+                        result.error
+                    }
+                    probeState = ProbeUiState.Failed(failure)
                 }
             }
         }
@@ -615,12 +679,21 @@ fun ServerOnboardingScreen(
         runProbe()
     }
 
-    fun saveServer() {
+    fun saveServer(skipPermissionPrompt: Boolean = false) {
         validationError = null
         val normalized = try {
             ServerURLNormalizer.normalize(urlInput)
         } catch (e: ServerURLValidationError) {
             validationError = e.userMessage
+            return
+        }
+        if (!skipPermissionPrompt &&
+            LocalNetworkPermission.isRequiredOnThisDevice() &&
+            !LocalNetworkPermission.isGranted(context) &&
+            !didPromptLocalNetwork
+        ) {
+            urlInput = normalized
+            requestLocalNetworkPermission(PendingLocalNetworkAction.Save)
             return
         }
         val probedSuccess = (probeState as? ProbeUiState.Succeeded)?.result
@@ -660,6 +733,34 @@ fun ServerOnboardingScreen(
         } catch (e: ServerStoreError) {
             validationError = e.userMessage
         }
+    }
+
+    LaunchedEffect(localNetworkPromptNonce) {
+        if (localNetworkPromptNonce == 0) return@LaunchedEffect
+        val pending = pendingLocalNetworkAction ?: return@LaunchedEffect
+        pendingLocalNetworkAction = null
+        when (pending) {
+            PendingLocalNetworkAction.Probe -> runProbe(skipPermissionPrompt = true)
+            PendingLocalNetworkAction.Save -> saveServer(skipPermissionPrompt = true)
+            is PendingLocalNetworkAction.QrPair -> beginQRPairing(pending.payload, skipPermissionPrompt = true)
+        }
+    }
+
+    // Re-check ACCESS_LOCAL_NETWORK when returning from Android System Settings and auto-retry failed probes.
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowGranted = LocalNetworkPermission.isGranted(context)
+                if (nowGranted && !hasLocalNetworkPermission) {
+                    hasLocalNetworkPermission = true
+                    if (probeState is ProbeUiState.Failed && urlInput.isNotBlank()) {
+                        runProbe(skipPermissionPrompt = true)
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Box(
@@ -978,7 +1079,27 @@ fun ServerOnboardingScreen(
                         }
 
                         is ProbeUiState.Succeeded -> ProbeSuccessCard(result = state.result)
-                        is ProbeUiState.Failed -> ProbeFailureCard(failure = state.failure)
+                        is ProbeUiState.Failed -> {
+                            val canRequestLocalNet = LocalNetworkPermission.isRequiredOnThisDevice() &&
+                                !hasLocalNetworkPermission &&
+                                (state.failure.kind == HealthProbeErrorKind.LocalNetworkPermission ||
+                                    state.failure.kind == HealthProbeErrorKind.Unreachable ||
+                                    state.failure.kind == HealthProbeErrorKind.Offline ||
+                                    state.failure.kind == HealthProbeErrorKind.Timeout)
+                            ProbeFailureCard(
+                                failure = state.failure,
+                                onRequestLocalNetworkPermission = if (canRequestLocalNet) {
+                                    { requestLocalNetworkPermission(PendingLocalNetworkAction.Probe) }
+                                } else {
+                                    null
+                                },
+                                onOpenAppSettings = if (canRequestLocalNet) {
+                                    { openAppSettingsForLocalNetwork() }
+                                } else {
+                                    null
+                                },
+                            )
+                        }
                     }
 
                     OutlinedButton(
@@ -1035,13 +1156,7 @@ fun ServerOnboardingScreen(
                 NearbyNsdSection(
                     state = nsdUiState,
                     needsLocalNetworkPermission = nsdStateOverride == null && !hasLocalNetworkPermission,
-                    onRequestLocalNetworkPermission = {
-                        if (Build.VERSION.SDK_INT >= 37) {
-                            localNetworkPermissionLauncher.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
-                        } else {
-                            hasLocalNetworkPermission = true
-                        }
-                    },
+                    onRequestLocalNetworkPermission = { requestLocalNetworkPermission() },
                     onSelectServer = { discovered -> selectDiscoveredServer(discovered) },
                 )
             }
@@ -1862,14 +1977,6 @@ private fun QRPairingFlowCard(
     }
 }
 
-private fun hasLocalNetworkDiscoveryPermission(context: Context): Boolean {
-    if (Build.VERSION.SDK_INT < 37) return true
-    return ContextCompat.checkSelfPermission(
-        context,
-        Manifest.permission.ACCESS_LOCAL_NETWORK,
-    ) == PackageManager.PERMISSION_GRANTED
-}
-
 @Composable
 private fun NearbyNsdSection(
     state: NsdBrowserUiState,
@@ -2135,7 +2242,11 @@ private fun ProbeSuccessCard(result: HealthProbeSuccess) {
 }
 
 @Composable
-private fun ProbeFailureCard(failure: HealthProbeFailure) {
+private fun ProbeFailureCard(
+    failure: HealthProbeFailure,
+    onRequestLocalNetworkPermission: (() -> Unit)? = null,
+    onOpenAppSettings: (() -> Unit)? = null,
+) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -2144,36 +2255,70 @@ private fun ProbeFailureCard(failure: HealthProbeFailure) {
         color = PocketColors.Danger.copy(alpha = 0.08f),
         border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.30f)),
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.Top,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Icon(
-                imageVector = Icons.Rounded.ErrorOutline,
-                contentDescription = null,
-                tint = PocketColors.Danger,
-                modifier = Modifier.size(20.dp),
-            )
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = failure.title,
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Danger,
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ErrorOutline,
+                    contentDescription = null,
+                    tint = PocketColors.Danger,
+                    modifier = Modifier.size(20.dp),
                 )
-                Text(
-                    text = failure.message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.Text,
-                )
-                val guidance = failure.guidance
-                if (!guidance.isNullOrBlank()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
-                        text = guidance,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.TextDim,
+                        text = failure.title,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = PocketColors.Danger,
                     )
+                    Text(
+                        text = failure.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PocketColors.Text,
+                    )
+                    val guidance = failure.guidance
+                    if (!guidance.isNullOrBlank()) {
+                        Text(
+                            text = guidance,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PocketColors.TextDim,
+                        )
+                    }
+                }
+            }
+            if (onRequestLocalNetworkPermission != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onRequestLocalNetworkPermission,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PocketColors.Accent,
+                            contentColor = PocketColors.OnAccent,
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("onboarding.probeAllowLocalNetworkButton"),
+                    ) {
+                        Text("Allow Local Network", fontWeight = FontWeight.SemiBold)
+                    }
+                    if (onOpenAppSettings != null) {
+                        OutlinedButton(
+                            onClick = onOpenAppSettings,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            modifier = Modifier.testTag("onboarding.probeOpenSettingsButton"),
+                        ) {
+                            Text("Settings", color = PocketColors.Text)
+                        }
+                    }
                 }
             }
         }

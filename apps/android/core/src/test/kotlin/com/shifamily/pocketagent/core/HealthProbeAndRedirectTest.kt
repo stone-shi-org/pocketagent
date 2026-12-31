@@ -119,6 +119,50 @@ class HealthProbeAndRedirectTest {
         assertEquals(RedirectDecision.InvalidLocation, invalid)
     }
 
+    @Test
+    fun mapsAndroid17LocalNetworkPermissionErrorsClearly() = runTest {
+        val epermClient = HealthProbeClient(
+            transport = FakeHttpTransport {
+                throw java.net.ConnectException(
+                    "failed to connect to agent-hub.local.shifamily.com/10.100.0.50 (port 443): connect failed: EPERM (Operation not permitted)",
+                )
+            },
+        )
+        val epermResult = epermClient.probe("https://agent-hub.local.shifamily.com") as HealthProbeResult.Failure
+        assertEquals(HealthProbeErrorKind.LocalNetworkPermission, epermResult.error.kind)
+        assertTrue(epermResult.error.guidance!!.contains("Local Network Access"))
+
+        val missingPermClient = HealthProbeClient(
+            transport = FakeHttpTransport {
+                throw java.net.SocketException("Permission denied (missing permission)")
+            },
+        )
+        val missingPermResult = missingPermClient.probe("https://agent-hub.local.shifamily.com") as HealthProbeResult.Failure
+        assertEquals(HealthProbeErrorKind.LocalNetworkPermission, missingPermResult.error.kind)
+
+        assertTrue(
+            HealthProbeFailure.isLocalNetworkPermissionWebError(
+                description = "net::ERR_ACCESS_DENIED",
+                errorCode = -1,
+                hasLocalNetworkPermission = true,
+            ),
+        )
+        assertTrue(
+            HealthProbeFailure.isLocalNetworkPermissionWebError(
+                description = "net::ERR_ADDRESS_UNREACHABLE",
+                errorCode = -6,
+                hasLocalNetworkPermission = false,
+            ),
+        )
+        assertTrue(
+            !HealthProbeFailure.isLocalNetworkPermissionWebError(
+                description = "net::ERR_ADDRESS_UNREACHABLE",
+                errorCode = -6,
+                hasLocalNetworkPermission = true,
+            ),
+        )
+    }
+
     private class FakeHttpTransport(
         private val handler: suspend (HttpRequest) -> HttpResponse,
     ) : HttpTransport {
