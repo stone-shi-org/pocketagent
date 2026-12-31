@@ -900,6 +900,42 @@ describe('normalizeAgyAcpUpdate', () => {
         isError: true,
       },
     ]);
+
+    expect(
+      normalizeAgyAcpUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_3',
+        status: 'error',
+        rawOutput: { error: 'invalid args' },
+      }),
+    ).toEqual([
+      {
+        kind: 'tool_result',
+        id: 'agy_tr_call_3',
+        toolUseId: 'call_3',
+        content: 'invalid args',
+        truncated: false,
+        isError: true,
+      },
+    ]);
+
+    expect(
+      normalizeAgyAcpUpdate({
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'call_4',
+        status: 'canceled',
+        rawOutput: { message: 'aborted' },
+      }),
+    ).toEqual([
+      {
+        kind: 'tool_result',
+        id: 'agy_tr_call_4',
+        toolUseId: 'call_4',
+        content: 'aborted',
+        truncated: false,
+        isError: true,
+      },
+    ]);
   });
 
   it('maps available_commands_update to commands_available', () => {

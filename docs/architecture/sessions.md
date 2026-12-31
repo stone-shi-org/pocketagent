@@ -369,9 +369,15 @@ truncated full replay rather than splicing a corrupt ANSI stream.
      task (`run_command`, `schedule`, `invoke_subagent`, `run_workflow`) is still running, keeps
      the task alive because the process stays up, and pushes reactive `session/update`
      notifications asynchronously when it finishes. `AgySession` tracks in-flight tool calls
-     (`inFlightToolCalls`, storing `kind`, `name`, and `title`, retaining background-capable calls
-     across `end_turn` while pruning synchronous `read`/`edit`/`search` calls, and clearing all
-     entries on turn error/retry so stale ids cannot strand `busy`). When background-capable tool
+     (`inFlightToolCalls`, storing `kind`, `name`, and `title`, retaining only genuinely
+     background-capable calls — `run_command`, `schedule`, `invoke_subagent`, `run_workflow`, or
+     unnamed non-MCP `execute` calls — across `end_turn` while pruning synchronous calls including
+     `read`/`edit`/`search` and synchronous `call_mcp_tool` / `MCP Tool …` calls even when ACP
+     classifies them under `kind: "execute"`, as well as pruning any non-background-capable entries
+     restored on idle reattach and clearing all entries on turn error/retry so stale ids cannot
+     strand `busy`; found on prod session `tTWdjQUTXMvX`, 2026-12-31, where an `MCP Tool swipe`
+     call without a terminal `tool_call_update` survived `end_turn` and held the PA-442 epic
+     orchestrator). When background-capable tool
      calls remain at `end_turn`, `AgySession` **defers `turn_complete`** (`pendingTurnComplete`)
      instead of emitting it early (so `RunExecutor` does not settle a webhook/cron run while
      background work is still running) and drives an explicit reactive state machine

@@ -1154,6 +1154,94 @@ describe.skipIf(!REAL_HOLDER_BIN)('Session holder phase 3: opencode, codex, pi, 
     }
   });
 
+  it('agy: reattaching a held session prunes persisted synchronous MCP execute calls and settles deferred turn_complete', async () => {
+    const holder = await startRealHolder();
+    const ws = makeTempDir('pa-agy-mcp-prune-ws-');
+    const dataDir = makeTempDir('pa-agy-mcp-prune-data-');
+    const dbPath = path.join(dataDir, 'pocketagent.db');
+    const boot = makeTestAppBuilder({
+      ws,
+      dataDir,
+      dbPath,
+      holderSocketPath: holder.socketPath,
+      agyBin: FAKE_AGY_BIN,
+    });
+
+    let b1: Awaited<ReturnType<typeof boot>> | null = null;
+    let b2: Awaited<ReturnType<typeof boot>> | null = null;
+
+    try {
+      b1 = await boot();
+      const createRes = await b1.app.inject({
+        method: 'POST',
+        url: '/api/sessions',
+        headers: authHeaders(b1.cookie),
+        payload: { agent: 'agy', transport: 'structured', cwd: ws },
+      });
+      expect(createRes.statusCode, createRes.body).toBe(201);
+      const created = createRes.json() as { id: string; pid: number };
+
+      // Crash b1 first (detachProcess flushes live state), then overwrite the
+      // persisted row to simulate an older server version that stranded a
+      // synchronous MCP tool call (kind: 'execute', title: 'MCP Tool swipe')
+      // after end_turn (exact shape of prod incident tTWdjQUTXMvX).
+      await simulateAbruptCrash(b1);
+      b1 = null;
+      expect(isPidAlive(created.pid)).toBe(true);
+
+      const editDb = openDatabase(dbPath);
+      try {
+        const row = editDb
+          .prepare('SELECT holder_init_reply_json FROM sessions WHERE id = ?')
+          .get(created.id) as { holder_init_reply_json: string };
+        const saved = JSON.parse(row.holder_init_reply_json) as Record<string, unknown>;
+        saved.inFlightToolCalls = [
+          { callId: 'call_swipe_stale', kind: 'execute', name: null, title: 'MCP Tool swipe' },
+        ];
+        saved.reactivePhase = 'awaiting_background';
+        saved.pendingTurnComplete = {
+          stopReason: 'end_turn',
+          startedAt: Date.now() - 60_000,
+          inputTokens: 100,
+          outputTokens: 50,
+          cacheReadTokens: null,
+          cacheWriteTokens: null,
+        };
+        saved.outboundInFlight = [];
+        editDb
+          .prepare('UPDATE sessions SET holder_init_reply_json = ? WHERE id = ?')
+          .run(JSON.stringify(saved), created.id);
+      } finally {
+        editDb.close();
+      }
+
+      b2 = await boot();
+      const s2 = b2.context.sessions.get(created.id) as AgySession;
+      expect(s2).toBeDefined();
+      expect(s2.pid).toBe(created.pid);
+      await waitFor(() => !s2.busy, 5_000, 'reattached agy session pruned stale MCP tool and settled');
+      expect(s2.backgroundCommands).toEqual([]);
+      expect(s2.buffer.findByKind('turn_complete').length).toBeGreaterThanOrEqual(1);
+      const afterRow = b2.db
+        .prepare('SELECT holder_init_reply_json FROM sessions WHERE id = ?')
+        .get(created.id) as { holder_init_reply_json: string };
+      const afterSaved = JSON.parse(afterRow.holder_init_reply_json) as {
+        inFlightToolCalls: unknown[];
+        reactivePhase: string;
+        pendingTurnComplete: unknown;
+      };
+      expect(afterSaved.inFlightToolCalls).toEqual([]);
+      expect(afterSaved.reactivePhase).toBe('idle');
+      expect(afterSaved.pendingTurnComplete).toBeNull();
+    } finally {
+      await b1?.app.close().catch(() => undefined);
+      await b2?.app.close().catch(() => undefined);
+      await holder.stop();
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   // =========================================================================
   // 5. DISABLED HOLDER & SETTING OFF -> TODAY'S BEHAVIOUR
   // =========================================================================

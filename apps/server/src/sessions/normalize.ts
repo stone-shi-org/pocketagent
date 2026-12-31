@@ -754,7 +754,13 @@ function normalizeAgyAcpToolCallUpdate(update: Record<string, unknown>): AgentEv
   const status = str(update.status);
   // `pending` (before permission approval) and `in_progress` (after approval)
   // are intermediate lifecycle transitions, not completed tool results.
-  if (status !== 'completed' && status !== 'failed' && status !== 'cancelled') {
+  if (
+    status !== 'completed' &&
+    status !== 'failed' &&
+    status !== 'cancelled' &&
+    status !== 'canceled' &&
+    status !== 'error'
+  ) {
     return [];
   }
 
@@ -766,7 +772,7 @@ function normalizeAgyAcpToolCallUpdate(update: Record<string, unknown>): AgentEv
       toolUseId: id,
       content: clamp(output, MAX_RESULT_CHARS),
       truncated: output.length > MAX_RESULT_CHARS,
-      isError: status === 'failed' || status === 'cancelled',
+      isError: status !== 'completed',
     },
   ];
 }

@@ -9,7 +9,11 @@ import {
   readAgySettingsAutoApprove,
   resolveAgyApprovalDisclosure,
 } from '../src/agents/agy.js';
-import { AgySession, type AgySessionSpec } from '../src/sessions/agy-session.js';
+import {
+  AgySession,
+  isBackgroundCapableToolCall,
+  type AgySessionSpec,
+} from '../src/sessions/agy-session.js';
 import { waitFor } from './helpers.js';
 
 const FIXTURE = path.resolve(
@@ -517,7 +521,18 @@ describe('AgySession (ACP)', () => {
     expect(idleEmitted).toBe(2);
   });
 
-  it('clears in-flight tool calls on turn error and prunes non-execute calls at end_turn so busy never gets stuck', async () => {
+  it('clears in-flight tool calls on turn error and prunes non-background calls (including MCP execute calls) at end_turn so busy never gets stuck', async () => {
+    expect(isBackgroundCapableToolCall('execute', 'run_command', 'pnpm test')).toBe(true);
+    expect(isBackgroundCapableToolCall('other', 'schedule', 'Run schedule')).toBe(true);
+    expect(isBackgroundCapableToolCall('other', 'invoke_subagent', 'Run subagent')).toBe(true);
+    expect(isBackgroundCapableToolCall('execute', 'run_workflow', 'Run workflow')).toBe(true);
+    expect(isBackgroundCapableToolCall('execute', null, 'pnpm test')).toBe(true);
+    expect(isBackgroundCapableToolCall('execute', 'call_mcp_tool', 'MCP Tool swipe')).toBe(false);
+    expect(isBackgroundCapableToolCall('execute', 'swipe', 'MCP Tool swipe')).toBe(false);
+    expect(isBackgroundCapableToolCall('execute', null, 'MCP Tool swipe')).toBe(false);
+    expect(isBackgroundCapableToolCall('execute', null, '  mcp tool tap ')).toBe(false);
+    expect(isBackgroundCapableToolCall('read', null, 'File foo.txt')).toBe(false);
+
     session = new AgySession(makeSpec());
     await session.start();
     const events = collect(session);
@@ -533,6 +548,14 @@ describe('AgySession (ACP)', () => {
     await waitFor(() => events.filter((e) => e.kind === 'turn_complete').length === 2);
     await waitFor(() => session?.busy === false);
     expect(session.busy).toBe(false);
+
+    // 3. Synchronous MCP tool calls tagged kind: "execute" with no terminal update followed by
+    //    normal end_turn -> pruned at end_turn, turn_complete emitted immediately, busy false.
+    session.prompt('DANGLING_MCP_EXECUTE_END_TURN');
+    await waitFor(() => events.filter((e) => e.kind === 'turn_complete').length === 3);
+    await waitFor(() => session?.busy === false);
+    expect(session.busy).toBe(false);
+    expect(session.backgroundCommands).toEqual([]);
   });
 
   it('interrupt() cancels parked permissions with permission_resolved so transcript cards close cleanly', async () => {

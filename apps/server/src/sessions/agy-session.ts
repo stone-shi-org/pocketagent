@@ -305,20 +305,39 @@ interface PendingTurnComplete {
   readonly cacheWriteTokens: number | null;
 }
 
+const BACKGROUND_CAPABLE_TOOL_NAMES = new Set([
+  'run_command',
+  'schedule',
+  'invoke_subagent',
+  'run_workflow',
+]);
+
 /**
  * Tools in `agy` that can genuinely run in the background and outlive
  * `session/prompt`'s `end_turn` before waking the agent reactively.
- * Synchronous read/edit/search tools are still pruned at `end_turn` so a
- * missing terminal `tool_call_update` can never strand `busy === true`.
+ *
+ * When `agy acp` provides a tool `name`, only the known background-capable
+ * tools qualify — even if ACP classifies a synchronous tool (such as
+ * `call_mcp_tool` / `MCP Tool <name>`) under `kind: "execute"`. When `name`
+ * is omitted, fall back to `kind === 'execute'` only when the title does not
+ * identify a synchronous MCP tool (`MCP Tool …`). Synchronous tools are
+ * pruned at `end_turn` (and on idle reattach) so a missing terminal
+ * `tool_call_update` can never strand `busy === true`.
  */
-function isBackgroundCapableToolCall(kind: string | null, name: string | null): boolean {
-  return (
-    kind === 'execute' ||
-    name === 'run_command' ||
-    name === 'schedule' ||
-    name === 'invoke_subagent' ||
-    name === 'run_workflow'
-  );
+export function isBackgroundCapableToolCall(
+  kind: string | null,
+  name: string | null,
+  title: string | null = null,
+): boolean {
+  const trimmedName = name?.trim() ?? '';
+  if (trimmedName) {
+    return BACKGROUND_CAPABLE_TOOL_NAMES.has(trimmedName);
+  }
+  if (kind !== 'execute') return false;
+  if (title !== null && /^MCP Tool\b/i.test(title.trim())) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -617,7 +636,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     if (this.closed || this.activeTurn !== null) return [];
     const titles: string[] = [];
     for (const entry of this.inFlightToolCalls.values()) {
-      if (isBackgroundCapableToolCall(entry.kind, entry.name)) {
+      if (isBackgroundCapableToolCall(entry.kind, entry.name, entry.title)) {
         titles.push(entry.title ?? entry.name ?? 'background command');
       }
     }
@@ -895,6 +914,13 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     }
 
     if (this.isAlive() && !this.closed) {
+      if (!this.activeTurn) {
+        for (const [callId, entry] of [...this.inFlightToolCalls]) {
+          if (!isBackgroundCapableToolCall(entry.kind, entry.name, entry.title)) {
+            this.inFlightToolCalls.delete(callId);
+          }
+        }
+      }
       this.emitBackgroundCommandsIfChanged();
       if (
         !this.activeTurn &&
@@ -1775,7 +1801,13 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
       const callId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
       const status = typeof update.status === 'string' ? update.status : '';
       if (callId) {
-        if (status === 'completed' || status === 'failed' || status === 'cancelled') {
+        if (
+          status === 'completed' ||
+          status === 'failed' ||
+          status === 'cancelled' ||
+          status === 'canceled' ||
+          status === 'error'
+        ) {
           this.inFlightToolCalls.delete(callId);
           this.notifyHeldStateChanged();
           if (!this.activeTurn) {
@@ -1798,9 +1830,28 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
           const existing = this.inFlightToolCalls.get(callId);
           const nextTitle =
             typeof update.title === 'string' && update.title.trim() ? update.title.trim() : null;
-          if (existing && nextTitle && !existing.title) {
-            existing.title = nextTitle;
-            if (!this.activeTurn) this.emitBackgroundCommandsIfChanged();
+          const nextName =
+            typeof update.name === 'string' && update.name.trim() ? update.name.trim() : null;
+          const nextKind =
+            typeof update.kind === 'string' && update.kind.trim() ? update.kind.trim() : null;
+          if (existing) {
+            let changed = false;
+            if (nextTitle && !existing.title) {
+              existing.title = nextTitle;
+              changed = true;
+            }
+            if (nextName && !existing.name) {
+              existing.name = nextName;
+              changed = true;
+            }
+            if (nextKind && !existing.kind) {
+              existing.kind = nextKind;
+              changed = true;
+            }
+            if (changed) {
+              this.notifyHeldStateChanged();
+              if (!this.activeTurn) this.emitBackgroundCommandsIfChanged();
+            }
           }
         }
       }
@@ -2307,7 +2358,7 @@ export class AgySession extends EventEmitter<StructuredSessionEvents> {
     // prune synchronous read/edit/search tools so a missing terminal update
     // can never strand `busy`.
     for (const [callId, entry] of [...this.inFlightToolCalls]) {
-      if (!isBackgroundCapableToolCall(entry.kind, entry.name)) {
+      if (!isBackgroundCapableToolCall(entry.kind, entry.name, entry.title)) {
         this.inFlightToolCalls.delete(callId);
       }
     }

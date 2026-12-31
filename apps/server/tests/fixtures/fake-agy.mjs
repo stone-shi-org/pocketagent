@@ -368,6 +368,39 @@ function runAcpServer() {
       return;
     }
 
+    if (text === 'DANGLING_MCP_EXECUTE_END_TURN') {
+      // Mirrors prod incident tTWdjQUTXMvX (2026-12-31): agy acp tags MCP tools
+      // with kind: "execute" and title: "MCP Tool <name>" (either with or without
+      // `name`). Even if a terminal tool_call_update is never received, synchronous
+      // MCP tools cannot outlive end_turn and must be pruned so busy never strands.
+      notifyUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: `call_dangle_mcp_named_${turnCounter}`,
+        name: 'call_mcp_tool',
+        rawInput: { ServerName: 'x86sim', ToolName: 'swipe' },
+        status: 'in_progress',
+        kind: 'execute',
+        title: 'MCP Tool swipe',
+      });
+      notifyUpdate({
+        sessionUpdate: 'tool_call',
+        toolCallId: `call_dangle_mcp_unnamed_${turnCounter}`,
+        status: 'in_progress',
+        kind: 'execute',
+        title: 'MCP Tool swipe',
+      });
+      notifyUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'done mcp' },
+      });
+      send({
+        jsonrpc: '2.0',
+        id: rpcId,
+        result: { stopReason: 'end_turn', usage: { inputTokens: 12, outputTokens: 6 } },
+      });
+      return;
+    }
+
     if (text === 'QUOTA') {
       send({
         jsonrpc: '2.0',
