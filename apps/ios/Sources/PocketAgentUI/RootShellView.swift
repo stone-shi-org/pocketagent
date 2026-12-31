@@ -247,7 +247,12 @@ public struct RootShellView: View {
         self.appLock = appLock
         self.launchRequest = launchRequest
         _fastPathRouter = StateObject(
-            wrappedValue: FastPathRouter(startInWebView: launchRequest != nil)
+            wrappedValue: FastPathRouter(
+                startInWebView: launchRequest != nil,
+                defaultEnabled: FastPathRouter.defaultFastPathEnabled(
+                    isPad: UIDevice.current.userInterfaceIdiom == .pad
+                )
+            )
         )
         _pinnedProfileID = State(initialValue: launchRequest?.profileID)
         _initialURL = State(initialValue: launchRequest?.url)
@@ -2056,6 +2061,11 @@ public struct RootShellView: View {
                 return
             }
             _ = sessionTabStore.openPreview(newTarget)
+        }
+        .onChange(of: nativeHomeStore.requiresWebLogin) { _, requiresLogin in
+            if requiresLogin {
+                fastPathRouter.handleUnauthorizedHandoff()
+            }
         }
         .sheet(item: worktreeManagerBinding, onDismiss: {
             worktreeManagerStore.clearAll()

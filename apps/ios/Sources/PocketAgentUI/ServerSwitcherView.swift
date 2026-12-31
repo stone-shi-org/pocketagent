@@ -990,7 +990,11 @@ private struct ServerSwitcherFastPathSection: View {
         } header: {
             Text("Native Fast-Path")
         } footer: {
-            Text("Opt-in. Launches directly into a pure SwiftUI Home/Fleet browser, 120 Hz streaming Chat, and native CoreText PTY Terminal (with 1-tap WebView xterm.js fallback) while pre-warming the full WebView silently in the background. Chat transcripts and terminal buffers stay strictly in memory and wipe immediately on dismiss, lock, logout, or server switch.")
+            Text(
+                UIDevice.current.userInterfaceIdiom == .pad
+                    ? "On by default on iPad (opt-in on iPhone). Launches directly into the native SwiftUI layout, 120 Hz streaming Chat, and native CoreText PTY Terminal while pre-warming Full Web silently in the background (always one tap away). Chat transcripts and terminal buffers stay strictly in memory and wipe immediately on dismiss, lock, logout, or server switch."
+                    : "Opt-in on iPhone (on by default on iPad). Launches directly into a pure SwiftUI Home/Fleet browser, 120 Hz streaming Chat, and native CoreText PTY Terminal (with 1-tap WebView xterm.js fallback) while pre-warming the full WebView silently in the background. Chat transcripts and terminal buffers stay strictly in memory and wipe immediately on dismiss, lock, logout, or server switch."
+            )
         }
     }
 }

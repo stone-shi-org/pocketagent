@@ -223,4 +223,159 @@ final class IPadPolishTests: XCTestCase {
         )
     }
     #endif
+
+    // MARK: - 5. On By Default on iPad Only (PA-446)
+
+    func testNewIPadInstallDefaultsFastPathAndNativeTerminalOn() {
+        let suiteName = "PA446DefaultOn.iPadFresh.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertNil(defaults.object(forKey: FastPathRouter.enabledPreferenceKey))
+        XCTAssertNil(defaults.object(forKey: FastPathRouter.nativeTerminalEnabledPreferenceKey))
+
+        let router = FastPathRouter(
+            defaults: defaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        XCTAssertTrue(router.isFastPathEnabled, "Fresh iPad install must default Native Fast-Path ON")
+        XCTAssertEqual(router.activeSurface, .native)
+        XCTAssertTrue(router.shouldShowNativeSurface)
+        XCTAssertTrue(router.isNativeTerminalEnabled, "Native PTY Terminal defaults ON when unset")
+        XCTAssertTrue(router.shouldUseNativeTerminal, "Native PTY Terminal follows Fast-Path ON default on iPad")
+
+        #if canImport(UIKit)
+        XCTAssertTrue(
+            IPadWideLayoutPolicy.usesWideIPadLayout(
+                isPad: true,
+                isRegularHorizontalSizeClass: true,
+                isFastPathEnabled: router.isFastPathEnabled,
+                hasActiveProfile: true,
+                isLocked: false,
+                activeSurface: router.activeSurface
+            ),
+            "Fresh regular-width iPad install opens the redesigned native layout immediately"
+        )
+        #endif
+    }
+
+    func testIPadWhereUserTurnedSwitchOffStaysOffAcrossRelaunch() {
+        let suiteName = "PA446DefaultOn.iPadOptOut.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // User starts on iPad (default ON), then turns Native Fast-Path OFF.
+        let initial = FastPathRouter(
+            defaults: defaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        XCTAssertTrue(initial.isFastPathEnabled)
+        initial.setFastPathEnabled(false)
+        XCTAssertNotNil(defaults.object(forKey: FastPathRouter.enabledPreferenceKey))
+        XCTAssertEqual(defaults.bool(forKey: FastPathRouter.enabledPreferenceKey), false)
+
+        // Relaunching on iPad must honor the explicit stored `false` (not override with default ON).
+        let relaunched = FastPathRouter(
+            defaults: defaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        XCTAssertFalse(relaunched.isFastPathEnabled, "Explicitly turned-off iPad must stay OFF")
+        XCTAssertEqual(relaunched.activeSurface, .webView(.fastPathDisabled))
+        XCTAssertFalse(relaunched.shouldShowNativeSurface)
+        XCTAssertFalse(relaunched.shouldUseNativeTerminal, "Native PTY Terminal stays inactive when Fast-Path is OFF")
+
+        // Pre-existing explicit `false` written by an older version before PA-446 is also respected.
+        let legacySuite = "PA446DefaultOn.iPadLegacyFalse.\(UUID().uuidString)"
+        let legacyDefaults = UserDefaults(suiteName: legacySuite)!
+        defer { legacyDefaults.removePersistentDomain(forName: legacySuite) }
+        legacyDefaults.set(false, forKey: FastPathRouter.enabledPreferenceKey)
+
+        let upgraded = FastPathRouter(
+            defaults: legacyDefaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        XCTAssertFalse(upgraded.isFastPathEnabled)
+        XCTAssertEqual(upgraded.activeSurface, .webView(.fastPathDisabled))
+    }
+
+    func testNewIPhoneInstallStaysOffByDefaultUnchanged() {
+        let suiteName = "PA446DefaultOn.iPhoneFresh.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let router = FastPathRouter(
+            defaults: defaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: false)
+        )
+        XCTAssertFalse(router.isFastPathEnabled, "iPhone must stay OFF by default")
+        XCTAssertEqual(router.activeSurface, .webView(.fastPathDisabled))
+        XCTAssertFalse(router.shouldShowNativeSurface)
+        XCTAssertFalse(router.shouldUseNativeTerminal)
+    }
+
+    func testIPadNativePTYTerminalExplicitOffPreservedWhileFastPathStaysOn() {
+        let suiteName = "PA446DefaultOn.iPadTerminalOff.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let router = FastPathRouter(
+            defaults: defaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        XCTAssertTrue(router.shouldUseNativeTerminal)
+        router.setNativeTerminalEnabled(false)
+        XCTAssertTrue(router.isFastPathEnabled)
+        XCTAssertFalse(router.shouldUseNativeTerminal)
+
+        let relaunched = FastPathRouter(
+            defaults: defaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        XCTAssertTrue(relaunched.isFastPathEnabled)
+        XCTAssertFalse(relaunched.isNativeTerminalEnabled)
+        XCTAssertFalse(relaunched.shouldUseNativeTerminal)
+    }
+
+    func testIPadFirstTimeSignInAndOneTapFullWebHandoffWorkWithDefaultOn() {
+        let suiteName = "PA446DefaultOn.iPadFirstSignIn.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let router = FastPathRouter(
+            defaults: defaults,
+            defaultEnabled: FastPathRouter.defaultFastPathEnabled(isPad: true)
+        )
+        XCTAssertEqual(router.activeSurface, .native)
+
+        // First-time sign-in hits 401 -> hands off cleanly to full-screen WebView login
+        router.handleUnauthorizedHandoff()
+        XCTAssertEqual(router.activeSurface, .webView(.authRequired))
+        XCTAssertTrue(router.shouldMountWebView)
+        XCTAssertFalse(router.canReturnToNativeHome)
+        #if canImport(UIKit)
+        XCTAssertFalse(
+            IPadWideLayoutPolicy.usesWideIPadLayout(
+                isPad: true,
+                isRegularHorizontalSizeClass: true,
+                isFastPathEnabled: router.isFastPathEnabled,
+                hasActiveProfile: true,
+                isLocked: false,
+                activeSurface: router.activeSurface
+            ),
+            "Auth-required login screen must render full-screen without wide native overlay"
+        )
+        #endif
+
+        // Completing WebView login returns automatically to the native layout
+        router.handleAuthenticatedChanged(true)
+        XCTAssertEqual(router.activeSurface, .native)
+        XCTAssertTrue(router.shouldShowNativeSurface)
+
+        // Full Web stays one tap away and returns cleanly to Native Home
+        router.handoffToWebView(reason: .fullWebView)
+        XCTAssertEqual(router.activeSurface, .webView(.fullWebView))
+        XCTAssertTrue(router.canReturnToNativeHome)
+        router.returnToNativeHome()
+        XCTAssertEqual(router.activeSurface, .native)
+    }
 }

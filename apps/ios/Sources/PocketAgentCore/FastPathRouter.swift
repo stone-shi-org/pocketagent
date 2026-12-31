@@ -393,13 +393,21 @@ public enum FastPathRouteBuilder {
     }
 }
 
-/// Opt-in router coordinating zero-WebView cold-start native SwiftUI Home & Chat
-/// alongside silent off-screen `PocketWebViewController` pre-warming (PA-361).
+/// Router coordinating zero-WebView cold-start native SwiftUI Home & Chat
+/// alongside silent off-screen `PocketWebViewController` pre-warming (PA-361, PA-446).
+///
+/// Platform defaults (PA-446):
+/// - **iPad**: ON by default when no explicit user choice is stored in `UserDefaults`
+///   (`object(forKey:) == nil`). If the user explicitly toggled it off, that stored
+///   `false` is preserved across relaunches.
+/// - **iPhone** (and macOS when using the default parameter): OFF by default (`false`).
+/// - **Native PTY Terminal** (`isNativeTerminalEnabled`): defaults to `true` when unset
+///   and activates whenever `isFastPathEnabled && isNativeTerminalEnabled && !isLocked`,
+///   so its effective default follows the Fast-Path switch cleanly.
 ///
 /// Privacy & App Lock invariants:
-/// - Persists **only** the single boolean `isFastPathEnabled` opt-in preference
-///   in `UserDefaults` (default `false`). Never persists home lists, transcripts,
-///   session titles, or chat selections to disk or `UserDefaults`.
+/// - Persists **only** the boolean opt-in/opt-out preferences in `UserDefaults`. Never
+///   persists home lists, transcripts, session titles, or chat selections to disk.
 /// - Strictly obeys `AppLockPolicy`: clears in-memory selection while locked,
 ///   on logout, or on server switch, and refuses interactive native routing while locked.
 @MainActor
@@ -407,9 +415,16 @@ public final class FastPathRouter: ObservableObject {
     public static let enabledPreferenceKey = "com.shifamily.pocketagent.fastPathEnabled.v1"
     public static let nativeTerminalEnabledPreferenceKey = "com.shifamily.pocketagent.nativeTerminalEnabled.v1"
 
+    /// Default value for **Native Fast-Path Home & Chat** when no explicit user
+    /// preference has been written to `UserDefaults` (`true` on iPad, `false` on iPhone).
+    public static func defaultFastPathEnabled(isPad: Bool) -> Bool {
+        isPad
+    }
+
     @Published public private(set) var isFastPathEnabled: Bool
-    /// Opt-in Native PTY Terminal preference (PA-394): defaults to `true` when Native Fast-Path
-    /// is enabled and can be toggled anytime in `ServerSwitcherView`. Persists ONLY the boolean.
+    /// Native PTY Terminal preference (PA-394): defaults to `true` when unset and
+    /// activates whenever Fast-Path is enabled; can be toggled anytime in `ServerSwitcherView`.
+    /// Persists ONLY the boolean.
     @Published public private(set) var isNativeTerminalEnabled: Bool
     @Published public private(set) var activeSurface: FastPathSurface
     @Published public var selectedTarget: FastPathTargetSelection?
@@ -421,9 +436,18 @@ public final class FastPathRouter: ObservableObject {
 
     private let defaults: UserDefaults
 
-    public init(defaults: UserDefaults = .standard, startInWebView: Bool = false) {
+    public init(
+        defaults: UserDefaults = .standard,
+        startInWebView: Bool = false,
+        defaultEnabled: Bool = false
+    ) {
         self.defaults = defaults
-        let enabled = defaults.bool(forKey: Self.enabledPreferenceKey)
+        let enabled: Bool
+        if defaults.object(forKey: Self.enabledPreferenceKey) == nil {
+            enabled = defaultEnabled
+        } else {
+            enabled = defaults.bool(forKey: Self.enabledPreferenceKey)
+        }
         let nativeTerminalPref: Bool
         if defaults.object(forKey: Self.nativeTerminalEnabledPreferenceKey) == nil {
             nativeTerminalPref = true
