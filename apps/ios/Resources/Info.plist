@@ -154,5 +154,18 @@
 			</array>
 		</dict>
 	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.shifamily.pocketagent.internal.session-tab-reorder</string>
+			<key>UTTypeDescription</key>
+			<string>PocketAgent Session Tab Reorder</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.item</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

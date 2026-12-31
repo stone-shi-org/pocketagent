@@ -323,7 +323,14 @@ public struct NativeChatView: View {
             }
         }
         .accessibilityIdentifier("nativeChat.view")
+        .onAppear {
+            // Compact iPhone / compact iPad `NativeChatView` must always opt out of
+            // Mac/wide-iPad in-place resume, even when reusing a pooled store after a
+            // wide -> compact transition on iPad (PA-445).
+            chatStore.setMacNativeChatOptIns(false)
+        }
         .task(id: "\(ObjectIdentifier(chatStore)):\(profile.id.uuidString):\(target.id)") {
+            chatStore.setMacNativeChatOptIns(false)
             speechRecognizer.onTranscriptChanged = { recognized, _ in
                 guard !appLock.isLocked else { return }
                 chatStore.draftText = OnDeviceSpeechPolicy.mergeDictatedText(
@@ -2106,7 +2113,7 @@ public struct NativeChatView: View {
                 .accessibilityLabel(speechRecognizer.isListening ? "Stop dictation" : "On-device dictation")
                 .accessibilityIdentifier("nativeChat.dictateButton")
 
-                if chatStore.isStreaming && !chatStore.canSendCurrentDraft {
+                if chatStore.isStreaming && !canSendFromCompactComposer {
                     Button {
                         HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
                         Task { await chatStore.interrupt(profile: profile) }
@@ -2120,6 +2127,7 @@ public struct NativeChatView: View {
                     .accessibilityIdentifier("nativeChat.interruptButton")
                 } else {
                     Button {
+                        guard canSendFromCompactComposer else { return }
                         speechRecognizer.stop()
                         restoredScrolledUpAnchor = false
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -2127,10 +2135,10 @@ public struct NativeChatView: View {
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.title2)
-                            .foregroundStyle(chatStore.canSendCurrentDraft ? PocketTheme.accent : PocketTheme.borderStrong)
+                            .foregroundStyle(canSendFromCompactComposer ? PocketTheme.accent : PocketTheme.borderStrong)
                     }
                     .buttonStyle(.plain)
-                    .disabled(!chatStore.canSendCurrentDraft)
+                    .disabled(!canSendFromCompactComposer)
                     .accessibilityLabel("Send message")
                     .accessibilityIdentifier("nativeChat.sendButton")
                 }
@@ -2142,6 +2150,10 @@ public struct NativeChatView: View {
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 10)
+    }
+
+    private var canSendFromCompactComposer: Bool {
+        chatStore.sessionIsLive && chatStore.canSendCurrentDraft
     }
 
     private var composerPlaceholder: String {

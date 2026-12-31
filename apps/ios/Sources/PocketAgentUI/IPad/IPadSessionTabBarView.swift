@@ -35,6 +35,7 @@ public struct IPadSessionTabBarView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject public var tabStore: MacSessionTabStore
     @ObservedObject public var homeStore: NativeHomeStore
@@ -53,8 +54,7 @@ public struct IPadSessionTabBarView: View {
     private static let barCoordSpace = "ipadSessionTabBar.space"
 
     @State private var hoveredTabID: String?
-    @State private var draggingTabID: String?
-    @State private var dragTranslationX: CGFloat = 0
+    @StateObject private var dragCoordinator = IPadTabReorderDragCoordinator()
     @State private var tabFrames: [String: MacTabFrameBounds] = [:]
 
     public init(
@@ -216,10 +216,21 @@ public struct IPadSessionTabBarView: View {
         .accessibilityIdentifier("ipadWide.sessionTabBar")
         .onChange(of: isLocked) { _, locked in
             if locked {
-                draggingTabID = nil
-                dragTranslationX = 0
+                dragCoordinator.cancelAll()
                 hoveredTabID = nil
             }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                dragCoordinator.cancelAll()
+            }
+        }
+        .onChange(of: tabs.map(\.id)) { _, nextIDs in
+            dragCoordinator.reconcileTabs(Set(nextIDs))
+        }
+        .onDisappear {
+            dragCoordinator.cancelAll()
+            hoveredTabID = nil
         }
     }
 
@@ -239,7 +250,7 @@ public struct IPadSessionTabBarView: View {
         let hostLabel = showHostLabel ? resolvedHostLabel(for: tab.hostID) : nil
         let isDirty = MacSessionTabClosePlanner.tabMatchesUnsavedNote(tab, unsavedNote: unsaved)
         let isHovered = hoveredTabID == tab.id
-        let isDragging = draggingTabID == tab.id
+        let isDragging = dragCoordinator.state.draggingTabID == tab.id
         let showCloseButton = isActive || isHovered || isDirty
         let a11yLabel = MacSessionTabStatusResolver.accessibilityLabel(
             title: title,
@@ -304,11 +315,13 @@ public struct IPadSessionTabBarView: View {
             )
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
+                dragCoordinator.cancelAll()
                 HapticsManager.shared.trigger(.selection, isLocked: isLocked)
                 onPinPreviewTab(tab.id)
                 onSelectTab(tab.id)
             }
             .onTapGesture(count: 1) {
+                dragCoordinator.cancelAll()
                 HapticsManager.shared.trigger(.selection, isLocked: isLocked)
                 onSelectTab(tab.id)
             }
@@ -381,7 +394,7 @@ public struct IPadSessionTabBarView: View {
         )
         .pocketPointerEffect(.highlight, in: shape)
         .scaleEffect(isDragging ? 1.02 : 1.0)
-        .offset(x: isDragging ? dragTranslationX : 0)
+        .offset(x: isDragging ? CGFloat(dragCoordinator.state.dragTranslationX) : 0)
         .zIndex(isDragging ? 2 : 0)
         .opacity(isDragging ? 0.92 : 1.0)
         .background {
@@ -407,14 +420,13 @@ public struct IPadSessionTabBarView: View {
             isLocked: isLocked,
             reduceMotion: reduceMotion,
             coordSpaceName: Self.barCoordSpace,
-            draggingTabID: $draggingTabID,
+            dragCoordinator: dragCoordinator,
             onMoveTab: onMoveTab,
             onDragChanged: { value in
                 handleTabDragChanged(value: value, tab: tab, allTabs: allTabs)
             },
             onDragEnded: {
-                draggingTabID = nil
-                dragTranslationX = 0
+                dragCoordinator.cancelAll()
             }
         ))
         .contextMenu {
@@ -465,16 +477,18 @@ public struct IPadSessionTabBarView: View {
         allTabs: [MacSessionTab]
     ) {
         guard !isLocked else { return }
-        let isCurrentlyDragging = draggingTabID == tab.id
+        let isCurrentlyDragging = dragCoordinator.state.draggingTabID == tab.id
         guard isCurrentlyDragging || abs(value.translation.width) > abs(value.translation.height) else {
             return
         }
-        draggingTabID = tab.id
+        if !isCurrentlyDragging {
+            _ = dragCoordinator.beginDrag(tabID: tab.id, isLocked: isLocked)
+        }
         if let currentFrame = tabFrames[tab.id] {
             let rawOffset = value.location.x - CGFloat(currentFrame.midX)
-            dragTranslationX = max(-28, min(28, rawOffset))
+            dragCoordinator.updateTranslation(Double(max(-28, min(28, rawOffset))))
         } else {
-            dragTranslationX = 0
+            dragCoordinator.updateTranslation(0)
         }
         let frames = allTabs.compactMap { tabFrames[$0.id] }
         guard frames.count == allTabs.count,
@@ -555,12 +569,41 @@ public struct IPadSessionTabBarView: View {
     }
 }
 
+@MainActor
+private final class IPadTabReorderDragCoordinator: ObservableObject {
+    @Published private(set) var state = IPadTabReorderDragState()
+
+    @discardableResult
+    func beginDrag(tabID: String, isLocked: Bool) -> UUID? {
+        state.beginDrag(tabID: tabID, isLocked: isLocked)
+    }
+
+    func updateTranslation(_ translationX: Double) {
+        state.updateTranslation(translationX)
+    }
+
+    func endDrag(token: UUID? = nil) {
+        state.endDrag(token: token)
+    }
+
+    func cancelAll() {
+        state.cancelAll()
+    }
+
+    func reconcileTabs(_ validTabIDs: Set<String>) {
+        state.reconcileTabs(validTabIDs)
+    }
+}
+
 /// Attaches drag-to-reorder without blocking horizontal `ScrollView` swipes when
 /// 4+ tabs are open in the scrollable strip (PA-445).
 /// - Equal-width (2–3 tabs, no scroll view): direct horizontal `DragGesture` reorders immediately.
 /// - Scrollable (4–10+ tabs): uses native UIKit drag-and-drop (`.onDrag` + `.onDrop`) with a
-///   constant opaque payload (`"pa-tab-reorder"`, zero session data) so horizontal swipes scroll
-///   the `ScrollView` freely while press-and-drag lifts and reorders tabs smoothly.
+///   private `.ownProcess` UTType (`com.shifamily.pocketagent.internal.session-tab-reorder`,
+///   empty opaque `Data()`, zero session data) so horizontal swipes scroll the `ScrollView`
+///   freely, chat/WebView drop targets ignore tab drags completely, plain-text drags never
+///   reorder tabs, and cancelled drags restore visual state automatically when UIKit tears
+///   down the `NSItemProvider`.
 private struct IPadTabReorderGestureModifier: ViewModifier {
     let tabID: String
     let allTabs: [MacSessionTab]
@@ -568,7 +611,7 @@ private struct IPadTabReorderGestureModifier: ViewModifier {
     let isLocked: Bool
     let reduceMotion: Bool
     let coordSpaceName: String
-    @Binding var draggingTabID: String?
+    let dragCoordinator: IPadTabReorderDragCoordinator
     let onMoveTab: (_ tabID: String, _ destinationIndex: Int) -> Void
     let onDragChanged: (DragGesture.Value) -> Void
     let onDragEnded: () -> Void
@@ -577,20 +620,24 @@ private struct IPadTabReorderGestureModifier: ViewModifier {
         if requiresHoldBeforeDrag {
             content
                 .onDrag {
-                    guard !isLocked else { return NSItemProvider() }
-                    draggingTabID = tabID
+                    guard let token = dragCoordinator.beginDrag(tabID: tabID, isLocked: isLocked) else {
+                        return NSItemProvider()
+                    }
                     HapticsManager.shared.trigger(.selection, isLocked: isLocked)
-                    // Constant opaque marker: never exposes session IDs or titles to system drag.
-                    return NSItemProvider(object: "pa-tab-reorder" as NSString)
+                    return IPadSessionTabDragPayload.makeOwnProcessItemProvider { [weak dragCoordinator] in
+                        Task { @MainActor in
+                            dragCoordinator?.endDrag(token: token)
+                        }
+                    }
                 }
                 .onDrop(
-                    of: [UTType.plainText],
+                    of: [IPadSessionTabDragPayload.utType],
                     delegate: IPadTabReorderDropDelegate(
                         targetTabID: tabID,
                         allTabs: allTabs,
                         isLocked: isLocked,
                         reduceMotion: reduceMotion,
-                        draggingTabID: $draggingTabID,
+                        dragCoordinator: dragCoordinator,
                         onMoveTab: onMoveTab
                     )
                 )
@@ -613,13 +660,26 @@ private struct IPadTabReorderDropDelegate: DropDelegate {
     let allTabs: [MacSessionTab]
     let isLocked: Bool
     let reduceMotion: Bool
-    @Binding var draggingTabID: String?
+    let dragCoordinator: IPadTabReorderDragCoordinator
     let onMoveTab: (_ tabID: String, _ destinationIndex: Int) -> Void
 
+    private func hasTabReorderPayload(_ info: DropInfo) -> Bool {
+        info.hasItemsConforming(to: [IPadSessionTabDragPayload.utType])
+    }
+
+    func validateDrop(info: DropInfo) -> Bool {
+        dragCoordinator.state.canAcceptDrop(
+            isLocked: isLocked,
+            hasTabReorderPayload: hasTabReorderPayload(info)
+        )
+    }
+
     func dropEntered(info: DropInfo) {
-        guard !isLocked,
-              let sourceID = draggingTabID,
-              sourceID != targetTabID,
+        guard let sourceID = dragCoordinator.state.resolvedMoveSourceTabID(
+            targetTabID: targetTabID,
+            isLocked: isLocked,
+            hasTabReorderPayload: hasTabReorderPayload(info)
+        ),
               let targetIndex = allTabs.firstIndex(where: { $0.id == targetTabID }) else {
             return
         }
@@ -634,12 +694,13 @@ private struct IPadTabReorderDropDelegate: DropDelegate {
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: isLocked ? .cancel : .move)
+        DropProposal(operation: validateDrop(info: info) ? .move : .cancel)
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        draggingTabID = nil
-        return !isLocked
+        let accepted = validateDrop(info: info)
+        dragCoordinator.cancelAll()
+        return accepted
     }
 }
 #endif

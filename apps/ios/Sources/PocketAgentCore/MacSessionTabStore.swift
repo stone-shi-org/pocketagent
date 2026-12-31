@@ -60,6 +60,14 @@ public final class MacSessionTabStore: ObservableObject {
     /// bound (protecting only in-flight resume / initial launch prompts).
     public let protectsActiveTurnDraftAndQueueFromEviction: Bool
 
+    /// When `true` (macOS default), newly created fallback and pooled `NativeChatStore`
+    /// instances enable Mac native chat opt-ins (`supportsInPlaceResume`, in-memory staged
+    /// attachment preservation, queued slash-command validation, per-turn changed files,
+    /// `@` file mentions, Page Watch `page_delta`). When `false` (iOS/iPadOS `RootShellView`),
+    /// stores start opted out so iPhone and compact iPad (`NativeChatView`) never enable
+    /// in-place resume; regular-width iPad (`MacNativeChatView`) opts in explicitly while mounted.
+    public let enablesMacNativeChatOptIns: Bool
+
     public var onUnauthorized: (@MainActor () -> Void)?
 
     private let cookieProvider: any SessionCookieProvider
@@ -101,6 +109,7 @@ public final class MacSessionTabStore: ObservableObject {
         isLocked: Bool,
         maxConnectedTabs: Int = MacSessionTabLimits.defaultMaxConnectedTabs,
         protectsActiveTurnDraftAndQueueFromEviction: Bool = true,
+        enablesMacNativeChatOptIns: Bool = true,
         chatServiceFactory: (@MainActor () -> NativeChatService)? = nil,
         terminalServiceFactory: (@MainActor () -> NativeTerminalService)? = nil,
         networkOnlineProvider: @escaping @MainActor () -> Bool
@@ -108,6 +117,7 @@ public final class MacSessionTabStore: ObservableObject {
         self.cookieProvider = cookieProvider
         self.offlineNotesCache = offlineNotesCache
         self.protectsActiveTurnDraftAndQueueFromEviction = protectsActiveTurnDraftAndQueueFromEviction
+        self.enablesMacNativeChatOptIns = enablesMacNativeChatOptIns
         self.chatServiceFactory = chatServiceFactory
         self.terminalServiceFactory = terminalServiceFactory
         self.networkOnlineProvider = networkOnlineProvider
@@ -120,12 +130,9 @@ public final class MacSessionTabStore: ObservableObject {
             service: chatServiceFactory?() ?? NativeChatClient(cookieProvider: cookieProvider),
             promptQueueStore: queueStore
         )
-        chat.supportsInPlaceResume = true
-        chat.preservesStagedAttachmentsInMemory = true
-        chat.validatesSlashCommandsOnQueuedEdit = true
-        chat.tracksTurnChangedFiles = true
-        chat.supportsFileMentions = true
-        chat.capturesPageDeltaEvents = true
+        if enablesMacNativeChatOptIns {
+            chat.setMacNativeChatOptIns(true)
+        }
         chat.setLocked(isLocked)
         chat.configureNetworkOnlineProvider(networkOnlineProvider)
         self.fallbackChatStore = chat
@@ -879,6 +886,21 @@ public final class MacSessionTabStore: ObservableObject {
             fallbackNotesStore.setLocked(false)
             fallbackAnnotationsStore.setLocked(false)
             fallbackDocWorkspacesStore.setLocked(false)
+            for chat in chatStores.values {
+                chat.setLocked(false)
+            }
+            for terminal in terminalStores.values {
+                terminal.setLocked(false)
+            }
+            for notes in notesStores.values {
+                notes.setLocked(false)
+            }
+            for annotations in annotationsStores.values {
+                annotations.setLocked(false)
+            }
+            for docs in docWorkspacesStores.values {
+                docs.setLocked(false)
+            }
         }
         _ = result
     }
@@ -897,6 +919,23 @@ public final class MacSessionTabStore: ObservableObject {
         fallbackNotesStore.setAuthenticated(authenticated)
         fallbackAnnotationsStore.setAuthenticated(authenticated)
         fallbackDocWorkspacesStore.setAuthenticated(authenticated)
+        if authenticated {
+            for chat in chatStores.values {
+                chat.setAuthenticated(true)
+            }
+            for terminal in terminalStores.values {
+                terminal.setAuthenticated(true)
+            }
+            for notes in notesStores.values {
+                notes.setAuthenticated(true)
+            }
+            for annotations in annotationsStores.values {
+                annotations.setAuthenticated(true)
+            }
+            for docs in docWorkspacesStores.values {
+                docs.setAuthenticated(true)
+            }
+        }
     }
 
     public func handleServerSwitched() {
@@ -1038,12 +1077,9 @@ public final class MacSessionTabStore: ObservableObject {
             service: chatServiceFactory?() ?? NativeChatClient(cookieProvider: cookieProvider),
             promptQueueStore: promptQueueStore
         )
-        store.supportsInPlaceResume = true
-        store.preservesStagedAttachmentsInMemory = true
-        store.validatesSlashCommandsOnQueuedEdit = true
-        store.tracksTurnChangedFiles = true
-        store.supportsFileMentions = true
-        store.capturesPageDeltaEvents = true
+        if enablesMacNativeChatOptIns {
+            store.setMacNativeChatOptIns(true)
+        }
         store.setLocked(state.isLocked)
         store.setAuthenticated(isAuthenticated)
         store.configureNetworkOnlineProvider(networkOnlineProvider)

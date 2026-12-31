@@ -36,11 +36,14 @@ public struct RootShellView: View {
     /// Per-window session tab coordinator shared with macOS (PA-445).
     /// Owns bounded LRU pools for chats, PTY terminals, Notes vaults, annotations,
     /// and document workspaces, plus idle fallback stores used on iPhone / compact iPad.
+    /// `enablesMacNativeChatOptIns` is `false` so iPhone and compact iPad (`NativeChatView`)
+    /// never opt into in-place resume; regular-width iPad (`MacNativeChatView`) opts in explicitly.
     @StateObject private var sessionTabStore = MacSessionTabStore(
         cookieProvider: ZeroLoadSessionCookieProvider(),
         offlineNotesCache: OfflineNotesStore.shared.cache,
         isLocked: false,
         protectsActiveTurnDraftAndQueueFromEviction: UIDevice.current.userInterfaceIdiom == .pad,
+        enablesMacNativeChatOptIns: false,
         networkOnlineProvider: { NetworkPathObserver.shared.isOnline }
     )
     @StateObject private var studyDeckStore = NativeStudyDeckStore(
@@ -296,6 +299,13 @@ public struct RootShellView: View {
             return pinned
         }
         return store.activeProfile
+    }
+
+    private var activeServerContextKey: ActiveServerContextKey {
+        ActiveServerContextKey(
+            profileID: activeProfile?.id,
+            urlString: activeProfile?.urlString
+        )
     }
 
     private var isMultiWindowSupported: Bool {
@@ -2477,53 +2487,10 @@ public struct RootShellView: View {
             guard newRequest != nil, scenePhase == .active else { return }
             consumePendingIntentIfReady()
         }
-        .onChange(of: store.activeProfileID) { oldID, _ in
+        .onChange(of: store.activeProfileID) { _, _ in
             if launchRequest == nil {
                 pinnedProfileID = nil
                 initialURL = nil
-            }
-            if oldID != store.activeProfileID {
-                fastPathRouter.handleServerSwitched()
-                nativeHomeStore.handleServerSwitched()
-                sessionTabStore.handleServerSwitched()
-                studyDeckStore.handleServerSwitched()
-                fileBrowserStore.handleServerSwitched()
-                ciLogStore.handleServerSwitched()
-                opsConsoleStore.handleServerSwitched()
-                sessionLauncherStore.handleServerSwitched()
-                missionControlStore.handleServerSwitched()
-                usageStore.handleServerSwitched()
-                deviceApprovalStore.handleServerSwitched()
-                fleetAdminStore.handleServerSwitched()
-                noteEditorStore.handleServerSwitched()
-                importTriageStore.handleServerSwitched()
-                inspectorDiffStore.clearAll()
-                inspectorFileBrowserStore.clearAll()
-                pairedTerminalStore.handleServerSwitched()
-                workspaceInspectorStore.clearTransientState()
-                worktreeManagerStore.clearAll()
-                browserStore.disconnectAndWipe()
-                globalSearchStore.handleServerSwitched()
-                chatScrollMemory.clearAll()
-                wipeSharedChatCaches(reason: .dismissed)
-                shellState.windowTitle = nil
-                wideIPadDockedTrailingInset = 0
-                OnDeviceSummaryManager.shared.clearAll()
-            }
-            if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
-                LiveActivityManager.shared.endAll(forServerURL: prev.urlString)
-                SpotlightIndexManager.shared.handleServerSwitched(from: oldID)
-                commandPaletteStore.handleServerSwitched(from: oldID)
-                dismissAllNativeSheets()
-                attentionInboxStore.handleServerSwitched()
-                diffViewerStore.clearAll()
-                chromeStore.resetStateOnLogoutOrServerSwitch()
-                SpokenCueService.shared.handleServerSwitched()
-                HandoffManager.shared.handleServerSwitched()
-                pipMonitor.resetOnServerSwitchOrDelete()
-                toastPresenter.dismiss()
-                KeepAwakeManager.shared.handleServerSwitched(from: oldID)
-                SharedContainerCoordinator.shared.clearEntityCache()
             }
             offlineNotesStore.refresh(for: activeProfile)
             SharedContainerCoordinator.shared.syncServers(
@@ -2534,6 +2501,15 @@ public struct RootShellView: View {
             WatchConnectivityBridge.shared.handleServerSwitched(
                 to: activeProfile,
                 isLocked: appLock.isLocked
+            )
+        }
+        .onChange(of: activeServerContextKey) { oldContext, newContext in
+            guard ActiveServerContextKey.requiresServerSwitchWipe(from: oldContext, to: newContext) else {
+                return
+            }
+            handleActiveServerContextWipe(
+                previousProfileID: oldContext.profileID,
+                previousServerURL: oldContext.urlString
             )
         }
         .onChange(of: store.profiles) { _, newProfiles in
@@ -2583,11 +2559,6 @@ public struct RootShellView: View {
         }
         .onChange(of: terminalMacroStore.lastUpdatedAtEpochMs) { _, _ in
             ICloudProfileSyncManager.shared.pushLocalChangesIfEligible()
-        }
-        .onChange(of: activeProfile?.urlString) { oldURL, newURL in
-            if oldURL != newURL {
-                wipeSharedChatCaches(reason: .dismissed)
-            }
         }
         .onAppear {
             let lockRef = appLock
@@ -3120,6 +3091,63 @@ public struct RootShellView: View {
 
     /// Single shared dismissal helper for every native SwiftUI sheet/overlay so no
     /// open sheet (including Diagnostics) can block another native sheet or route.
+    private func handleActiveServerContextWipe(
+        previousProfileID: UUID?,
+        previousServerURL: String?
+    ) {
+        fastPathRouter.handleServerSwitched()
+        nativeHomeStore.handleServerSwitched()
+        sessionTabStore.handleServerSwitched()
+        studyDeckStore.handleServerSwitched()
+        fileBrowserStore.handleServerSwitched()
+        ciLogStore.handleServerSwitched()
+        opsConsoleStore.handleServerSwitched()
+        sessionLauncherStore.handleServerSwitched()
+        missionControlStore.handleServerSwitched()
+        usageStore.handleServerSwitched()
+        deviceApprovalStore.handleServerSwitched()
+        fleetAdminStore.handleServerSwitched()
+        noteEditorStore.handleServerSwitched()
+        importTriageStore.handleServerSwitched()
+        inspectorDiffStore.clearAll()
+        inspectorFileBrowserStore.clearAll()
+        pairedTerminalStore.handleServerSwitched()
+        workspaceInspectorStore.clearTransientState()
+        worktreeManagerStore.clearAll()
+        browserStore.disconnectAndWipe()
+        globalSearchStore.handleServerSwitched()
+        chatScrollMemory.clearAll()
+        wipeSharedChatCaches(reason: .dismissed)
+        shellState.windowTitle = nil
+        wideIPadDockedTrailingInset = 0
+        OnDeviceSummaryManager.shared.clearAll()
+
+        if let previousServerURL, !previousServerURL.isEmpty {
+            LiveActivityManager.shared.endAll(forServerURL: previousServerURL)
+        }
+        if let previousProfileID {
+            SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
+            commandPaletteStore.handleServerSwitched(from: previousProfileID)
+            KeepAwakeManager.shared.handleServerSwitched(from: previousProfileID)
+        }
+        dismissAllNativeSheets()
+        attentionInboxStore.handleServerSwitched()
+        diffViewerStore.clearAll()
+        chromeStore.resetStateOnLogoutOrServerSwitch()
+        SpokenCueService.shared.handleServerSwitched()
+        HandoffManager.shared.handleServerSwitched()
+        pipMonitor.resetOnServerSwitchOrDelete()
+        toastPresenter.dismiss()
+        SharedContainerCoordinator.shared.clearEntityCache()
+
+        offlineNotesStore.refresh(for: activeProfile)
+        RemotePushManager.shared.syncRegistration(for: activeProfile, force: true)
+        WatchConnectivityBridge.shared.handleServerSwitched(
+            to: activeProfile,
+            isLocked: appLock.isLocked
+        )
+    }
+
     private func dismissAllNativeSheets(
         preservePendingNextSheet: Bool = false,
         clearInboxStore: Bool = false,

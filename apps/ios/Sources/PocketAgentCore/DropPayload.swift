@@ -225,6 +225,12 @@ public enum DropPayloadValidator {
         "public.plain-text",
     ]
 
+    /// Returns `true` when any declared UTI matches PocketAgent's private process-local
+    /// tab-reorder payload, which must NEVER be accepted as chat/WebView drop content.
+    public static func isInternalTabReorderPayload(registeredTypeIdentifiers: [String]) -> Bool {
+        registeredTypeIdentifiers.contains(where: IPadSessionTabDragPayload.isTabReorderTypeIdentifier)
+    }
+
     /// Strict concrete raster image UTType identifiers mapped to allowlisted MIMEs.
     /// Generic `public.image` and vector/disallowed formats (e.g. `public.svg-image`,
     /// `com.microsoft.ico`, `public.avif`, `com.adobe.photoshop-image`) are intentionally absent.
@@ -656,6 +662,10 @@ public enum DropPayloadValidator {
         var hasTruncatedText = false
 
         for candidate in candidates {
+            if let registeredIDs = candidate.registeredTypeIdentifiers,
+               isInternalTabReorderPayload(registeredTypeIdentifiers: registeredIDs) {
+                continue
+            }
             if accepted.count >= maxItems {
                 if !recordedItemCapRejection {
                     rejections.append(.itemLimitExceeded(maxItems: maxItems))

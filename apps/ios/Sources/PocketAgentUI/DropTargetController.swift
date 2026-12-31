@@ -4,6 +4,13 @@ import PocketAgentCore
 import UIKit
 import UniformTypeIdentifiers
 
+extension IPadSessionTabDragPayload {
+    public static let utType: UTType = UTType(
+        exportedAs: typeIdentifier,
+        conformingTo: .item
+    )
+}
+
 /// Native iPad Split-View / Slide Over drag-and-drop controller (`PA-352`) attached
 /// to `PocketWebViewController`.
 ///
@@ -76,6 +83,9 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
         canHandle session: UIDropSession
     ) -> Bool {
         guard isAllowedProvider() else { return false }
+        if session.hasItemsConforming(toTypeIdentifiers: [IPadSessionTabDragPayload.typeIdentifier]) {
+            return false
+        }
         return session.hasItemsConforming(toTypeIdentifiers: DropPayloadValidator.acceptedUTTypeIdentifiers)
     }
 
@@ -177,6 +187,10 @@ public final class DropTargetController: NSObject, UIDropInteractionDelegate {
     private static func extractCandidate(from provider: NSItemProvider) async -> RawDropCandidate? {
         let suggestedName = provider.suggestedName
         let registeredTypeIDs = provider.registeredTypeIdentifiers
+        if provider.hasItemConformingToTypeIdentifier(IPadSessionTabDragPayload.typeIdentifier)
+            || DropPayloadValidator.isInternalTabReorderPayload(registeredTypeIdentifiers: registeredTypeIDs) {
+            return nil
+        }
 
         // 1. PDF (`com.adobe.pdf`)
         if provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) {

@@ -608,6 +608,29 @@ public final class NativeChatStore: ObservableObject {
     /// Opt-in flag enabling Page Watch `page_delta` notes in the transcript
     /// (PA-441 Part 4). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) stay unchanged.
     public var capturesPageDeltaEvents: Bool = false
+
+    /// Configures the Mac / wide-iPad native chat opt-in capabilities on this store.
+    /// - macOS (`MacSessionTabStore` with `enablesMacNativeChatOptIns: true` and `MacNativeChatView`)
+    ///   and regular-width iPad (`MacNativeChatView`) opt in (`enabled == true`).
+    /// - iPhone and compact iPad (`NativeChatView`) MUST opt out (`enabled == false`), including
+    ///   when reusing a pooled store after transitioning wide → compact, so ended sessions stay
+    ///   read-only with Send disabled and "Finished — tap Full View to resume".
+    public func setMacNativeChatOptIns(_ enabled: Bool) {
+        let changed = supportsInPlaceResume != enabled
+            || preservesStagedAttachmentsInMemory != enabled
+            || validatesSlashCommandsOnQueuedEdit != enabled
+            || tracksTurnChangedFiles != enabled
+            || supportsFileMentions != enabled
+            || capturesPageDeltaEvents != enabled
+        guard changed else { return }
+        objectWillChange.send()
+        supportsInPlaceResume = enabled
+        preservesStagedAttachmentsInMemory = enabled
+        validatesSlashCommandsOnQueuedEdit = enabled
+        tracksTurnChangedFiles = enabled
+        supportsFileMentions = enabled
+        capturesPageDeltaEvents = enabled
+    }
     /// Strictly memory-only Page Watch `page_delta` payloads keyed by notice ID (PA-441 Part 4).
     public private(set) var pageDeltasByID: [String: NativeChatPageDeltaItem] = [:]
     /// Strictly memory-only workspace file paths loaded lazily when the user types `@` (PA-441 Part 2).

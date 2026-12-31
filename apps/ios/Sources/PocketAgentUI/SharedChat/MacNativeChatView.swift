@@ -378,6 +378,9 @@ public struct MacNativeChatView: View {
             chatBodyContent
         }
         .accessibilityIdentifier("macNativeChat.view")
+        .onAppear {
+            chatStore.setMacNativeChatOptIns(true)
+        }
         .task(id: "\(ObjectIdentifier(chatStore)):\(profile.id.uuidString):\(target.id)") {
             dictation.onTranscriptUpdate = { recognized in
                 guard !isLocked else { return }
@@ -386,12 +389,7 @@ public struct MacNativeChatView: View {
                     dictated: recognized
                 )
             }
-            chatStore.supportsInPlaceResume = true
-            chatStore.preservesStagedAttachmentsInMemory = true
-            chatStore.validatesSlashCommandsOnQueuedEdit = true
-            chatStore.tracksTurnChangedFiles = true
-            chatStore.supportsFileMentions = true
-            chatStore.capturesPageDeltaEvents = true
+            chatStore.setMacNativeChatOptIns(true)
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }

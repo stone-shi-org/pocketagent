@@ -1332,3 +1332,147 @@ public enum MacSessionTabDragLayout {
     }
 }
 
+// MARK: - Private Own-Process Tab Reorder Drag Payload & State (PA-445)
+
+private final class IPadTabDragProviderLifetimeToken: @unchecked Sendable {
+    private let onDeinit: @Sendable () -> Void
+
+    init(onDeinit: @escaping @Sendable () -> Void) {
+        self.onDeinit = onDeinit
+    }
+
+    deinit {
+        onDeinit()
+    }
+}
+
+/// Private, process-local drag payload definition for iPad session-tab reordering (PA-445).
+///
+/// Uses a custom UTType identifier (`com.shifamily.pocketagent.internal.session-tab-reorder`)
+/// with `.ownProcess` visibility and empty opaque `Data()` so:
+/// - Zero session IDs, titles, or text are ever exposed to the drag system or external apps.
+/// - The chat composer (`ChatPlatformDropContainer`) and WebView (`DropTargetController`)
+///   never accept tab drags (they only accept images, PDFs, URLs, and plain text).
+/// - Plain-text drags from outside or inside the app never trigger tab reordering.
+public enum IPadSessionTabDragPayload {
+    public static let typeIdentifier = "com.shifamily.pocketagent.internal.session-tab-reorder"
+
+    public static func isTabReorderTypeIdentifier(_ identifier: String) -> Bool {
+        identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == typeIdentifier
+    }
+
+    /// Creates an `.ownProcess`-only `NSItemProvider` carrying zero session data and invokes
+    /// `onDeinit` as soon as UIKit tears down the drag session (whether dropped or cancelled).
+    public static func makeOwnProcessItemProvider(
+        onDeinit: @escaping @Sendable () -> Void
+    ) -> NSItemProvider {
+        let token = IPadTabDragProviderLifetimeToken(onDeinit: onDeinit)
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(
+            forTypeIdentifier: typeIdentifier,
+            visibility: .ownProcess
+        ) { completion in
+            withExtendedLifetime(token) {
+                completion(Data(), nil)
+            }
+            return nil
+        }
+        return provider
+    }
+}
+
+/// Pure, testable drag-state coordinator for the iPad session tab strip (PA-445).
+/// Ensures cancelled drags, tab removals, lock events, and view dismissal always restore
+/// the tab's visual state, and rejects drops that do not carry the private tab-reorder UTI.
+public struct IPadTabReorderDragState: Equatable, Sendable {
+    public private(set) var draggingTabID: String?
+    public private(set) var activeSessionToken: UUID?
+    public private(set) var dragTranslationX: Double = 0
+
+    public init() {}
+
+    @discardableResult
+    public mutating func beginDrag(tabID: String, isLocked: Bool) -> UUID? {
+        guard !isLocked else {
+            cancelAll()
+            return nil
+        }
+        let token = UUID()
+        draggingTabID = tabID
+        activeSessionToken = token
+        dragTranslationX = 0
+        return token
+    }
+
+    public mutating func updateTranslation(_ translationX: Double) {
+        guard draggingTabID != nil else { return }
+        dragTranslationX = translationX
+    }
+
+    public mutating func endDrag(token: UUID? = nil) {
+        if let token, activeSessionToken != token {
+            return
+        }
+        draggingTabID = nil
+        activeSessionToken = nil
+        dragTranslationX = 0
+    }
+
+    public mutating func cancelAll() {
+        draggingTabID = nil
+        activeSessionToken = nil
+        dragTranslationX = 0
+    }
+
+    public mutating func reconcileTabs(_ validTabIDs: Set<String>) {
+        if let draggingTabID, !validTabIDs.contains(draggingTabID) {
+            cancelAll()
+        }
+    }
+
+    public func canAcceptDrop(isLocked: Bool, hasTabReorderPayload: Bool) -> Bool {
+        !isLocked && hasTabReorderPayload && draggingTabID != nil
+    }
+
+    public func resolvedMoveSourceTabID(
+        targetTabID: String,
+        isLocked: Bool,
+        hasTabReorderPayload: Bool
+    ) -> String? {
+        guard canAcceptDrop(isLocked: isLocked, hasTabReorderPayload: hasTabReorderPayload),
+              let sourceID = draggingTabID,
+              sourceID != targetTabID else {
+            return nil
+        }
+        return sourceID
+    }
+}
+
+// MARK: - Active Server Context Identity (Server Switch & Active URL Edit Wipe)
+
+/// Identifies the active server endpoint for a window (`profileID` + `urlString`) so both
+/// switching between profiles AND editing the active profile's URL trigger the exact same
+/// fail-closed memory wipe across tabs, scroll memory, and inspector stores (PA-445).
+public struct ActiveServerContextKey: Equatable, Hashable, Sendable {
+    public let profileID: UUID?
+    public let urlString: String?
+
+    public init(profileID: UUID?, urlString: String?) {
+        self.profileID = profileID
+        self.urlString = urlString
+    }
+
+    public static func requiresServerSwitchWipe(
+        from previous: ActiveServerContextKey,
+        to next: ActiveServerContextKey
+    ) -> Bool {
+        guard previous != next else { return false }
+        // Transitioning from no configured server (fresh onboarding) to the first server
+        // has no prior server session state to wipe.
+        if previous.profileID == nil && previous.urlString == nil {
+            return false
+        }
+        return previous.profileID != next.profileID || previous.urlString != next.urlString
+    }
+}
+

@@ -1228,7 +1228,14 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
                 appLock: appLock,
                 profile: profile,
                 request: artifactsReq,
-                onAskAgent: onAskAgent,
+                onAskAgent: { payload in
+                    let outcome = onAskAgent(payload)
+                    if presentationMode == .sheet,
+                       outcome == .deliveredToNativeComposer || outcome == .dispatchedToWebView {
+                        inspectorStore.closeInspector()
+                    }
+                    return outcome
+                },
                 isEmbeddedInInspector: true,
                 lockedTab: .artifacts,
                 externalRefreshToken: inspectorStore.diffAutoRefreshToken,

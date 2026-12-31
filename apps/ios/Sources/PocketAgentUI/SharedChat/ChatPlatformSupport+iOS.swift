@@ -640,6 +640,9 @@ private struct ChatIOSDropDelegate: DropDelegate {
 
     func validateDrop(info: DropInfo) -> Bool {
         guard isDropEnabled else { return false }
+        if info.hasItemsConforming(to: [IPadSessionTabDragPayload.utType]) {
+            return false
+        }
         return info.hasItemsConforming(to: acceptedUTTypes)
     }
 
@@ -663,8 +666,10 @@ private struct ChatIOSDropDelegate: DropDelegate {
 
     func performDrop(info: DropInfo) -> Bool {
         isTargeted = false
-        guard isDropEnabled else { return false }
-        let providers = info.itemProviders(for: acceptedUTTypes)
+        guard validateDrop(info: info) else { return false }
+        let providers = info.itemProviders(for: acceptedUTTypes).filter {
+            !$0.hasItemConformingToTypeIdentifier(IPadSessionTabDragPayload.typeIdentifier)
+        }
         guard !providers.isEmpty else { return false }
         let deliver = onDropValidated
         let allowed = isDropEnabled

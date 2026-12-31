@@ -731,9 +731,18 @@ public struct IPadWideShellView: View {
                 containerSize = size
                 sidebarVisibility.applyDockCapability(canDockSidebar: canDockSidebar)
                 reportDockedInset(containerSize: size)
-                if let existing = router.selectedTarget, !appLock.isLocked {
-                    if tabStore.activeTarget != existing {
-                        _ = tabStore.openPermanent(existing)
+                if !appLock.isLocked {
+                    if let existing = router.selectedTarget {
+                        if tabStore.activeTarget != existing {
+                            _ = tabStore.openPermanent(existing)
+                        }
+                    } else if !router.isShowingMissionControl,
+                              !isShowingFullWeb,
+                              let activeTabTarget = tabStore.activeTarget {
+                        // Reconcile after returning to Home in compact width and then
+                        // widening back to regular width so sidebar selection, toolbar
+                        // title, and detail content stay in sync (PA-445).
+                        router.selectNativeTarget(activeTabTarget)
                     }
                 }
             }

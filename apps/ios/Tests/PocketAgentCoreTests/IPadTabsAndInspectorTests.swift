@@ -4,7 +4,25 @@ import XCTest
 #if canImport(UIKit)
 @testable import PocketAgentUI
 import CoreGraphics
+import UniformTypeIdentifiers
 #endif
+
+private final class AtomicDeinitFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func mark() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+
+    var value: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+}
 
 @MainActor
 final class IPadTabsAndInspectorTests: XCTestCase {
@@ -22,7 +40,9 @@ final class IPadTabsAndInspectorTests: XCTestCase {
     private func makeTabStore(
         isLocked: Bool = false,
         maxConnectedTabs: Int = MacSessionTabLimits.defaultMaxConnectedTabs,
-        protectsActiveTurnDraftAndQueueFromEviction: Bool = true
+        protectsActiveTurnDraftAndQueueFromEviction: Bool = true,
+        enablesMacNativeChatOptIns: Bool = true,
+        chatServiceFactory: (@MainActor () -> NativeChatService)? = nil
     ) -> MacSessionTabStore {
         MacSessionTabStore(
             cookieProvider: StubCookieProvider(),
@@ -30,6 +50,8 @@ final class IPadTabsAndInspectorTests: XCTestCase {
             isLocked: isLocked,
             maxConnectedTabs: maxConnectedTabs,
             protectsActiveTurnDraftAndQueueFromEviction: protectsActiveTurnDraftAndQueueFromEviction,
+            enablesMacNativeChatOptIns: enablesMacNativeChatOptIns,
+            chatServiceFactory: chatServiceFactory,
             networkOnlineProvider: { true }
         )
     }
@@ -544,5 +566,306 @@ final class IPadTabsAndInspectorTests: XCTestCase {
         XCTAssertFalse(store.state.isConnected(targets[0].id), "Oldest tab evicts on Mac")
         // Draft remains safely preserved in shared promptQueueStore even after eviction.
         XCTAssertEqual(store.draftText(forProfileID: profileID, targetID: targets[0].id), "Mac draft on tab 1")
+    }
+
+    // MARK: - Round 2 Rework Tests (PA-445)
+
+    private func waitUntil(_ condition: () -> Bool) async {
+        for _ in 0..<50 {
+            if condition() { return }
+            await Task.yield()
+        }
+        for _ in 0..<50 {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+    }
+
+    func testEndedSessionSendDisabledOnIPhoneFallbackAndCompactIPadPooledIncludingWideToCompactAndEnabledOnMacWide() async throws {
+        let profile = try ServerProfile(
+            id: UUID(),
+            name: "Server A",
+            urlString: "https://server-a.example.com",
+            kind: .standalone
+        )
+        let endedTarget = FastPathTargetSelection.codingSession(
+            sessionID: "s-ended-r2",
+            hostID: nil,
+            title: "Ended Session",
+            agentDisplayName: "Claude Code",
+            cwd: "/workspace/pocketagent",
+            isLive: false,
+            skipPermissionsEnabled: true
+        )
+        let endedDetail = NativeChatSessionMetadata(
+            id: "s-ended-r2",
+            title: "Ended Session",
+            agent: "claude",
+            agentDisplayName: "Claude Code",
+            cwd: "/workspace/pocketagent",
+            status: "exited",
+            transport: "structured",
+            agentSessionId: "ag-resume-r2",
+            skipPermissionsEnabled: true
+        )
+
+        // 1. iPhone / fallback path (`enablesMacNativeChatOptIns: false`, `useTabPool: false`).
+        let iosService = ParityMockChatService()
+        iosService.sessionDetail = endedDetail
+        let iosTabStore = makeTabStore(
+            protectsActiveTurnDraftAndQueueFromEviction: true,
+            enablesMacNativeChatOptIns: false,
+            chatServiceFactory: { iosService }
+        )
+
+        let iphoneFallbackStore = iosTabStore.resolveChatStore(for: endedTarget, useTabPool: false)
+        XCTAssertTrue(iphoneFallbackStore === iosTabStore.fallbackChatStore)
+        XCTAssertFalse(iphoneFallbackStore.supportsInPlaceResume)
+        await iphoneFallbackStore.open(target: endedTarget, profile: profile)
+        await waitUntil { iphoneFallbackStore.sessionMetadata != nil }
+        iphoneFallbackStore.draftText = "Recovered draft on iPhone"
+        XCTAssertFalse(iphoneFallbackStore.sessionIsLive)
+        XCTAssertFalse(iphoneFallbackStore.canResumeInComposer)
+        XCTAssertFalse(iphoneFallbackStore.canSendCurrentDraft, "iPhone Send must stay disabled for ended sessions")
+        await iphoneFallbackStore.sendDraft(profile: profile)
+        XCTAssertTrue(iosService.resumePayloads.isEmpty, "iPhone fallback store must never resume ended sessions")
+
+        // 2. Compact iPad pooled path (`enablesMacNativeChatOptIns: false`, `useTabPool: true`).
+        iosTabStore.openPermanent(endedTarget)
+        let compactPooledStore = iosTabStore.resolveChatStore(for: endedTarget, useTabPool: true)
+        XCTAssertFalse(compactPooledStore === iosTabStore.fallbackChatStore)
+        XCTAssertFalse(compactPooledStore.supportsInPlaceResume)
+        await compactPooledStore.open(target: endedTarget, profile: profile)
+        await waitUntil { compactPooledStore.sessionMetadata != nil }
+        compactPooledStore.draftText = "Ask Agent draft on compact iPad"
+        XCTAssertFalse(compactPooledStore.canResumeInComposer)
+        XCTAssertFalse(compactPooledStore.canSendCurrentDraft, "Compact iPad pooled Send must stay disabled")
+        await compactPooledStore.sendDraft(profile: profile)
+        XCTAssertTrue(iosService.resumePayloads.isEmpty)
+
+        // 3. Wide iPad (`MacNativeChatView` opts in) -> enables in-place resume,
+        //    then wide -> compact (`NativeChatView` opts out) -> turns resume OFF again.
+        compactPooledStore.setMacNativeChatOptIns(true)
+        XCTAssertTrue(compactPooledStore.supportsInPlaceResume)
+        XCTAssertTrue(compactPooledStore.canResumeInComposer)
+        XCTAssertTrue(compactPooledStore.canSendCurrentDraft, "Wide iPad MacNativeChatView can resume ended sessions")
+
+        // Simulate wide -> compact layout transition mounting `NativeChatView`.
+        compactPooledStore.setMacNativeChatOptIns(false)
+        XCTAssertFalse(compactPooledStore.supportsInPlaceResume)
+        XCTAssertFalse(compactPooledStore.canResumeInComposer)
+        XCTAssertFalse(compactPooledStore.canSendCurrentDraft, "Wide -> compact transition must disable Send for ended sessions")
+        await compactPooledStore.sendDraft(profile: profile)
+        XCTAssertTrue(iosService.resumePayloads.isEmpty, "Compact iPad must not resume after wide -> compact")
+
+        // 4. Mac path (default `enablesMacNativeChatOptIns: true`) keeps in-place resume enabled.
+        let macService = ParityMockChatService()
+        macService.sessionDetail = endedDetail
+        let macTabStore = makeTabStore(
+            protectsActiveTurnDraftAndQueueFromEviction: false,
+            chatServiceFactory: { macService }
+        )
+        XCTAssertTrue(macTabStore.fallbackChatStore.supportsInPlaceResume)
+        macTabStore.openPermanent(endedTarget)
+        let macPooledStore = macTabStore.resolveChatStore(for: endedTarget, useTabPool: true)
+        XCTAssertTrue(macPooledStore.supportsInPlaceResume)
+        await macPooledStore.open(target: endedTarget, profile: profile)
+        await waitUntil { macPooledStore.sessionMetadata != nil }
+        macPooledStore.draftText = "Resume from Mac composer"
+        XCTAssertTrue(macPooledStore.canResumeInComposer)
+        XCTAssertTrue(macPooledStore.canSendCurrentDraft, "Mac path must still be able to resume ended sessions")
+        await macPooledStore.sendDraft(profile: profile)
+        XCTAssertEqual(macService.resumePayloads.count, 1)
+    }
+
+    func testPrivateTabReorderPayloadRejectedByChatDropPlainTextRejectedByTabDropAndCancelResetsState() async {
+        // 1. Private `.ownProcess` provider carries ONLY the custom UTI, never plain text.
+        let deinitFlag = AtomicDeinitFlag()
+        autoreleasepool {
+            let provider = IPadSessionTabDragPayload.makeOwnProcessItemProvider {
+                deinitFlag.mark()
+            }
+            XCTAssertEqual(provider.registeredTypeIdentifiers, [IPadSessionTabDragPayload.typeIdentifier])
+            XCTAssertTrue(provider.hasItemConformingToTypeIdentifier(IPadSessionTabDragPayload.typeIdentifier))
+            XCTAssertFalse(provider.hasItemConformingToTypeIdentifier("public.plain-text"))
+            XCTAssertFalse(provider.hasItemConformingToTypeIdentifier("public.text"))
+            XCTAssertFalse(provider.hasItemConformingToTypeIdentifier("public.url"))
+            XCTAssertFalse(provider.hasItemConformingToTypeIdentifier("public.image"))
+            XCTAssertFalse(provider.hasItemConformingToTypeIdentifier("com.adobe.pdf"))
+            XCTAssertTrue(DropPayloadValidator.isInternalTabReorderPayload(
+                registeredTypeIdentifiers: provider.registeredTypeIdentifiers
+            ))
+
+            // Even if a candidate somehow slipped through, DropPayloadValidator drops it.
+            let batch = DropPayloadValidator.validate(candidates: [
+                RawDropCandidate(
+                    kind: .text,
+                    mimeType: "text/plain",
+                    registeredTypeIdentifiers: [IPadSessionTabDragPayload.typeIdentifier],
+                    text: "pa-tab-reorder"
+                ),
+            ])
+            XCTAssertTrue(batch.items.isEmpty)
+        }
+        // Releasing the provider (as UIKit does on drag cancel) immediately invokes cleanup.
+        XCTAssertTrue(deinitFlag.value, "Provider deinit must trigger cancel cleanup")
+
+        #if canImport(UIKit)
+        // Verify UTType does not conform to any chat drop type and DropTargetController rejects it.
+        XCTAssertFalse(IPadSessionTabDragPayload.utType.conforms(to: .plainText))
+        XCTAssertFalse(IPadSessionTabDragPayload.utType.conforms(to: .text))
+        XCTAssertFalse(IPadSessionTabDragPayload.utType.conforms(to: .url))
+        XCTAssertFalse(IPadSessionTabDragPayload.utType.conforms(to: .image))
+        XCTAssertFalse(IPadSessionTabDragPayload.utType.conforms(to: .pdf))
+
+        let uiProvider = IPadSessionTabDragPayload.makeOwnProcessItemProvider {}
+        let extracted = await DropTargetController.extractValidatedBatch(
+            from: [uiProvider],
+            isAllowed: { true }
+        )
+        XCTAssertTrue(extracted?.items.isEmpty ?? true, "Chat/WebView drop must never accept tab reorder payload")
+        #endif
+
+        // 2. Drag state rejects plain-text drags, accepts valid tab drags, and resets on cancel.
+        var dragState = IPadTabReorderDragState()
+        let token1 = dragState.beginDrag(tabID: "tab-1", isLocked: false)
+        XCTAssertNotNil(token1)
+        XCTAssertEqual(dragState.draggingTabID, "tab-1")
+
+        // Plain-text drag over tab bar (`hasTabReorderPayload == false`) must NOT reorder tabs.
+        XCTAssertFalse(dragState.canAcceptDrop(isLocked: false, hasTabReorderPayload: false))
+        XCTAssertNil(dragState.resolvedMoveSourceTabID(
+            targetTabID: "tab-2",
+            isLocked: false,
+            hasTabReorderPayload: false
+        ))
+
+        // Valid tab-reorder payload reorders when unlocked, blocked when locked.
+        XCTAssertTrue(dragState.canAcceptDrop(isLocked: false, hasTabReorderPayload: true))
+        XCTAssertEqual(
+            dragState.resolvedMoveSourceTabID(
+                targetTabID: "tab-2",
+                isLocked: false,
+                hasTabReorderPayload: true
+            ),
+            "tab-1"
+        )
+        XCTAssertFalse(dragState.canAcceptDrop(isLocked: true, hasTabReorderPayload: true))
+        XCTAssertNil(dragState.resolvedMoveSourceTabID(
+            targetTabID: "tab-2",
+            isLocked: true,
+            hasTabReorderPayload: true
+        ))
+
+        // Cancel via provider deinit token clears dragging state cleanly.
+        dragState.updateTranslation(18)
+        dragState.endDrag(token: token1)
+        XCTAssertNil(dragState.draggingTabID)
+        XCTAssertNil(dragState.activeSessionToken)
+        XCTAssertEqual(dragState.dragTranslationX, 0)
+
+        // Stale token from an earlier drag never clobbers a newer drag.
+        let token2 = dragState.beginDrag(tabID: "tab-3", isLocked: false)
+        dragState.endDrag(token: token1)
+        XCTAssertEqual(dragState.draggingTabID, "tab-3")
+        dragState.reconcileTabs(["tab-1", "tab-2"])
+        XCTAssertNil(dragState.draggingTabID, "Removing the dragged tab must reset drag state")
+        _ = token2
+    }
+
+    func testActiveServerURLEditTriggersFullWipeOfTabsScrollMemoryAndInspector() {
+        let profileA = UUID()
+        let profileB = UUID()
+
+        // Fresh onboarding (nil -> first server) does not trigger a wipe.
+        XCTAssertFalse(ActiveServerContextKey.requiresServerSwitchWipe(
+            from: ActiveServerContextKey(profileID: nil, urlString: nil),
+            to: ActiveServerContextKey(profileID: profileA, urlString: "https://a.example.com")
+        ))
+        // Unchanged profile + URL does not trigger a wipe.
+        XCTAssertFalse(ActiveServerContextKey.requiresServerSwitchWipe(
+            from: ActiveServerContextKey(profileID: profileA, urlString: "https://a.example.com"),
+            to: ActiveServerContextKey(profileID: profileA, urlString: "https://a.example.com")
+        ))
+        // Editing the active server's URL (same profileID, new URL) MUST trigger the full wipe.
+        let beforeEdit = ActiveServerContextKey(profileID: profileA, urlString: "https://old.example.com")
+        let afterEdit = ActiveServerContextKey(profileID: profileA, urlString: "https://new.example.com")
+        XCTAssertTrue(ActiveServerContextKey.requiresServerSwitchWipe(from: beforeEdit, to: afterEdit))
+        // Switching profiles or deleting the last profile also triggers the wipe.
+        XCTAssertTrue(ActiveServerContextKey.requiresServerSwitchWipe(
+            from: beforeEdit,
+            to: ActiveServerContextKey(profileID: profileB, urlString: "https://b.example.com")
+        ))
+        XCTAssertTrue(ActiveServerContextKey.requiresServerSwitchWipe(
+            from: beforeEdit,
+            to: ActiveServerContextKey(profileID: nil, urlString: nil)
+        ))
+
+        // Populate tabs, draft, terminal scrollback, scroll memory, and inspector state, then wipe.
+        let tabStore = makeTabStore(enablesMacNativeChatOptIns: false)
+        let chatTarget = codingTarget("s-old-server")
+        let termTarget = terminalTarget("sh-old-server")
+        tabStore.openPermanent(chatTarget)
+        tabStore.openPermanent(termTarget)
+        tabStore.prefillDraftInMemory("Sensitive old server draft", profileID: profileA, targetID: chatTarget.id)
+        let termStore = tabStore.terminalStore(for: termTarget.id)
+        termStore.engine.feed("old-server-secret-output\r\n")
+
+        let inspectorPrefs = WorkspaceSplitPreferencesStore(
+            defaults: UserDefaults(suiteName: "test-url-edit-\(UUID().uuidString)")!
+        )
+        let inspectorStore = WorkspaceInspectorStore(preferences: inspectorPrefs)
+        inspectorStore.openInspector(tab: .code, isLocked: false)
+        inspectorStore.openCodeFile("src/secret.swift", isLocked: false)
+
+        #if canImport(UIKit)
+        let scrollMemory = NativeChatScrollMemory()
+        scrollMemory.save(anchorID: "event-42", for: chatTarget.id)
+        scrollMemory.save(
+            tabScrollState: MacTabScrollState(scrollOffsetY: 320, isPinnedToBottom: false),
+            for: chatTarget.id
+        )
+        #endif
+
+        if ActiveServerContextKey.requiresServerSwitchWipe(from: beforeEdit, to: afterEdit) {
+            tabStore.handleServerSwitched()
+            #if canImport(UIKit)
+            scrollMemory.clearAll()
+            #endif
+            inspectorStore.clearTransientState()
+        }
+
+        XCTAssertTrue(tabStore.state.tabs.isEmpty)
+        XCTAssertNil(tabStore.activeTarget)
+        XCTAssertNil(tabStore.draftText(forProfileID: profileA, targetID: chatTarget.id))
+        XCTAssertTrue(termStore.engine.exportRecentPlainText(maxLines: 50, maxChars: 4_096).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        #if canImport(UIKit)
+        XCTAssertNil(scrollMemory.anchorID(for: chatTarget.id))
+        XCTAssertNil(scrollMemory.tabScrollState(for: chatTarget.id))
+        #endif
+        XCTAssertFalse(inspectorStore.isInspectorOpen)
+        XCTAssertNil(inspectorStore.pendingCodeFilePath)
+    }
+
+    func testSetLockedFalseAndSetAuthenticatedTrueForwardToPooledStores() {
+        let store = makeTabStore(isLocked: false, enablesMacNativeChatOptIns: false)
+        let chatTarget = codingTarget("s-pool-auth")
+        let termTarget = terminalTarget("sh-pool-auth")
+        store.openPermanent(chatTarget)
+        store.openPermanent(termTarget)
+
+        let pooledChat = store.chatStore(for: chatTarget.id)
+        let pooledTerm = store.terminalStore(for: termTarget.id)
+
+        // Simulate a pooled store whose lock/auth flag diverged, then verify forwarding clears it.
+        pooledChat.setLocked(true)
+        pooledTerm.setLocked(true)
+        store.setLocked(false)
+        XCTAssertFalse(pooledChat.isLocked, "setLocked(false) must reach pooled chat stores")
+        XCTAssertFalse(pooledTerm.isLocked, "setLocked(false) must reach pooled terminal stores")
+
+        pooledChat.setAuthenticated(false)
+        store.setAuthenticated(true)
+        XCTAssertFalse(pooledChat.requiresWebLogin)
     }
 }
