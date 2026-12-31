@@ -64,6 +64,8 @@ public final class MacSessionTabStore: ObservableObject {
 
     private let cookieProvider: any SessionCookieProvider
     private let offlineNotesCache: OfflineNotesCache
+    private let chatServiceFactory: (@MainActor () -> NativeChatService)?
+    private let terminalServiceFactory: (@MainActor () -> NativeTerminalService)?
     private let networkOnlineProvider: @MainActor () -> Bool
 
     private var isAuthenticated: Bool = true
@@ -99,11 +101,15 @@ public final class MacSessionTabStore: ObservableObject {
         isLocked: Bool,
         maxConnectedTabs: Int = MacSessionTabLimits.defaultMaxConnectedTabs,
         protectsActiveTurnDraftAndQueueFromEviction: Bool = true,
+        chatServiceFactory: (@MainActor () -> NativeChatService)? = nil,
+        terminalServiceFactory: (@MainActor () -> NativeTerminalService)? = nil,
         networkOnlineProvider: @escaping @MainActor () -> Bool
     ) {
         self.cookieProvider = cookieProvider
         self.offlineNotesCache = offlineNotesCache
         self.protectsActiveTurnDraftAndQueueFromEviction = protectsActiveTurnDraftAndQueueFromEviction
+        self.chatServiceFactory = chatServiceFactory
+        self.terminalServiceFactory = terminalServiceFactory
         self.networkOnlineProvider = networkOnlineProvider
         self.state = MacSessionTabState(maxConnectedTabs: maxConnectedTabs, isLocked: isLocked)
         let queueStore = NativePromptQueueStore()
@@ -111,7 +117,7 @@ public final class MacSessionTabStore: ObservableObject {
         self.promptQueueStore = queueStore
 
         let chat = NativeChatStore(
-            service: NativeChatClient(cookieProvider: cookieProvider),
+            service: chatServiceFactory?() ?? NativeChatClient(cookieProvider: cookieProvider),
             promptQueueStore: queueStore
         )
         chat.supportsInPlaceResume = true
@@ -125,7 +131,7 @@ public final class MacSessionTabStore: ObservableObject {
         self.fallbackChatStore = chat
 
         let terminal = NativeTerminalStore(
-            service: NativeTerminalClient(cookieProvider: cookieProvider)
+            service: terminalServiceFactory?() ?? NativeTerminalClient(cookieProvider: cookieProvider)
         )
         terminal.setLocked(isLocked)
         terminal.configureNetworkOnlineProvider(networkOnlineProvider)
@@ -219,6 +225,84 @@ public final class MacSessionTabStore: ObservableObject {
 
     public func docWorkspacesStore(for tabID: String) -> NativeDocWorkspacesStore {
         docWorkspacesStores[tabID] ?? ensureDocWorkspacesStore(for: tabID)
+    }
+
+    // MARK: - Pre-Render Store Resolution (iPhone Non-Pooled vs iPad Pooled)
+
+    /// Resolves the `NativeChatStore` for `target` **before** a detail view's first render.
+    /// - When `useTabPool == false` (iPhone): always returns `fallbackChatStore`, keeping
+    ///   iPhone's single-store behavior untouched.
+    /// - When `useTabPool == true` (iPad wide & compact): resolves or creates the per-target
+    ///   pooled store immediately by `target.id` so the first render binds the exact store
+    ///   that `openPreview`/`openPermanent` will activate (preventing first-open blank chats).
+    public func resolveChatStore(
+        for target: FastPathTargetSelection?,
+        useTabPool: Bool
+    ) -> NativeChatStore {
+        guard useTabPool else { return fallbackChatStore }
+        guard let target else { return activeChatStore }
+        switch target {
+        case .plannerChat, .codingSession, .conversation:
+            return chatStore(for: target.id)
+        case .terminalSession, .notesVault, .docWorkspace:
+            return activeChatStore
+        }
+    }
+
+    public func resolveTerminalStore(
+        for target: FastPathTargetSelection?,
+        useTabPool: Bool
+    ) -> NativeTerminalStore {
+        guard useTabPool else { return fallbackTerminalStore }
+        guard let target else { return activeTerminalStore }
+        switch target {
+        case .terminalSession:
+            return terminalStore(for: target.id)
+        case .plannerChat, .codingSession, .conversation, .notesVault, .docWorkspace:
+            return activeTerminalStore
+        }
+    }
+
+    public func resolveNotesStore(
+        for target: FastPathTargetSelection?,
+        useTabPool: Bool
+    ) -> NativeNotesBrowserStore {
+        guard useTabPool else { return fallbackNotesStore }
+        guard let target else { return activeNotesStore }
+        switch target {
+        case .notesVault:
+            return notesStore(for: target.id)
+        case .plannerChat, .codingSession, .conversation, .terminalSession, .docWorkspace:
+            return activeNotesStore
+        }
+    }
+
+    public func resolveAnnotationsStore(
+        for target: FastPathTargetSelection?,
+        useTabPool: Bool
+    ) -> NativeAnnotationsStore {
+        guard useTabPool else { return fallbackAnnotationsStore }
+        guard let target else { return activeAnnotationsStore }
+        switch target {
+        case .notesVault:
+            return annotationsStore(for: target.id)
+        case .plannerChat, .codingSession, .conversation, .terminalSession, .docWorkspace:
+            return activeAnnotationsStore
+        }
+    }
+
+    public func resolveDocWorkspacesStore(
+        for target: FastPathTargetSelection?,
+        useTabPool: Bool
+    ) -> NativeDocWorkspacesStore {
+        guard useTabPool else { return fallbackDocWorkspacesStore }
+        guard let target else { return activeDocWorkspacesStore }
+        switch target {
+        case .docWorkspace:
+            return docWorkspacesStore(for: target.id)
+        case .plannerChat, .codingSession, .conversation, .terminalSession, .notesVault:
+            return activeDocWorkspacesStore
+        }
     }
 
     /// Live status observed directly from a connected store so tabs reflect active
@@ -550,9 +634,19 @@ public final class MacSessionTabStore: ObservableObject {
         _ text: String,
         profileID: UUID,
         targetID: String,
-        attachmentIDs: [String] = []
+        attachmentIDs: [String] = [],
+        useTabPool: Bool = true
     ) {
         guard !state.isLocked, AppLockPolicy.allowsFastPathNetworkActivity(isLocked: state.isLocked) else {
+            return
+        }
+        guard useTabPool else {
+            fallbackChatStore.queueInitialPromptForLaunch(
+                text,
+                profileID: profileID,
+                targetID: targetID,
+                attachmentIDs: attachmentIDs
+            )
             return
         }
         if let existing = chatStores[targetID] {
@@ -570,9 +664,14 @@ public final class MacSessionTabStore: ObservableObject {
     public func prefillDraftInMemory(
         _ text: String,
         profileID: UUID,
-        targetID: String
+        targetID: String,
+        useTabPool: Bool = true
     ) {
         guard !state.isLocked else { return }
+        guard useTabPool else {
+            fallbackChatStore.prefillDraftInMemory(text, profileID: profileID, targetID: targetID)
+            return
+        }
         if let existing = chatStores[targetID] {
             existing.prefillDraftInMemory(text, profileID: profileID, targetID: targetID)
         } else {
@@ -664,9 +763,19 @@ public final class MacSessionTabStore: ObservableObject {
         profileID: UUID,
         targetID: String,
         turnIndex: Int?,
-        eventID: String?
+        eventID: String?,
+        useTabPool: Bool = true
     ) {
         guard !state.isLocked else { return }
+        guard useTabPool else {
+            fallbackChatStore.requestJumpToTurn(
+                profileID: profileID,
+                targetID: targetID,
+                turnIndex: turnIndex,
+                eventID: eventID
+            )
+            return
+        }
         if let existing = chatStores[targetID] {
             existing.requestJumpToTurn(
                 profileID: profileID,
@@ -698,14 +807,15 @@ public final class MacSessionTabStore: ObservableObject {
 
     public func handleSceneDidBecomeActive(profile: ServerProfile?) {
         guard !state.isLocked else { return }
+        fallbackChatStore.handleSceneDidBecomeActive(profile: profile)
         for store in chatStores.values {
             store.handleSceneDidBecomeActive(profile: profile)
         }
     }
 
     public func handleNetworkPathChanged(isOnline: Bool, profile: ServerProfile?) {
-        fallbackChatStore.recordNetworkReachability(isOnline: isOnline)
-        fallbackTerminalStore.recordNetworkReachability(isOnline: isOnline)
+        fallbackChatStore.handleNetworkPathChanged(isOnline: isOnline, profile: profile)
+        fallbackTerminalStore.handleNetworkPathChanged(isOnline: isOnline, profile: profile)
         for store in chatStores.values {
             store.handleNetworkPathChanged(isOnline: isOnline, profile: profile)
         }
@@ -730,7 +840,7 @@ public final class MacSessionTabStore: ObservableObject {
         noteEditorStore: NativeNoteEditorStore
     ) async {
         guard !state.isLocked else { return }
-        for store in notesStores.values where store.isOfflineMode {
+        for store in allNotesStores where store.isOfflineMode {
             guard let vault = store.activeVault,
                   !(noteEditorStore.hasUnsavedChanges
                     && noteEditorStore.vaultID == vault.vaultID
@@ -925,7 +1035,7 @@ public final class MacSessionTabStore: ObservableObject {
             return existing
         }
         let store = NativeChatStore(
-            service: NativeChatClient(cookieProvider: cookieProvider),
+            service: chatServiceFactory?() ?? NativeChatClient(cookieProvider: cookieProvider),
             promptQueueStore: promptQueueStore
         )
         store.supportsInPlaceResume = true
@@ -1031,7 +1141,7 @@ public final class MacSessionTabStore: ObservableObject {
             return existing
         }
         let store = NativeTerminalStore(
-            service: NativeTerminalClient(cookieProvider: cookieProvider)
+            service: terminalServiceFactory?() ?? NativeTerminalClient(cookieProvider: cookieProvider)
         )
         store.setLocked(state.isLocked)
         store.setAuthenticated(isAuthenticated)
@@ -1165,38 +1275,48 @@ private final class MacTabChromeSignatureBox<Value: Equatable> {
 /// Lightweight chrome-only fingerprint for pooled `NativeChatStore`s so high-frequency
 /// streaming tokens (`streamTick` / `timeline` text deltas) and composer keystrokes
 /// (`draftText`) do not trigger outer shell, toolbar, or tab-bar re-renders when up to
-/// 10 tabs are open (PA-446).
-private struct MacTabChatChromeSignature: Equatable, Sendable {
-    let targetID: String?
-    let isStreaming: Bool
-    let pendingApprovalsCount: Int
-    let pendingBrowserHelpsCount: Int
-    let isConnectedStream: Bool
-    let isReconnecting: Bool
-    let sessionIsLive: Bool
-    let isLoadingHistory: Bool
-    let isStoppingSession: Bool
-    let isResumingSession: Bool
-    let sessionMetadata: NativeChatSessionMetadata?
-    let plannerMetadata: NativeChatPlannerMetadata?
-    let effectiveModeID: String?
-    let availableModesCount: Int
-    let availableModelsCount: Int
-    let activeModelID: String?
-    let sharedBrowser: NativeChatSharedBrowserScope?
-    let artifactsSupported: Bool
-    let artifactsTotalCount: Int
-    let primaryArtifactCount: Int
-    let observedSpendSummary: NativeUsageSpendBreakdown?
-    let hasTimelineItems: Bool
-    let contextUsage: NativeContextUsage?
-    let backgroundTasksCount: Int
-    let touchedFilesCount: Int
-    let attachedDocWorkspace: NativeChatAttachedDocWorkspace?
-    let effectiveRateLimit: NativeRateLimitInfo?
+/// 10 tabs are open, while every property read by the Info inspector, Mac/iPad toolbar,
+/// and menus stays strictly up to date (PA-446).
+public struct MacTabChatChromeSignature: Equatable, Sendable {
+    public let targetID: String?
+    public let isStreaming: Bool
+    public let pendingApprovalsCount: Int
+    public let pendingBrowserHelpsCount: Int
+    public let isConnectedStream: Bool
+    public let isReconnecting: Bool
+    public let sessionIsLive: Bool
+    public let isLoadingHistory: Bool
+    public let isStoppingSession: Bool
+    public let isResumingSession: Bool
+    public let isSchedulingRateLimitContinue: Bool
+    public let isCancellingWakeTimer: Bool
+    public let isUpdatingDocWorkspace: Bool
+    public let sessionMetadata: NativeChatSessionMetadata?
+    public let plannerMetadata: NativeChatPlannerMetadata?
+    public let effectiveModeID: String?
+    public let availableModes: [NativeAgentModeInfo]
+    public let availableModels: [NativeChatModelInfo]
+    public let activeModelID: String?
+    public let sharedBrowser: NativeChatSharedBrowserScope?
+    public let artifactsSupported: Bool
+    public let artifactsTotalCount: Int
+    public let primaryArtifactCount: Int
+    public let observedSpendSummary: NativeUsageSpendBreakdown?
+    public let hasTimelineItems: Bool
+    public let contextUsage: NativeContextUsage?
+    public let backgroundTasks: [NativeChatBackgroundTaskItem]
+    public let touchedFiles: [String]
+    public let attachedDocWorkspace: NativeChatAttachedDocWorkspace?
+    public let docWorkspaces: [NativeChatAttachedDocWorkspace]
+    public let attachedDocWorkspaceFileCount: Int
+    public let geminiLiveStatus: NativeChatGeminiLiveStatus
+    public let effectiveRateLimit: NativeRateLimitInfo?
+    public let sessionStatusBadge: NativeChatSessionStatusBadge
+    public let connectionBadgeState: NativeChatConnectionBadgeState
+    public let turnChangedFilesByFooterID: [String: NativeTurnChangedFileRecord]
 
     @MainActor
-    init(store: NativeChatStore) {
+    public init(store: NativeChatStore) {
         self.targetID = store.target?.id
         self.isStreaming = store.isStreaming
         self.pendingApprovalsCount = store.pendingApprovals.count
@@ -1207,11 +1327,14 @@ private struct MacTabChatChromeSignature: Equatable, Sendable {
         self.isLoadingHistory = store.isLoadingHistory
         self.isStoppingSession = store.isStoppingSession
         self.isResumingSession = store.isResumingSession
+        self.isSchedulingRateLimitContinue = store.isSchedulingRateLimitContinue
+        self.isCancellingWakeTimer = store.isCancellingWakeTimer
+        self.isUpdatingDocWorkspace = store.isUpdatingDocWorkspace
         self.sessionMetadata = store.sessionMetadata
         self.plannerMetadata = store.plannerMetadata
         self.effectiveModeID = store.effectiveModeID
-        self.availableModesCount = store.availableModes.count
-        self.availableModelsCount = store.availableModels.count
+        self.availableModes = store.availableModes
+        self.availableModels = store.availableModels
         self.activeModelID = store.activeModelID
         self.sharedBrowser = store.sharedBrowser
         self.artifactsSupported = store.artifactsSupported
@@ -1220,34 +1343,60 @@ private struct MacTabChatChromeSignature: Equatable, Sendable {
         self.observedSpendSummary = store.observedSpendSummary
         self.hasTimelineItems = !store.timeline.isEmpty
         self.contextUsage = store.contextUsage
-        self.backgroundTasksCount = store.backgroundTasks.count
-        self.touchedFilesCount = store.touchedFiles.count
+        self.backgroundTasks = store.backgroundTasks
+        self.touchedFiles = store.touchedFiles
         self.attachedDocWorkspace = store.attachedDocWorkspace
+        self.docWorkspaces = store.docWorkspaces
+        self.attachedDocWorkspaceFileCount = store.attachedDocWorkspaceFileCount
+        self.geminiLiveStatus = store.geminiLiveStatus
         self.effectiveRateLimit = store.effectiveRateLimit
+        self.sessionStatusBadge = store.sessionStatusBadge
+        self.connectionBadgeState = store.connectionBadgeState
+        self.turnChangedFilesByFooterID = store.turnChangedFilesByFooterID
     }
 }
 
 /// Lightweight chrome-only fingerprint for pooled `NativeTerminalStore`s so 60-120 Hz
-/// PTY `bufferRevision` updates never re-render the outer shell or tab strip (PA-446).
-private struct MacTabTerminalChromeSignature: Equatable, Sendable {
-    let activeSessionID: String?
-    let title: String
-    let cwd: String
-    let sessionStatus: String
-    let isStopping: Bool
-    let skipPermissionsEnabled: Bool
-    let isSelectionModeActive: Bool
-    let connectionState: NativeTerminalConnectionState
+/// PTY `bufferRevision` updates never re-render the outer shell or tab strip, while
+/// every property read by the Mac/iPad toolbar, menus (including `"Text Size (cols×rows)"`),
+/// and Info tab stays strictly up to date (PA-446).
+public struct MacTabTerminalChromeSignature: Equatable, Sendable {
+    public let activeSessionID: String?
+    public let activeHostID: String?
+    public let title: String
+    public let agentDisplayName: String
+    public let cwd: String
+    public let sessionStatus: String
+    public let isSessionAlive: Bool
+    public let exitCode: Int?
+    public let exitSignal: Int?
+    public let isStopping: Bool
+    public let skipPermissionsEnabled: Bool
+    public let isSelectionModeActive: Bool
+    public let connectionState: NativeTerminalConnectionState
+    public let cols: Int
+    public let rows: Int
+    public let adopted: Bool
+    public let takeOverAdoptedSize: Bool
 
     @MainActor
-    init(store: NativeTerminalStore) {
+    public init(store: NativeTerminalStore) {
         self.activeSessionID = store.activeSessionID
+        self.activeHostID = store.activeHostID
         self.title = store.title
+        self.agentDisplayName = store.agentDisplayName
         self.cwd = store.cwd
         self.sessionStatus = store.sessionStatus
+        self.isSessionAlive = store.isSessionAlive
+        self.exitCode = store.exitCode
+        self.exitSignal = store.exitSignal
         self.isStopping = store.isStopping
         self.skipPermissionsEnabled = store.skipPermissionsEnabled
         self.isSelectionModeActive = store.isSelectionModeActive
         self.connectionState = store.connectionState
+        self.cols = store.cols
+        self.rows = store.rows
+        self.adopted = store.adopted
+        self.takeOverAdoptedSize = store.takeOverAdoptedSize
     }
 }

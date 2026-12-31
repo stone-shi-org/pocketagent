@@ -323,7 +323,7 @@ public struct NativeChatView: View {
             }
         }
         .accessibilityIdentifier("nativeChat.view")
-        .task(id: target.id) {
+        .task(id: "\(ObjectIdentifier(chatStore)):\(profile.id.uuidString):\(target.id)") {
             speechRecognizer.onTranscriptChanged = { recognized, _ in
                 guard !appLock.isLocked else { return }
                 chatStore.draftText = OnDeviceSpeechPolicy.mergeDictatedText(

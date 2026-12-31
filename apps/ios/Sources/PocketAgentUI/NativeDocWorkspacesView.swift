@@ -139,7 +139,7 @@ public struct NativeDocWorkspacesView: View {
         }
         .preferredColorScheme(isEmbeddedInWideFrame ? nil : .light)
         .accessibilityIdentifier("docWorkspaces.browserView")
-        .task(id: "\(profile.id.uuidString):\(hostID ?? "local"):\(workspaceID)") {
+        .task(id: "\(ObjectIdentifier(docsStore)):\(profile.id.uuidString):\(hostID ?? "local"):\(workspaceID)") {
             guard !appLock.isLocked else { return }
             await docsStore.openWorkspace(
                 profile: profile,

@@ -235,14 +235,24 @@ public struct IPadWideShellView: View {
 
     // MARK: - Active Pooled Stores (Driven by Shared `MacSessionTabStore`)
 
-    private var chatStore: NativeChatStore { tabStore.activeChatStore }
-    private var notesStore: NativeNotesBrowserStore { tabStore.activeNotesStore }
-    private var annotationsStore: NativeAnnotationsStore { tabStore.activeAnnotationsStore }
-    private var docWorkspacesStore: NativeDocWorkspacesStore { tabStore.fallbackDocWorkspacesStore }
-    private var terminalStore: NativeTerminalStore { tabStore.activeTerminalStore }
-
     private var activeNativeTarget: FastPathTargetSelection? {
         tabStore.activeTarget ?? router.selectedTarget
+    }
+
+    private var chatStore: NativeChatStore {
+        tabStore.resolveChatStore(for: activeNativeTarget, useTabPool: true)
+    }
+    private var notesStore: NativeNotesBrowserStore {
+        tabStore.resolveNotesStore(for: activeNativeTarget, useTabPool: true)
+    }
+    private var annotationsStore: NativeAnnotationsStore {
+        tabStore.resolveAnnotationsStore(for: activeNativeTarget, useTabPool: true)
+    }
+    private var docWorkspacesStore: NativeDocWorkspacesStore {
+        tabStore.resolveDocWorkspacesStore(for: activeNativeTarget, useTabPool: true)
+    }
+    private var terminalStore: NativeTerminalStore {
+        tabStore.resolveTerminalStore(for: activeNativeTarget, useTabPool: true)
     }
 
     // MARK: - Derived Toolbar & Surface State (Driven by `MacToolbarModel`)
@@ -2031,10 +2041,10 @@ public struct IPadWideShellView: View {
             currentModeLabel: isLiveActiveChat ? (chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID) : nil,
             canChangeMode: isLiveActiveChat && chatStore.isConnectedStream && chatStore.sessionIsLive,
             skipPermissionsEnabled: chatStore.sessionMetadata?.skipPermissionsEnabled == true,
-            isSchedulingRateLimitContinue: isSchedulingRateLimitContinue,
+            isSchedulingRateLimitContinue: isSchedulingRateLimitContinue || chatStore.isSchedulingRateLimitContinue,
             rateLimitScheduledSuccess: rateLimitScheduledSuccess,
-            isCancellingWakeTimer: isCancellingWakeTimer,
-            isUpdatingDocWorkspace: isUpdatingDocWorkspace,
+            isCancellingWakeTimer: isCancellingWakeTimer || chatStore.isCancellingWakeTimer,
+            isUpdatingDocWorkspace: isUpdatingDocWorkspace || chatStore.isUpdatingDocWorkspace,
             onPickAgentMode: isLiveActiveChat ? { modeID in
                 Task {
                     await chatStore.setAgentMode(modeID, profile: profile)

@@ -558,6 +558,12 @@ public struct NativeTerminalView: View {
         .onAppear {
             attachIfUnlocked()
         }
+        .onChange(of: ObjectIdentifier(terminalStore)) { _, _ in
+            attachIfUnlocked()
+        }
+        .onChange(of: profile.id) { _, _ in
+            attachIfUnlocked()
+        }
         .onChange(of: sessionID) { _, _ in
             attachIfUnlocked()
         }

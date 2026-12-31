@@ -232,12 +232,44 @@ public struct RootShellView: View {
     @State private var wideIPadDockedTrailingInset: CGFloat = 0
     @State private var wideIPadKeyCommand: IPadWideShellKeyCommand?
 
-    // Convenience accessors delegating to the per-window `sessionTabStore`.
-    private var nativeChatStore: NativeChatStore { sessionTabStore.activeChatStore }
-    private var nativeNotesStore: NativeNotesBrowserStore { sessionTabStore.activeNotesStore }
-    private var nativeTerminalStore: NativeTerminalStore { sessionTabStore.activeTerminalStore }
-    private var annotationsStore: NativeAnnotationsStore { sessionTabStore.activeAnnotationsStore }
-    private var docWorkspacesStore: NativeDocWorkspacesStore { sessionTabStore.fallbackDocWorkspacesStore }
+    /// Only iPad uses the multi-tab `MacSessionTabStore` pool; iPhone keeps the
+    /// single non-pooled `fallback*Store` instances so iPhone behavior stays unchanged.
+    private var usesSessionTabPool: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad
+    }
+
+    // Resolve per-target pooled stores BEFORE the first render on iPad (wide & compact)
+    // and always return the non-pooled fallback stores on iPhone (PA-446).
+    private var nativeChatStore: NativeChatStore {
+        sessionTabStore.resolveChatStore(
+            for: fastPathRouter.selectedTarget,
+            useTabPool: usesSessionTabPool
+        )
+    }
+    private var nativeNotesStore: NativeNotesBrowserStore {
+        sessionTabStore.resolveNotesStore(
+            for: fastPathRouter.selectedTarget,
+            useTabPool: usesSessionTabPool
+        )
+    }
+    private var nativeTerminalStore: NativeTerminalStore {
+        sessionTabStore.resolveTerminalStore(
+            for: fastPathRouter.selectedTarget,
+            useTabPool: usesSessionTabPool
+        )
+    }
+    private var annotationsStore: NativeAnnotationsStore {
+        sessionTabStore.resolveAnnotationsStore(
+            for: fastPathRouter.selectedTarget,
+            useTabPool: usesSessionTabPool
+        )
+    }
+    private var docWorkspacesStore: NativeDocWorkspacesStore {
+        sessionTabStore.resolveDocWorkspacesStore(
+            for: fastPathRouter.selectedTarget,
+            useTabPool: usesSessionTabPool
+        )
+    }
 
     public init(
         store: ServerStore,
@@ -1193,14 +1225,15 @@ public struct RootShellView: View {
                             isMultiWindowSupported: isMultiWindowSupported,
                             scrollMemory: UIDevice.current.userInterfaceIdiom == .pad ? chatScrollMemory : nil,
                             shouldKeepChatStreamOnDisappear: { targetID in
-                                fastPathRouter.selectedTarget?.id == targetID
+                                let stillSelected = fastPathRouter.selectedTarget?.id == targetID
+                                let stillConnectedTab = usesSessionTabPool && sessionTabStore.state.isConnected(targetID)
+                                return (stillSelected || stillConnectedTab)
                                     && !appLock.isLocked
                                     && fastPathRouter.shouldShowNativeSurface
                             },
                             shouldKeepTerminalConnectionOnDisappear: { targetID in
-                                let isPad = UIDevice.current.userInterfaceIdiom == .pad
                                 let stillSelected = fastPathRouter.selectedTarget?.id == targetID
-                                let stillConnectedTab = isPad && sessionTabStore.state.isConnected(targetID)
+                                let stillConnectedTab = usesSessionTabPool && sessionTabStore.state.isConnected(targetID)
                                 return (stillSelected || stillConnectedTab)
                                     && !appLock.isLocked
                                     && fastPathRouter.shouldShowNativeSurface
@@ -2083,10 +2116,11 @@ public struct RootShellView: View {
                 : currentSceneActions
         )
         .onChange(of: fastPathRouter.selectedTarget) { _, newTarget in
-            // Keep `sessionTabStore` aligned even when navigating in compact/narrow iPad
+            // Keep `sessionTabStore` aligned when navigating in compact/narrow iPad
             // Split View or Slide Over so moving between wide and narrow while a turn is
-            // running never overwrites another tab's live pooled `NativeChatStore` (PA-446).
-            guard !appLock.isLocked,
+            // running preserves the tab pool. iPhone never uses the tab pool (PA-446).
+            guard usesSessionTabPool,
+                  !appLock.isLocked,
                   !isWideIPadFrameActive,
                   let newTarget,
                   sessionTabStore.activeTarget != newTarget else {
@@ -2178,7 +2212,7 @@ public struct RootShellView: View {
                     switch target {
                     case .plannerChat, .codingSession, .conversation:
                         NativeChatView(
-                            chatStore: nativeChatStore,
+                            chatStore: sessionTabStore.fallbackChatStore,
                             appLock: appLock,
                             profile: profile,
                             target: target,
@@ -2213,9 +2247,9 @@ public struct RootShellView: View {
                         }
                     case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
                         NativeNotesBrowserView(
-                            notesStore: nativeNotesStore,
+                            notesStore: sessionTabStore.fallbackNotesStore,
                             editorStore: noteEditorStore,
-                            annotationsStore: annotationsStore,
+                            annotationsStore: sessionTabStore.fallbackAnnotationsStore,
                             appLock: appLock,
                             profile: profile,
                             vaultID: vaultID,
@@ -3366,7 +3400,8 @@ public struct RootShellView: View {
             profileID: profile.id,
             targetID: target.id,
             turnIndex: hit.turnIndex,
-            eventID: hit.eventID
+            eventID: hit.eventID,
+            useTabPool: usesSessionTabPool && fastPathRouter.isFastPathEnabled
         )
         if fastPathRouter.isFastPathEnabled {
             showingGlobalSearch = false
@@ -3446,7 +3481,8 @@ public struct RootShellView: View {
             sessionTabStore.prefillDraftInMemory(
                 promptText,
                 profileID: profile.id,
-                targetID: target.id
+                targetID: target.id,
+                useTabPool: usesSessionTabPool
             )
             fastPathRouter.selectNativeTarget(target)
             toastPresenter.show(
@@ -3521,7 +3557,8 @@ public struct RootShellView: View {
                 sessionTabStore.queueInitialPromptForLaunch(
                     initialPrompt,
                     profileID: profile.id,
-                    targetID: target.id
+                    targetID: target.id,
+                    useTabPool: usesSessionTabPool
                 )
             }
             fastPathRouter.selectNativeTarget(target)
@@ -3828,7 +3865,8 @@ public struct RootShellView: View {
             sessionTabStore.prefillDraftInMemory(
                 payload.promptText,
                 profileID: profile.id,
-                targetID: nativeTarget.id
+                targetID: nativeTarget.id,
+                useTabPool: usesSessionTabPool
             )
             fastPathRouter.selectNativeTarget(nativeTarget)
             toastPresenter.show(

@@ -378,7 +378,7 @@ public struct MacNativeChatView: View {
             chatBodyContent
         }
         .accessibilityIdentifier("macNativeChat.view")
-        .task(id: "\(profile.id.uuidString):\(target.id)") {
+        .task(id: "\(ObjectIdentifier(chatStore)):\(profile.id.uuidString):\(target.id)") {
             dictation.onTranscriptUpdate = { recognized in
                 guard !isLocked else { return }
                 chatStore.draftText = OnDeviceSpeechPolicy.mergeDictatedText(
