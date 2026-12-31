@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage offline Mermaid and KaTeX renderer bundles for PocketAgentMac / PocketAgentMacPaid
-# (PA-441 Part 3) from `apps/web/node_modules` into gitignored
-# `apps/ios/MacApp/Resources/RichRenderers/`.
+# Stage offline Mermaid and KaTeX renderer bundles for PocketAgentMac, PocketAgentMacPaid,
+# PocketAgent, and PocketAgentPaid (PA-441 Part 3 / PA-444) from `apps/web/node_modules`
+# into gitignored `apps/ios/Sources/PocketAgentUI/Resources/RichRenderers/`.
 #
 # Why a staging script instead of committing vendor blobs:
 # - `mermaid.min.js` is ~5.5 MB minified and already pinned in `apps/web/package.json`.
@@ -24,7 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
 WEB_NM="${POCKETAGENT_WEB_NODE_MODULES:-${REPO_ROOT}/apps/web/node_modules}"
-OUT_DIR="${IOS_DIR}/MacApp/Resources/RichRenderers"
+OUT_DIR="${IOS_DIR}/Sources/PocketAgentUI/Resources/RichRenderers"
 
 # Always ensure the folder reference directory exists before XcodeGen / xcodebuild runs,
 # even when `--if-available` skips staging on a checkout without `node_modules`.

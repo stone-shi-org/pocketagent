@@ -2041,7 +2041,7 @@ public struct MacNativeHomeView: View {
         let savedScroll = tabStore.scrollState(for: tabID)
         switch target {
         case .plannerChat, .codingSession, .conversation:
-            MacNativeChatView(
+            MacAppNativeChatHostView(
                 appState: appState,
                 chatStore: tabStore.chatStore(for: tabID),
                 usageStore: usageStore,

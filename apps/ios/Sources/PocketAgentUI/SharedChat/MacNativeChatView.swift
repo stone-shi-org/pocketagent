@@ -1,5 +1,3 @@
-#if os(macOS)
-import AppKit
 import Foundation
 import PocketAgentCore
 import SwiftUI
@@ -36,13 +34,16 @@ import UniformTypeIdentifiers
 ///   (`Ask first`, `Edits auto-approved`, or `Auto-approve` in orange with its icon) stays
 ///   visible inside the composer on every visit.
 public struct MacNativeChatView: View {
-    @ObservedObject var appState: MacAppState
-    @ObservedObject var chatStore: NativeChatStore
-    @ObservedObject var usageStore: NativeUsageStore
-    @StateObject private var dictation = MacSpeechDictationController()
+    @ObservedObject public var chatStore: NativeChatStore
+    @ObservedObject public var usageStore: NativeUsageStore
+    @ObservedObject public var dictation: ChatDictationBridge
 
     public let profile: ServerProfile
     public let target: FastPathTargetSelection
+    public let isLocked: Bool
+    public let memoryWipeSequence: UInt64
+    public let authLogoutSequence: UInt64
+    public let cookieProvider: SessionCookieProvider
     public let isManagedByTabPool: Bool
     public let initialScrollState: MacTabScrollState?
     public let onScrollStateChanged: ((MacTabScrollState) -> Void)?
@@ -105,11 +106,15 @@ public struct MacNativeChatView: View {
     @FocusState private var isComposerInputFocused: Bool
 
     public init(
-        appState: MacAppState,
         chatStore: NativeChatStore,
         usageStore: NativeUsageStore,
+        dictation: ChatDictationBridge,
         profile: ServerProfile,
         target: FastPathTargetSelection,
+        isLocked: Bool,
+        memoryWipeSequence: UInt64 = 0,
+        authLogoutSequence: UInt64 = 0,
+        cookieProvider: SessionCookieProvider,
         isManagedByTabPool: Bool = false,
         initialScrollState: MacTabScrollState? = nil,
         onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
@@ -126,11 +131,15 @@ public struct MacNativeChatView: View {
         onApprovalResolved: ((String) -> Void)? = nil,
         onTurnCompleted: (() -> Void)? = nil
     ) {
-        self.appState = appState
         self.chatStore = chatStore
         self.usageStore = usageStore
+        self.dictation = dictation
         self.profile = profile
         self.target = target
+        self.isLocked = isLocked
+        self.memoryWipeSequence = memoryWipeSequence
+        self.authLogoutSequence = authLogoutSequence
+        self.cookieProvider = cookieProvider
         self.isManagedByTabPool = isManagedByTabPool
         self.initialScrollState = initialScrollState
         self.onScrollStateChanged = onScrollStateChanged
@@ -188,7 +197,7 @@ public struct MacNativeChatView: View {
 
     private var composerApprovalMode: MacComposerApprovalModePresentation? {
         MacToolbarModel.resolveComposerApprovalMode(
-            isLocked: appState.isLocked,
+            isLocked: isLocked,
             target: target,
             sessionMetadata: chatStore.sessionMetadata,
             effectiveModeID: chatStore.effectiveModeID,
@@ -210,7 +219,7 @@ public struct MacNativeChatView: View {
             return nil
         }()
         return MacToolbarModel.buildComposerStatusLine(
-            isLocked: appState.isLocked,
+            isLocked: isLocked,
             isCodingSession: target.isCodingSession,
             isPlannerChat: target.isPlannerChat,
             sessionIsLive: chatStore.sessionIsLive,
@@ -249,7 +258,7 @@ public struct MacNativeChatView: View {
     }
 
     private var canAcceptComposerMedia: Bool {
-        !appState.isLocked && supportsComposerInput && !chatStore.isResumingSession
+        !isLocked && supportsComposerInput && !chatStore.isResumingSession
     }
 
     private var activeSlashFragment: String? {
@@ -300,7 +309,7 @@ public struct MacNativeChatView: View {
     }
 
     private var shouldShowModelPicker: Bool {
-        guard !appState.isLocked else { return false }
+        guard !isLocked else { return false }
         guard target.isPlannerChat || target.isCodingSession || target.isConversation else {
             return false
         }
@@ -310,7 +319,7 @@ public struct MacNativeChatView: View {
     }
 
     private var isModelPickerDisabled: Bool {
-        if appState.isLocked || chatStore.isResumingSession || chatStore.isBootResuming || !supportsComposerInput {
+        if isLocked || chatStore.isResumingSession || chatStore.isBootResuming || !supportsComposerInput {
             return true
         }
         if target.isCodingSession && chatStore.sessionIsLive && chatStore.connectionBadgeState != .connected {
@@ -320,7 +329,7 @@ public struct MacNativeChatView: View {
     }
 
     private var activeTurnSuggestions: [String] {
-        guard !appState.isLocked, !chatStore.isStreaming, canAcceptComposerMedia else {
+        guard !isLocked, !chatStore.isStreaming, canAcceptComposerMedia else {
             return []
         }
         if !chatStore.latestTurnSuggestions.isEmpty {
@@ -333,7 +342,7 @@ public struct MacNativeChatView: View {
     }
 
     public var body: some View {
-        MacDropHostingView(
+        ChatPlatformDropContainer(
             isDropEnabled: canAcceptComposerMedia,
             onDropValidated: { batch in
                 handleValidatedDrop(batch)
@@ -344,7 +353,7 @@ public struct MacNativeChatView: View {
         .accessibilityIdentifier("macNativeChat.view")
         .task(id: "\(profile.id.uuidString):\(target.id)") {
             dictation.onTranscriptUpdate = { recognized in
-                guard !appState.isLocked else { return }
+                guard !isLocked else { return }
                 chatStore.draftText = OnDeviceSpeechPolicy.mergeDictatedText(
                     base: dictationBaseText,
                     dictated: recognized
@@ -370,7 +379,7 @@ public struct MacNativeChatView: View {
             }
         }
         .onChange(of: chatStore.draftText) { oldDraft, newDraft in
-            if !newDraft.isEmpty && !appState.isLocked {
+            if !newDraft.isEmpty && !isLocked {
                 onDraftDidBecomeNonEmpty?()
             }
             historyNavigator.handleDraftDidChange(newDraft, history: chatStore.sentPromptHistory)
@@ -392,27 +401,27 @@ public struct MacNativeChatView: View {
             mentionPickerSelectedIndex = 0
             if currentMentionFragment != nil,
                currentFragment == nil,
-               !appState.isLocked,
+               !isLocked,
                (previousMentionFragment == nil || previousFragment != nil) {
                 chatStore.ensureMentionFilesLoaded(profile: profile)
             }
         }
         .onChange(of: chatStore.isStreaming) { wasStreaming, isNowStreaming in
-            if wasStreaming && !isNowStreaming && !appState.isLocked {
+            if wasStreaming && !isNowStreaming && !isLocked {
                 onTurnCompleted?()
             }
         }
-        .onChange(of: appState.isLocked) { _, locked in
+        .onChange(of: isLocked) { _, locked in
             if locked {
                 dictation.cancel()
                 resetTransientUIState()
             }
         }
-        .onChange(of: appState.memoryWipeSequence) { _, _ in
+        .onChange(of: memoryWipeSequence) { _, _ in
             dictation.cancel()
             resetTransientUIState()
         }
-        .onChange(of: appState.authLogoutSequence) { _, _ in
+        .onChange(of: authLogoutSequence) { _, _ in
             dictation.cancel()
             resetTransientUIState()
         }
@@ -434,7 +443,7 @@ public struct MacNativeChatView: View {
         .alert(
             "Undo this turn?",
             isPresented: Binding(
-                get: { pendingUndoConfirmation != nil && !appState.isLocked },
+                get: { pendingUndoConfirmation != nil && !isLocked },
                 set: { if !$0 { pendingUndoConfirmation = nil } }
             ),
             presenting: pendingUndoConfirmation
@@ -463,7 +472,7 @@ public struct MacNativeChatView: View {
         .alert(
             "Files changed since this turn",
             isPresented: Binding(
-                get: { chatStore.pendingUndoConflict != nil && !appState.isLocked },
+                get: { chatStore.pendingUndoConflict != nil && !isLocked },
                 set: { if !$0 { chatStore.dismissPendingUndoConflict() } }
             ),
             presenting: chatStore.pendingUndoConflict
@@ -491,18 +500,18 @@ public struct MacNativeChatView: View {
         .alert(
             "On-Device Dictation Unavailable",
             isPresented: Binding(
-                get: { dictation.cloudDisclosureMessage != nil && !appState.isLocked },
-                set: { if !$0 { dictation.cloudDisclosureMessage = nil } }
+                get: { dictation.cloudDisclosureMessage != nil && !isLocked },
+                set: { if !$0 { dictation.dismissCloudDisclosure() } }
             )
         ) {
             Button("Use Apple Dictation") {
-                dictation.cloudDisclosureMessage = nil
+                dictation.dismissCloudDisclosure()
                 Task { @MainActor in
                     await dictation.start(allowCloudFallback: true)
                 }
             }
             Button("Cancel", role: .cancel) {
-                dictation.cloudDisclosureMessage = nil
+                dictation.dismissCloudDisclosure()
             }
         } message: {
             Text(dictation.cloudDisclosureMessage ?? "")
@@ -544,7 +553,7 @@ public struct MacNativeChatView: View {
 
     private var chatBodyContent: some View {
         transcriptScrollView
-            .background(Color(nsColor: .textBackgroundColor))
+            .background(ChatPlatformColors.textBackground)
     }
 
     // MARK: - Transcript
@@ -602,7 +611,7 @@ public struct MacNativeChatView: View {
                         if !activeTurnSuggestions.isEmpty {
                             MacTurnSuggestionsRow(
                                 suggestions: activeTurnSuggestions,
-                                isDisabled: appState.isLocked,
+                                isDisabled: isLocked,
                                 onPick: { picked in
                                     chatStore.draftText = picked
                                 }
@@ -630,7 +639,7 @@ public struct MacNativeChatView: View {
                                     )
                                 )
                             }
-                            MacScrollViewPositionTracker(
+                            ChatPlatformScrollTracker(
                                 tabID: target.id,
                                 initialScrollState: initialScrollState,
                                 isContentReady: !chatStore.isLoadingHistory && !chatStore.timeline.isEmpty,
@@ -651,7 +660,7 @@ public struct MacNativeChatView: View {
                     if NativeChatLatestScrollPolicy.shouldShowLatestButton(
                         isPinnedToBottom: isTranscriptPinnedToBottom,
                         hasTimelineContent: !chatStore.timeline.isEmpty,
-                        isLocked: appState.isLocked
+                        isLocked: isLocked
                     ) {
                         latestJumpButton(proxy: proxy)
                             .padding(.bottom, 10)
@@ -749,7 +758,7 @@ public struct MacNativeChatView: View {
             }
         }
         .background {
-            MacWindowHeightReader { newHeight in
+            ChatPlatformWindowHeightReader { newHeight in
                 if abs(newHeight - windowHeight) > 0.5 {
                     windowHeight = newHeight
                 }
@@ -776,7 +785,7 @@ public struct MacNativeChatView: View {
                 MacComposerStatusLineView(
                     status: statusLine,
                     isSchedulingContinue: chatStore.isSchedulingRateLimitContinue,
-                    isDisabled: appState.isLocked,
+                    isDisabled: isLocked,
                     onScheduleContinue: {
                         Task { @MainActor in
                             let ok = await chatStore.scheduleContinueAfterLimit(profile: profile)
@@ -1056,48 +1065,11 @@ public struct MacNativeChatView: View {
     ///   Increase Contrast strengthens both readability scrim and bottom edge.
     @ViewBuilder
     private var dockedMaterialBackPanel: some View {
-        if reduceTransparency {
-            Color(nsColor: .windowBackgroundColor)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.95 : 0.65))
-                        .frame(height: isIncreaseContrast ? 1.25 : 0.75)
-                }
-        } else {
-            #if compiler(>=6.2) && os(macOS)
-            if #available(macOS 26, *) {
-                Color.clear
-                    .glassEffect(.regular, in: Rectangle())
-                    .overlay(
-                        Color(nsColor: .textBackgroundColor)
-                            .opacity(
-                                isIncreaseContrast
-                                    ? (colorScheme == .dark ? 0.42 : 0.52)
-                                    : (colorScheme == .dark ? 0.16 : 0.22)
-                            )
-                    )
-                    .overlay(alignment: .bottom) {
-                        Rectangle()
-                            .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.95 : 0.55))
-                            .frame(height: isIncreaseContrast ? 1.25 : 0.75)
-                    }
-            } else {
-                standardDockedMaterialBackPanel
-            }
-            #else
-            standardDockedMaterialBackPanel
-            #endif
-        }
-    }
-
-    private var standardDockedMaterialBackPanel: some View {
-        Rectangle()
-            .fill(.regularMaterial)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.95 : 0.55))
-                    .frame(height: isIncreaseContrast ? 1.25 : 0.75)
-            }
+        ChatDockedMaterialBackPanel(
+            reduceTransparency: reduceTransparency,
+            isIncreaseContrast: isIncreaseContrast,
+            colorScheme: colorScheme
+        )
     }
 
     private struct PendingTurnUndoConfirmation: Identifiable {
@@ -1169,7 +1141,7 @@ public struct MacNativeChatView: View {
                     altText: "Attached image",
                     filename: inlinePromptImage.preferredFilename(prefix: "prompt-image"),
                     maxHeight: 280,
-                    isLocked: appState.isLocked
+                    isLocked: isLocked
                 )
                 .padding(.bottom, display.hasSiblingChips ? 6 : 10)
                 .background(mountedTurnIndexTracker(promptIndex))
@@ -1216,7 +1188,7 @@ public struct MacNativeChatView: View {
                 summary: changedFilesSummary,
                 isPlannerChat: target.isPlannerChat,
                 isBusy: chatStore.isStreaming,
-                isLocked: appState.isLocked,
+                isLocked: isLocked,
                 isExpanded: expandedChangedFilesTurnIDs.contains(group.id),
                 inFlightUndoTurnID: chatStore.undoingTurnID,
                 undoErrorMessage: changedFilesSummary.turnID.flatMap { chatStore.undoErrorByTurnID[$0] },
@@ -1240,7 +1212,7 @@ public struct MacNativeChatView: View {
                     onOpenChangedFileInInspector?(file)
                 },
                 onRequestUndo: { turnID, files in
-                    guard !appState.isLocked else { return }
+                    guard !isLocked else { return }
                     pendingUndoConfirmation = PendingTurnUndoConfirmation(turnID: turnID, files: files)
                 }
             )
@@ -1291,7 +1263,7 @@ public struct MacNativeChatView: View {
                 display: display,
                 isExpanded: expandedPromptIDs.contains(prompt.id),
                 isDocked: isDocked,
-                isLocked: appState.isLocked,
+                isLocked: isLocked,
                 highlightIntensity: highlightIntensity,
                 onToggleExpand: { togglePromptExpanded(prompt.id) },
                 onJumpToReply: onJumpToReply,
@@ -1339,7 +1311,7 @@ public struct MacNativeChatView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .stroke(
-                        Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.45),
+                        ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.85 : 0.45),
                         lineWidth: isIncreaseContrast ? 1.0 : 0.75
                     )
             )
@@ -1396,7 +1368,7 @@ public struct MacNativeChatView: View {
                 isExpanded: isExpanded,
                 expandedToolIDs: expandedToolIDs,
                 highlightedTimelineID: chatStore.highlightedTimelineItemID,
-                isLocked: appState.isLocked,
+                isLocked: isLocked,
                 onToggleGroup: {
                     toggleToolGroup(group.id)
                 },
@@ -1428,10 +1400,10 @@ public struct MacNativeChatView: View {
                     text: text,
                     isStreaming: isStreaming,
                     isInterim: isInterim,
-                    isLocked: appState.isLocked,
+                    isLocked: isLocked,
                     profile: profile,
                     target: target,
-                    cookieProvider: appState.cookieProvider,
+                    cookieProvider: cookieProvider,
                     onCopyRaw: { value, toast in
                         copyToPasteboard(value, toastMessage: toast)
                     },
@@ -1445,7 +1417,7 @@ public struct MacNativeChatView: View {
                 text: text,
                 isStreaming: isStreaming,
                 isExpanded: expandedThinkingIDs.contains(id),
-                isLocked: appState.isLocked,
+                isLocked: isLocked,
                 onToggle: {
                     toggleThinking(id)
                 },
@@ -1456,7 +1428,7 @@ public struct MacNativeChatView: View {
             MacSingleToolActivityRow(
                 tool: tool,
                 isExpanded: expandedToolIDs.contains(tool.id),
-                isLocked: appState.isLocked,
+                isLocked: isLocked,
                 onToggle: {
                     toggleTool(tool.id)
                 },
@@ -1491,7 +1463,7 @@ public struct MacNativeChatView: View {
             } else if let compaction = chatStore.compactionDetailsByID[id] {
                 MacCompactionSummaryRow(
                     detail: compaction,
-                    isLocked: appState.isLocked,
+                    isLocked: isLocked,
                     onCopy: { value, toast in
                         copyToPasteboard(value, toastMessage: toast)
                     }
@@ -1499,7 +1471,7 @@ public struct MacNativeChatView: View {
             } else if chatStore.commandOutputIDs.contains(id) {
                 MacCommandOutputRow(
                     text: text,
-                    isLocked: appState.isLocked,
+                    isLocked: isLocked,
                     onCopy: { value, toast in
                         copyToPasteboard(value, toastMessage: toast)
                     }
@@ -1513,7 +1485,7 @@ public struct MacNativeChatView: View {
                 if stats.isError {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.caption2)
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(ChatPlatformColors.systemRed)
                 }
                 if let label = stats.compactLabel {
                     Text(label)
@@ -1630,10 +1602,8 @@ public struct MacNativeChatView: View {
     }
 
     private func copyToPasteboard(_ text: String, toastMessage: String) {
-        guard !appState.isLocked else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        if pb.setString(text, forType: .string) {
+        guard !isLocked else { return }
+        if ChatPlatformClipboard.copy(text) {
             onToast(NativeToastPayload(kind: .clipboard, message: toastMessage))
         }
     }
@@ -1642,15 +1612,15 @@ public struct MacNativeChatView: View {
         let isError = level == "error"
         let isWarn = level == "warn"
         let iconTint: Color = isError
-            ? Color(nsColor: .systemRed)
-            : (isWarn ? Color(nsColor: .systemOrange) : .secondary)
+            ? ChatPlatformColors.systemRed
+            : (isWarn ? ChatPlatformColors.systemOrange : .secondary)
         return HStack(alignment: .firstTextBaseline, spacing: 7) {
             Image(systemName: isError ? "exclamationmark.triangle" : "info.circle")
                 .font(.caption)
                 .foregroundStyle(iconTint)
             Text(text)
                 .font(.callout)
-                .foregroundStyle(isError ? Color(nsColor: .systemRed) : Color.secondary)
+                .foregroundStyle(isError ? ChatPlatformColors.systemRed : Color.secondary)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
         }
@@ -1707,13 +1677,13 @@ public struct MacNativeChatView: View {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "globe.badge.chevron.backward")
                         .font(.title3)
-                        .foregroundStyle(Color(nsColor: .systemOrange))
+                        .foregroundStyle(ChatPlatformColors.systemOrange)
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 6) {
                             Text("Browser help needed")
                                 .font(.subheadline.weight(.semibold))
                             if let badge = resolvedColorBadge {
-                                MacHostColorBadgePill(badge: badge, compact: true)
+                                ChatHostColorBadgePill(badge: badge, compact: true)
                             }
                         }
                         Text(help.reason)
@@ -1725,12 +1695,12 @@ public struct MacNativeChatView: View {
                 HStack(spacing: 8) {
                     if let onOpenBrowser {
                         Button("Take Over Browser") {
-                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: appState.isLocked) else { return }
+                            guard AppLockPolicy.allowsNativeBrowserPresentation(isLocked: isLocked) else { return }
                             onOpenBrowser(browserReq)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.regular)
-                        .disabled(appState.isLocked)
+                        .disabled(isLocked)
                         .accessibilityIdentifier("macNativeChat.browserHelp.takeOver.\(help.id)")
 
                         Button("Open Full Web") {
@@ -1738,7 +1708,7 @@ public struct MacNativeChatView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
-                        .disabled(appState.isLocked)
+                        .disabled(isLocked)
                         .accessibilityIdentifier("macNativeChat.browserHelp.fullWeb.\(help.id)")
                     } else {
                         Button("Open Browser in Full Web") {
@@ -1746,20 +1716,20 @@ public struct MacNativeChatView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.regular)
-                        .disabled(appState.isLocked)
+                        .disabled(isLocked)
                     }
                     Spacer(minLength: 0)
                 }
             }
             .padding(12)
             .background(
-                Color(nsColor: .controlBackgroundColor),
+                ChatPlatformColors.controlBackground,
                 in: RoundedRectangle(cornerRadius: 12, style: .continuous)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(
-                        Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : (isInlineTimeline ? 0.55 : 0.70)),
+                        ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.90 : (isInlineTimeline ? 0.55 : 0.70)),
                         lineWidth: isIncreaseContrast ? 1.25 : 0.75
                     )
             )
@@ -1778,7 +1748,7 @@ public struct MacNativeChatView: View {
                     isCodingSession: target.isCodingSession,
                     isConnectedStream: chatStore.isConnectedStream,
                     isBusy: chatStore.inFlightApprovalIDs.contains(approval.id),
-                    isLocked: appState.isLocked,
+                    isLocked: isLocked,
                     onResolve: { choice in
                         submitApproval(approvalID: approval.id, choice: choice)
                     },
@@ -1798,7 +1768,7 @@ public struct MacNativeChatView: View {
     }
 
     private func submitApproval(approvalID: String, choice: NativeChatApprovalChoice) {
-        guard !appState.isLocked else { return }
+        guard !isLocked else { return }
         Task { @MainActor in
             let ok = await chatStore.resolveApproval(
                 approvalID: approvalID,
@@ -1813,7 +1783,7 @@ public struct MacNativeChatView: View {
     }
 
     private func submitQuestionAnswer(approvalID: String, answer: NativeChatQuestionAnswer) {
-        guard !appState.isLocked else { return }
+        guard !isLocked else { return }
         Task { @MainActor in
             let ok = await chatStore.submitQuestionAnswer(
                 approvalID: approvalID,
@@ -1828,7 +1798,7 @@ public struct MacNativeChatView: View {
     }
 
     private func declineQuestion(approvalID: String, reason: String?) {
-        guard !appState.isLocked else { return }
+        guard !isLocked else { return }
         Task { @MainActor in
             let ok = await chatStore.declineQuestion(
                 approvalID: approvalID,
@@ -1867,13 +1837,13 @@ public struct MacNativeChatView: View {
         }
         .padding(10)
         .background(
-            Color(nsColor: .controlBackgroundColor),
+            ChatPlatformColors.controlBackground,
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
-                    Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.9 : 0.65),
+                    ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.9 : 0.65),
                     lineWidth: isIncreaseContrast ? 1.25 : 0.75
                 )
         )
@@ -1898,7 +1868,7 @@ public struct MacNativeChatView: View {
                         if let failedReason {
                             Text("Resume failed: \(failedReason)")
                                 .font(.caption)
-                                .foregroundStyle(Color(nsColor: .systemRed))
+                                .foregroundStyle(ChatPlatformColors.systemRed)
                         } else if waitingForResume {
                             Text("Waiting for session resume in \(treeRoot)")
                                 .font(.caption)
@@ -1931,7 +1901,7 @@ public struct MacNativeChatView: View {
                         Image(systemName: "arrow.up")
                     }
                     .controlSize(.mini)
-                    .disabled(chatStore.isMutatingQueue || appState.isLocked)
+                    .disabled(chatStore.isMutatingQueue || isLocked)
                     .help("Move up")
                     .accessibilityLabel("Move queued prompt up")
                 }
@@ -1945,7 +1915,7 @@ public struct MacNativeChatView: View {
                         Image(systemName: "arrow.down")
                     }
                     .controlSize(.mini)
-                    .disabled(chatStore.isMutatingQueue || appState.isLocked)
+                    .disabled(chatStore.isMutatingQueue || isLocked)
                     .help("Move down")
                     .accessibilityLabel("Move queued prompt down")
                 }
@@ -1957,7 +1927,7 @@ public struct MacNativeChatView: View {
                         editingQueuedItem = item
                     }
                     .controlSize(.mini)
-                    .disabled(chatStore.isMutatingQueue || appState.isLocked)
+                    .disabled(chatStore.isMutatingQueue || isLocked)
                 }
 
                 if item.canForceSend {
@@ -1967,7 +1937,7 @@ public struct MacNativeChatView: View {
                         }
                     }
                     .controlSize(.mini)
-                    .disabled(chatStore.isMutatingQueue || appState.isLocked)
+                    .disabled(chatStore.isMutatingQueue || isLocked)
                 }
 
                 Spacer()
@@ -1978,17 +1948,17 @@ public struct MacNativeChatView: View {
                     }
                 }
                 .controlSize(.mini)
-                .disabled(chatStore.isMutatingQueue || appState.isLocked)
+                .disabled(chatStore.isMutatingQueue || isLocked)
             }
         }
         .padding(8)
         .background(
-            Color(nsColor: .textBackgroundColor),
+            ChatPlatformColors.textBackground,
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                .stroke(ChatPlatformColors.separator.opacity(0.6), lineWidth: 0.5)
         )
     }
 
@@ -2002,7 +1972,7 @@ public struct MacNativeChatView: View {
                 .frame(minHeight: 120)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
-                        .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                        .stroke(ChatPlatformColors.separator, lineWidth: 1)
                 )
                 .onChange(of: editingQueuedDraftText) { _, _ in
                     if editingQueuedErrorMessage != nil {
@@ -2043,7 +2013,7 @@ public struct MacNativeChatView: View {
                             newText: updated,
                             profile: profile
                         )
-                        guard !appState.isLocked, !chatStore.requiresWebLogin else { return }
+                        guard !isLocked, !chatStore.requiresWebLogin else { return }
                         if saved {
                             editingQueuedItem = nil
                             editingQueuedDraftText = ""
@@ -2058,7 +2028,7 @@ public struct MacNativeChatView: View {
                 .disabled(
                     editingQueuedDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || chatStore.isMutatingQueue
-                        || appState.isLocked
+                        || isLocked
                 )
                 .accessibilityIdentifier("macNativeChat.saveQueuedPromptButton")
             }
@@ -2103,7 +2073,7 @@ public struct MacNativeChatView: View {
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.6)
+                                    .stroke(ChatPlatformColors.separator.opacity(0.6), lineWidth: 0.6)
                             )
                         }
                         ForEach(chatStore.stagedAttachments) { item in
@@ -2132,27 +2102,34 @@ public struct MacNativeChatView: View {
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.6)
+                                    .stroke(ChatPlatformColors.separator.opacity(0.6), lineWidth: 0.6)
                             )
                         }
                     }
                 }
             }
 
-            TextField(
-                composerPlaceholder,
+            ChatPlatformComposerTextInput(
+                placeholder: composerPlaceholder,
                 text: $chatStore.draftText,
-                axis: .vertical
+                isDisabled: !canAcceptComposerMedia,
+                isLocked: isLocked || !supportsComposerInput,
+                isFocused: $isComposerInputFocused,
+                isSlashPickerOpen: isSlashPickerVisible,
+                isMentionPickerOpen: isMentionPickerVisible && !filteredMentionFiles.isEmpty,
+                onSubmit: {
+                    submitDraftIfPossible()
+                },
+                onSlashKey: { action in
+                    handleSlashPickerKey(action)
+                },
+                onMentionKey: { action in
+                    handleMentionPickerKey(action)
+                },
+                onHistoryKey: { action in
+                    handlePromptHistoryKey(action)
+                }
             )
-            .textFieldStyle(.plain)
-            .lineLimit(1...6)
-            .font(.body)
-            .focused($isComposerInputFocused)
-            .disabled(!canAcceptComposerMedia)
-            .onSubmit {
-                submitDraftIfPossible()
-            }
-            .accessibilityIdentifier("macNativeChat.composerInput")
 
             HStack(alignment: .center, spacing: 8) {
                 // 1. Attach
@@ -2164,7 +2141,7 @@ public struct MacNativeChatView: View {
                         .foregroundStyle(
                             canAcceptComposerMedia
                                 ? Color.secondary
-                                : Color(nsColor: .tertiaryLabelColor)
+                                : ChatPlatformColors.tertiaryLabel
                         )
                         .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
@@ -2180,7 +2157,7 @@ public struct MacNativeChatView: View {
                     MacComposerApprovalModeButton(
                         presentation: approvalMode,
                         availableModes: chatStore.availableModes,
-                        isDisabled: appState.isLocked,
+                        isDisabled: isLocked,
                         externalOpenTrigger: approvalModePopoverOpenTrigger,
                         onPickAgentMode: approvalMode.supportsModeSelection ? { modeID in
                             Task { @MainActor in
@@ -2232,8 +2209,8 @@ public struct MacNativeChatView: View {
                         .font(.body)
                         .foregroundStyle(
                             dictation.isListening
-                                ? Color(nsColor: .systemRed)
-                                : (canAcceptComposerMedia ? Color.secondary : Color(nsColor: .tertiaryLabelColor))
+                                ? ChatPlatformColors.systemRed
+                                : (canAcceptComposerMedia ? Color.secondary : ChatPlatformColors.tertiaryLabel)
                         )
                         .frame(width: 26, height: 26)
                         .contentShape(Rectangle())
@@ -2259,7 +2236,7 @@ public struct MacNativeChatView: View {
                     } label: {
                         Image(systemName: "stop.circle.fill")
                             .font(.title2)
-                            .foregroundStyle(Color(nsColor: .systemRed))
+                            .foregroundStyle(ChatPlatformColors.systemRed)
                     }
                     .buttonStyle(.plain)
                     .help("Stop current turn")
@@ -2299,8 +2276,8 @@ public struct MacNativeChatView: View {
         .background {
             ZStack {
                 floatingComposerSurface(shape: shape)
-                MacComposerKeyEventMonitor(
-                    isLocked: appState.isLocked || !supportsComposerInput,
+                ChatPlatformComposerKeyMonitor(
+                    isLocked: isLocked || !supportsComposerInput,
                     isComposerFocused: isComposerInputFocused,
                     isSlashPickerOpen: isSlashPickerVisible,
                     isMentionPickerOpen: isMentionPickerVisible && !filteredMentionFiles.isEmpty,
@@ -2319,7 +2296,7 @@ public struct MacNativeChatView: View {
         }
         .overlay {
             shape.stroke(
-                Color(nsColor: .separatorColor).opacity(
+                ChatPlatformColors.separator.opacity(
                     isIncreaseContrast ? 0.95 : (colorScheme == .dark ? 0.55 : 0.45)
                 ),
                 lineWidth: isIncreaseContrast ? 1.25 : 0.75
@@ -2342,20 +2319,10 @@ public struct MacNativeChatView: View {
     /// `controlBackgroundColor` under Reduce Transparency.
     @ViewBuilder
     private func floatingComposerSurface(shape: RoundedRectangle) -> some View {
-        if reduceTransparency {
-            shape.fill(Color(nsColor: .controlBackgroundColor))
-        } else {
-            #if compiler(>=6.2) && os(macOS)
-            if #available(macOS 26, *) {
-                Color.clear
-                    .glassEffect(.regular, in: shape)
-            } else {
-                shape.fill(.regularMaterial)
-            }
-            #else
-            shape.fill(.regularMaterial)
-            #endif
-        }
+        ChatFloatingComposerSurface(
+            shape: shape,
+            reduceTransparency: reduceTransparency
+        )
     }
 
     /// Floating "Latest" jump-to-bottom capsule button rendered over the transcript
@@ -2386,7 +2353,7 @@ public struct MacNativeChatView: View {
             }
             .overlay(
                 Capsule().stroke(
-                    Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.55),
+                    ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.90 : 0.55),
                     lineWidth: isIncreaseContrast ? 1.25 : 0.75
                 )
             )
@@ -2406,20 +2373,7 @@ public struct MacNativeChatView: View {
 
     @ViewBuilder
     private var floatingCapsuleSurface: some View {
-        if reduceTransparency {
-            Capsule().fill(Color(nsColor: .controlBackgroundColor))
-        } else {
-            #if compiler(>=6.2) && os(macOS)
-            if #available(macOS 26, *) {
-                Color.clear
-                    .glassEffect(.regular, in: Capsule())
-            } else {
-                Capsule().fill(.regularMaterial)
-            }
-            #else
-            Capsule().fill(.regularMaterial)
-            #endif
-        }
+        ChatFloatingCapsuleSurface(reduceTransparency: reduceTransparency)
     }
 
     private var composerPlaceholder: String {
@@ -2450,7 +2404,7 @@ public struct MacNativeChatView: View {
     }
 
     private func submitDraftIfPossible() {
-        guard !appState.isLocked else { return }
+        guard !isLocked else { return }
         if isSlashPickerVisible {
             let cmds = filteredSlashCommands
             if slashPickerSelectedIndex >= 0 && slashPickerSelectedIndex < cmds.count {
@@ -2493,7 +2447,7 @@ public struct MacNativeChatView: View {
         chatStore.draftText = picked
     }
 
-    private func handleSlashPickerKey(_ action: MacComposerKeyEventMonitor.SlashKeyAction) -> Bool {
+    private func handleSlashPickerKey(_ action: ChatComposerKeyAction.Picker) -> Bool {
         let cmds = filteredSlashCommands
         guard !cmds.isEmpty else { return false }
         let selectableIndices = cmds.indices.filter { !cmds[$0].isTerminalOnly }
@@ -2540,7 +2494,7 @@ public struct MacNativeChatView: View {
         )
     }
 
-    private func handleMentionPickerKey(_ action: MacComposerKeyEventMonitor.SlashKeyAction) -> Bool {
+    private func handleMentionPickerKey(_ action: ChatComposerKeyAction.Picker) -> Bool {
         let files = filteredMentionFiles
         guard !files.isEmpty else { return false }
 
@@ -2563,7 +2517,7 @@ public struct MacNativeChatView: View {
         }
     }
 
-    private func handlePromptHistoryKey(_ action: MacComposerKeyEventMonitor.HistoryKeyAction) -> Bool {
+    private func handlePromptHistoryKey(_ action: ChatComposerKeyAction.History) -> Bool {
         let history = chatStore.sentPromptHistory
         let result: NativePromptHistoryStepResult
         switch action {
@@ -2738,7 +2692,7 @@ public struct MacNativeChatView: View {
     }
 
     private func exportTranscriptMarkdown(customFilename: String?) {
-        guard !appState.isLocked else { return }
+        guard !isLocked else { return }
         let markdown = NativeChatTranscriptExporter.toMarkdown(
             title: target.displayTitle,
             timeline: chatStore.timeline,
@@ -2756,31 +2710,19 @@ public struct MacNativeChatView: View {
                 customArg: customFilename
             )
         )
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = suggested
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        panel.allowedContentTypes = [.plainText]
-
-        let writeMarkdown: @MainActor (URL?) -> Void = { url in
-            guard let url, !appState.isLocked else { return }
-            do {
-                try Data(markdown.utf8).write(to: url, options: [.atomic])
-                onToast(NativeToastPayload(kind: .success, message: "Exported \(url.lastPathComponent)"))
-            } catch {
-                onToast(NativeToastPayload(kind: .info, message: "Export failed: \(error.localizedDescription)"))
+        ChatPlatformFilePanels.presentSaveMarkdown(
+            suggestedFilename: suggested,
+            markdown: markdown,
+            isLockedProvider: { isLocked },
+            onResult: { result in
+                switch result {
+                case .success(let filename):
+                    onToast(NativeToastPayload(kind: .success, message: "Exported \(filename)"))
+                case .failure(let error):
+                    onToast(NativeToastPayload(kind: .info, message: "Export failed: \(error.localizedDescription)"))
+                }
             }
-        }
-
-        if let window = NSApp.keyWindow {
-            panel.beginSheetModal(for: window) { response in
-                writeMarkdown(response == .OK ? panel.url : nil)
-            }
-        } else {
-            panel.begin { response in
-                writeMarkdown(response == .OK ? panel.url : nil)
-            }
-        }
+        )
     }
 
     private func toggleDictation() {
@@ -2795,63 +2737,47 @@ public struct MacNativeChatView: View {
         }
     }
 
-    // MARK: - Attachments (NSOpenPanel + Validated Drag-and-Drop)
+    // MARK: - Attachments (Platform File Picker + Validated Drag-and-Drop)
 
     private func presentAttachmentPanel() {
         guard canAcceptComposerMedia else { return }
         let remaining = max(0, SharePayloadExtractor.maxAttachments - chatStore.stagedAttachments.count)
         guard remaining > 0 else { return }
 
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.prompt = "Attach"
-
-        let handleURLs: @MainActor ([URL]) -> Void = { urls in
-            guard !urls.isEmpty, !appState.isLocked else { return }
-            let selected = Array(urls.prefix(remaining))
-            let truncatedCount = urls.count - selected.count
-            attachmentLoadTask?.cancel()
-            attachmentLoadTask = Task { @MainActor in
-                defer { attachmentLoadTask = nil }
-                let loaded = await Task.detached(priority: .userInitiated) {
-                    selected.map { Self.readPickedFileAttachment(url: $0) }
-                }.value
-                guard !Task.isCancelled, !appState.isLocked else { return }
-                var firstWarning: String?
-                for result in loaded {
-                    switch result {
-                    case .success(let attachment):
-                        chatStore.addAttachment(attachment)
-                    case .failure(let err):
-                        if firstWarning == nil {
-                            firstWarning = err.localizedDescription
+        ChatPlatformFilePanels.presentOpenFiles(
+            remaining: remaining,
+            isLockedProvider: { isLocked },
+            onPicked: { urls in
+                guard !urls.isEmpty, !isLocked else { return }
+                let selected = Array(urls.prefix(remaining))
+                let truncatedCount = urls.count - selected.count
+                attachmentLoadTask?.cancel()
+                attachmentLoadTask = Task { @MainActor in
+                    defer { attachmentLoadTask = nil }
+                    let loaded = await Task.detached(priority: .userInitiated) {
+                        selected.map { Self.readPickedFileAttachment(url: $0) }
+                    }.value
+                    guard !Task.isCancelled, !isLocked else { return }
+                    var firstWarning: String?
+                    for result in loaded {
+                        switch result {
+                        case .success(let attachment):
+                            chatStore.addAttachment(attachment)
+                        case .failure(let err):
+                            if firstWarning == nil {
+                                firstWarning = err.localizedDescription
+                            }
                         }
                     }
-                }
-                if firstWarning == nil && truncatedCount > 0 {
-                    firstWarning = "Only the first \(SharePayloadExtractor.maxAttachments) attachments can be staged at once."
-                }
-                if let firstWarning {
-                    onToast(NativeToastPayload(kind: .info, message: firstWarning))
-                }
-            }
-        }
-
-        if let window = NSApp.keyWindow {
-            panel.beginSheetModal(for: window) { response in
-                if response == .OK {
-                    handleURLs(panel.urls)
+                    if firstWarning == nil && truncatedCount > 0 {
+                        firstWarning = "Only the first \(SharePayloadExtractor.maxAttachments) attachments can be staged at once."
+                    }
+                    if let firstWarning {
+                        onToast(NativeToastPayload(kind: .info, message: firstWarning))
+                    }
                 }
             }
-        } else {
-            panel.begin { response in
-                if response == .OK {
-                    handleURLs(panel.urls)
-                }
-            }
-        }
+        )
     }
 
     private func handleValidatedDrop(_ batch: ValidatedDropBatch) {
@@ -2997,7 +2923,7 @@ private struct MacThinkingActivityRow: View {
             if isExpanded {
                 HStack(alignment: .top, spacing: 10) {
                     Rectangle()
-                        .fill(Color(nsColor: .separatorColor).opacity(0.65))
+                        .fill(ChatPlatformColors.separator.opacity(0.65))
                         .frame(width: 1.5)
                         .padding(.leading, 4)
 
@@ -3117,7 +3043,7 @@ private struct MacSingleToolActivityRow: View {
     }
 
     private var lineColor: Color {
-        isFailure ? Color(nsColor: .systemRed) : .secondary
+        isFailure ? ChatPlatformColors.systemRed : .secondary
     }
 
     private var accessibilityText: String {
@@ -3148,7 +3074,7 @@ private struct MacSingleToolActivityRow: View {
                         if let statusLabel {
                             Text(statusLabel)
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(Color(nsColor: .systemRed))
+                                .foregroundStyle(ChatPlatformColors.systemRed)
                         }
 
                         Spacer(minLength: 4)
@@ -3176,8 +3102,8 @@ private struct MacSingleToolActivityRow: View {
                     Rectangle()
                         .fill(
                             isFailure
-                                ? Color(nsColor: .systemRed).opacity(0.45)
-                                : Color(nsColor: .separatorColor).opacity(0.65)
+                                ? ChatPlatformColors.systemRed.opacity(0.45)
+                                : ChatPlatformColors.separator.opacity(0.65)
                         )
                         .frame(width: 1.5)
                         .padding(.leading, 4)
@@ -3199,7 +3125,7 @@ private struct MacSingleToolActivityRow: View {
                             ScrollView(.vertical) {
                                 Text(output)
                                     .font(.caption.monospaced())
-                                    .foregroundStyle(tool.status == .error ? Color(nsColor: .systemRed) : Color.primary)
+                                    .foregroundStyle(tool.status == .error ? ChatPlatformColors.systemRed : Color.primary)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
@@ -3514,7 +3440,7 @@ private struct MacAssistantMessageBlockView: View {
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 0.75)
+                    .stroke(ChatPlatformColors.separator.opacity(0.55), lineWidth: 0.75)
             )
 
         case .table(let headers, let alignments, let rows):
@@ -3608,7 +3534,7 @@ private struct MacAssistantMessageBlockView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.75)
+                    .stroke(ChatPlatformColors.separator.opacity(0.65), lineWidth: 0.75)
             )
             .padding(.bottom, 2)
         }
@@ -3831,7 +3757,7 @@ private struct MacCodeBlockCardView: View {
         .background(quietFill, in: shape)
         .overlay(
             shape.stroke(
-                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.40),
+                ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.85 : 0.40),
                 lineWidth: isIncreaseContrast ? 1.0 : 0.75
             )
         )
@@ -3922,13 +3848,13 @@ private struct MacApprovalCardView: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "hand.raised.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(Color(nsColor: .systemOrange))
+                    .foregroundStyle(ChatPlatformColors.systemOrange)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(approval.title)
                             .font(.subheadline.weight(.semibold))
                         if let colorBadge {
-                            MacHostColorBadgePill(badge: colorBadge, compact: true)
+                            ChatHostColorBadgePill(badge: colorBadge, compact: true)
                         }
                     }
                     Text(approval.displayName ?? approval.toolName)
@@ -4002,7 +3928,7 @@ private struct MacApprovalCardView: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.75)
+                            .stroke(ChatPlatformColors.separator.opacity(0.45), lineWidth: 0.75)
                     )
                 }
             }
@@ -4011,7 +3937,7 @@ private struct MacApprovalCardView: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(Color(nsColor: .systemOrange))
+                        .foregroundStyle(ChatPlatformColors.systemOrange)
                     let totalSuffix = approval.inputTotalChars.map { " (\($0) chars)" } ?? ""
                     Text("Command input exceeds the inline preview limit\(totalSuffix) and is truncated here. Open Full Web to inspect the complete command before allowing.")
                         .font(.caption)
@@ -4023,7 +3949,7 @@ private struct MacApprovalCardView: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(Color(nsColor: .systemOrange))
+                        .foregroundStyle(ChatPlatformColors.systemOrange)
                     Text("Command input was not loaded. Open Full Web to inspect the complete command before allowing.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -4104,10 +4030,10 @@ private struct MacApprovalCardView: View {
             }
         }
         .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: shape)
+        .background(ChatPlatformColors.controlBackground, in: shape)
         .overlay(
             shape.stroke(
-                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.70),
+                ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.90 : 0.70),
                 lineWidth: isIncreaseContrast ? 1.25 : 0.75
             )
         )
@@ -4300,7 +4226,7 @@ private struct MacChatCopyButton: View {
         case .copied:
             return .primary
         case .failed:
-            return Color(nsColor: .systemRed)
+            return ChatPlatformColors.systemRed
         case .idle:
             return isHovered || isFocused ? .primary : .secondary
         }
@@ -4313,9 +4239,7 @@ private struct MacChatCopyButton: View {
     private func performCopy() {
         guard !isDisabled else { return }
         let value = textProvider()
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        let ok = pb.setString(value, forType: .string)
+        let ok = ChatPlatformClipboard.copy(value)
 
         resetTask?.cancel()
         if reduceMotion {
@@ -4558,7 +4482,7 @@ private struct MacPromptHeaderRow: View {
         ZStack {
             if isDocked {
                 if reduceTransparency || isIncreaseContrast {
-                    shape.fill(Color(nsColor: .controlBackgroundColor))
+                    shape.fill(ChatPlatformColors.controlBackground)
                 } else if colorScheme == .dark {
                     shape.fill(Color.white.opacity(isHovered ? 0.11 : 0.07))
                 } else {
@@ -4566,7 +4490,7 @@ private struct MacPromptHeaderRow: View {
                 }
             } else {
                 if isIncreaseContrast {
-                    shape.fill(Color(nsColor: .controlBackgroundColor))
+                    shape.fill(ChatPlatformColors.controlBackground)
                 } else if colorScheme == .dark {
                     shape.fill(Color.primary.opacity(0.08))
                 } else {
@@ -4585,12 +4509,12 @@ private struct MacPromptHeaderRow: View {
             return Color.accentColor.opacity(max(0.45, highlightIntensity))
         }
         if isIncreaseContrast {
-            return Color(nsColor: .separatorColor).opacity(0.90)
+            return ChatPlatformColors.separator.opacity(0.90)
         }
         if isDocked {
-            return Color(nsColor: .separatorColor).opacity(isHovered ? 0.75 : 0.50)
+            return ChatPlatformColors.separator.opacity(isHovered ? 0.75 : 0.50)
         }
-        return Color(nsColor: .separatorColor).opacity(colorScheme == .dark ? 0.45 : 0.40)
+        return ChatPlatformColors.separator.opacity(colorScheme == .dark ? 0.45 : 0.40)
     }
 
     private var promptAccessibilityLabel: String {
@@ -4611,16 +4535,12 @@ private struct MacPromptHeaderRow: View {
             if isTruncated { isTruncated = false }
             return
         }
-        let bodyFont = NSFont.preferredFont(forTextStyle: .body)
-        let regularAttrs: [NSAttributedString.Key: Any] = [.font: bodyFont]
-        var totalWidth = (headline.lead as NSString).size(withAttributes: regularAttrs).width
-        if let change = headline.change, !change.isEmpty {
-            let semiboldFont = NSFont.systemFont(ofSize: bodyFont.pointSize, weight: .semibold)
-            let semiboldAttrs: [NSAttributedString.Key: Any] = [.font: semiboldFont]
-            totalWidth += ("\(NativeChatPromptFormatter.headlineSeparator)\(change)" as NSString)
-                .size(withAttributes: semiboldAttrs).width
-        }
-        let next = totalWidth > width + 1
+        let next = ChatPlatformTextMetrics.headlineExceedsWidth(
+            lead: headline.lead,
+            change: headline.change,
+            separator: NativeChatPromptFormatter.headlineSeparator,
+            availableWidth: width
+        )
         if next != isTruncated {
             isTruncated = next
         }
@@ -4629,10 +4549,10 @@ private struct MacPromptHeaderRow: View {
     private func updateCursor(hovering: Bool, docked: Bool) {
         let shouldPush = hovering && docked
         if shouldPush && !pushedPointingCursor {
-            NSCursor.pointingHand.push()
+            ChatPlatformCursor.pushPointingHand()
             pushedPointingCursor = true
         } else if !shouldPush && pushedPointingCursor {
-            NSCursor.pop()
+            ChatPlatformCursor.pop()
             pushedPointingCursor = false
         }
     }
@@ -4695,92 +4615,3 @@ private struct MacFlowLayout: Layout {
         }
     }
 }
-
-private struct MacWindowHeightReader: NSViewRepresentable {
-    let onHeightChange: (Double) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onHeightChange: onHeightChange)
-    }
-
-    func makeNSView(context: Context) -> ObserverView {
-        let view = ObserverView()
-        view.coordinator = context.coordinator
-        return view
-    }
-
-    func updateNSView(_ nsView: ObserverView, context: Context) {
-        context.coordinator.onHeightChange = onHeightChange
-        context.coordinator.attach(to: nsView.window)
-    }
-
-    static func dismantleNSView(_ nsView: ObserverView, coordinator: Coordinator) {
-        coordinator.detach()
-    }
-
-    @MainActor
-    final class Coordinator: NSObject {
-        var onHeightChange: (Double) -> Void
-        private weak var observedWindow: NSWindow?
-        private var lastReportedHeight: Double = 0
-
-        init(onHeightChange: @escaping (Double) -> Void) {
-            self.onHeightChange = onHeightChange
-        }
-
-        func attach(to window: NSWindow?) {
-            guard observedWindow !== window else {
-                reportIfNeeded()
-                return
-            }
-            detach()
-            guard let window else { return }
-            observedWindow = window
-            NotificationCenter.default.addObserver(
-                self,
-                selector: #selector(handleWindowResize(_:)),
-                name: NSWindow.didResizeNotification,
-                object: window
-            )
-            reportIfNeeded()
-        }
-
-        func detach() {
-            if let observedWindow {
-                NotificationCenter.default.removeObserver(
-                    self,
-                    name: NSWindow.didResizeNotification,
-                    object: observedWindow
-                )
-            }
-            observedWindow = nil
-        }
-
-        @objc private func handleWindowResize(_ notification: Notification) {
-            reportIfNeeded()
-        }
-
-        private func reportIfNeeded() {
-            guard let window = observedWindow else { return }
-            let rawHeight = window.contentLayoutRect.height > 0
-                ? window.contentLayoutRect.height
-                : window.frame.height
-            let height = Double(rawHeight)
-            guard height.isFinite, height > 0, abs(height - lastReportedHeight) > 0.5 else { return }
-            lastReportedHeight = height
-            Task { @MainActor [weak self] in
-                self?.onHeightChange(height)
-            }
-        }
-    }
-
-    final class ObserverView: NSView {
-        weak var coordinator: Coordinator?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            coordinator?.attach(to: window)
-        }
-    }
-}
-#endif

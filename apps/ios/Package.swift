@@ -28,6 +28,7 @@ let package = Package(
             dependencies: ["PocketAgentCore"],
             resources: [
                 .copy("Resources/BridgeScript.js"),
+                .copy("Resources/RichRenderers"),
             ]
         ),
         .target(

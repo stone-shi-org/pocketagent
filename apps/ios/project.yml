@@ -71,6 +71,8 @@ targets:
       - path: Sources/PocketAgentUI
         excludes:
           - Resources/BridgeScript.js
+          - Resources/RichRenderers
+          - Resources/RichRenderers/**
     dependencies:
       - target: PocketAgentCore
     settings:
@@ -89,6 +91,9 @@ targets:
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/BridgeScript.js
+        buildPhase: resources
+      - path: Sources/PocketAgentUI/Resources/RichRenderers
+        type: folder
         buildPhase: resources
     dependencies:
       - target: PocketAgentUI
@@ -309,6 +314,9 @@ targets:
         buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/BridgeScript.js
         buildPhase: resources
+      - path: Sources/PocketAgentUI/Resources/RichRenderers
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: PocketAgentUI
       - target: PocketAgentCore
@@ -383,7 +391,8 @@ targets:
           - "**/.gitkeep"
           - "**/README.md"
       - path: MacApp/Assets.xcassets
-      - path: MacApp/Resources/RichRenderers
+      - path: Sources/PocketAgentUI/SharedChat
+      - path: Sources/PocketAgentUI/Resources/RichRenderers
         type: folder
         buildPhase: resources
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
@@ -559,7 +568,8 @@ targets:
           - "**/.gitkeep"
           - "**/README.md"
       - path: MacApp/Assets.xcassets
-      - path: MacApp/Resources/RichRenderers
+      - path: Sources/PocketAgentUI/SharedChat
+      - path: Sources/PocketAgentUI/Resources/RichRenderers
         type: folder
         buildPhase: resources
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift

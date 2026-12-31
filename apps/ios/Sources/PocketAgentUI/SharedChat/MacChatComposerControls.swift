@@ -1,5 +1,3 @@
-#if os(macOS)
-import AppKit
 import Foundation
 import PocketAgentCore
 import SwiftUI
@@ -81,7 +79,7 @@ struct MacComposerModelButton: View {
             .overlay {
                 if isIncreaseContrast && isHovered {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 1)
+                        .stroke(ChatPlatformColors.separator.opacity(0.75), lineWidth: 1)
                 }
             }
             .contentShape(Rectangle())
@@ -392,14 +390,14 @@ struct MacSlashCommandPickerView: View {
         }
         .background {
             if reduceTransparency {
-                shape.fill(Color(nsColor: .controlBackgroundColor))
+                shape.fill(ChatPlatformColors.controlBackground)
             } else {
                 shape.fill(.regularMaterial)
             }
         }
         .overlay(
             shape.stroke(
-                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.60),
+                ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.90 : 0.60),
                 lineWidth: isIncreaseContrast ? 1.25 : 0.75
             )
         )
@@ -498,177 +496,6 @@ struct MacSlashCommandPickerView: View {
                 : "/\(cmd.name)\(cmd.description.isEmpty ? "" : ", \(cmd.description)")"
         )
         .accessibilityIdentifier("macNativeChat.slashOption.\(cmd.name)")
-    }
-}
-
-// MARK: - Composer Keyboard Event Monitor (Slash Picker & Prompt History, Swift 6 Safe)
-
-/// Zero-layout `NSViewRepresentable` that intercepts key-down events strictly while its
-/// hosting window is key, no sheet is attached, App Lock is inactive, and no CJK IME
-/// composition (`hasMarkedText()`) is in progress.
-///
-/// Swift 6 concurrency safety: `NSEvent` is non-`Sendable`, so only a `Bool` (`consumed`)
-/// ever crosses out of `MainActor.assumeIsolated`.
-struct MacComposerKeyEventMonitor: NSViewRepresentable {
-    let isLocked: Bool
-    let isComposerFocused: Bool
-    let isSlashPickerOpen: Bool
-    let isMentionPickerOpen: Bool
-    let onSlashKey: @MainActor (SlashKeyAction) -> Bool
-    let onMentionKey: @MainActor (SlashKeyAction) -> Bool
-    let onHistoryKey: @MainActor (HistoryKeyAction) -> Bool
-
-    enum SlashKeyAction {
-        case moveUp
-        case moveDown
-        case confirm
-        case dismiss
-    }
-
-    enum HistoryKeyAction {
-        case previous
-        case next
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(parent: self)
-    }
-
-    func makeNSView(context: Context) -> ObserverNSView {
-        let view = ObserverNSView()
-        let coordinator = context.coordinator
-        view.onWindowChanged = { [weak coordinator] window in
-            coordinator?.attach(to: window)
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: ObserverNSView, context: Context) {
-        context.coordinator.parent = self
-        if let window = nsView.window {
-            context.coordinator.attach(to: window)
-        }
-    }
-
-    static func dismantleNSView(_ nsView: ObserverNSView, coordinator: Coordinator) {
-        nsView.onWindowChanged = nil
-        coordinator.detach()
-    }
-
-    @MainActor
-    final class ObserverNSView: NSView {
-        var onWindowChanged: (@MainActor (NSWindow?) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            onWindowChanged?(window)
-        }
-    }
-
-    @MainActor
-    final class Coordinator {
-        var parent: MacComposerKeyEventMonitor
-        private weak var attachedWindow: NSWindow?
-        nonisolated(unsafe) private var keyMonitor: Any?
-
-        init(parent: MacComposerKeyEventMonitor) {
-            self.parent = parent
-        }
-
-        deinit {
-            if let monitor = keyMonitor {
-                NSEvent.removeMonitor(monitor)
-            }
-        }
-
-        func attach(to window: NSWindow?) {
-            guard attachedWindow !== window else { return }
-            detach()
-            guard let window else { return }
-            attachedWindow = window
-            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                let consumed = MainActor.assumeIsolated { () -> Bool in
-                    self?.handleKeyDown(
-                        keyCode: event.keyCode,
-                        modifiers: event.modifierFlags
-                    ) ?? false
-                }
-                return consumed ? nil : event
-            }
-        }
-
-        func detach() {
-            if let monitor = keyMonitor {
-                NSEvent.removeMonitor(monitor)
-                keyMonitor = nil
-            }
-            attachedWindow = nil
-        }
-
-        private func handleKeyDown(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
-            guard parent.isComposerFocused,
-                  !parent.isLocked,
-                  let win = attachedWindow,
-                  win.isKeyWindow,
-                  win.attachedSheet == nil else {
-                return false
-            }
-
-            // Act strictly while the composer's own text input holds focus and is not
-            // composing CJK / dead-key IME marked text (never hijack sidebar search or
-            // approval question text fields).
-            guard let textView = win.firstResponder as? NSTextView else {
-                return false
-            }
-            if textView.hasMarkedText() {
-                return false
-            }
-
-            let relevantMods = modifiers.intersection([.command, .control, .option, .shift])
-            if !relevantMods.isEmpty {
-                return false
-            }
-
-            if parent.isSlashPickerOpen {
-                switch keyCode {
-                case 126: // Up arrow
-                    return parent.onSlashKey(.moveUp)
-                case 125: // Down arrow
-                    return parent.onSlashKey(.moveDown)
-                case 36, 76, 48: // Return, Keypad Enter, Tab
-                    return parent.onSlashKey(.confirm)
-                case 53: // Escape
-                    return parent.onSlashKey(.dismiss)
-                default:
-                    return false
-                }
-            }
-
-            if parent.isMentionPickerOpen {
-                switch keyCode {
-                case 126: // Up arrow
-                    return parent.onMentionKey(.moveUp)
-                case 125: // Down arrow
-                    return parent.onMentionKey(.moveDown)
-                case 36, 76, 48: // Return, Keypad Enter, Tab
-                    return parent.onMentionKey(.confirm)
-                case 53: // Escape
-                    return parent.onMentionKey(.dismiss)
-                default:
-                    return false
-                }
-            }
-
-            // Prompt history (Up/Down) strictly when text is single-line or empty and cursor is at boundary.
-            if keyCode == 126 || keyCode == 125 {
-                let currentText = textView.string
-                if currentText.contains("\n") {
-                    return false
-                }
-                return parent.onHistoryKey(keyCode == 126 ? .previous : .next)
-            }
-            return false
-        }
     }
 }
 
@@ -802,7 +629,7 @@ struct MacQuestionApprovalFormView: View {
                                 .stroke(
                                     isPicked
                                         ? Color.accentColor.opacity(0.65)
-                                        : Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.80 : 0.45),
+                                        : ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.80 : 0.45),
                                     lineWidth: isPicked || isIncreaseContrast ? 1.0 : 0.75
                                 )
                         )
@@ -862,7 +689,7 @@ struct MacCompactionSummaryRow: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(0.6))
+                    .fill(ChatPlatformColors.separator.opacity(0.6))
                     .frame(height: 0.75)
                     .frame(maxWidth: 28)
 
@@ -888,7 +715,7 @@ struct MacCompactionSummaryRow: View {
                 }
 
                 Rectangle()
-                    .fill(Color(nsColor: .separatorColor).opacity(0.6))
+                    .fill(ChatPlatformColors.separator.opacity(0.6))
                     .frame(height: 0.75)
             }
 
@@ -923,7 +750,7 @@ struct MacCompactionSummaryRow: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.75)
+                        .stroke(ChatPlatformColors.separator.opacity(0.45), lineWidth: 0.75)
                 )
             }
         }
@@ -976,7 +803,7 @@ struct MacCommandOutputRow: View {
         )
         .overlay(
             shape.stroke(
-                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.45),
+                ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.85 : 0.45),
                 lineWidth: isIncreaseContrast ? 1.0 : 0.75
             )
         )
@@ -1029,7 +856,7 @@ struct MacTurnSuggestionsRow: View {
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .stroke(
-                                    Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.80 : 0.45),
+                                    ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.80 : 0.45),
                                     lineWidth: isIncreaseContrast ? 1.0 : 0.75
                                 )
                         )
@@ -1045,4 +872,3 @@ struct MacTurnSuggestionsRow: View {
         .accessibilityIdentifier("macNativeChat.turnSuggestions")
     }
 }
-#endif

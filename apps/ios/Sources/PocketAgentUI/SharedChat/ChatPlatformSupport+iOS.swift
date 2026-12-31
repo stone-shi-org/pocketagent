@@ -1,0 +1,1149 @@
+#if os(iOS)
+import Foundation
+import PocketAgentCore
+#if canImport(QuickLook)
+import QuickLook
+#endif
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+import WebKit
+
+// MARK: - iOS/iPadOS Platform Image & Semantic Colors (PA-444)
+
+public typealias ChatPlatformImage = UIImage
+
+extension Image {
+    init(chatPlatformImage: ChatPlatformImage) {
+        self.init(uiImage: chatPlatformImage)
+    }
+}
+
+enum ChatPlatformImageOps {
+    static func makeImage(cgImage: CGImage, pixelSize: CGSize) -> ChatPlatformImage {
+        UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
+    }
+
+    nonisolated static func fallbackDecodeCGImage(from rawData: Data) -> CGImage? {
+        guard let uiImage = UIImage(data: rawData),
+              let cgImage = uiImage.cgImage,
+              cgImage.width > 0,
+              cgImage.height > 0 else {
+            return nil
+        }
+        return cgImage
+    }
+
+    static func cgImage(from image: ChatPlatformImage) -> CGImage? {
+        image.cgImage
+    }
+
+    static func applyingLogicalSize(_ size: CGSize, to image: ChatPlatformImage) -> ChatPlatformImage {
+        guard size.width > 0, let cg = image.cgImage else { return image }
+        let scale = max(1.0, CGFloat(cg.width) / size.width)
+        return UIImage(cgImage: cg, scale: scale, orientation: .up)
+    }
+}
+
+enum ChatPlatformColors {
+    static let textBackground = Color(uiColor: .systemBackground)
+    static let windowBackground = Color(uiColor: .systemBackground)
+    static let controlBackground = Color(uiColor: .secondarySystemBackground)
+    static let separator = Color(uiColor: .separator)
+    static let tertiaryLabel = Color(uiColor: .tertiaryLabel)
+    static let systemRed = Color(uiColor: .systemRed)
+    static let systemOrange = Color(uiColor: .systemOrange)
+    static let systemGreen = Color(uiColor: .systemGreen)
+}
+
+enum ChatPlatformCapabilities {
+    static let isTouchPlatform = true
+    static let hoverHidesCopyButton = false
+    static let minControlSize: CGFloat = 44
+}
+
+extension View {
+    func chatPlatformLinkButtonStyle() -> some View {
+        buttonStyle(.borderless)
+            .foregroundStyle(Color.accentColor)
+    }
+}
+
+// MARK: - iOS/iPadOS Pasteboard, Cursor, & Text Metrics
+
+@MainActor
+enum ChatPlatformClipboard {
+    @discardableResult
+    static func copy(_ value: String) -> Bool {
+        UIPasteboard.general.string = value
+        return true
+    }
+}
+
+@MainActor
+enum ChatPlatformCursor {
+    static func pushPointingHand() {}
+    static func pop() {}
+}
+
+enum ChatPlatformTextMetrics {
+    static func headlineExceedsWidth(
+        lead: String,
+        change: String?,
+        separator: String,
+        availableWidth: CGFloat
+    ) -> Bool {
+        let bodyFont = UIFont.preferredFont(forTextStyle: .body)
+        let regularAttrs: [NSAttributedString.Key: Any] = [.font: bodyFont]
+        var totalWidth = (lead as NSString).size(withAttributes: regularAttrs).width
+        if let change, !change.isEmpty {
+            let semiboldFont = UIFont.systemFont(ofSize: bodyFont.pointSize, weight: .semibold)
+            let semiboldAttrs: [NSAttributedString.Key: Any] = [.font: semiboldFont]
+            totalWidth += ("\(separator)\(change)" as NSString)
+                .size(withAttributes: semiboldAttrs).width
+        }
+        return totalWidth > availableWidth + 1
+    }
+}
+
+// MARK: - Active Window Presenter Helper
+
+@MainActor
+private enum ChatActiveWindowFinder {
+    static func keyWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScenes = scenes.filter { $0.activationState == .foregroundActive }
+        for scene in activeScenes + scenes {
+            if let key = scene.windows.first(where: { $0.isKeyWindow }) {
+                return key
+            }
+            if let visible = scene.windows.first(where: { !$0.isHidden }) {
+                return visible
+            }
+        }
+        return nil
+    }
+
+    static func topViewController() -> UIViewController? {
+        guard var current = keyWindow()?.rootViewController else { return nil }
+        while let presented = current.presentedViewController, !presented.isBeingDismissed {
+            current = presented
+        }
+        return current
+    }
+}
+
+// MARK: - iOS/iPadOS Open & Save Panels (Files Picker & Share Sheet)
+
+@MainActor
+enum ChatPlatformFilePanels {
+    private static var activeDocumentDelegate: DocumentPickerDelegate?
+
+    static func presentOpenFiles(
+        remaining: Int,
+        isLockedProvider: @escaping @MainActor () -> Bool,
+        onPicked: @escaping @MainActor ([URL]) -> Void
+    ) {
+        guard remaining > 0,
+              !isLockedProvider(),
+              let presenter = ChatActiveWindowFinder.topViewController() else {
+            return
+        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = remaining > 1
+        let delegate = DocumentPickerDelegate(
+            isLockedProvider: isLockedProvider,
+            onFinish: { urls in
+                activeDocumentDelegate = nil
+                if !urls.isEmpty {
+                    onPicked(urls)
+                }
+            }
+        )
+        activeDocumentDelegate = delegate
+        picker.delegate = delegate
+        presenter.present(picker, animated: true)
+    }
+
+    static func presentSaveMarkdown(
+        suggestedFilename: String,
+        markdown: String,
+        isLockedProvider: @escaping @MainActor () -> Bool,
+        onResult: @escaping @MainActor (Result<String, Error>) -> Void
+    ) {
+        guard !isLockedProvider(),
+              let presenter = ChatActiveWindowFinder.topViewController() else {
+            return
+        }
+        let safeName = FilenameSanitizer.sanitize(suggestedFilename)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PocketAgentChatExport-\(UUID().uuidString)", isDirectory: true)
+        let fileURL = tempDir.appendingPathComponent(safeName)
+        do {
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            try Data(markdown.utf8).write(to: fileURL, options: [.atomic, .completeFileProtection])
+        } catch {
+            try? FileManager.default.removeItem(at: tempDir)
+            onResult(.failure(error))
+            return
+        }
+
+        let activity = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
+        if let popover = activity.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(
+                x: presenter.view.bounds.midX,
+                y: presenter.view.bounds.minY + 60,
+                width: 1,
+                height: 1
+            )
+        }
+        activity.completionWithItemsHandler = { _, completed, _, error in
+            try? FileManager.default.removeItem(at: tempDir)
+            Task { @MainActor in
+                if let error {
+                    onResult(.failure(error))
+                } else if completed {
+                    onResult(.success(safeName))
+                }
+            }
+        }
+        presenter.present(activity, animated: true)
+    }
+
+    @MainActor
+    private final class DocumentPickerDelegate: NSObject, UIDocumentPickerDelegate {
+        let isLockedProvider: @MainActor () -> Bool
+        let onFinish: @MainActor ([URL]) -> Void
+
+        init(
+            isLockedProvider: @escaping @MainActor () -> Bool,
+            onFinish: @escaping @MainActor ([URL]) -> Void
+        ) {
+            self.isLockedProvider = isLockedProvider
+            self.onFinish = onFinish
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard !isLockedProvider() else {
+                onFinish([])
+                return
+            }
+            onFinish(urls)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onFinish([])
+        }
+    }
+}
+
+// MARK: - iOS/iPadOS Glass Surfaces (PA-438 / PA-444)
+
+/// Single-layer back panel behind docked pinned prompts, matching macOS's PA-438 Liquid
+/// Glass exception on iOS 26+, `.regularMaterial` on iOS 17/18, and opaque background
+/// under Reduce Transparency.
+struct ChatDockedMaterialBackPanel: View {
+    let reduceTransparency: Bool
+    let isIncreaseContrast: Bool
+    let colorScheme: ColorScheme
+
+    var body: some View {
+        if reduceTransparency {
+            ChatPlatformColors.windowBackground
+                .overlay(alignment: .bottom) {
+                    Rectangle()
+                        .fill(ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.95 : 0.65))
+                        .frame(height: isIncreaseContrast ? 1.25 : 0.75)
+                }
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26, *) {
+                Color.clear
+                    .glassEffect(.regular, in: Rectangle())
+                    .overlay(
+                        ChatPlatformColors.textBackground
+                            .opacity(
+                                isIncreaseContrast
+                                    ? (colorScheme == .dark ? 0.42 : 0.52)
+                                    : (colorScheme == .dark ? 0.16 : 0.22)
+                            )
+                    )
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.95 : 0.55))
+                            .frame(height: isIncreaseContrast ? 1.25 : 0.75)
+                    }
+            } else {
+                standardMaterial
+            }
+            #else
+            standardMaterial
+            #endif
+        }
+    }
+
+    private var standardMaterial: some View {
+        Rectangle()
+            .fill(.regularMaterial)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.95 : 0.55))
+                    .frame(height: isIncreaseContrast ? 1.25 : 0.75)
+            }
+    }
+}
+
+struct ChatFloatingComposerSurface: View {
+    let shape: RoundedRectangle
+    let reduceTransparency: Bool
+
+    var body: some View {
+        if reduceTransparency {
+            shape.fill(ChatPlatformColors.controlBackground)
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26, *) {
+                Color.clear
+                    .glassEffect(.regular, in: shape)
+            } else {
+                shape.fill(.regularMaterial)
+            }
+            #else
+            shape.fill(.regularMaterial)
+            #endif
+        }
+    }
+}
+
+struct ChatFloatingCapsuleSurface: View {
+    let reduceTransparency: Bool
+
+    var body: some View {
+        if reduceTransparency {
+            Capsule().fill(ChatPlatformColors.controlBackground)
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26, *) {
+                Color.clear
+                    .glassEffect(.regular, in: Capsule())
+            } else {
+                Capsule().fill(.regularMaterial)
+            }
+            #else
+            Capsule().fill(.regularMaterial)
+            #endif
+        }
+    }
+}
+
+// MARK: - iPadOS Drag-and-Drop Container (`DropTargetController`)
+
+struct ChatPlatformDropContainer<Content: View>: View {
+    let isDropEnabled: Bool
+    let onDropValidated: (ValidatedDropBatch) -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .background(
+                ChatIOSDropOverlayHost(
+                    isDropEnabled: isDropEnabled,
+                    onDropValidated: onDropValidated
+                )
+            )
+    }
+}
+
+private struct ChatIOSDropOverlayHost: UIViewRepresentable {
+    let isDropEnabled: Bool
+    let onDropValidated: (ValidatedDropBatch) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isDropEnabled: isDropEnabled, onDropValidated: onDropValidated)
+    }
+
+    func makeUIView(context: Context) -> DropAttachUIView {
+        let view = DropAttachUIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        let coordinator = context.coordinator
+        view.onAttachedToSuperview = { [weak coordinator, weak view] in
+            guard let targetView = view?.superview else { return }
+            coordinator?.installIfNeeded(on: targetView)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: DropAttachUIView, context: Context) {
+        context.coordinator.isDropEnabled = isDropEnabled
+        context.coordinator.onDropValidated = onDropValidated
+        if let targetView = uiView.superview {
+            context.coordinator.installIfNeeded(on: targetView)
+        }
+        if !isDropEnabled {
+            context.coordinator.cancelActiveDrop()
+        }
+    }
+
+    static func dismantleUIView(_ uiView: DropAttachUIView, coordinator: Coordinator) {
+        uiView.onAttachedToSuperview = nil
+        coordinator.uninstall()
+    }
+
+    @MainActor
+    final class DropAttachUIView: UIView {
+        var onAttachedToSuperview: (@MainActor () -> Void)?
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            onAttachedToSuperview?()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onAttachedToSuperview?()
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var isDropEnabled: Bool
+        var onDropValidated: (ValidatedDropBatch) -> Void
+        private weak var attachedView: UIView?
+        private var controller: DropTargetController?
+
+        init(isDropEnabled: Bool, onDropValidated: @escaping (ValidatedDropBatch) -> Void) {
+            self.isDropEnabled = isDropEnabled
+            self.onDropValidated = onDropValidated
+        }
+
+        func installIfNeeded(on view: UIView) {
+            guard attachedView !== view else { return }
+            uninstall()
+            attachedView = view
+            let ctrl = DropTargetController(
+                isAllowedProvider: { [weak self] in self?.isDropEnabled ?? false },
+                onDropValidated: { [weak self] batch in self?.onDropValidated(batch) }
+            )
+            ctrl.install(on: view)
+            controller = ctrl
+        }
+
+        func cancelActiveDrop() {
+            controller?.cancelActiveDrop()
+        }
+
+        func uninstall() {
+            controller?.uninstall()
+            controller = nil
+            attachedView = nil
+        }
+    }
+}
+
+// MARK: - iOS/iPadOS In-Memory Quick Look Presenter (`QLPreviewController`)
+
+@MainActor
+enum ChatPlatformQuickLookImpl {
+    private static let staging = QuickLookTempStaging()
+    private static var activeSession: InlineQuickLookSession?
+
+    @discardableResult
+    static func presentInlineData(
+        data: Data,
+        filename: String,
+        mimeType: String,
+        isLockedProvider: @escaping @MainActor () -> Bool
+    ) -> Bool {
+        #if canImport(QuickLook)
+        guard !isLockedProvider(),
+              !data.isEmpty,
+              let normalizedMime = QuickLookMimeAllowlist.normalize(mimeType),
+              QuickLookRequestValidator.isWithinDownloadCap(data.count),
+              let presenter = ChatActiveWindowFinder.topViewController() else {
+            return false
+        }
+
+        _ = staging.pruneStaleDirectories()
+        cancelAndDismissAll(reason: .dismissed)
+
+        let safeFilename = (try? QuickLookRequestValidator.sanitizeFilename(filename, mimeType: normalizedMime))
+            ?? "image.\(QuickLookMimeAllowlist.preferredExtension(for: normalizedMime))"
+        let staged: (directoryURL: URL, fileURL: URL)
+        do {
+            staged = try staging.stage(data: data, filename: safeFilename, mimeType: normalizedMime)
+        } catch {
+            return false
+        }
+
+        guard !isLockedProvider() else {
+            staging.cleanup(directoryURL: staged.directoryURL)
+            return false
+        }
+
+        let session = InlineQuickLookSession(
+            fileURL: staged.fileURL,
+            title: safeFilename,
+            stagedDirectoryURL: staged.directoryURL,
+            onDismiss: {
+                if activeSession?.stagedDirectoryURL == staged.directoryURL {
+                    activeSession = nil
+                }
+                staging.cleanup(directoryURL: staged.directoryURL)
+            }
+        )
+        activeSession = session
+
+        let ql = QLPreviewController()
+        ql.dataSource = session
+        ql.delegate = session
+        session.controller = ql
+        presenter.present(ql, animated: true)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    static func cancelAndDismissAll(reason: QuickLookCancelReason?) {
+        if let session = activeSession {
+            activeSession = nil
+            session.controller?.dismiss(animated: false)
+            staging.cleanup(directoryURL: session.stagedDirectoryURL)
+        }
+        _ = staging.removeAll()
+    }
+
+    #if canImport(QuickLook)
+    @MainActor
+    private final class InlineQuickLookSession: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
+        let previewItem: InlinePreviewItem
+        let stagedDirectoryURL: URL
+        let onDismiss: @MainActor () -> Void
+        weak var controller: QLPreviewController?
+
+        init(
+            fileURL: URL,
+            title: String,
+            stagedDirectoryURL: URL,
+            onDismiss: @escaping @MainActor () -> Void
+        ) {
+            self.previewItem = InlinePreviewItem(url: fileURL, title: title)
+            self.stagedDirectoryURL = stagedDirectoryURL
+            self.onDismiss = onDismiss
+            super.init()
+        }
+
+        nonisolated func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+            1
+        }
+
+        nonisolated func previewController(
+            _ controller: QLPreviewController,
+            previewItemAt index: Int
+        ) -> QLPreviewItem {
+            previewItem
+        }
+
+        nonisolated func previewControllerDidDismiss(_ controller: QLPreviewController) {
+            let dismissHandler = onDismiss
+            Task { @MainActor in
+                dismissHandler()
+            }
+        }
+    }
+
+    private final class InlinePreviewItem: NSObject, QLPreviewItem, @unchecked Sendable {
+        let previewItemURL: URL?
+        let previewItemTitle: String?
+
+        init(url: URL, title: String) {
+            self.previewItemURL = url
+            self.previewItemTitle = title
+        }
+    }
+    #endif
+}
+
+// MARK: - iOS/iPadOS Composer Text Input (Hardware vs On-Screen Keyboard + CJK IME Safe)
+
+/// Multi-line composer text input for iPadOS/iOS:
+/// - Hardware keyboard: `Return` sends (or confirms slash/mention picker), `Shift-Return`
+///   inserts a newline, `Up`/`Down`/`Tab`/`Escape` navigate slash/mention pickers and
+///   single-line prompt history.
+/// - On-screen software keyboard: `Return` always inserts a newline (user taps Send).
+/// - CJK / dead-key IME: whenever `markedTextRange != nil`, `Return` and arrow keys
+///   pass untouched to the input method and NEVER send or hijack composition.
+struct ChatPlatformComposerTextInput: View {
+    let placeholder: String
+    @Binding var text: String
+    let isDisabled: Bool
+    let isLocked: Bool
+    var isFocused: FocusState<Bool>.Binding
+    let isSlashPickerOpen: Bool
+    let isMentionPickerOpen: Bool
+    let onSubmit: @MainActor () -> Void
+    let onSlashKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
+    let onMentionKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
+    let onHistoryKey: @MainActor (ChatComposerKeyAction.History) -> Bool
+
+    @State private var measuredHeight: CGFloat = 34
+
+    private static let minInputHeight: CGFloat = 34
+    private static let maxInputHeight: CGFloat = 148
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if text.isEmpty {
+                Text(placeholder)
+                    .font(.body)
+                    .foregroundStyle(Color(uiColor: .placeholderText))
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 2)
+                    .allowsHitTesting(false)
+            }
+
+            ChatHardwareKeyboardTextView(
+                text: $text,
+                measuredHeight: $measuredHeight,
+                isDisabled: isDisabled,
+                isLocked: isLocked,
+                isSlashPickerOpen: isSlashPickerOpen,
+                isMentionPickerOpen: isMentionPickerOpen,
+                minHeight: Self.minInputHeight,
+                maxHeight: Self.maxInputHeight,
+                onFocusChanged: { focused in
+                    if isFocused.wrappedValue != focused {
+                        isFocused.wrappedValue = focused
+                    }
+                },
+                onSubmit: onSubmit,
+                onSlashKey: onSlashKey,
+                onMentionKey: onMentionKey,
+                onHistoryKey: onHistoryKey
+            )
+            .frame(height: max(Self.minInputHeight, min(Self.maxInputHeight, measuredHeight)))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("macNativeChat.composerInput")
+    }
+}
+
+private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var measuredHeight: CGFloat
+    let isDisabled: Bool
+    let isLocked: Bool
+    let isSlashPickerOpen: Bool
+    let isMentionPickerOpen: Bool
+    let minHeight: CGFloat
+    let maxHeight: CGFloat
+    let onFocusChanged: @MainActor (Bool) -> Void
+    let onSubmit: @MainActor () -> Void
+    let onSlashKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
+    let onMentionKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
+    let onHistoryKey: @MainActor (ChatComposerKeyAction.History) -> Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> ComposerUITextView {
+        let tv = ComposerUITextView()
+        tv.backgroundColor = .clear
+        tv.font = UIFont.preferredFont(forTextStyle: .body)
+        tv.adjustsFontForContentSizeCategory = true
+        tv.textColor = .label
+        tv.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+        tv.textContainer.lineFragmentPadding = 2
+        tv.isScrollEnabled = false
+        tv.returnKeyType = .default
+        tv.keyboardDismissMode = .interactive
+        tv.autocapitalizationType = .sentences
+        tv.autocorrectionType = .default
+        tv.accessibilityIdentifier = "macNativeChat.composerTextView"
+        tv.delegate = context.coordinator
+        tv.coordinator = context.coordinator
+        tv.text = text
+        tv.isEditable = !isDisabled && !isLocked
+        tv.isSelectable = !isDisabled && !isLocked
+        return tv
+    }
+
+    func updateUIView(_ uiView: ComposerUITextView, context: Context) {
+        context.coordinator.parent = self
+        uiView.coordinator = context.coordinator
+        let canEdit = !isDisabled && !isLocked
+        if uiView.isEditable != canEdit {
+            uiView.isEditable = canEdit
+            uiView.isSelectable = canEdit
+        }
+        if !canEdit && uiView.isFirstResponder {
+            uiView.resignFirstResponder()
+        }
+        // Never overwrite text while CJK / dead-key IME has active marked text.
+        if uiView.markedTextRange == nil && uiView.text != text {
+            uiView.text = text
+        }
+        context.coordinator.recalculateHeightIfNeeded(for: uiView)
+    }
+
+    @MainActor
+    final class ComposerUITextView: UITextView {
+        weak var coordinator: Coordinator?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            coordinator?.recalculateHeightIfNeeded(for: self)
+        }
+
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+            guard let coordinator,
+                  isFirstResponder,
+                  markedTextRange == nil,
+                  !coordinator.parent.isLocked,
+                  !coordinator.parent.isDisabled else {
+                super.pressesBegan(presses, with: event)
+                return
+            }
+
+            var handled = false
+            for press in presses {
+                guard let key = press.key else { continue }
+                let mods = key.modifierFlags.intersection([.command, .control, .alternate, .shift])
+
+                // Hardware Return / Enter (never fires for on-screen software keyboard):
+                // - Return (no modifiers): confirm picker or send message
+                // - Shift-Return: insert a newline (let super handle it)
+                if key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keypadEnter {
+                    if mods.contains(.shift) {
+                        continue
+                    }
+                    if mods.isEmpty {
+                        if coordinator.parent.isSlashPickerOpen {
+                            if coordinator.parent.onSlashKey(.confirm) {
+                                handled = true
+                                continue
+                            }
+                        }
+                        if coordinator.parent.isMentionPickerOpen {
+                            if coordinator.parent.onMentionKey(.confirm) {
+                                handled = true
+                                continue
+                            }
+                        }
+                        coordinator.parent.onSubmit()
+                        handled = true
+                        continue
+                    }
+                }
+
+                guard mods.isEmpty else { continue }
+
+                if coordinator.parent.isSlashPickerOpen {
+                    switch key.keyCode {
+                    case .keyboardUpArrow:
+                        handled = coordinator.parent.onSlashKey(.moveUp) || handled
+                    case .keyboardDownArrow:
+                        handled = coordinator.parent.onSlashKey(.moveDown) || handled
+                    case .keyboardTab:
+                        handled = coordinator.parent.onSlashKey(.confirm) || handled
+                    case .keyboardEscape:
+                        handled = coordinator.parent.onSlashKey(.dismiss) || handled
+                    default:
+                        break
+                    }
+                    if handled { continue }
+                }
+
+                if coordinator.parent.isMentionPickerOpen {
+                    switch key.keyCode {
+                    case .keyboardUpArrow:
+                        handled = coordinator.parent.onMentionKey(.moveUp) || handled
+                    case .keyboardDownArrow:
+                        handled = coordinator.parent.onMentionKey(.moveDown) || handled
+                    case .keyboardTab:
+                        handled = coordinator.parent.onMentionKey(.confirm) || handled
+                    case .keyboardEscape:
+                        handled = coordinator.parent.onMentionKey(.dismiss) || handled
+                    default:
+                        break
+                    }
+                    if handled { continue }
+                }
+
+                if key.keyCode == .keyboardUpArrow || key.keyCode == .keyboardDownArrow {
+                    let current = self.text ?? ""
+                    if !current.contains("\n") {
+                        let action: ChatComposerKeyAction.History =
+                            (key.keyCode == .keyboardUpArrow) ? .previous : .next
+                        if coordinator.parent.onHistoryKey(action) {
+                            handled = true
+                            continue
+                        }
+                    }
+                }
+            }
+
+            if !handled {
+                super.pressesBegan(presses, with: event)
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: ChatHardwareKeyboardTextView
+        private var lastReportedHeight: CGFloat = 0
+
+        init(parent: ChatHardwareKeyboardTextView) {
+            self.parent = parent
+        }
+
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            parent.onFocusChanged(true)
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            parent.onFocusChanged(false)
+        }
+
+        func textViewDidChange(_ textView: UITextView) {
+            let updated = textView.text ?? ""
+            if parent.text != updated {
+                parent.text = updated
+            }
+            recalculateHeightIfNeeded(for: textView)
+        }
+
+        func recalculateHeightIfNeeded(for textView: UITextView) {
+            let width = textView.bounds.width
+            guard width > 10 else { return }
+            let fitting = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+            let clamped = max(parent.minHeight, min(parent.maxHeight, ceil(fitting.height)))
+            let needsScroll = fitting.height > parent.maxHeight + 1
+            if textView.isScrollEnabled != needsScroll {
+                textView.isScrollEnabled = needsScroll
+            }
+            if abs(clamped - lastReportedHeight) > 0.5 {
+                lastReportedHeight = clamped
+                DispatchQueue.main.async { [weak self] in
+                    self?.parent.measuredHeight = clamped
+                }
+            }
+        }
+    }
+}
+
+/// No-op on iOS because `ChatPlatformComposerTextInput` intercepts hardware keyboard
+/// presses directly on its `UITextView`.
+struct ChatPlatformComposerKeyMonitor: View {
+    let isLocked: Bool
+    let isComposerFocused: Bool
+    let isSlashPickerOpen: Bool
+    let isMentionPickerOpen: Bool
+    let onSlashKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
+    let onMentionKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
+    let onHistoryKey: @MainActor (ChatComposerKeyAction.History) -> Bool
+
+    var body: some View {
+        Color.clear
+    }
+}
+
+// MARK: - iOS/iPadOS UIScrollView Position Tracker (Pin-to-Bottom & Restore)
+
+struct ChatPlatformScrollTracker: UIViewRepresentable {
+    let tabID: String
+    let initialScrollState: MacTabScrollState?
+    let isContentReady: Bool
+    let hasActiveJumpTarget: Bool
+    var scrollToBottomTrigger: UInt64 = 0
+    var reduceMotion: Bool = false
+    let onScrollStateChanged: (MacTabScrollState) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> ObserverUIView {
+        let view = ObserverUIView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        let coordinator = context.coordinator
+        view.onAttached = { [weak coordinator, weak view] in
+            guard let view else { return }
+            coordinator?.attachIfNeeded(to: view)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ObserverUIView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.attachIfNeeded(to: uiView)
+        context.coordinator.handleScrollToBottomTriggerIfNeeded()
+        context.coordinator.restoreIfReady()
+    }
+
+    static func dismantleUIView(_ uiView: ObserverUIView, coordinator: Coordinator) {
+        uiView.onAttached = nil
+        coordinator.detach()
+    }
+
+    @MainActor
+    final class ObserverUIView: UIView {
+        var onAttached: (@MainActor () -> Void)?
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            onAttached?()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            onAttached?()
+        }
+    }
+
+    @MainActor
+    final class Coordinator {
+        var parent: ChatPlatformScrollTracker
+        private weak var scrollView: UIScrollView?
+        private var offsetObservation: NSKeyValueObservation?
+        private var lastTrackedTabID: String?
+        private var lastScrollToBottomTrigger: UInt64
+        private var hasRestoredCurrentTab = false
+        private var isApplyingProgrammaticScroll = false
+        private var suppressUnpinUntil: Date = .distantPast
+        private var restoreAttempts = 0
+
+        init(parent: ChatPlatformScrollTracker) {
+            self.parent = parent
+            self.lastTrackedTabID = parent.tabID
+            self.lastScrollToBottomTrigger = parent.scrollToBottomTrigger
+        }
+
+        func attachIfNeeded(to view: UIView) {
+            if lastTrackedTabID != parent.tabID {
+                lastTrackedTabID = parent.tabID
+                hasRestoredCurrentTab = false
+                restoreAttempts = 0
+            }
+            guard let found = Self.findEnclosingScrollView(from: view) else { return }
+            if scrollView === found {
+                restoreIfReady()
+                return
+            }
+            detach()
+            scrollView = found
+            offsetObservation = found.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.handleOffsetChanged()
+                }
+            }
+            restoreIfReady()
+        }
+
+        func detach() {
+            offsetObservation?.invalidate()
+            offsetObservation = nil
+            scrollView = nil
+        }
+
+        private static func findEnclosingScrollView(from view: UIView) -> UIScrollView? {
+            var cursor = view.superview
+            while let current = cursor {
+                if let sv = current as? UIScrollView {
+                    return sv
+                }
+                cursor = current.superview
+            }
+            return nil
+        }
+
+        func restoreIfReady() {
+            guard !hasRestoredCurrentTab,
+                  parent.isContentReady,
+                  !parent.hasActiveJumpTarget,
+                  let scrollView else {
+                return
+            }
+            guard let saved = parent.initialScrollState,
+                  !saved.isPinnedToBottom,
+                  let savedTop = saved.scrollOffsetY else {
+                hasRestoredCurrentTab = true
+                return
+            }
+            let insets = scrollView.adjustedContentInset
+            let viewportHeight = Double(scrollView.bounds.height - insets.top - insets.bottom)
+            let docHeight = Double(scrollView.contentSize.height)
+            let maxOffset = max(0, docHeight - viewportHeight)
+            if maxOffset < 4 && restoreAttempts < 8 {
+                restoreAttempts += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+                    self?.restoreIfReady()
+                }
+                return
+            }
+            hasRestoredCurrentTab = true
+            guard maxOffset > 0 else { return }
+            let clampedTop = min(max(0, savedTop), maxOffset)
+            isApplyingProgrammaticScroll = true
+            scrollView.setContentOffset(
+                CGPoint(x: scrollView.contentOffset.x, y: CGFloat(clampedTop) - insets.top),
+                animated: false
+            )
+            DispatchQueue.main.async { [weak self] in
+                self?.isApplyingProgrammaticScroll = false
+            }
+        }
+
+        func handleScrollToBottomTriggerIfNeeded() {
+            guard parent.scrollToBottomTrigger != lastScrollToBottomTrigger else { return }
+            lastScrollToBottomTrigger = parent.scrollToBottomTrigger
+            suppressUnpinUntil = Date().addingTimeInterval(parent.reduceMotion ? 0.12 : 0.38)
+            guard let scrollView else { return }
+            let insets = scrollView.adjustedContentInset
+            let viewportHeight = Double(scrollView.bounds.height - insets.top - insets.bottom)
+            let docHeight = Double(scrollView.contentSize.height)
+            let maxOffset = max(0, docHeight - viewportHeight)
+            parent.onScrollStateChanged(MacTabScrollState(
+                scrollOffsetY: maxOffset,
+                isPinnedToBottom: true
+            ))
+        }
+
+        private func handleOffsetChanged() {
+            guard !isApplyingProgrammaticScroll,
+                  parent.isContentReady,
+                  let scrollView else {
+                return
+            }
+            let insets = scrollView.adjustedContentInset
+            let viewportHeight = Double(scrollView.bounds.height - insets.top - insets.bottom)
+            let docHeight = Double(scrollView.contentSize.height)
+            let maxOffset = max(0, docHeight - viewportHeight)
+            let offsetFromTop = max(0, Double(scrollView.contentOffset.y + insets.top))
+            let distanceFromBottom = max(0, maxOffset - offsetFromTop)
+            let pinnedToBottom = NativeChatLatestScrollPolicy.isPinnedToBottom(
+                documentHeight: docHeight,
+                viewportHeight: viewportHeight,
+                distanceFromBottom: distanceFromBottom
+            )
+            if !pinnedToBottom && Date() < suppressUnpinUntil {
+                return
+            }
+            parent.onScrollStateChanged(MacTabScrollState(
+                scrollOffsetY: offsetFromTop,
+                isPinnedToBottom: pinnedToBottom
+            ))
+        }
+    }
+}
+
+// MARK: - iOS/iPadOS Window Height Observer
+
+struct ChatPlatformWindowHeightReader: View {
+    let onHeightChange: (Double) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            Color.clear
+                .onAppear {
+                    report(Double(geo.size.height))
+                }
+                .onChange(of: Double(geo.size.height)) { _, newHeight in
+                    report(newHeight)
+                }
+        }
+    }
+
+    private func report(_ height: Double) {
+        guard height.isFinite, height > 0 else { return }
+        onHeightChange(height)
+    }
+}
+
+// MARK: - iOS/iPadOS Sandboxed Off-Screen WKWebView Host (Mermaid & KaTeX)
+
+@MainActor
+final class ChatPlatformRichWebHost {
+    private var hostContainer: UIView?
+    private(set) var webView: WKWebView?
+
+    func attach(webView: WKWebView) {
+        teardown()
+        webView.isOpaque = false
+        webView.backgroundColor = .clear
+        webView.underPageBackgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.isUserInteractionEnabled = false
+        webView.accessibilityElementsHidden = true
+
+        let container = UIView(frame: CGRect(x: -10_000, y: -10_000, width: 680, height: 800))
+        container.backgroundColor = .clear
+        container.isOpaque = false
+        container.alpha = 0.01
+        container.isUserInteractionEnabled = false
+        container.accessibilityElementsHidden = true
+        container.addSubview(webView)
+        webView.frame = container.bounds
+
+        if let window = ChatActiveWindowFinder.keyWindow() {
+            window.addSubview(container)
+        }
+
+        self.hostContainer = container
+        self.webView = webView
+    }
+
+    func resize(width: CGFloat, height: CGFloat) {
+        guard let webView else { return }
+        if hostContainer?.superview == nil, let window = ChatActiveWindowFinder.keyWindow(), let hostContainer {
+            window.addSubview(hostContainer)
+        }
+        hostContainer?.frame = CGRect(x: -10_000, y: -10_000, width: width, height: height)
+        webView.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        webView.setNeedsLayout()
+        webView.layoutIfNeeded()
+    }
+
+    func takeSnapshot(clampedW: Double, clampedH: Double) async -> ChatPlatformImage? {
+        guard let webView else { return nil }
+        let snapConfig = WKSnapshotConfiguration()
+        snapConfig.rect = CGRect(x: 0, y: 0, width: clampedW, height: clampedH)
+        // On iOS, `snapshotWidth` is in points and WKWebView multiplies by display scale
+        // automatically, so passing `clampedW` yields a crisp 2x/3x Retina UIImage whose
+        // logical `.size` matches `(clampedW, clampedH)` 1:1.
+        snapConfig.snapshotWidth = NSNumber(value: clampedW)
+
+        let imageBox: RichRendererMainActorBox<UIImage?> = await withCheckedContinuation { cont in
+            webView.takeSnapshot(with: snapConfig) { image, _ in
+                cont.resume(returning: RichRendererMainActorBox(value: image))
+            }
+        }
+        guard let rawImage = imageBox.value else { return nil }
+        return ChatPlatformImageOps.applyingLogicalSize(
+            CGSize(width: clampedW, height: clampedH),
+            to: rawImage
+        )
+    }
+
+    func teardown() {
+        if let webView {
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            webView.uiDelegate = nil
+            webView.configuration.userContentController.removeAllContentRuleLists()
+            webView.configuration.userContentController.removeAllUserScripts()
+            webView.removeFromSuperview()
+        }
+        hostContainer?.removeFromSuperview()
+        hostContainer = nil
+        webView = nil
+    }
+}
+#endif
