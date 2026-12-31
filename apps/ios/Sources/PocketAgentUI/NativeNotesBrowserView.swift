@@ -26,6 +26,8 @@ public struct NativeNotesBrowserView: View {
     public let vaultName: String
     public let hostID: String?
     public let initialNotePath: String?
+    public let isEmbeddedInWideFrame: Bool
+    public let toggleTreeToken: Int
     public let onOpenFullWebView: (String) -> Void
     public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
     public let onOpenImportTriage: ((String, String, String?) -> Void)?
@@ -49,6 +51,8 @@ public struct NativeNotesBrowserView: View {
         vaultName: String,
         hostID: String? = nil,
         initialNotePath: String? = nil,
+        isEmbeddedInWideFrame: Bool = false,
+        toggleTreeToken: Int = 0,
         onOpenFullWebView: @escaping (String) -> Void,
         onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void,
         onOpenImportTriage: ((String, String, String?) -> Void)? = nil,
@@ -65,6 +69,8 @@ public struct NativeNotesBrowserView: View {
         self.vaultName = vaultName
         self.hostID = hostID
         self.initialNotePath = initialNotePath
+        self.isEmbeddedInWideFrame = isEmbeddedInWideFrame
+        self.toggleTreeToken = toggleTreeToken
         self.onOpenFullWebView = onOpenFullWebView
         self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onOpenImportTriage = onOpenImportTriage
@@ -165,7 +171,19 @@ public struct NativeNotesBrowserView: View {
                 .accessibilityIdentifier("nativeNotes.toolbarFullEditorButton")
             }
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme(isEmbeddedInWideFrame ? nil : .light)
+        .onChange(of: toggleTreeToken) { _, _ in
+            withAnimation(.easeInOut(duration: 0.18)) {
+                if horizontalSizeClass == .regular {
+                    showTreeSidebarOnWide.toggle()
+                }
+                if showingReaderInSinglePane {
+                    showingReaderInSinglePane = false
+                } else if notesStore.activeDocument != nil {
+                    showingReaderInSinglePane = true
+                }
+            }
+        }
         .accessibilityIdentifier("nativeNotes.browserView")
         .task(id: "\(profile.id.uuidString):\(hostID ?? "local"):\(vaultID):\(initialNotePath ?? ""):\(notesStore.openNoteRequestNonce)") {
             guard !appLock.isLocked else { return }

@@ -8,6 +8,7 @@ import UIKit
 /// deep links, `AppIntents`, and iPadOS multi-window scenes.
 public struct RootShellView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -103,6 +104,7 @@ public struct RootShellView: View {
     @StateObject private var globalSearchStore = NativeGlobalSearchStore(
         service: NativeGlobalSearchClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
+    @StateObject private var chatScrollMemory = NativeChatScrollMemory()
     private let workspaceLauncherService = NativeSessionLauncherClient(
         cookieProvider: ZeroLoadSessionCookieProvider()
     )
@@ -232,6 +234,7 @@ public struct RootShellView: View {
     @State private var deferredUnlock = DeferredUnlockBuffer()
     @State private var shellBounds: CGSize = .zero
     @State private var webContainerBounds: CGSize = .zero
+    @State private var wideIPadDockedLeadingInset: CGFloat = 0
 
     public init(
         store: ServerStore,
@@ -265,6 +268,27 @@ public struct RootShellView: View {
             && fastPathRouter.shouldShowNativeSurface
     }
 
+    private var isWideIPadFrameActive: Bool {
+        IPadWideLayoutPolicy.usesWideIPadLayout(
+            isPad: UIDevice.current.userInterfaceIdiom == .pad,
+            isRegularHorizontalSizeClass: horizontalSizeClass == .regular,
+            isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+            hasActiveProfile: activeProfile != nil,
+            isLocked: appLock.isLocked,
+            activeSurface: fastPathRouter.activeSurface
+        )
+    }
+
+    private var resolvedPreferredColorScheme: ColorScheme? {
+        if chromeStore.isVoiceModePresented {
+            return .dark
+        }
+        if isWideIPadFrameActive {
+            return nil
+        }
+        return isDarkSurfaceActive ? .dark : .light
+    }
+
     private var isNativeTerminalFullScreenCompact: Bool {
         isShowingNativeFastPath
             && fastPathRouter.selectedTarget?.isTerminalSession == true
@@ -288,6 +312,9 @@ public struct RootShellView: View {
     }
 
     private var activeSurfaceColor: Color {
+        if isWideIPadFrameActive {
+            return Color(.systemBackground)
+        }
         guard activeProfile != nil, !appLock.isLocked, shellState.loadError == nil else {
             return PocketTheme.background
         }
@@ -649,7 +676,8 @@ public struct RootShellView: View {
     }
 
     private var showReturnToNativeHomeBar: Bool {
-        !isShowingNativeFastPath
+        !isWideIPadFrameActive
+            && !isShowingNativeFastPath
             && !appLock.isLocked
             && shellState.loadError == nil
             && fastPathRouter.canReturnToNativeHome
@@ -797,6 +825,8 @@ public struct RootShellView: View {
                                             activeGlobalSearchTarget = nil
                                             browserStore.disconnectAndWipe()
                                             globalSearchStore.clearAll()
+                                            chatScrollMemory.clearAll()
+                                            shellState.windowTitle = nil
                                             diffViewerStore.clearAll()
                                             inspectorDiffStore.clearAll()
                                             fileBrowserStore.clearAll()
@@ -943,8 +973,183 @@ public struct RootShellView: View {
                             .ignoresSafeArea(.keyboard)
                         )
                     }
+                    .padding(.top, (isWideIPadFrameActive && !isShowingNativeFastPath) ? IPadWideLayoutPolicy.toolbarHeight : 0)
+                    .padding(.leading, (isWideIPadFrameActive && !isShowingNativeFastPath) ? wideIPadDockedLeadingInset : 0)
 
-                    if isShowingNativeFastPath {
+                    if isWideIPadFrameActive {
+                        IPadWideShellView(
+                            profileStore: store,
+                            appLock: appLock,
+                            router: fastPathRouter,
+                            homeStore: nativeHomeStore,
+                            chatStore: nativeChatStore,
+                            notesStore: nativeNotesStore,
+                            noteEditorStore: noteEditorStore,
+                            annotationsStore: annotationsStore,
+                            docWorkspacesStore: docWorkspacesStore,
+                            terminalStore: nativeTerminalStore,
+                            pairedTerminalStore: pairedTerminalStore,
+                            inspectorStore: workspaceInspectorStore,
+                            inspectorDiffStore: inspectorDiffStore,
+                            inspectorFileBrowserStore: inspectorFileBrowserStore,
+                            missionControlStore: missionControlStore,
+                            usageStore: usageStore,
+                            attentionInboxStore: attentionInboxStore,
+                            macroStore: terminalMacroStore,
+                            webShellState: shellState,
+                            chatScrollMemory: chatScrollMemory,
+                            profile: activeProfile,
+                            launcherService: workspaceLauncherService,
+                            isMultiWindowSupported: isMultiWindowSupported,
+                            hasModalOverlay: hasPresentedModalSheet || showingCommandPalette || chromeStore.isVoiceModePresented,
+                            isShowingFullWeb: !isShowingNativeFastPath,
+                            onDockedLeadingInsetChanged: { inset in
+                                if wideIPadDockedLeadingInset != inset {
+                                    wideIPadDockedLeadingInset = inset
+                                }
+                            },
+                            onReloadWebView: {
+                                reloadToken &+= 1
+                            },
+                            onOpenWebRoute: { hashRoute, reason in
+                                handoffFromFastPathToWebView(
+                                    hashRoute: hashRoute,
+                                    reason: reason,
+                                    profile: activeProfile
+                                )
+                            },
+                            onOpenInNewWindow: { hashRoute in
+                                openHashRouteInNewWindow(hashRoute, profile: activeProfile)
+                            },
+                            onOpenDiffViewer: { request in
+                                openDiffViewerIfUnlocked(request)
+                            },
+                            onOpenFileBrowser: { request in
+                                openFileBrowserIfUnlocked(request)
+                            },
+                            onOpenBrowser: { request in
+                                openNativeBrowserIfUnlocked(request)
+                            },
+                            onAskAgentFromInspector: { payload in
+                                handleDiffAskAgent(payload)
+                            },
+                            onOpenWorktreeManager: { hostID, cwd in
+                                openWorktreeManagerIfUnlocked(hostID: hostID, focusedProjectCwd: cwd)
+                            },
+                            onOpenOpsConsole: { tab, hostID in
+                                openOpsConsoleIfUnlocked(tab: tab, hostID: hostID)
+                            },
+                            onOpenNewSession: { kind, hostID, prefillCwd in
+                                openNewSessionLauncherIfUnlocked(
+                                    kind: kind,
+                                    hostID: hostID,
+                                    prefillCwd: prefillCwd
+                                )
+                            },
+                            onOpenMacroEditor: {
+                                openMacroEditorIfUnlocked()
+                            },
+                            onSummarizeTerminalLog: { text in
+                                guard OnDeviceSummaryManager.shared.summarize(
+                                    rawText: text,
+                                    kind: .terminalErrorLog,
+                                    sourceTitle: "\(activeProfile.name) terminal",
+                                    isLocked: appLock.isLocked
+                                ) else {
+                                    if let err = OnDeviceSummaryManager.shared.errorMessage {
+                                        toastPresenter.show(
+                                            NativeToastPayload(kind: .info, message: err),
+                                            isLocked: appLock.isLocked
+                                        )
+                                    }
+                                    return
+                                }
+                                presentNativeSheet(.onDeviceSummary)
+                            },
+                            onShowToast: { toast in
+                                toastPresenter.show(toast, isLocked: appLock.isLocked)
+                            },
+                            onOpenServerSwitcher: {
+                                openServerSwitcherIfUnlocked()
+                            },
+                            onOpenQuickCapture: { hostID in
+                                openNativeQuickCaptureIfUnlocked(hostID: hostID)
+                            },
+                            onOpenAttentionInbox: { section in
+                                openAttentionInboxIfUnlocked(section: section)
+                            },
+                            onOpenCommandPalette: {
+                                toggleCommandPaletteIfUnlocked()
+                            },
+                            onOpenGlobalSearch: { initialQuery in
+                                openGlobalSearchIfUnlocked(initialQuery: initialQuery)
+                            },
+                            onOpenOfflineReader: {
+                                openOfflineReaderIfUnlocked()
+                            },
+                            onOpenFleetAdmin: { hostID in
+                                openFleetAdminIfUnlocked(tab: .hosts, hostID: hostID)
+                            },
+                            onOpenVoiceMode: {
+                                openVoiceModeOverlay(for: activeProfile, triggerWebStart: !chromeStore.voice.voice.active)
+                            },
+                            onOpenMeetingRecorder: { hostID in
+                                openMeetingRecorderIfUnlocked(hostID: hostID)
+                            },
+                            onStartFlashcardStudy: { vaultID, vaultName, hostID, focusPath in
+                                openFlashcardStudyIfUnlocked(
+                                    vaultID: vaultID,
+                                    vaultName: vaultName,
+                                    hostID: hostID,
+                                    focusPath: focusPath
+                                )
+                            },
+                            onOpenImportTriage: { vaultID, vaultName, hostID in
+                                openImportTriageIfUnlocked(
+                                    vaultID: vaultID,
+                                    vaultName: vaultName,
+                                    hostID: hostID
+                                )
+                            },
+                            onAskVaultAI: { vaultID, promptText, hostID in
+                                handleAskVaultAI(
+                                    vaultID: vaultID,
+                                    promptText: promptText,
+                                    hostID: hostID,
+                                    profile: activeProfile
+                                )
+                            },
+                            onShareRouteQR: { payload, serverName, badge in
+                                openRouteHandoffQRIfUnlocked(
+                                    payload: payload,
+                                    serverName: serverName,
+                                    colorBadge: badge
+                                )
+                            }
+                        )
+                        .transition(.opacity)
+                        .zIndex(10)
+                        .task(id: "\(activeProfile.id.uuidString):\(fastPathRouter.warmupState.rawValue)") {
+                            guard fastPathRouter.shouldShowNativeSurface,
+                                  fastPathRouter.warmupState == .idle,
+                                  !appLock.isLocked else { return }
+                            try? await Task.sleep(nanoseconds: 120_000_000)
+                            guard !Task.isCancelled,
+                                  !appLock.isLocked,
+                                  fastPathRouter.shouldShowNativeSurface else { return }
+                            fastPathRouter.beginDeferredWebViewPrewarm(hasActiveProfile: true)
+                        }
+
+                        if isShowingNativeFastPath, let toast = toastPresenter.currentToast {
+                            ToastOverlayView(
+                                toast: toast,
+                                isDarkSurface: fastPathRouter.selectedTarget?.isTerminalSession == true
+                            )
+                            .padding(.top, 8)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .zIndex(30)
+                        }
+                    } else if isShowingNativeFastPath {
                         NativeHomeView(
                             profileStore: store,
                             appLock: appLock,
@@ -966,6 +1171,12 @@ public struct RootShellView: View {
                             profile: activeProfile,
                             launcherService: workspaceLauncherService,
                             isMultiWindowSupported: isMultiWindowSupported,
+                            scrollMemory: chatScrollMemory,
+                            shouldKeepChatStreamOnDisappear: { targetID in
+                                fastPathRouter.selectedTarget?.id == targetID
+                                    && !appLock.isLocked
+                                    && fastPathRouter.shouldShowNativeSurface
+                            },
                             onOpenWebRoute: { hashRoute, reason in
                                 handoffFromFastPathToWebView(
                                     hashRoute: hashRoute,
@@ -1223,7 +1434,7 @@ public struct RootShellView: View {
                 onWindowOverlayChanged: { hasLockWindow = $0 }
             )
         )
-        .preferredColorScheme(isDarkSurfaceActive ? .dark : .light)
+        .preferredColorScheme(resolvedPreferredColorScheme)
         .sheet(isPresented: switcherPresentedBinding, onDismiss: {
             promotePendingNextSheetIfAllowed()
         }) {
@@ -2082,6 +2293,9 @@ public struct RootShellView: View {
             )
             if newLocked {
                 toastPresenter.dismiss()
+                chatScrollMemory.clearAll()
+                shellState.windowTitle = nil
+                wideIPadDockedLeadingInset = 0
                 diffViewerStore.clearAll()
                 inspectorDiffStore.clearAll()
                 inspectorFileBrowserStore.clearAll()
@@ -2209,6 +2423,8 @@ public struct RootShellView: View {
                 worktreeManagerStore.clearAll()
                 browserStore.disconnectAndWipe()
                 globalSearchStore.handleServerSwitched()
+                chatScrollMemory.clearAll()
+                shellState.windowTitle = nil
                 OnDeviceSummaryManager.shared.clearAll()
             }
             if let oldID, oldID != store.activeProfileID, let prev = store.profile(id: oldID) {
@@ -2272,6 +2488,8 @@ public struct RootShellView: View {
                 worktreeManagerStore.clearAll()
                 browserStore.handleServerDeleted()
                 globalSearchStore.handleServerDeleted()
+                chatScrollMemory.clearAll()
+                shellState.windowTitle = nil
                 OnDeviceSummaryManager.shared.clearAll()
                 diffViewerStore.clearAll()
                 HandoffManager.shared.handleServerSwitched()
@@ -2647,10 +2865,11 @@ public struct RootShellView: View {
             .animation(springAnim, value: chromeStore.isVoiceHUDVisible)
             .animation(springAnim, value: toastPresenter.currentToast)
 
-            // Bottom overlay: floating glass capsule dock (collapses on Chat/Terminal/Breakout/Keyboard).
+            // Bottom overlay: floating glass capsule dock (collapses on Chat/Terminal/Breakout/Keyboard,
+            // and strictly hidden in the wide iPad layout where the sidebar and toolbar replace it).
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                if chromeStore.dock.isVisible {
+                if !isWideIPadFrameActive && chromeStore.dock.isVisible {
                     NativeBottomDockView(
                         state: chromeStore.dock,
                         isDarkSurface: isDarkSurfaceActive,
@@ -2727,8 +2946,9 @@ public struct RootShellView: View {
                 .transition(.scale(scale: 0.92).combined(with: .opacity))
             }
 
-            // Fallback edge `...` Server Switcher shown only while the bottom dock is collapsed.
-            if chromeStore.dock.shouldShowFloatingEdgeSwitcher {
+            // Fallback edge `...` Server Switcher shown only while the bottom dock is collapsed
+            // and never in the wide iPad layout (sidebar & toolbar replace it).
+            if !isWideIPadFrameActive && chromeStore.dock.shouldShowFloatingEdgeSwitcher {
                 FloatingShellMenuButton(
                     containerSize: overlayBounds,
                     isDarkSurface: isDarkSurfaceActive

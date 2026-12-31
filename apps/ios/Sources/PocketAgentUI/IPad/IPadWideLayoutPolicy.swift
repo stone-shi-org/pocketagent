@@ -1,0 +1,317 @@
+#if canImport(UIKit)
+import Combine
+import Foundation
+import PocketAgentCore
+import SwiftUI
+import UIKit
+
+// MARK: - Wide iPad Layout Policy (PA-443)
+
+/// Pure layout, gesture, and visibility rules for the redesigned regular-width iPad
+/// shell (PA-443). Kept free of SwiftUI view state so every rule can be directly
+/// unit-tested in `PocketAgentCoreTests`.
+public enum IPadWideLayoutPolicy {
+    /// Fixed height of the single-row iPad toolbar (accommodates 44x44 pt touch targets
+    /// with balanced vertical breathing room and never overlaps the status bar).
+    public static let toolbarHeight: CGFloat = 56
+    public static let sidebarLeadingPadding: CGFloat = 10
+    public static let sidebarTopPadding: CGFloat = 6
+    public static let sidebarBottomPadding: CGFloat = 10
+    public static let sidebarDetailGap: CGFloat = 6
+    public static let sidebarCornerRadius: CGFloat = 18
+    public static let minTapTargetSize: CGFloat = 44
+    public static let edgeSwipeActivationWidth: CGFloat = 24
+    public static let edgeSwipeCommitDistance: CGFloat = 60
+    public static let edgeSwipeCommitPredictedDistance: CGFloat = 120
+
+    /// The redesigned Mac-style iPad layout activates strictly on iPad when the window
+    /// has regular horizontal size class, Native Fast-Path is enabled, a server profile
+    /// is active, App Lock is inactive, and the shell is not showing WebView auth login
+    /// or disabled Fast-Path.
+    public static func usesWideIPadLayout(
+        isPad: Bool,
+        isRegularHorizontalSizeClass: Bool,
+        isFastPathEnabled: Bool,
+        hasActiveProfile: Bool,
+        isLocked: Bool,
+        activeSurface: FastPathSurface
+    ) -> Bool {
+        guard isPad,
+              isRegularHorizontalSizeClass,
+              isFastPathEnabled,
+              hasActiveProfile,
+              !isLocked else {
+            return false
+        }
+        switch activeSurface {
+        case .native:
+            return true
+        case .webView(let reason):
+            return reason != .fastPathDisabled && reason != .authRequired
+        }
+    }
+
+    public static func isLandscape(size: CGSize) -> Bool {
+        size.width > size.height
+    }
+
+    /// Sidebar width matching macOS's 280 pt ideal width, adapting cleanly on narrower
+    /// regular-width iPad Split View windows (e.g. 678 pt) while staying roomy on 11"/13".
+    public static func sidebarWidth(forContainerWidth containerWidth: CGFloat) -> CGFloat {
+        guard containerWidth > 0 else { return 280 }
+        let proportional = containerWidth * 0.28
+        return min(288, max(252, proportional.rounded()))
+    }
+
+    /// Horizontal inset reserved for the docked sidebar in landscape when open.
+    /// In portrait (or when the sidebar is hidden), returns 0 so content uses full width.
+    public static func dockedLeadingInset(
+        containerSize: CGSize,
+        isSidebarOpen: Bool
+    ) -> CGFloat {
+        guard isLandscape(size: containerSize), isSidebarOpen else { return 0 }
+        return sidebarLeadingPadding + sidebarWidth(forContainerWidth: containerSize.width) + sidebarDetailGap
+    }
+
+    /// Left-edge swipe to reveal the hidden sidebar is enabled only on safe native views
+    /// when unlocked, closed, and without modal overlays. Strictly disabled on Terminal
+    /// (PTY trackpad/selection), Full Web (web Ink, PDF.js, xterm.js, `/code/`, web
+    /// swipe-back), and Notes (internal vault sidebar & PDF/Ink workflows).
+    public static func allowsSidebarEdgeSwipe(
+        surface: MacToolbarSurfaceKind,
+        isLocked: Bool,
+        isSidebarOpen: Bool,
+        hasModalOverlay: Bool
+    ) -> Bool {
+        guard !isLocked, !isSidebarOpen, !hasModalOverlay else { return false }
+        switch surface {
+        case .terminal, .fullWeb, .notes:
+            return false
+        case .codingSession, .plannerChat, .conversation, .docWorkspace, .missionControl, .home, .onboarding:
+            return true
+        }
+    }
+
+    /// Picking a destination row automatically closes the overlaid sidebar in portrait
+    /// while leaving the docked sidebar open in landscape.
+    public static func shouldCloseSidebarAfterSelection(isLandscape: Bool) -> Bool {
+        !isLandscape
+    }
+
+    /// Surfaces that host a Workspace Inspector in the wide iPad toolbar.
+    public static func supportsInspector(for surface: MacToolbarSurfaceKind) -> Bool {
+        switch surface {
+        case .codingSession, .plannerChat, .conversation, .terminal:
+            return true
+        case .notes, .docWorkspace, .missionControl, .home, .fullWeb, .onboarding:
+            return false
+        }
+    }
+}
+
+// MARK: - Sidebar Visibility State Machine
+
+/// Per-window sidebar open/closed state for the wide iPad layout.
+///
+/// - Landscape starts open and can be toggled closed.
+/// - Portrait starts hidden behind the toolbar button / edge swipe and closes after
+///   picking a navigation row.
+/// - Rotating landscape -> portrait hides the sidebar; rotating portrait -> landscape
+///   opens it again.
+public struct IPadSidebarVisibilityState: Equatable, Sendable {
+    public private(set) var isOpen: Bool
+    public private(set) var lastOrientationWasLandscape: Bool?
+
+    public init(isLandscape: Bool) {
+        self.isOpen = isLandscape
+        self.lastOrientationWasLandscape = isLandscape
+    }
+
+    public init() {
+        self.isOpen = false
+        self.lastOrientationWasLandscape = nil
+    }
+
+    /// Updates visibility when the container transitions between landscape and portrait.
+    /// Same-orientation resizes preserve the user's current open/closed choice.
+    public mutating func applyOrientation(isLandscape: Bool) {
+        if let previous = lastOrientationWasLandscape {
+            guard previous != isLandscape else { return }
+        }
+        lastOrientationWasLandscape = isLandscape
+        isOpen = isLandscape
+    }
+
+    public mutating func toggle() {
+        isOpen.toggle()
+    }
+
+    public mutating func open() {
+        isOpen = true
+    }
+
+    public mutating func close() {
+        isOpen = false
+    }
+
+    public mutating func handleNavigationSelection(isLandscape: Bool) {
+        if IPadWideLayoutPolicy.shouldCloseSidebarAfterSelection(isLandscape: isLandscape) {
+            isOpen = false
+        }
+    }
+
+    public mutating func reset(isLandscape: Bool) {
+        lastOrientationWasLandscape = isLandscape
+        isOpen = isLandscape
+    }
+}
+
+// MARK: - Strictly Memory-Only Per-Window Chat Scroll Memory
+
+/// Retains each open chat's last visible timeline anchor ID strictly in RAM so
+/// rotating, resizing, or moving between wide (regular) and narrow (compact) iPad
+/// windows restores the exact scroll position without persisting anything to disk.
+@MainActor
+public final class NativeChatScrollMemory: ObservableObject {
+    public static let bottomAnchorID = "nativeChat.bottomAnchor"
+
+    private var anchorByTargetID: [String: String] = [:]
+
+    public init() {}
+
+    public func save(anchorID: String?, for targetID: String) {
+        guard !targetID.isEmpty else { return }
+        if let anchorID, !anchorID.isEmpty {
+            anchorByTargetID[targetID] = anchorID
+        } else {
+            anchorByTargetID.removeValue(forKey: targetID)
+        }
+    }
+
+    public func anchorID(for targetID: String) -> String? {
+        anchorByTargetID[targetID]
+    }
+
+    public var count: Int {
+        anchorByTargetID.count
+    }
+
+    public func clear(targetID: String) {
+        anchorByTargetID.removeValue(forKey: targetID)
+    }
+
+    public func clearAll() {
+        anchorByTargetID.removeAll()
+    }
+}
+
+// MARK: - Web-Matched Sidebar Template Icons (Matching Mac PA-438)
+
+/// Renders the exact 24 px `branch` and `agent-generic` (Pocket Agent robot face)
+/// icons from `apps/web/src/components/Icon.tsx` and `MacNativeHomeView.swift` as
+/// crisp template `UIImage`s so they follow Dynamic Type, tint color, light/dark,
+/// and Increase Contrast identically to SF Symbols.
+public struct IPadWebSidebarIcon: View {
+    public enum Kind {
+        case branch
+        case pocketAgent
+    }
+
+    public let kind: Kind
+
+    public init(_ kind: Kind) {
+        self.kind = kind
+    }
+
+    public var body: some View {
+        Image(systemName: "folder")
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay {
+                Image(uiImage: IPadWebSidebarIconRenderer.templateImage(for: kind))
+                    .renderingMode(.template)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(1, contentMode: .fit)
+            }
+    }
+}
+
+@MainActor
+private enum IPadWebSidebarIconRenderer {
+    static let branch: UIImage = makeBranchTemplateImage()
+    static let pocketAgent: UIImage = makePocketAgentTemplateImage()
+
+    static func templateImage(for kind: IPadWebSidebarIcon.Kind) -> UIImage {
+        switch kind {
+        case .branch: return branch
+        case .pocketAgent: return pocketAgent
+        }
+    }
+
+    private static func makeBranchTemplateImage() -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 3.0
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24), format: format)
+        let image = renderer.image { _ in
+            UIColor.black.setStroke()
+
+            let path = UIBezierPath()
+            path.lineWidth = 1.7
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.append(UIBezierPath(ovalIn: CGRect(x: 7.0 - 2.2, y: 6.0 - 2.2, width: 4.4, height: 4.4)))
+            path.append(UIBezierPath(ovalIn: CGRect(x: 7.0 - 2.2, y: 18.0 - 2.2, width: 4.4, height: 4.4)))
+            path.append(UIBezierPath(ovalIn: CGRect(x: 17.0 - 2.2, y: 9.0 - 2.2, width: 4.4, height: 4.4)))
+            path.move(to: CGPoint(x: 7.0, y: 8.2))
+            path.addLine(to: CGPoint(x: 7.0, y: 15.8))
+            path.move(to: CGPoint(x: 17.0, y: 11.2))
+            path.addCurve(
+                to: CGPoint(x: 12.0, y: 15.8),
+                controlPoint1: CGPoint(x: 17.0, y: 14.2),
+                controlPoint2: CGPoint(x: 14.6, y: 15.5)
+            )
+            path.stroke()
+        }
+        return image.withRenderingMode(.alwaysTemplate)
+    }
+
+    private static func makePocketAgentTemplateImage() -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 3.0
+        format.opaque = false
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24), format: format)
+        let image = renderer.image { _ in
+            UIColor.black.setStroke()
+            UIColor.black.setFill()
+
+            let stroke = UIBezierPath()
+            stroke.lineWidth = 1.7
+            stroke.lineCapStyle = .round
+            stroke.lineJoinStyle = .round
+            stroke.append(
+                UIBezierPath(
+                    roundedRect: CGRect(x: 5.0, y: 6.0, width: 14.0, height: 12.0),
+                    cornerRadius: 3.0
+                )
+            )
+            stroke.move(to: CGPoint(x: 12.0, y: 3.0))
+            stroke.addLine(to: CGPoint(x: 12.0, y: 6.0))
+            stroke.move(to: CGPoint(x: 3.0, y: 11.0))
+            stroke.addLine(to: CGPoint(x: 5.0, y: 11.0))
+            stroke.move(to: CGPoint(x: 19.0, y: 11.0))
+            stroke.addLine(to: CGPoint(x: 21.0, y: 11.0))
+            stroke.move(to: CGPoint(x: 9.0, y: 15.0))
+            stroke.addLine(to: CGPoint(x: 15.0, y: 15.0))
+            stroke.stroke()
+
+            let leftEye = UIBezierPath(ovalIn: CGRect(x: 9.0 - 1.1, y: 11.0 - 1.1, width: 2.2, height: 2.2))
+            let rightEye = UIBezierPath(ovalIn: CGRect(x: 15.0 - 1.1, y: 11.0 - 1.1, width: 2.2, height: 2.2))
+            leftEye.fill()
+            rightEye.fill()
+        }
+        return image.withRenderingMode(.alwaysTemplate)
+    }
+}
+#endif

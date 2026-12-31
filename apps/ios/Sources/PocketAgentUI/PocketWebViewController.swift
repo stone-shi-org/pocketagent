@@ -15,6 +15,7 @@ public final class WebShellState: ObservableObject {
     @Published public var hasLoadedOnce = false
     @Published public var hasFinishedInitialPaint = false
     @Published public var themeSurface: ThemeSurfacePayload = .defaultLight
+    @Published public var windowTitle: WindowTitlePayload?
 
     public init() {}
 }
@@ -1290,12 +1291,16 @@ public final class PocketWebViewController: UIViewController {
     }
 
     private func applyWindowSceneTitle() {
-        guard !isPresentedAsSheet else { return }
-        guard let scene = view.window?.windowScene else { return }
         let effective = AppLockPolicy.effectiveWindowTitle(
             windowTitleState.effective,
             isLocked: isCurrentlyLocked
         )
+        let published: WindowTitlePayload? = isCurrentlyLocked ? nil : windowTitleState.effective
+        if shellState.windowTitle != published {
+            shellState.windowTitle = published
+        }
+        guard !isPresentedAsSheet else { return }
+        guard let scene = view.window?.windowScene else { return }
         scene.title = effective.title
         scene.subtitle = effective.subtitle ?? ""
     }

@@ -1,5 +1,6 @@
 #if canImport(UIKit)
 import AVFAudio
+import Combine
 import Foundation
 #if canImport(MediaPlayer)
 import MediaPlayer
@@ -17,7 +18,7 @@ import PocketAgentCore
 /// closing or crashing a scene on iPad cannot wedge the microphone or Lock Screen
 /// controls open.
 @MainActor
-public final class AudioSessionManager {
+public final class AudioSessionManager: ObservableObject {
     public static let shared = AudioSessionManager()
 
     private var activeInstances: Set<UUID> = []
@@ -129,6 +130,7 @@ public final class AudioSessionManager {
         let wasActive = isAudioActive
         let result = micOwnership.acquire(ownerID: instanceID, kind: owner)
         guard result.isAcquired else { return result }
+        objectWillChange.send()
         if !wasActive {
             notifyVoiceLeaseStarted()
         }
@@ -140,6 +142,7 @@ public final class AudioSessionManager {
         let wasActive = isAudioActive
         let released = micOwnership.release(ownerID: instanceID)
         guard released else { return }
+        objectWillChange.send()
         if wasActive && !isAudioActive {
             deactivateHardwareAudioSession()
         }
@@ -201,6 +204,7 @@ public final class AudioSessionManager {
             nowPlayingByInstance.removeValue(forKey: instanceID)
             micOwnership.release(ownerID: instanceID)
         }
+        objectWillChange.send()
 
         let nowAnyActive = isAudioActive
         let nowWebActive = hasActiveWebVoiceLease

@@ -35,6 +35,8 @@ public struct NativeHomeView: View {
     public let profile: ServerProfile
     public let launcherService: NativeSessionLauncherService
     public let isMultiWindowSupported: Bool
+    public let scrollMemory: NativeChatScrollMemory?
+    public let shouldKeepChatStreamOnDisappear: ((String) -> Bool)?
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
@@ -87,6 +89,8 @@ public struct NativeHomeView: View {
         profile: ServerProfile,
         launcherService: NativeSessionLauncherService,
         isMultiWindowSupported: Bool,
+        scrollMemory: NativeChatScrollMemory? = nil,
+        shouldKeepChatStreamOnDisappear: ((String) -> Bool)? = nil,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
@@ -131,6 +135,8 @@ public struct NativeHomeView: View {
         self.profile = profile
         self.launcherService = launcherService
         self.isMultiWindowSupported = isMultiWindowSupported
+        self.scrollMemory = scrollMemory
+        self.shouldKeepChatStreamOnDisappear = shouldKeepChatStreamOnDisappear
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
@@ -2242,6 +2248,10 @@ public struct NativeHomeView: View {
                         appLock: appLock,
                         profile: profile,
                         target: target,
+                        scrollMemory: scrollMemory,
+                        shouldKeepStreamOnDisappear: {
+                            shouldKeepChatStreamOnDisappear?(target.id) ?? false
+                        },
                         onOpenFullWebView: { hashRoute in
                             onOpenWebRoute(hashRoute, .fullWebView)
                         },

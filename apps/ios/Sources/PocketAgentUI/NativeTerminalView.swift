@@ -61,9 +61,10 @@ public enum NativeTerminalTheme {
 
 private struct NativeTerminalChromeModifier: ViewModifier {
     let isEmbeddedInInspector: Bool
+    let isEmbeddedInWideFrame: Bool
 
     func body(content: Content) -> some View {
-        if isEmbeddedInInspector {
+        if isEmbeddedInInspector || isEmbeddedInWideFrame {
             content
         } else {
             content
@@ -122,6 +123,11 @@ public struct NativeTerminalView: View {
     public let isInspectorOpen: Bool
     public let onToggleInspector: (() -> Void)?
     public let isEmbeddedInInspector: Bool
+    public let isEmbeddedInWideFrame: Bool
+    public let externalToggleSelectToken: Int
+    public let externalToggleTrackpadToken: Int
+    public let externalSummarizeToken: Int
+    public let onTrackpadActiveChanged: ((Bool) -> Void)?
 
     @State private var fontSizePt: Int
     @State private var isTrackpadEnabled: Bool = false
@@ -166,7 +172,12 @@ public struct NativeTerminalView: View {
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         isInspectorOpen: Bool = false,
         onToggleInspector: (() -> Void)? = nil,
-        isEmbeddedInInspector: Bool = false
+        isEmbeddedInInspector: Bool = false,
+        isEmbeddedInWideFrame: Bool = false,
+        externalToggleSelectToken: Int = 0,
+        externalToggleTrackpadToken: Int = 0,
+        externalSummarizeToken: Int = 0,
+        onTrackpadActiveChanged: ((Bool) -> Void)? = nil
     ) {
         self.terminalStore = terminalStore
         self.macroStore = macroStore
@@ -192,6 +203,11 @@ public struct NativeTerminalView: View {
         self.isInspectorOpen = isInspectorOpen
         self.onToggleInspector = onToggleInspector
         self.isEmbeddedInInspector = isEmbeddedInInspector
+        self.isEmbeddedInWideFrame = isEmbeddedInWideFrame
+        self.externalToggleSelectToken = externalToggleSelectToken
+        self.externalToggleTrackpadToken = externalToggleTrackpadToken
+        self.externalSummarizeToken = externalSummarizeToken
+        self.onTrackpadActiveChanged = onTrackpadActiveChanged
         let isPad = UIDevice.current.userInterfaceIdiom == .pad
         _fontSizePt = State(initialValue: NativeTerminalFontPreferenceStore().loadFontSize(isPad: isPad))
     }
@@ -233,7 +249,9 @@ public struct NativeTerminalView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            topToolbar
+            if !isEmbeddedInWideFrame {
+                topToolbar
+            }
 
             if terminalStore.skipPermissionsEnabled {
                 HStack(spacing: 6) {
@@ -488,7 +506,31 @@ public struct NativeTerminalView: View {
                 }
             }
         )
-        .modifier(NativeTerminalChromeModifier(isEmbeddedInInspector: isEmbeddedInInspector))
+        .modifier(NativeTerminalChromeModifier(
+            isEmbeddedInInspector: isEmbeddedInInspector,
+            isEmbeddedInWideFrame: isEmbeddedInWideFrame
+        ))
+        .onChange(of: externalToggleSelectToken) { _, _ in
+            guard !appLock.isLocked else { return }
+            if terminalStore.isSelectionModeActive {
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                terminalStore.exitSelectionMode()
+            } else {
+                enterSelectionMode()
+            }
+        }
+        .onChange(of: externalToggleTrackpadToken) { _, _ in
+            guard AppLockPolicy.allowsTerminalTrackpad(isLocked: appLock.isLocked) else { return }
+            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+            isTrackpadEnabled.toggle()
+        }
+        .onChange(of: externalSummarizeToken) { _, _ in
+            guard !appLock.isLocked else { return }
+            summarizeTerminalLog()
+        }
+        .onChange(of: isTrackpadEnabled) { _, active in
+            onTrackpadActiveChanged?(active)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nativeTerminal.root")
         .confirmationDialog(

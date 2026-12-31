@@ -23,6 +23,7 @@ public struct NativeMissionControlView: View {
     public let profile: ServerProfile
     public let knownHosts: [FleetHostItem]
     public let useNativeTerminal: Bool
+    public let isEmbeddedInWideFrame: Bool
     public let onBackToHome: () -> Void
     public let onOpenNativeTarget: (FastPathTargetSelection) -> Void
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
@@ -43,6 +44,7 @@ public struct NativeMissionControlView: View {
         profile: ServerProfile,
         knownHosts: [FleetHostItem] = [],
         useNativeTerminal: Bool = true,
+        isEmbeddedInWideFrame: Bool = false,
         onBackToHome: @escaping () -> Void,
         onOpenNativeTarget: @escaping (FastPathTargetSelection) -> Void,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
@@ -55,6 +57,7 @@ public struct NativeMissionControlView: View {
         self.profile = profile
         self.knownHosts = knownHosts
         self.useNativeTerminal = useNativeTerminal
+        self.isEmbeddedInWideFrame = isEmbeddedInWideFrame
         self.onBackToHome = onBackToHome
         self.onOpenNativeTarget = onOpenNativeTarget
         self.onOpenWebRoute = onOpenWebRoute
@@ -75,94 +78,111 @@ public struct NativeMissionControlView: View {
     }
 
     public var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                if horizontalSizeClass != .compact {
-                    headerStrip
-                }
+        Group {
+            if isEmbeddedInWideFrame {
+                VStack(spacing: 0) {
+                    if profile.kind == .hub && !missionStore.hosts.isEmpty {
+                        hostFilterStrip
+                    }
 
-                if profile.kind == .hub && !missionStore.hosts.isEmpty {
-                    hostFilterStrip
-                }
+                    if let error = missionStore.errorMessage, !missionStore.requiresWebLogin {
+                        errorBanner(error)
+                    }
 
-                if let error = missionStore.errorMessage, !missionStore.requiresWebLogin {
-                    errorBanner(error)
-                }
-
-                if horizontalSizeClass == .compact {
-                    compactKanbanView
-                } else {
                     regularThreeColumnBoard
                 }
-            }
-            .background(PocketTheme.elevated)
-            .navigationTitle(horizontalSizeClass == .compact ? "Agents" : "Mission Control")
-            .navigationBarTitleDisplayMode(.inline)
-            .searchable(
-                text: $missionStore.searchQuery,
-                placement: .navigationBarDrawer(displayMode: .automatic),
-                prompt: "Filter agents, projects, models"
-            )
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                        onBackToHome()
-                    } label: {
-                        Label("Home", systemImage: "chevron.left")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .accessibilityIdentifier("missionControl.backHomeButton")
-                }
+                .background(Color(.systemBackground))
+            } else {
+                NavigationStack {
+                    VStack(spacing: 0) {
+                        if horizontalSizeClass != .compact {
+                            headerStrip
+                        }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            onOpenNewSession(.codingSession, missionStore.selectedHostFilterID)
-                        } label: {
-                            Label("New Coding Session", systemImage: "terminal")
+                        if profile.kind == .hub && !missionStore.hosts.isEmpty {
+                            hostFilterStrip
                         }
-                        Button {
-                            onOpenNewSession(.pocketAgent, missionStore.selectedHostFilterID)
-                        } label: {
-                            Label("New Pocket Agent Chat", systemImage: "sparkles")
+
+                        if let error = missionStore.errorMessage, !missionStore.requiresWebLogin {
+                            errorBanner(error)
                         }
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
+
+                        if horizontalSizeClass == .compact {
+                            compactKanbanView
+                        } else {
+                            regularThreeColumnBoard
+                        }
+                    }
+                    .background(PocketTheme.elevated)
+                    .navigationTitle(horizontalSizeClass == .compact ? "Agents" : "Mission Control")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .searchable(
+                        text: $missionStore.searchQuery,
+                        placement: .navigationBarDrawer(displayMode: .automatic),
+                        prompt: "Filter agents, projects, models"
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button {
+                                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                onBackToHome()
+                            } label: {
+                                Label("Home", systemImage: "chevron.left")
+                                    .font(.subheadline.weight(.semibold))
+                            }
+                            .accessibilityIdentifier("missionControl.backHomeButton")
+                        }
+
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            Menu {
+                                Button {
+                                    onOpenNewSession(.codingSession, missionStore.selectedHostFilterID)
+                                } label: {
+                                    Label("New Coding Session", systemImage: "terminal")
+                                }
+                                Button {
+                                    onOpenNewSession(.pocketAgent, missionStore.selectedHostFilterID)
+                                } label: {
+                                    Label("New Pocket Agent Chat", systemImage: "sparkles")
+                                }
+                            } label: {
+                                Image(systemName: "plus.circle.fill")
+                                    .foregroundStyle(PocketTheme.accent)
+                            }
+                            .accessibilityLabel("New Session or Chat")
+                            .accessibilityIdentifier("missionControl.newSessionMenu")
+
+                            Button {
+                                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                Task {
+                                    await missionStore.refresh(for: profile, knownHosts: knownHosts)
+                                }
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .disabled(missionStore.isLoading)
+                            .accessibilityLabel("Refresh Mission Control")
+                            .accessibilityIdentifier("missionControl.refreshButton")
+
+                            Button {
+                                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                                onOpenWebRoute(fullWebAgentsRoute, .fullWebView)
+                            } label: {
+                                Text("Full Web")
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
                             .foregroundStyle(PocketTheme.accent)
-                    }
-                    .accessibilityLabel("New Session or Chat")
-                    .accessibilityIdentifier("missionControl.newSessionMenu")
-
-                    Button {
-                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                        Task {
-                            await missionStore.refresh(for: profile, knownHosts: knownHosts)
+                            .accessibilityLabel("Open Full Web Agents View")
+                            .accessibilityIdentifier("missionControl.fullWebButton")
                         }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
                     }
-                    .disabled(missionStore.isLoading)
-                    .accessibilityLabel("Refresh Mission Control")
-                    .accessibilityIdentifier("missionControl.refreshButton")
-
-                    Button {
-                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                        onOpenWebRoute(fullWebAgentsRoute, .fullWebView)
-                    } label: {
-                        Text("Full Web")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                    }
-                    .foregroundStyle(PocketTheme.accent)
-                    .accessibilityLabel("Open Full Web Agents View")
-                    .accessibilityIdentifier("missionControl.fullWebButton")
                 }
+                .tint(PocketTheme.accent)
+                .preferredColorScheme(.light)
             }
         }
-        .tint(PocketTheme.accent)
-        .preferredColorScheme(.light)
         .accessibilityIdentifier("missionControl.root")
         .confirmationDialog(
             "\(cardPendingStop?.stopVerb ?? "Stop") \"\(cardPendingStop?.displayTitle ?? "")\"?",
