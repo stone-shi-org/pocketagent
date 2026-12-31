@@ -1131,22 +1131,31 @@ describe('auth probe interpretation', () => {
    * desktop/XRDP session (`gnome-keyring-daemon` on `/run/user/$UID/bus`),
    * `SSH_*` is unset in the daemon environment while an operator signing in
    * over SSH writes only to `~/.gemini/antigravity-cli/antigravity-oauth-token`.
-   * Forcing `SSH_CONNECTION` on `agy` spawns keeps sessions, model probes,
-   * auth probes, and usage polls on the file-based token store.
+   * Forcing `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` (agy >= 1.6) and `SSH_CONNECTION`
+   * (older agy) on `agy` spawns keeps sessions, model probes, auth probes, and
+   * usage polls on the file-based token store — including under launchd on
+   * macOS, where no shell rc file exports the variable and agy would otherwise
+   * read a stale Keychain token.
    */
   it('forces agy onto file-based token storage across buildCommand and probeAgentAuth', async () => {
-    expect(agyFileTokenStorageEnv({})).toEqual({ SSH_CONNECTION: 'pocketagent' });
+    expect(agyFileTokenStorageEnv({})).toEqual({
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+      SSH_CONNECTION: 'pocketagent',
+    });
     expect(agyFileTokenStorageEnv({ SSH_CONNECTION: '10.0.0.1 12345 10.0.0.2 22' })).toEqual({
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
       SSH_CONNECTION: '10.0.0.1 12345 10.0.0.2 22',
     });
-    expect(agy.buildCommand({ cwd: '/tmp', cols: 80, rows: 24 }).env?.SSH_CONNECTION).toBeTruthy();
+    const spawnEnv = agy.buildCommand({ cwd: '/tmp', cols: 80, rows: 24 }).env;
+    expect(spawnEnv?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe('1');
+    expect(spawnEnv?.SSH_CONNECTION).toBeTruthy();
 
     const dir = mkdtempSync(path.join(os.tmpdir(), 'pa-agy-probe-'));
     try {
       const fakeAgy = path.join(dir, 'agy');
       writeFileSync(
         fakeAgy,
-        '#!/bin/sh\nif [ -n "$SSH_CONNECTION" ]; then\n  printf "auto\\tGemini Pro Next\\n"\n  exit 0\nfi\nprintf "Error: Please sign in to view available models.\\n" >&2\nexit 1\n',
+        '#!/bin/sh\nif [ -n "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" ]; then\n  printf "auto\\tGemini Pro Next\\n"\n  exit 0\nfi\nprintf "Error: Please sign in to view available models.\\n" >&2\nexit 1\n',
       );
       chmodSync(fakeAgy, 0o755);
       const res = await probeAgentAuth(createAgyAdapter(fakeAgy));

@@ -40,11 +40,21 @@ import { normalizeAgyModelList } from '../sessions/normalize.js';
  *     tokens back into the keyring so the next SSH account switch splits the
  *     two stores again (`dbusDetector` still sees the `/run/user/$UID/bus`
  *     socket even when `DBUS_SESSION_BUS_ADDRESS` is unset or `disabled:`).
+ *
+ * Confirmed against `agy` v1.6.6 on macOS: the `SSH_CONNECTION` trick alone no
+ * longer works. A launchd-spawned server (no shell rc files) fell back to the
+ * login Keychain, read a stale/expired token and reported "Please sign in"
+ * while the same `agy models` worked in a terminal. The CLI now honors an
+ * explicit `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` switch (log line: "Using
+ * file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set"),
+ * so both are set: the explicit variable for current agy, `SSH_CONNECTION` for
+ * older versions that only look for an SSH session.
  */
 export function agyFileTokenStorageEnv(
   base: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   return {
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
     SSH_CONNECTION: base.SSH_CONNECTION || 'pocketagent',
   };
 }
