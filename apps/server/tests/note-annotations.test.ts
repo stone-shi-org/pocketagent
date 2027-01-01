@@ -899,12 +899,16 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
     git(peerDir, ['init', '-b', 'main']);
     git(peerDir, ['remote', 'add', 'origin', bareRemote]);
     fs.writeFileSync(path.join(peerDir, 'SyncNote.md'), '# Sync Note\n\nAlpha beta gamma.\n', 'utf8');
+    const baseMs = Date.now() - 24 * 60 * 60 * 1000;
+    const atOffsetHours = (hours: number): string =>
+      new Date(baseMs + hours * 60 * 60 * 1000).toISOString();
     const baseAnn = makeSampleAnnotation({
       id: '01J00000000000000000000001',
       kind: 'remark',
       body: 'initial body',
       quote: { exact: 'Alpha', prefix: '', suffix: '' },
-      updatedAt: '2026-12-01T00:00:00.000Z',
+      createdAt: atOffsetHours(0),
+      updatedAt: atOffsetHours(0),
     });
     const peerSidecar = path.join(peerDir, '.annotations', 'SyncNote.md.json');
     fs.mkdirSync(path.dirname(peerSidecar), { recursive: true });
@@ -935,11 +939,12 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
 
     // --- Case 1: Union + same-id newer wins + tombstone vs edit ---
     // Remote peer edits ULID_1 at T+1h and adds ULID_2.
-    const remoteAnn1 = { ...baseAnn, body: 'remote older edit', updatedAt: '2026-12-02T01:00:00.000Z' };
+    const remoteAnn1 = { ...baseAnn, body: 'remote older edit', updatedAt: atOffsetHours(1) };
     const remoteAnn2 = makeSampleAnnotation({
       id: '01J00000000000000000000002',
       quote: { exact: 'beta', prefix: '', suffix: '' },
-      updatedAt: '2026-12-02T01:00:00.000Z',
+      createdAt: atOffsetHours(1),
+      updatedAt: atOffsetHours(1),
     });
     const remoteAnn3 = makeSampleAnnotation({
       id: '01J00000000000000000000003',
@@ -947,7 +952,8 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
       body: 'remote tombstoned later',
       deleted: true,
       quote: { exact: 'gamma', prefix: '', suffix: '' },
-      updatedAt: '2026-12-02T05:00:00.000Z',
+      createdAt: atOffsetHours(0),
+      updatedAt: atOffsetHours(5),
     });
     fs.writeFileSync(
       peerSidecar,
@@ -963,18 +969,20 @@ describe('PA-281: Notes annotations store, routes, lifecycle, watcher & sidecar 
     git(peerDir, ['push', 'origin', 'main']);
 
     // Local edits ULID_1 at T+3h (newer!), adds ULID_4, and has ULID_3 edited earlier at T+2h.
-    const localAnn1 = { ...baseAnn, body: 'local newer edit', updatedAt: '2026-12-02T03:00:00.000Z' };
+    const localAnn1 = { ...baseAnn, body: 'local newer edit', updatedAt: atOffsetHours(3) };
     const localAnn3 = makeSampleAnnotation({
       id: '01J00000000000000000000003',
       kind: 'remark',
       body: 'local older edit',
       quote: { exact: 'gamma', prefix: '', suffix: '' },
-      updatedAt: '2026-12-02T02:00:00.000Z',
+      createdAt: atOffsetHours(0),
+      updatedAt: atOffsetHours(2),
     });
     const localAnn4 = makeSampleAnnotation({
       id: '01J00000000000000000000004',
       quote: { exact: 'Alpha beta', prefix: '', suffix: '' },
-      updatedAt: '2026-12-02T03:00:00.000Z',
+      createdAt: atOffsetHours(3),
+      updatedAt: atOffsetHours(3),
     });
     fs.writeFileSync(
       localSidecar,

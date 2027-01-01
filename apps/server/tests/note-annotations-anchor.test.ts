@@ -735,8 +735,15 @@ describe('note annotations schemas, ULIDs, coercions, serialization & pure merge
       annotations: [theirsOlder, theirsOnly, tieB],
     });
 
-    const m1 = mergeAnnotationSidecars({ oursRaw, theirsRaw, baseRaw, noteRelPath: note });
-    const m2 = mergeAnnotationSidecars({ oursRaw: theirsRaw, theirsRaw: oursRaw, baseRaw, noteRelPath: note });
+    const mergeNowMs = Date.parse('2026-12-06T00:00:00.000Z');
+    const m1 = mergeAnnotationSidecars({ oursRaw, theirsRaw, baseRaw, noteRelPath: note, nowMs: mergeNowMs });
+    const m2 = mergeAnnotationSidecars({
+      oursRaw: theirsRaw,
+      theirsRaw: oursRaw,
+      baseRaw,
+      noteRelPath: note,
+      nowMs: mergeNowMs,
+    });
     expect(m1.ok).toBe(true);
     expect(m2.ok).toBe(true);
     if (m1.ok && m2.ok) {
@@ -773,6 +780,7 @@ describe('note annotations schemas, ULIDs, coercions, serialization & pure merge
       theirsRaw: serializeAnnotationSidecar({ version: 1, note, annotations: [editOlder] }),
       baseRaw,
       noteRelPath: note,
+      nowMs: mergeNowMs,
     });
     expect(tombWins.ok).toBe(true);
     if (tombWins.ok) {
@@ -784,6 +792,7 @@ describe('note annotations schemas, ULIDs, coercions, serialization & pure merge
       theirsRaw: serializeAnnotationSidecar({ version: 1, note, annotations: [editNewer] }),
       baseRaw,
       noteRelPath: note,
+      nowMs: mergeNowMs,
     });
     expect(editWins.ok).toBe(true);
     if (editWins.ok) {

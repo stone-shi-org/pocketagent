@@ -336,8 +336,9 @@ describe('PA-296 (Ink notebooks 1): protocol schema, merge, server API & git syn
         ),
       );
 
-      const ab = mergeInkNotebookPages({ baseRaw: base, oursRaw: ours, theirsRaw: theirs });
-      const ba = mergeInkNotebookPages({ baseRaw: base, oursRaw: theirs, theirsRaw: ours });
+      const mergeNowMs = Date.parse('2026-12-10T12:00:00.000Z');
+      const ab = mergeInkNotebookPages({ baseRaw: base, oursRaw: ours, theirsRaw: theirs, nowMs: mergeNowMs });
+      const ba = mergeInkNotebookPages({ baseRaw: base, oursRaw: theirs, theirsRaw: ours, nowMs: mergeNowMs });
       expect(ab.ok).toBe(true);
       expect(ba.ok).toBe(true);
       if (!ab.ok || !ba.ok) return;
@@ -366,8 +367,8 @@ describe('PA-296 (Ink notebooks 1): protocol schema, merge, server API & git syn
           makeStroke('tie', { color: '#15803d', updatedAt: '2026-12-10T12:00:00.000Z' }),
         ]),
       );
-      const t1 = mergeInkNotebookPages({ baseRaw: null, oursRaw: tieA, theirsRaw: tieB });
-      const t2 = mergeInkNotebookPages({ baseRaw: null, oursRaw: tieB, theirsRaw: tieA });
+      const t1 = mergeInkNotebookPages({ baseRaw: null, oursRaw: tieA, theirsRaw: tieB, nowMs: mergeNowMs });
+      const t2 = mergeInkNotebookPages({ baseRaw: null, oursRaw: tieB, theirsRaw: tieA, nowMs: mergeNowMs });
       expect(t1.ok && t2.ok && t1.serialized === t2.serialized).toBe(true);
 
       // Tombstone compaction drops tombstones older than retention window
@@ -675,6 +676,10 @@ describe('PA-296 (Ink notebooks 1): protocol schema, merge, server API & git syn
       expect(importRes.statusCode).toBe(201);
       const nb = importRes.json<InkNotebookCreateResponse>().notebook;
 
+      const syncBaseMs = Date.now() - 24 * 60 * 60 * 1000;
+      const atOffsetMin = (mins: number): string =>
+        new Date(syncBaseMs + mins * 60 * 1000).toISOString();
+
       // Write on 3 pages in Clone 1
       for (const pageNum of [1, 2, 4]) {
         const res = await t.app.inject({
@@ -687,10 +692,11 @@ describe('PA-296 (Ink notebooks 1): protocol schema, merge, server API & git syn
             baseVersion: null,
             data: makePageData(
               pageNum,
-              [makeStroke(`base-p${pageNum}`, { updatedAt: '2026-12-10T10:00:00.000Z' })],
+              [makeStroke(`base-p${pageNum}`, { createdAt: atOffsetMin(0), updatedAt: atOffsetMin(0) })],
               [],
               612,
               792,
+              atOffsetMin(0),
             ),
           },
         });
@@ -717,19 +723,20 @@ describe('PA-296 (Ink notebooks 1): protocol schema, merge, server API & git syn
 
       // --- Concurrent edits to the SAME page (page-0002.json) ---
       // Peer B edits page-0002.json: erases base-p2 + adds stroke-from-peer-b, commits & pushes
+      const peerBDeletedAt = atOffsetMin(12);
       const peerBPage2 = makePageData(
         2,
         [
           makeStroke('stroke-from-peer-b', {
             color: '#dc2626',
-            createdAt: '2026-12-10T10:15:00.000Z',
-            updatedAt: '2026-12-10T10:15:00.000Z',
+            createdAt: atOffsetMin(15),
+            updatedAt: atOffsetMin(15),
           }),
         ],
-        [{ id: 'base-p2', deletedAt: '2026-12-10T10:12:00.000Z' }],
+        [{ id: 'base-p2', deletedAt: peerBDeletedAt }],
         612,
         792,
-        '2026-12-10T10:15:00.000Z',
+        atOffsetMin(15),
       );
       fs.writeFileSync(
         path.join(peerInkDir, 'page-0002.json'),
@@ -757,17 +764,17 @@ describe('PA-296 (Ink notebooks 1): protocol schema, merge, server API & git syn
           data: makePageData(
             2,
             [
-              makeStroke('base-p2', { updatedAt: '2026-12-10T10:00:00.000Z' }),
+              makeStroke('base-p2', { createdAt: atOffsetMin(0), updatedAt: atOffsetMin(0) }),
               makeStroke('stroke-from-clone-a', {
                 color: '#1d4ed8',
-                createdAt: '2026-12-10T10:14:00.000Z',
-                updatedAt: '2026-12-10T10:14:00.000Z',
+                createdAt: atOffsetMin(14),
+                updatedAt: atOffsetMin(14),
               }),
             ],
             [],
             612,
             792,
-            '2026-12-10T10:14:00.000Z',
+            atOffsetMin(14),
           ),
         },
       });
@@ -795,7 +802,7 @@ describe('PA-296 (Ink notebooks 1): protocol schema, merge, server API & git syn
           'stroke-from-peer-b',
         ]);
         expect(mergedDisk.page.tombstones).toEqual([
-          { id: 'base-p2', deletedAt: '2026-12-10T10:12:00.000Z' },
+          { id: 'base-p2', deletedAt: peerBDeletedAt },
         ]);
       }
 
