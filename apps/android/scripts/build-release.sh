@@ -179,6 +179,10 @@ echo "==> Building PocketAgent Android release (${MODE_LABEL}, v${VERSION_NAME} 
 echo "    Runner: ${GRADLE_CMD}"
 echo "    Tasks:  ${GRADLE_TASKS[*]}"
 
+if [[ "${POCKETAGENT_SKIP_STAGE_RENDERERS:-0}" != "1" && -x "${SCRIPT_DIR}/stage-android-renderers.sh" ]]; then
+  "${SCRIPT_DIR}/stage-android-renderers.sh" --if-available
+fi
+
 (
   cd "${ANDROID_DIR}"
   "${GRADLE_CMD}" "${GRADLE_TASKS[@]}"
