@@ -145,6 +145,7 @@ import com.shifamily.pocketagent.ui.chrome.NativeChromeStore
 import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.code.NativeCodeReaderScreen
 import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
+import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
 import com.shifamily.pocketagent.ui.fastpath.NativeChatScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeNewSessionSheet
@@ -489,8 +490,10 @@ internal fun deliverAskAgentPayload(
 }
 
 internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServices) {
+    ChatImageCache.wipeAll()
     services.attentionInboxStore.handleServerDeleted()
     services.diffViewerStoreRegistry.handleServerDeleted()
+    services.nativeChatStore.handleServerDeleted()
     services.nativeTerminalStore.handleServerDeleted()
     services.nativeBrowserStore.handleServerDeleted()
     services.nativeGlobalSearchStore.handleServerDeleted()
@@ -1717,6 +1720,14 @@ private fun RootShellGlobalSearchTargetOverlay(
                             isLocked = isLockedLiveProvider(),
                         )
                     },
+                    onSessionResumed = { resumed ->
+                        services.codeOpsState.activeGlobalSearchTarget = resumed
+                    },
+                    cookieHeaderProvider = { origin ->
+                        services.sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                    },
+                    quickLookTempStaging = services.quickLookTempStaging,
+                    usageProviders = services.nativeUsageStore.currentState.providers,
                     onHaptic = onHaptic,
                     modifier = Modifier.fillMaxSize(),
                 )

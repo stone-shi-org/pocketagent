@@ -104,6 +104,7 @@ import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
 import com.shifamily.pocketagent.shortcuts.PocketAgentEntityCoordinator
 import com.shifamily.pocketagent.sync.EncryptedTerminalMacroPersistence
 import com.shifamily.pocketagent.sync.ProfileBackupManager
+import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
@@ -929,14 +930,21 @@ class PocketAgentApplication : Application() {
 
         appScope.launch {
             var previousActiveId = serverStore.activeProfileId
+            var previousActiveUrl = serverStore.activeProfile?.urlString
             var previousProfileIds = serverStore.profiles.map { it.id }.toSet()
             serverStore.state.collect { snapshot ->
                 val currentProfileIds = snapshot.profiles.map { it.id }.toSet()
+                val currentActiveUrl = snapshot.profiles.firstOrNull { it.id == snapshot.activeProfileId }?.urlString
                 val switched = snapshot.activeProfileId != previousActiveId
                 val deleted = previousProfileIds.any { it !in currentProfileIds }
-                if (switched || deleted) {
+                val activeUrlChanged = !switched &&
+                    snapshot.activeProfileId != null &&
+                    previousActiveUrl != null &&
+                    currentActiveUrl != previousActiveUrl
+                if (switched || deleted || activeUrlChanged) {
+                    ChatImageCache.wipeAll()
                     appLockManager.clearExpectedExternalActivityLease()
-                    if (switched) {
+                    if (switched || activeUrlChanged) {
                         entityCoordinator.onServerSwitched()
                         diffViewerStoreRegistry.handleServerSwitched()
                         fastPathRouter.handleServerSwitched()
@@ -995,6 +1003,7 @@ class PocketAgentApplication : Application() {
                     }
                 }
                 previousActiveId = snapshot.activeProfileId
+                previousActiveUrl = currentActiveUrl
                 previousProfileIds = currentProfileIds
                 appSearchIndexManager.syncServerProfiles(snapshot.profiles)
             }
@@ -1021,6 +1030,11 @@ class PocketAgentApplication : Application() {
                 }
             },
         )
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        ChatImageCache.wipeAll()
     }
 
     /**
@@ -1102,6 +1116,7 @@ class PocketAgentApplication : Application() {
             onDeviceSummaryManager: OnDeviceSummaryManager?,
         ) {
             attentionInboxStore.setAuthenticated(false)
+            ChatImageCache.wipeAll()
             diffViewerStoreRegistry.handleLogout()
             fastPathRouter.handleAuthenticatedChanged(false)
             nativeHomeStore.setAuthenticated(false)
@@ -1179,6 +1194,7 @@ class PocketAgentApplication : Application() {
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
                 if (effectivelyLocked) {
+                    ChatImageCache.wipeAll()
                     liveUpdateManager?.clearAll()
                     diffViewerStoreRegistry?.setLocked(true)
                     fastPathRouter?.setLocked(true)

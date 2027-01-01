@@ -115,6 +115,7 @@ import com.shifamily.pocketagent.core.StudyCardRating
 import com.shifamily.pocketagent.core.StudyFlashcard
 import com.shifamily.pocketagent.core.StudyLearningStatusSnapshot
 import com.shifamily.pocketagent.core.StudyMasterySyncOutcome
+import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -724,5 +725,13 @@ class PocketAgentLogoutWipeTest {
         assertTrue(globalSearchStore.currentState.discoveredVaultNames.isEmpty())
         assertTrue(globalSearchStore.currentState.transcriptHits.isEmpty())
         assertTrue(globalSearchStore.currentState.noteHits.isEmpty())
+    }
+
+    @Test
+    fun chatImageCacheWipeAllBumpsGenerationAndClearsEntries() {
+        val beforeGen = ChatImageCache.currentWipeGeneration
+        ChatImageCache.wipeAll()
+        assertEquals(beforeGen + 1L, ChatImageCache.currentWipeGeneration)
+        assertEquals(0, ChatImageCache.cachedEntryCount)
     }
 }

@@ -580,6 +580,11 @@ fun NativeHomeScreen(
                     isInspectorOpen = isInspectorOpen,
                     onToggleInspector = toggleWorkspaceInspector,
                     onTurnCompleted = notifyInspectorTurnCompleted,
+                    onSessionResumed = { resumed -> onSelectTarget(resumed) },
+                    cookieHeaderProvider = cookieHeaderProvider,
+                    quickLookTempStaging = quickLookTempStaging,
+                    usageProviders = usageState?.providers.orEmpty(),
+                    isPhone = !isDualPane,
                     onHaptic = onHaptic,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -1998,6 +2003,11 @@ fun NativeHomeScreen(
                                 isInspectorOpen = isInspectorOpen,
                                 onToggleInspector = toggleWorkspaceInspector,
                                 onTurnCompleted = notifyInspectorTurnCompleted,
+                                onSessionResumed = { resumed -> onSelectTarget(resumed) },
+                                cookieHeaderProvider = cookieHeaderProvider,
+                                quickLookTempStaging = quickLookTempStaging,
+                                usageProviders = usageState?.providers.orEmpty(),
+                                isPhone = !isDualPane,
                                 onHaptic = onHaptic,
                                 modifier = Modifier.fillMaxSize(),
                             )
