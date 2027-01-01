@@ -310,8 +310,21 @@ fun NativeHomeScreen(
         }
     }
 
-    // Refresh document workspaces & notify note editor on Hub host changes (dirty drafts survive).
-    LaunchedEffect(profile.id, homeState.selectedHostId, isLocked) {
+    // PA-448: If ServerKind self-heals from UNKNOWN -> HUB asynchronously (via syncNavState or
+    // background HealthProbe) after an earlier refresh returned empty hosts, reload Hub hosts.
+    LaunchedEffect(profile.id, profile.kind, isLocked) {
+        if (!isLocked &&
+            profile.kind == ServerKind.HUB &&
+            homeStore.currentState.hosts.isEmpty() &&
+            !homeStore.currentState.isLoading
+        ) {
+            homeStore.refresh(profile = profile)
+        }
+    }
+
+    // Refresh usage & document workspaces and notify note editor on Hub host / ServerKind changes
+    // (dirty note drafts survive host switches).
+    LaunchedEffect(profile.id, profile.kind, homeState.selectedHostId, isLocked) {
         if (!isLocked) {
             val hostId = if (profile.kind == ServerKind.HUB) homeState.selectedHostId else null
             noteEditorStore?.handleHostChanged(hostId)
@@ -320,6 +333,13 @@ fun NativeHomeScreen(
                 hostId = hostId,
                 hostLabel = homeState.selectedHostLabel,
             )
+            if (profile.kind == ServerKind.HUB) {
+                usageStore?.refresh(
+                    profile = profile,
+                    knownHosts = homeStore.currentState.hosts,
+                    silent = true,
+                )
+            }
         }
     }
 
@@ -749,6 +769,55 @@ fun NativeHomeScreen(
                 }
             }
 
+            // Pinned Hub Host Switcher (PA-448): always visible near the top header on Hub
+            // deployments whenever unlocked and hosts are loaded, above the scrollable list.
+            if (!isLocked &&
+                AppLockPolicy.allowsFastPathPresentation(isLocked = isLocked) &&
+                profile.kind == ServerKind.HUB &&
+                homeState.hosts.isNotEmpty()
+            ) {
+                HomeHostSwitcherBar(
+                    profile = profile,
+                    hosts = homeState.hosts,
+                    selectedHostId = homeState.selectedHostId,
+                    isLocked = isLocked,
+                    onSelect = { hostId ->
+                        val sameHost = hostId == homeState.selectedHostId
+                        scope.launch {
+                            homeStore.selectHost(hostId, profile)
+                            if (sameHost) {
+                                usageStore?.refresh(
+                                    profile = profile,
+                                    knownHosts = homeStore.currentState.hosts,
+                                    silent = true,
+                                )
+                                docWorkspacesStore?.refreshWorkspaces(
+                                    profile = profile,
+                                    hostId = hostId,
+                                    hostLabel = homeStore.currentState.selectedHostLabel,
+                                )
+                            }
+                        }
+                        onHaptic(NativeHapticStyle.SELECTION)
+                    },
+                    onOpenFullWeb = { hostId ->
+                        onOpenWebViewRoute(
+                            FastPathRouteBuilder.homeHash(hostId = hostId),
+                            WebViewHandoffReason.FULL_WEB_VIEW,
+                        )
+                    },
+                    onEditColorTag = if (onSetHostColorTag != null) {
+                        { host -> editingHostColor = host }
+                    } else {
+                        null
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp)
+                        .padding(bottom = 8.dp),
+                )
+            }
+
             // Primary launcher toolbar (+ New Session / + New Chat)
             if (onOpenNewSession != null && AppLockPolicy.allowsSessionLauncherPresentation(isLocked = isLocked)) {
                 Row(
@@ -989,7 +1058,6 @@ fun NativeHomeScreen(
                     .fillMaxWidth(),
             ) {
                 val approvals = homeState.filteredPendingApprovals
-                val allHosts = homeState.hosts
                 val sessions = homeState.filteredSessions
                 val shells = homeState.filteredShells
                 val plannerChats = homeState.filteredPlannerChats
@@ -1248,33 +1316,7 @@ fun NativeHomeScreen(
                         }
                     }
 
-                    // 2. Compact Host Switcher (Hub deployments with >1 host)
-                    if (allHosts.size > 1) {
-                        item(key = "home.hostSwitcher") {
-                            HomeHostSwitcherBar(
-                                profile = profile,
-                                hosts = allHosts,
-                                selectedHostId = homeState.selectedHostId,
-                                onSelect = { hostId ->
-                                    scope.launch { homeStore.selectHost(hostId, profile) }
-                                    onHaptic(NativeHapticStyle.SELECTION)
-                                },
-                                onOpenFullWeb = { hostId ->
-                                    onOpenWebViewRoute(
-                                        FastPathRouteBuilder.homeHash(hostId = hostId),
-                                        WebViewHandoffReason.FULL_WEB_VIEW,
-                                    )
-                                },
-                                onEditColorTag = if (onSetHostColorTag != null) {
-                                    { host -> editingHostColor = host }
-                                } else {
-                                    null
-                                },
-                            )
-                        }
-                    }
-
-                    // 3. Coding Agents / Sessions
+                    // 2. Coding Agents / Sessions
                     if (sessions.isNotEmpty()) {
                         item(key = "header.sessions") {
                             HomeSectionHeader(
@@ -2307,222 +2349,6 @@ private fun HomePendingApprovalRow(
                     ) {
                         Text("Inspect", color = Color.White, fontWeight = FontWeight.SemiBold)
                     }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HomeHostSwitcherBar(
-    profile: ServerProfile,
-    hosts: List<FleetHostItem>,
-    selectedHostId: String?,
-    onSelect: (String) -> Unit,
-    onOpenFullWeb: (String) -> Unit,
-    onEditColorTag: ((FleetHostItem) -> Unit)? = null,
-) {
-    val activeHost = hosts.firstOrNull { it.id == selectedHostId }
-        ?: hosts.firstOrNull { it.isDefault }
-        ?: hosts.firstOrNull()
-    val otherApprovals = hosts
-        .filter { it.id != activeHost?.id }
-        .sumOf { it.safePendingApprovalsCount }
-    var expanded by remember { mutableStateOf(false) }
-
-    Box(modifier = Modifier.fillMaxWidth()) {
-        Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = PocketColors.Elevated,
-            border = BorderStroke(1.dp, PocketColors.Border),
-            onClick = { expanded = true },
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("fastpath.home.hostSwitcher"),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .background(
-                            if (activeHost?.online == true) PocketColors.Ok else PocketColors.TextDim,
-                            CircleShape,
-                        ),
-                )
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Text(
-                        text = activeHost?.label ?: "Select Host",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    val activeBadge = activeHost?.let {
-                        HostColorTagResolver.resolveBadge(
-                            profile = profile,
-                            hostId = it.id,
-                            hostLabel = it.label,
-                        )
-                    }
-                    if (activeBadge != null) {
-                        HostColorBadgePill(
-                            badge = activeBadge,
-                            isDarkSurface = false,
-                            compact = true,
-                        )
-                    }
-                    val statusHint = when {
-                        activeHost == null -> null
-                        activeHost.safeRunningCount > 0 -> "· ${activeHost.safeRunningCount} running"
-                        !activeHost.online -> "· Offline"
-                        else -> null
-                    }
-                    if (statusHint != null) {
-                        Text(
-                            text = statusHint,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
-                            maxLines = 1,
-                        )
-                    }
-                }
-                if (otherApprovals > 0) {
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(PocketColors.Warn)
-                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = otherApprovals.toString(),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White,
-                        )
-                    }
-                }
-                Icon(
-                    imageVector = Icons.Rounded.UnfoldMore,
-                    contentDescription = "Switch host",
-                    tint = PocketColors.TextDim,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-        }
-
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            modifier = Modifier.fillMaxWidth(0.92f),
-        ) {
-            hosts.forEach { host ->
-                val isSelected = host.id == activeHost?.id
-                val metaParts = buildList {
-                    if (host.isDefault) add("Default")
-                    if (!host.online) add("Offline")
-                    else if (host.safeRunningCount > 0) add("${host.safeRunningCount} running")
-                }.joinToString(" · ")
-                DropdownMenuItem(
-                    enabled = host.enabled,
-                    text = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .background(
-                                        if (host.online) PocketColors.Ok else PocketColors.TextDim,
-                                        CircleShape,
-                                    ),
-                            )
-                            Text(
-                                text = host.label,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (metaParts.isNotEmpty()) {
-                                Text(
-                                    text = metaParts,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = PocketColors.TextDim,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
-                    },
-                    leadingIcon = {
-                        if (isSelected) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = "Selected host",
-                                tint = PocketColors.Accent,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        } else {
-                            Spacer(Modifier.size(16.dp))
-                        }
-                    },
-                    trailingIcon = if (host.safePendingApprovalsCount > 0) {
-                        {
-                            Box(
-                                modifier = Modifier
-                                    .clip(CircleShape)
-                                    .background(PocketColors.Warn)
-                                    .padding(horizontal = 6.dp, vertical = 1.dp),
-                            ) {
-                                Text(
-                                    text = host.safePendingApprovalsCount.toString(),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                )
-                            }
-                        }
-                    } else {
-                        null
-                    },
-                    onClick = {
-                        expanded = false
-                        onSelect(host.id)
-                    },
-                    modifier = Modifier.testTag("fastpath.home.host.${host.id}"),
-                )
-            }
-            if (activeHost != null) {
-                HorizontalDivider(color = PocketColors.Border)
-                DropdownMenuItem(
-                    text = { Text("Open ${activeHost.label} in Web") },
-                    leadingIcon = { Icon(Icons.Rounded.Language, contentDescription = null) },
-                    onClick = {
-                        expanded = false
-                        onOpenFullWeb(activeHost.id)
-                    },
-                )
-                if (onEditColorTag != null) {
-                    DropdownMenuItem(
-                        text = { Text("Safety Color Tag") },
-                        leadingIcon = { Icon(Icons.Rounded.Palette, contentDescription = null) },
-                        onClick = {
-                            expanded = false
-                            onEditColorTag(activeHost)
-                        },
-                        modifier = Modifier.testTag("fastpath.home.hostColor.${activeHost.id}"),
-                    )
                 }
             }
         }

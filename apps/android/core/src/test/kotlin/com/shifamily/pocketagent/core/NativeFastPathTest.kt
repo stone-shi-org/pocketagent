@@ -281,6 +281,174 @@ class NativeFastPathTest {
     }
 
     @Test
+    fun fleetClientSelfHealsUnknownToHubOn200AndLoadsHosts() = runTest {
+        val store = ServerStore(persistence = InMemoryServerStorePersistence())
+        val unknownHub = store.add(
+            name = "Home Hub",
+            urlString = "https://hub.example.com",
+            kind = ServerKind.UNKNOWN,
+        )
+        val requestedUrls = mutableListOf<String>()
+        val detectedEvents = mutableListOf<Pair<String, ServerKind>>()
+
+        val transport = FakeHeadlessTransport { req, _ ->
+            requestedUrls.add(req.url)
+            when {
+                req.url.endsWith("/api/hub/hosts") -> HttpResponse(
+                    200,
+                    """{"hosts":[{"id":"agent-01","label":"Agent 01","enabled":true,"isDefault":true,"status":{"online":true,"version":"1.9.0"}},{"id":"mbp","label":"MacBook Pro","enabled":true,"isDefault":false,"status":{"online":true,"version":"1.9.0"}}]}""".toByteArray(),
+                )
+                req.url.endsWith("/api/hub/agents/summary") -> HttpResponse(
+                    200,
+                    """{"hosts":[{"hostId":"agent-01","label":"Agent 01","online":true,"summary":{"running":2,"needYou":0}},{"hostId":"mbp","label":"MacBook Pro","online":true,"summary":{"running":1,"needYou":1}}]}""".toByteArray(),
+                )
+                req.url.contains("/h/agent-01/api/projects") -> HttpResponse(200, """{"projects":[]}""".toByteArray())
+                req.url.contains("/h/agent-01/api/sessions") -> HttpResponse(200, """{"sessions":[]}""".toByteArray())
+                req.url.contains("/h/agent-01/api/planner/chats") -> HttpResponse(200, """{"chats":[]}""".toByteArray())
+                req.url.contains("/h/agent-01/api/notes/vaults") -> HttpResponse(200, """{"vaults":[{"id":"v1","name":"Notes"}]}""".toByteArray())
+                req.url.contains("/h/mbp/api/sessions") -> HttpResponse(
+                    200,
+                    """{"sessions":[{"id":"mbp-s1","title":"Build IPA","agent":"claude","agentDisplayName":"Claude","status":"running","pendingApprovalsCount":1,"pendingApprovalId":"perm-mbp"}]}""".toByteArray(),
+                )
+                req.url.contains("/h/mbp/api/planner/chats") -> HttpResponse(200, """{"chats":[]}""".toByteArray())
+                req.url.contains("/h/mbp/api/sessions/mbp-s1/permissions") -> HttpResponse(
+                    200,
+                    """{"permissions":[{"kind":"permission_request","id":"perm-mbp","toolName":"Bash","input":{"command":"xcodebuild"}}]}""".toByteArray(),
+                )
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        val client = NativeFleetClient(
+            transport = transport,
+            cookieHeaderProvider = { "pa_session=hub" },
+            onDetectedServerKind = { profileId, kind ->
+                detectedEvents.add(profileId to kind)
+                store.updateProbeMetadata(id = profileId, kind = kind)
+            },
+        )
+
+        val snap = client.fetchHomeSnapshot(unknownHub)
+        assertEquals(listOf(unknownHub.id to ServerKind.HUB), detectedEvents)
+        assertEquals(ServerKind.HUB, store.profile(unknownHub.id)?.kind)
+        assertEquals(2, snap.hosts.size)
+        assertEquals("agent-01", snap.selectedHostId)
+        assertEquals(1, snap.vaults.size)
+        // Sibling host approval scan also ran during the upgraded UNKNOWN -> HUB fetch.
+        assertEquals(1, snap.pendingApprovals.size)
+        assertEquals("mbp", snap.pendingApprovals.first().hostId)
+        // Only a single /api/hub/hosts request was issued (no redundant double-fetch).
+        assertEquals(1, requestedUrls.count { it.endsWith("/api/hub/hosts") })
+        assertTrue(requestedUrls.any { it.endsWith("/h/agent-01/api/sessions") })
+    }
+
+    @Test
+    fun fleetClientSelfHealsUnknownToStandaloneOn404() = runTest {
+        val store = ServerStore(persistence = InMemoryServerStorePersistence())
+        val unknownStandalone = store.add(
+            name = "Dev Box",
+            urlString = "https://dev.example.com",
+            kind = ServerKind.UNKNOWN,
+        )
+        val detectedEvents = mutableListOf<Pair<String, ServerKind>>()
+
+        val transport = FakeHeadlessTransport { req, _ ->
+            when {
+                req.url.endsWith("/api/hub/hosts") -> HttpResponse(404, """{"error":{"code":"not_found"}}""".toByteArray())
+                req.url.endsWith("/api/projects") -> HttpResponse(200, """{"projects":[]}""".toByteArray())
+                req.url.endsWith("/api/sessions") -> HttpResponse(
+                    200,
+                    """{"sessions":[{"id":"s1","title":"Local session","agent":"claude","agentDisplayName":"Claude","status":"running","transport":"structured"}]}""".toByteArray(),
+                )
+                req.url.endsWith("/api/planner/chats") -> HttpResponse(200, """{"chats":[]}""".toByteArray())
+                req.url.endsWith("/api/notes/vaults") -> HttpResponse(200, """{"vaults":[]}""".toByteArray())
+                else -> HttpResponse(404, ByteArray(0))
+            }
+        }
+
+        val client = NativeFleetClient(
+            transport = transport,
+            cookieHeaderProvider = { "pa_session=tok" },
+            onDetectedServerKind = { profileId, kind ->
+                detectedEvents.add(profileId to kind)
+                store.updateProbeMetadata(id = profileId, kind = kind)
+            },
+        )
+
+        val snap = client.fetchHomeSnapshot(unknownStandalone)
+        assertEquals(listOf(unknownStandalone.id to ServerKind.STANDALONE), detectedEvents)
+        assertEquals(ServerKind.STANDALONE, store.profile(unknownStandalone.id)?.kind)
+        assertTrue(snap.hosts.isEmpty())
+        assertNull(snap.selectedHostId)
+        assertEquals(1, snap.sessions.size)
+        assertEquals("s1", snap.sessions.first().sessionId)
+    }
+
+    @Test
+    fun fleetClientRefusesCrossOriginRedirectOnUnknownProbeWithoutPersistingKind() = runTest {
+        val store = ServerStore(persistence = InMemoryServerStorePersistence())
+        val unknownProfile = store.add(
+            name = "Unknown",
+            urlString = "https://hub.example.com",
+            kind = ServerKind.UNKNOWN,
+        )
+        var detectedCount = 0
+
+        val redirectClient = NativeFleetClient(
+            transport = FakeHeadlessTransport { _, _ ->
+                throw SameOriginRedirectException(
+                    targetUrl = "https://evil.example.com/api/hub/hosts",
+                )
+            },
+            cookieHeaderProvider = { "pa_session=ok" },
+            onDetectedServerKind = { _, _ -> detectedCount += 1 },
+        )
+
+        var threwRedirect = false
+        try {
+            redirectClient.fetchHomeSnapshot(unknownProfile)
+        } catch (err: NativeFleetError) {
+            threwRedirect = (err == NativeFleetError.CrossOriginRedirectRefused)
+        }
+        assertTrue(threwRedirect)
+        assertEquals(0, detectedCount)
+        assertEquals(ServerKind.UNKNOWN, store.profile(unknownProfile.id)?.kind)
+
+        // 401 and malformed 200 (missing "hosts" array) also must never persist a ServerKind.
+        val unauthClient = NativeFleetClient(
+            transport = FakeHeadlessTransport { _, _ -> HttpResponse(401, ByteArray(0)) },
+            cookieHeaderProvider = { "pa_session=expired" },
+            onDetectedServerKind = { _, _ -> detectedCount += 1 },
+        )
+        var threwUnauth = false
+        try {
+            unauthClient.fetchHomeSnapshot(unknownProfile)
+        } catch (err: NativeFleetError) {
+            threwUnauth = (err == NativeFleetError.Unauthorized)
+        }
+        assertTrue(threwUnauth)
+        assertEquals(0, detectedCount)
+
+        val malformed200Client = NativeFleetClient(
+            transport = FakeHeadlessTransport { req, _ ->
+                when {
+                    req.url.endsWith("/api/hub/hosts") -> HttpResponse(200, """{"ok":true}""".toByteArray())
+                    req.url.endsWith("/api/projects") -> HttpResponse(200, """{"projects":[]}""".toByteArray())
+                    req.url.endsWith("/api/sessions") -> HttpResponse(200, """{"sessions":[]}""".toByteArray())
+                    req.url.endsWith("/api/planner/chats") -> HttpResponse(200, """{"chats":[]}""".toByteArray())
+                    else -> HttpResponse(200, """{"vaults":[]}""".toByteArray())
+                }
+            },
+            cookieHeaderProvider = { "pa_session=ok" },
+            onDetectedServerKind = { _, _ -> detectedCount += 1 },
+        )
+        val fallbackSnap = malformed200Client.fetchHomeSnapshot(unknownProfile)
+        assertTrue(fallbackSnap.hosts.isEmpty())
+        assertEquals(0, detectedCount)
+        assertEquals(ServerKind.UNKNOWN, store.profile(unknownProfile.id)?.kind)
+    }
+
+    @Test
     fun fleetClientResolveApprovalMaps200_404_409_401() = runTest {
         var nextStatus = 200
         val client = NativeFleetClient(

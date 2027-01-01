@@ -698,7 +698,13 @@ fun ServerOnboardingScreen(
         }
         val probedSuccess = (probeState as? ProbeUiState.Succeeded)?.result
         val resolvedKind = probedSuccess?.kind ?: when (mode) {
-            is ServerOnboardingMode.Edit -> mode.profile.kind
+            is ServerOnboardingMode.Edit -> {
+                if (mode.profile.origin == Origin.fromUrlString(normalized)) {
+                    mode.profile.kind
+                } else {
+                    ServerKind.UNKNOWN
+                }
+            }
             else -> ServerKind.UNKNOWN
         }
         val resolvedVersion = probedSuccess?.version ?: (mode as? ServerOnboardingMode.Edit)?.profile?.lastVersion

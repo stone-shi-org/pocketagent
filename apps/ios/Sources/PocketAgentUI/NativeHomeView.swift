@@ -265,10 +265,25 @@ public struct NativeHomeView: View {
                 hostLabel: homeStore.selectedHostLabel
             )
         }
+        .onChange(of: profile.kind) { _, newKind in
+            guard !appLock.isLocked, newKind == .hub else { return }
+            Task {
+                if homeStore.hosts.isEmpty && !homeStore.isLoading {
+                    await homeStore.refresh(for: profile)
+                }
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+                await docWorkspacesStore.refreshWorkspaces(
+                    profile: profile,
+                    hostID: homeStore.selectedHostID,
+                    hostLabel: homeStore.selectedHostLabel
+                )
+            }
+        }
         .onChange(of: homeStore.selectedHostID) { _, newHostID in
             noteEditorStore.handleHostChanged(newHostID)
             guard !appLock.isLocked, profile.kind == .hub else { return }
             Task {
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
                 await docWorkspacesStore.refreshWorkspaces(
                     profile: profile,
                     hostID: newHostID,
@@ -378,7 +393,7 @@ public struct NativeHomeView: View {
                 pendingApprovalsSection
             }
 
-            if profile.kind == .hub && homeStore.hosts.count > 1 {
+            if profile.kind == .hub && !homeStore.hosts.isEmpty {
                 hostsSection
             }
 

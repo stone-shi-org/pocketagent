@@ -775,7 +775,7 @@ public final class MacAppState: ObservableObject {
             // can detect a crash/force-quit that skipped applicationWillTerminate.
             syncSharedAppLockState(isEnabled: true, isLocked: false)
         }
-        guard let profile = serverStore.activeProfile else {
+        guard let initialProfile = serverStore.activeProfile else {
             let unconfiguredSnap = WidgetSummaryMapper.unconfigured()
             summarySnapshot = unconfiguredSnap
             try? widgetSnapshotStore.save(unconfiguredSnap)
@@ -792,6 +792,29 @@ public final class MacAppState: ObservableObject {
             if refreshGeneration == startGen {
                 isRefreshing = false
             }
+        }
+
+        // PA-448: Lightweight background HealthProbe self-healing for ServerKind.unknown profiles.
+        let profile: ServerProfile
+        if initialProfile.kind == .unknown {
+            let probeResult = await HealthProbeClient().probe(rawURLString: initialProfile.urlString)
+            guard refreshGeneration == startGen,
+                  serverStore.activeProfileID == initialProfile.id,
+                  !isLocked else {
+                return
+            }
+            if case .success(let info) = probeResult,
+               info.kind != .unknown,
+               let current = serverStore.profile(id: initialProfile.id),
+               current.urlString == initialProfile.urlString {
+                serverStore.updateProbeMetadata(id: initialProfile.id, kind: info.kind, version: info.version)
+                syncSharedServerSnapshot()
+                profile = serverStore.profile(id: initialProfile.id) ?? initialProfile
+            } else {
+                profile = initialProfile
+            }
+        } else {
+            profile = initialProfile
         }
 
         await syncSessionCookie(for: profile)

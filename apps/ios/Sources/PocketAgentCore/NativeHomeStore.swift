@@ -237,7 +237,7 @@ public final class NativeHomeStore: ObservableObject {
         do {
             let snapshot = try await service.fetchHomeSnapshot(
                 profile: profile,
-                selectedHostID: profile.kind == .hub ? targetHost : nil
+                selectedHostID: profile.kind != .standalone ? targetHost : nil
             )
             guard !isLocked, stateGeneration == startGeneration else { return }
             if activeRefreshToken == myToken {

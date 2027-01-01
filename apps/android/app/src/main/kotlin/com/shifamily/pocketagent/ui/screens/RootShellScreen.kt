@@ -201,7 +201,9 @@ import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HardwareKeyDispatchTarget
 import com.shifamily.pocketagent.core.HardwareKeyFocusTarget
 import com.shifamily.pocketagent.core.HardwareKeyRouterPolicy
+import com.shifamily.pocketagent.core.HealthProbeClient
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
+import com.shifamily.pocketagent.core.HealthProbeResult
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.LiveTextPostAuthDecision
 import com.shifamily.pocketagent.core.LiveTextScanCancelReason
@@ -336,7 +338,9 @@ import com.shifamily.pocketagent.webview.PocketWebViewController
 import com.shifamily.pocketagent.webview.PocketWebViewHost
 import com.shifamily.pocketagent.webview.WebShellState
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -423,12 +427,15 @@ fun RootShellScreen(
         )
     },
     fastPathRouter: FastPathRouter = remember { FastPathRouter(initialLocked = appLockManager.isLocked) },
-    nativeHomeStore: NativeHomeStore = remember(sessionCookieMirror) {
+    nativeHomeStore: NativeHomeStore = remember(sessionCookieMirror, store) {
         NativeHomeStore(
             service = NativeFleetClient(
                 transport = FastPathNetworkFactory.createStreamingHttpTransport(),
                 cookieHeaderProvider = { origin ->
                     sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                },
+                onDetectedServerKind = { profileId, kind ->
+                    store.updateProbeMetadata(id = profileId, kind = kind)
                 },
             ),
             initialLocked = appLockManager.isLocked,
@@ -2341,6 +2348,15 @@ fun RootShellScreen(
                             pendingApprovals = message.payload.pendingApprovals,
                             isHub = message.payload.isHub,
                         )
+                        val active = latestActiveProfile
+                        if (active != null) {
+                            store.reconcileKindFromNavState(
+                                id = active.id,
+                                payload = message.payload,
+                                isAuthenticated = shellState.isAuthenticated,
+                                sourceOrigin = webControllerRef?.currentOriginGuard?.allowedOrigin,
+                            )
+                        }
                     }
 
                     is BridgeMessage.ShowApprovalBanner -> {
@@ -2685,6 +2701,35 @@ fun RootShellScreen(
             )
             if (payload.online && !appLockManager.isLocked) {
                 nativeBrowserStore.handleNetworkPathRecovered()
+            }
+        }
+    }
+
+    // PA-448: Lightweight background HealthProbe reconciliation whenever the active profile's
+    // ServerKind is UNKNOWN (e.g. saved without tapping Test Connection, or legacy profile).
+    // Never blocks saving offline and skips all network activity while App Lock is active.
+    LaunchedEffect(
+        activeProfile?.id,
+        activeProfile?.urlString,
+        activeProfile?.kind,
+        appLockState.isLocked,
+        connectivityState.isOnline,
+    ) {
+        val profile = activeProfile ?: return@LaunchedEffect
+        if (appLockState.isLocked || profile.kind != ServerKind.UNKNOWN || !connectivityState.isOnline) {
+            return@LaunchedEffect
+        }
+        val result = withContext(Dispatchers.IO) {
+            HealthProbeClient(OkHttpSameOriginTransport()).probe(profile.urlString)
+        }
+        if (result is HealthProbeResult.Success && result.value.kind != ServerKind.UNKNOWN) {
+            val current = store.profile(profile.id)
+            if (current != null && current.urlString == profile.urlString) {
+                store.updateProbeMetadata(
+                    id = profile.id,
+                    kind = result.value.kind,
+                    version = result.value.version,
+                )
             }
         }
     }

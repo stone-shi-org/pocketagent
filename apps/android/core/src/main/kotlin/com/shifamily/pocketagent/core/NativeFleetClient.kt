@@ -670,6 +670,12 @@ private data class FleetHubHostsResponseDto(
     )
 }
 
+/** Strict probe DTO requiring an explicit `"hosts"` JSON array (no default value). */
+@Serializable
+private data class FleetHubHostsProbeDto(
+    val hosts: List<FleetHubHostsResponseDto.EntryDto>,
+)
+
 @Serializable
 private data class FleetHubAgentsSummaryResponseDto(
     val hosts: List<HostDto> = emptyList(),
@@ -1019,6 +1025,7 @@ private data class FleetPinResponseDto(
 class NativeFleetClient(
     private val transport: HeadlessHttpTransport,
     private val cookieHeaderProvider: (Origin) -> String?,
+    private val onDetectedServerKind: ((profileId: String, kind: ServerKind) -> Unit)? = null,
 ) : NativeFleetService {
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -1034,15 +1041,61 @@ class NativeFleetClient(
         var activeHostLabel: String? = null
         val warnings = mutableListOf<String>()
         val approvalScanHosts = mutableListOf<Pair<String, String>>()
+        var effectiveKind = profile.kind
+        var probedHubHosts: FleetHubHostsResponseDto? = null
 
-        if (profile.kind == ServerKind.HUB) {
-            val hostsReq = NativeFleetRequestBuilder.hubHostsRequest(normalized, cookieHeader)
+        if (effectiveKind == ServerKind.UNKNOWN) {
+            val probeReq = NativeFleetRequestBuilder.hubHostsRequest(normalized, cookieHeader)
                 ?: throw NativeFleetError.NotConfigured
-            val hostsResp = perform(hostsReq, originGuard)
-            val decodedHosts = try {
-                json.decodeFromString<FleetHubHostsResponseDto>(hostsResp.body.toString(Charsets.UTF_8))
-            } catch (_: Exception) {
-                throw NativeFleetError.DecodingError("Could not decode Hub hosts list (HTTP ${hostsResp.statusCode}).")
+            val probeResp = try {
+                transport.execute(probeReq, originGuard)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: HeadlessClientError) {
+                throw when (err) {
+                    HeadlessClientError.CrossOriginRedirectRefused -> NativeFleetError.CrossOriginRedirectRefused
+                    HeadlessClientError.SignedOut -> NativeFleetError.Unauthorized
+                    else -> NativeFleetError.NetworkError(err.userMessage)
+                }
+            } catch (_: SameOriginRedirectException) {
+                throw NativeFleetError.CrossOriginRedirectRefused
+            } catch (err: Exception) {
+                throw NativeFleetError.NetworkError(err.message.orEmpty())
+            }
+
+            when (probeResp.statusCode) {
+                401 -> throw NativeFleetError.Unauthorized
+                404 -> {
+                    effectiveKind = ServerKind.STANDALONE
+                    onDetectedServerKind?.invoke(profile.id, ServerKind.STANDALONE)
+                }
+                in 200..299 -> {
+                    val decodedProbe = try {
+                        json.decodeFromString<FleetHubHostsProbeDto>(
+                            probeResp.body.toString(Charsets.UTF_8),
+                        )
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (decodedProbe != null) {
+                        effectiveKind = ServerKind.HUB
+                        probedHubHosts = FleetHubHostsResponseDto(hosts = decodedProbe.hosts)
+                        onDetectedServerKind?.invoke(profile.id, ServerKind.HUB)
+                    }
+                }
+            }
+        }
+
+        if (effectiveKind == ServerKind.HUB) {
+            val decodedHosts = probedHubHosts ?: run {
+                val hostsReq = NativeFleetRequestBuilder.hubHostsRequest(normalized, cookieHeader)
+                    ?: throw NativeFleetError.NotConfigured
+                val hostsResp = perform(hostsReq, originGuard)
+                try {
+                    json.decodeFromString<FleetHubHostsResponseDto>(hostsResp.body.toString(Charsets.UTF_8))
+                } catch (_: Exception) {
+                    throw NativeFleetError.DecodingError("Could not decode Hub hosts list (HTTP ${hostsResp.statusCode}).")
+                }
             }
 
             val countsByHostId = mutableMapOf<String, Pair<Int, Int>>()
@@ -1270,7 +1323,7 @@ class NativeFleetClient(
             }
         }
 
-        if (profile.kind == ServerKind.HUB) {
+        if (effectiveKind == ServerKind.HUB) {
             val siblingHosts = approvalScanHosts.filter { it.first != resolvedHostId }
             for ((siblingHostId, siblingLabel) in siblingHosts) {
                 pendingApprovals.addAll(

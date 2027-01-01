@@ -1048,6 +1048,12 @@ private fun BreakoutShellScreen(
                             pendingApprovals = message.payload.pendingApprovals,
                             isHub = message.payload.isHub,
                         )
+                        app.serverStore.reconcileKindFromNavState(
+                            id = profile.id,
+                            payload = message.payload,
+                            isAuthenticated = shellState.isAuthenticated,
+                            sourceOrigin = webControllerRef?.currentOriginGuard?.allowedOrigin,
+                        )
                     }
 
                     is BridgeMessage.ShowApprovalBanner -> {

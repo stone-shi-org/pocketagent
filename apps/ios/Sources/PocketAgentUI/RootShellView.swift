@@ -30,9 +30,7 @@ public struct RootShellView: View {
         service: SessionDiffAPIClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
     @StateObject private var fastPathRouter: FastPathRouter
-    @StateObject private var nativeHomeStore = NativeHomeStore(
-        service: NativeFleetClient(cookieProvider: ZeroLoadSessionCookieProvider())
-    )
+    @StateObject private var nativeHomeStore: NativeHomeStore
     /// Per-window session tab coordinator shared with macOS (PA-445).
     /// Owns bounded LRU pools for chats, PTY terminals, Notes vaults, annotations,
     /// and document workspaces, plus idle fallback stores used on iPhone / compact iPad.
@@ -288,6 +286,24 @@ public struct RootShellView: View {
                 startInWebView: launchRequest != nil,
                 defaultEnabled: FastPathRouter.defaultFastPathEnabled(
                     isPad: UIDevice.current.userInterfaceIdiom == .pad
+                )
+            )
+        )
+        let storeRef = store
+        _nativeHomeStore = StateObject(
+            wrappedValue: NativeHomeStore(
+                service: NativeFleetClient(
+                    cookieProvider: ZeroLoadSessionCookieProvider(),
+                    onDetectedServerKind: { [weak storeRef] profileID, kind in
+                        Task { @MainActor in
+                            guard let storeRef else { return }
+                            storeRef.updateProbeMetadata(id: profileID, kind: kind)
+                            SharedContainerCoordinator.shared.syncServers(
+                                profiles: storeRef.profiles,
+                                activeProfileID: storeRef.activeProfileID
+                            )
+                        }
+                    }
                 )
             )
         )
@@ -914,14 +930,24 @@ public struct RootShellView: View {
                                             Task { @MainActor in
                                                 await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
                                                 await nativeHomeStore.refresh(for: activeProfile)
-                                                await usageStore.refresh(for: activeProfile, knownHosts: nativeHomeStore.hosts, silent: true)
+                                                let latestProfile = store.profile(id: activeProfile.id) ?? activeProfile
+                                                await usageStore.refresh(for: latestProfile, knownHosts: nativeHomeStore.hosts, silent: true)
                                                 await docWorkspacesStore.refreshWorkspaces(
-                                                    profile: activeProfile,
-                                                    hostID: activeProfile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
+                                                    profile: latestProfile,
+                                                    hostID: latestProfile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
                                                     hostLabel: nativeHomeStore.selectedHostLabel
                                                 )
                                             }
                                         }
+                                    },
+                                    onNavStateSynced: { profileID, sourceOrigin, payload, isAuthenticated in
+                                        handleWebNavStateSynced(
+                                            profileID: profileID,
+                                            sourceOrigin: sourceOrigin,
+                                            payload: payload,
+                                            isAuthenticated: isAuthenticated,
+                                            currentActiveProfileID: activeProfile.id
+                                        )
                                     },
                                     onOpenWindow: { request in
                                         guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
@@ -2624,14 +2650,91 @@ public struct RootShellView: View {
             }
             sessionTabStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
             if isOnline, let profile = activeProfile {
-                browserStore.handleNetworkPathRecovered()
-                Task { @MainActor in
-                    await nativeHomeStore.refresh(for: profile)
-                }
+                handleNetworkPathRecovered(for: profile)
             }
         }
         .task {
             await handleRootInitialTask()
+        }
+        .task(id: unknownKindProbeTaskID) {
+            await reconcileUnknownServerKindIfNeeded()
+        }
+    }
+
+    private func handleWebNavStateSynced(
+        profileID: UUID,
+        sourceOrigin: Origin?,
+        payload: NavStateSyncPayload,
+        isAuthenticated: Bool,
+        currentActiveProfileID: UUID
+    ) {
+        guard let updatedKind = store.reconcileKindFromNavState(
+            id: profileID,
+            payload: payload,
+            isAuthenticated: isAuthenticated,
+            sourceOrigin: sourceOrigin
+        ) else {
+            return
+        }
+        SharedContainerCoordinator.shared.syncServers(
+            profiles: store.profiles,
+            activeProfileID: store.activeProfileID
+        )
+        if updatedKind == .hub,
+           !appLock.isLocked,
+           let refreshedProfile = store.profile(id: profileID),
+           refreshedProfile.id == currentActiveProfileID,
+           nativeHomeStore.hosts.isEmpty,
+           !nativeHomeStore.isLoading {
+            Task { @MainActor in
+                await nativeHomeStore.refresh(for: refreshedProfile)
+                await usageStore.refresh(
+                    for: refreshedProfile,
+                    knownHosts: nativeHomeStore.hosts,
+                    silent: true
+                )
+            }
+        }
+    }
+
+    private func handleNetworkPathRecovered(for profile: ServerProfile) {
+        browserStore.handleNetworkPathRecovered()
+        Task { @MainActor in
+            if profile.kind == .unknown {
+                await reconcileUnknownServerKindIfNeeded()
+            }
+            let currentProfile = store.profile(id: profile.id) ?? profile
+            await nativeHomeStore.refresh(for: currentProfile)
+        }
+    }
+
+    private var unknownKindProbeTaskID: String {
+        "\(activeProfile?.id.uuidString ?? "none")|\(activeProfile?.urlString ?? "")|\(activeProfile?.kind.rawValue ?? "none")|\(appLock.isLocked)"
+    }
+
+    /// PA-448: Lightweight background `HealthProbe` reconciliation whenever the active
+    /// profile has `ServerKind.unknown` (e.g. saved without pressing "Test Connection"
+    /// or migrated from an older install). Never blocks onboarding offline and skips all
+    /// network activity while App Lock is active.
+    private func reconcileUnknownServerKindIfNeeded() async {
+        guard !appLock.isLocked,
+              let profile = activeProfile,
+              profile.kind == .unknown else {
+            return
+        }
+        let probeClient = HealthProbeClient()
+        let result = await probeClient.probe(rawURLString: profile.urlString)
+        guard !Task.isCancelled, !appLock.isLocked else { return }
+        if case .success(let info) = result, info.kind != .unknown {
+            guard let current = store.profile(id: profile.id),
+                  current.urlString == profile.urlString else {
+                return
+            }
+            store.updateProbeMetadata(id: profile.id, kind: info.kind, version: info.version)
+            SharedContainerCoordinator.shared.syncServers(
+                profiles: store.profiles,
+                activeProfileID: store.activeProfileID
+            )
         }
     }
 

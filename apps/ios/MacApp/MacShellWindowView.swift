@@ -1282,6 +1282,14 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                     runningAgents: payload.runningAgents,
                     pendingApprovals: payload.pendingApprovals
                 )
+                if appState.serverStore.reconcileKindFromNavState(
+                    id: profile.id,
+                    payload: payload,
+                    isAuthenticated: appState.isAuthenticated,
+                    sourceOrigin: originGuard?.allowedOrigin
+                ) != nil {
+                    appState.syncSharedServerSnapshot()
+                }
 
             case .showApprovalBanner(let payload):
                 voiceModeStore.notePendingApprovalArrived()
@@ -1774,7 +1782,19 @@ public struct MacShellWindowView: View {
         )
         let router = FastPathRouter(startInWebView: startInWeb)
         router.setLocked(appState.isLocked)
-        let home = NativeHomeStore(service: NativeFleetClient(cookieProvider: appState.cookieProvider))
+        let macAppStateRef = appState
+        let home = NativeHomeStore(
+            service: NativeFleetClient(
+                cookieProvider: appState.cookieProvider,
+                onDetectedServerKind: { [weak macAppStateRef] profileID, kind in
+                    Task { @MainActor in
+                        guard let macAppStateRef else { return }
+                        macAppStateRef.serverStore.updateProbeMetadata(id: profileID, kind: kind)
+                        macAppStateRef.syncSharedServerSnapshot()
+                    }
+                }
+            )
+        )
         home.setLocked(appState.isLocked)
         let netObserver = appState.networkObserver
         let tabs = MacSessionTabStore(
@@ -6425,6 +6445,9 @@ private struct MacServerSwitcherSheet: View {
                             newName = ""
                             newColorTag = nil
                             isPresented = false
+                            Task { @MainActor in
+                                await appState.refreshAll()
+                            }
                         } catch {
                             addError = error.localizedDescription
                         }

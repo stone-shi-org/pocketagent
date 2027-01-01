@@ -891,10 +891,26 @@ public struct IPadWideShellView: View {
             )
             await attentionInboxStore.refresh(for: profile, activeHostID: homeStore.selectedHostID)
         }
+        .onChange(of: profile.kind) { _, newKind in
+            guard !appLock.isLocked, newKind == .hub else { return }
+            Task {
+                if homeStore.hosts.isEmpty && !homeStore.isLoading {
+                    await homeStore.refresh(for: profile)
+                }
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+                await docWorkspacesStore.refreshWorkspaces(
+                    profile: profile,
+                    hostID: homeStore.selectedHostID,
+                    hostLabel: homeStore.selectedHostLabel
+                )
+                await attentionInboxStore.refresh(for: profile, activeHostID: homeStore.selectedHostID)
+            }
+        }
         .onChange(of: homeStore.selectedHostID) { _, newHostID in
             noteEditorStore.handleHostChanged(newHostID)
             guard !appLock.isLocked, profile.kind == .hub else { return }
             Task {
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
                 await docWorkspacesStore.refreshWorkspaces(
                     profile: profile,
                     hostID: newHostID,

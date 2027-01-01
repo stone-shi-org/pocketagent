@@ -121,6 +121,36 @@ object ServerLifecycleCleanupPolicy {
     }
 }
 
+/**
+ * Pure policy determining whether an authenticated, origin-validated `syncNavState`
+ * bridge message should update a saved profile's [ServerKind] (PA-448).
+ *
+ * Rules:
+ * - Requires `isAuthenticated == true` and `sourceOrigin == profileOrigin` (non-null).
+ * - `payload.isHub == true` promotes any non-HUB profile (`UNKNOWN` or `STANDALONE`) to [ServerKind.HUB].
+ * - `payload.isHub == false` promotes to [ServerKind.STANDALONE] ONLY when `currentKind == UNKNOWN`
+ *   and `payload != NavStateSyncPayload.EMPTY` (ignoring the empty reset `apps/web` emits on logout
+ *   immediately before `setAuthenticated(false)`). Never downgrades a known `HUB` to `STANDALONE`.
+ */
+object ServerKindReconciliationPolicy {
+    fun resolveFromNavState(
+        currentKind: ServerKind,
+        payload: NavStateSyncPayload,
+        isAuthenticated: Boolean,
+        sourceOrigin: Origin?,
+        profileOrigin: Origin?,
+    ): ServerKind? {
+        if (!isAuthenticated) return null
+        if (sourceOrigin == null || profileOrigin == null || sourceOrigin != profileOrigin) return null
+        if (payload.isHub) {
+            return if (currentKind != ServerKind.HUB) ServerKind.HUB else null
+        }
+        if (currentKind != ServerKind.UNKNOWN) return null
+        if (payload == NavStateSyncPayload.EMPTY) return null
+        return ServerKind.STANDALONE
+    }
+}
+
 @Serializable
 private data class PersistedServerState(
     val profiles: List<ServerProfile> = emptyList(),
@@ -318,6 +348,29 @@ class ServerStore(
         if (updated == existing) return@synchronized
         val nextProfiles = current.profiles.toMutableList().apply { this[index] = updated }
         commitLocked(current.copy(profiles = nextProfiles))
+    }
+
+    /**
+     * Reconciles a saved profile's [ServerKind] from an authenticated, origin-validated
+     * `syncNavState` bridge message (PA-448). Returns the newly persisted kind if changed,
+     * or `null` when unchanged or rejected by [ServerKindReconciliationPolicy].
+     */
+    fun reconcileKindFromNavState(
+        id: String,
+        payload: NavStateSyncPayload,
+        isAuthenticated: Boolean,
+        sourceOrigin: Origin?,
+    ): ServerKind? {
+        val existing = profile(id) ?: return null
+        val nextKind = ServerKindReconciliationPolicy.resolveFromNavState(
+            currentKind = existing.kind,
+            payload = payload,
+            isAuthenticated = isAuthenticated,
+            sourceOrigin = sourceOrigin,
+            profileOrigin = existing.origin,
+        ) ?: return null
+        updateProbeMetadata(id = id, kind = nextKind)
+        return nextKind
     }
 
     fun select(id: String?): Boolean = synchronized(lock) {

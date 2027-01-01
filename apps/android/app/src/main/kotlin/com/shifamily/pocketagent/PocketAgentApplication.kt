@@ -528,6 +528,9 @@ class PocketAgentApplication : Application() {
             service = NativeFleetClient(
                 transport = fastPathTransport,
                 cookieHeaderProvider = fastPathCookieProvider,
+                onDetectedServerKind = { profileId, kind ->
+                    serverStore.updateProbeMetadata(id = profileId, kind = kind)
+                },
             ),
             initialLocked = appLockManager.isLocked,
         ).also { store ->

@@ -1300,13 +1300,16 @@ private struct FleetErrorEnvelopeDTO: Decodable {
 public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
     private let transport: HeadlessHTTPTransport
     private let cookieProvider: SessionCookieProvider
+    private let onDetectedServerKind: (@Sendable (UUID, ServerKind) -> Void)?
 
     public init(
         transport: HeadlessHTTPTransport = URLSessionHeadlessTransport(),
-        cookieProvider: SessionCookieProvider
+        cookieProvider: SessionCookieProvider,
+        onDetectedServerKind: (@Sendable (UUID, ServerKind) -> Void)? = nil
     ) {
         self.transport = transport
         self.cookieProvider = cookieProvider
+        self.onDetectedServerKind = onDetectedServerKind
     }
 
     public func fetchHomeSnapshot(
@@ -1320,20 +1323,64 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
         var activeHostLabel: String? = nil
         var warnings: [String] = []
         var approvalScanHosts: [(hostID: String, label: String)] = []
+        var effectiveKind = profile.kind
+        var probedHubHosts: FleetHubHostsResponseDTO? = nil
 
-        if profile.kind == .hub {
-            guard let hostsReq = NativeFleetRequestBuilder.hubHostsRequest(
+        if effectiveKind == .unknown {
+            guard let probeReq = NativeFleetRequestBuilder.hubHostsRequest(
                 baseURLString: normalized,
                 cookieHeader: cookieHeader
             ) else {
                 throw NativeFleetError.notConfigured
             }
-            let (hostsData, hostsHTTP) = try await perform(hostsReq, originGuard: originGuard)
-            let decodedHosts: FleetHubHostsResponseDTO
+            let (probeData, probeHTTP): (Data, HTTPURLResponse)
             do {
-                decodedHosts = try JSONDecoder().decode(FleetHubHostsResponseDTO.self, from: hostsData)
+                (probeData, probeHTTP) = try await transport.data(for: probeReq, originGuard: originGuard)
+            } catch let err as HeadlessClientError {
+                switch err {
+                case .crossOriginRedirectRefused:
+                    throw NativeFleetError.crossOriginRedirectRefused
+                case .signedOut:
+                    throw NativeFleetError.unauthorized
+                default:
+                    throw NativeFleetError.networkError(err.localizedDescription)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
-                throw NativeFleetError.decodingError("Could not decode Hub hosts list (HTTP \(hostsHTTP.statusCode)).")
+                throw NativeFleetError.networkError(error.localizedDescription)
+            }
+
+            if probeHTTP.statusCode == 401 {
+                throw NativeFleetError.unauthorized
+            } else if probeHTTP.statusCode == 404 {
+                effectiveKind = .standalone
+                onDetectedServerKind?(profile.id, .standalone)
+            } else if (200...299).contains(probeHTTP.statusCode),
+                      let decodedProbe = try? JSONDecoder().decode(FleetHubHostsResponseDTO.self, from: probeData) {
+                effectiveKind = .hub
+                probedHubHosts = decodedProbe
+                onDetectedServerKind?(profile.id, .hub)
+            }
+        }
+
+        if effectiveKind == .hub {
+            let decodedHosts: FleetHubHostsResponseDTO
+            if let probedHubHosts {
+                decodedHosts = probedHubHosts
+            } else {
+                guard let hostsReq = NativeFleetRequestBuilder.hubHostsRequest(
+                    baseURLString: normalized,
+                    cookieHeader: cookieHeader
+                ) else {
+                    throw NativeFleetError.notConfigured
+                }
+                let (hostsData, hostsHTTP) = try await perform(hostsReq, originGuard: originGuard)
+                do {
+                    decodedHosts = try JSONDecoder().decode(FleetHubHostsResponseDTO.self, from: hostsData)
+                } catch {
+                    throw NativeFleetError.decodingError("Could not decode Hub hosts list (HTTP \(hostsHTTP.statusCode)).")
+                }
             }
 
             // Best-effort fleet-wide summary for live running/approval counts per host.
@@ -1596,7 +1643,7 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
         }
 
         // On Hub, also collect pending approvals from sibling online hosts that reported `needYou > 0`.
-        if profile.kind == .hub {
+        if effectiveKind == .hub {
             let siblingApprovalHosts = approvalScanHosts.filter { $0.hostID != resolvedHostID }
             for sibling in siblingApprovalHosts {
                 let siblingApprovals = await fetchPendingApprovalsForHost(

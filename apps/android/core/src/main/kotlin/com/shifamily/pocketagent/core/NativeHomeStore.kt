@@ -257,7 +257,7 @@ class NativeHomeStore(
         try {
             val snapshot = service.fetchHomeSnapshot(
                 profile = resolvedProfile,
-                selectedHostId = if (resolvedProfile.kind == ServerKind.HUB) targetHost else null,
+                selectedHostId = if (resolvedProfile.kind != ServerKind.STANDALONE) targetHost else null,
             )
             synchronized(lock) {
                 val cur = _state.value

@@ -532,6 +532,9 @@ private struct MacServersPreferencesTab: View {
                         _ = try appState.serverStore.add(name: newName, urlString: newURL, select: true)
                         newURL = ""
                         newName = ""
+                        Task { @MainActor in
+                            await appState.refreshAll()
+                        }
                     } catch {
                         errorMessage = error.localizedDescription
                     }

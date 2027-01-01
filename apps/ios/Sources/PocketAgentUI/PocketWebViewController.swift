@@ -217,6 +217,7 @@ public final class PocketWebViewController: UIViewController {
     private var onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)?
     private var onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     private var onAuthenticatedChanged: ((Bool) -> Void)?
+    private var onNavStateSynced: ((UUID, Origin?, NavStateSyncPayload, Bool) -> Void)?
     private var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     private var onRequestNewWindow: (() -> Void)?
     private var onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)?
@@ -240,6 +241,7 @@ public final class PocketWebViewController: UIViewController {
     private var lastProcessTermination: Date?
     private var consecutiveTerminations = 0
     private var isTornDown = false
+    private var isWebAuthenticated = false
     private var activeInkRequestID: String?
     private weak var presentedInkController: UIViewController?
     private var activeScanRequestID: String?
@@ -287,6 +289,7 @@ public final class PocketWebViewController: UIViewController {
         onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
+        onNavStateSynced: ((UUID, Origin?, NavStateSyncPayload, Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil,
         onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)? = nil
@@ -303,6 +306,7 @@ public final class PocketWebViewController: UIViewController {
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onAuthenticatedChanged = onAuthenticatedChanged
+        self.onNavStateSynced = onNavStateSynced
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
         self.onShellHardwareKeyAction = onShellHardwareKeyAction
@@ -500,6 +504,7 @@ public final class PocketWebViewController: UIViewController {
         onOpenAttentionInbox: ((AttentionInboxSection?) -> Void)? = nil,
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
+        onNavStateSynced: ((UUID, Origin?, NavStateSyncPayload, Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)?,
         onRequestNewWindow: (() -> Void)?,
         onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)? = nil
@@ -514,6 +519,7 @@ public final class PocketWebViewController: UIViewController {
         self.onOpenAttentionInbox = onOpenAttentionInbox
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onAuthenticatedChanged = onAuthenticatedChanged
+        self.onNavStateSynced = onNavStateSynced
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
         self.onShellHardwareKeyAction = onShellHardwareKeyAction
@@ -523,6 +529,7 @@ public final class PocketWebViewController: UIViewController {
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        isWebAuthenticated = false
         initialPaintRevealTask?.cancel()
         initialPaintRevealTask = nil
         swipeBackEnabled = false
@@ -644,6 +651,7 @@ public final class PocketWebViewController: UIViewController {
         activeProfileID = profile.id
         activeURLString = profile.urlString
         originGuard = OriginGuard(allowedURLString: profile.urlString)
+        isWebAuthenticated = false
         shellState.loadError = nil
         shellState.hasLoadedOnce = false
         shellState.hasFinishedInitialPaint = false
@@ -1072,6 +1080,7 @@ public final class PocketWebViewController: UIViewController {
             onOpenServerSwitcher?()
 
         case .setAuthenticated(let authenticated):
+            isWebAuthenticated = authenticated
             chromeStore?.setAuthenticated(authenticated)
             onAuthenticatedChanged?(authenticated)
             windowTitleState.setAuthenticated(authenticated)
@@ -1213,6 +1222,9 @@ public final class PocketWebViewController: UIViewController {
                     runningAgents: payload.runningAgents,
                     pendingApprovals: payload.pendingApprovals
                 )
+                if let profileID = activeProfileID {
+                    onNavStateSynced?(profileID, originGuard?.allowedOrigin, payload, isWebAuthenticated)
+                }
             }
             updateTerminalPinchRecognizerState()
             updateTerminalTrackpadRecognizerState()
