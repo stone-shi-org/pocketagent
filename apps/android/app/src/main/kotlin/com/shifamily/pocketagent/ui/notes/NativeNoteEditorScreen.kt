@@ -10,12 +10,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -50,12 +52,17 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FormatBold
 import androidx.compose.material.icons.rounded.FormatItalic
 import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.ViewColumn
+import androidx.compose.material.icons.rounded.ViewStream
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -74,13 +81,16 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,6 +106,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -117,11 +128,18 @@ import com.shifamily.pocketagent.core.NativeNoteAnnotationKind
 import com.shifamily.pocketagent.core.NativeNoteDocument
 import com.shifamily.pocketagent.core.NativeNoteEditorConflict
 import com.shifamily.pocketagent.core.NativeNoteEditorUiState
+import com.shifamily.pocketagent.core.NativeNoteFindEngine
+import com.shifamily.pocketagent.core.NativeNoteRichDocumentParser
+import com.shifamily.pocketagent.core.NativeNoteTranslateContext
+import com.shifamily.pocketagent.core.NativeNoteTranslateParser
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
+import com.shifamily.pocketagent.core.NativeRemoteNoteUpdateNotice
 import com.shifamily.pocketagent.core.NativeVaultTreeEntry
 import com.shifamily.pocketagent.core.NativeWikilinkSuggestion
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
+import kotlinx.coroutines.launch
 
 /**
  * Clean CJK/IME-safe native Markdown Quick-Editor rendered directly inside `NativeNoteReaderScreen`
@@ -149,12 +167,27 @@ fun NativeNoteEditorScreen(
     onExitWithoutSaving: () -> Unit,
     onOpenFullEditor: (hashRoute: String) -> Unit,
     onDismissMessages: () -> Unit,
+    remoteUpdateNotice: NativeRemoteNoteUpdateNotice? = null,
+    isLoadingRemoteCompare: Boolean = false,
+    isUploadingAttachment: Boolean = false,
+    onReloadRemoteUpdate: (() -> Unit)? = null,
+    onCompareRemoteUpdate: (() -> Unit)? = null,
+    onOverwriteRemoteUpdate: ((serverVersion: String) -> Unit)? = null,
+    onDismissRemoteUpdate: (() -> Unit)? = null,
+    onUploadAttachment: (suspend (NotesPickedAttachment) -> String?)? = null,
+    toggleFindToken: Int = 0,
+    richContext: NotesRichRenderContext? = null,
+    onToggleAutosave: ((Boolean) -> Unit)? = null,
+    onRequestTranslate: ((text: String, ctx: NativeNoteTranslateContext?) -> Unit)? = null,
+    onRequestVersionHistory: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     if (isLocked) return
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val colors = LocalPocketColors.current
     var textFieldValue by remember(document.id) {
         mutableStateOf(
             TextFieldValue(
@@ -166,7 +199,79 @@ fun NativeNoteEditorScreen(
     var showDiscardDialog by remember { mutableStateOf(false) }
     var showKeepMineConfirmDialog by remember { mutableStateOf(false) }
     var showConflictDiff by remember { mutableStateOf(false) }
+    var showRemoteCompareDialog by remember { mutableStateOf(false) }
+    var pendingRemoteOverwriteVersion by remember { mutableStateOf<String?>(null) }
+    var attachmentLocalError by remember { mutableStateOf<String?>(null) }
     var isEditingInternally by remember { mutableStateOf(false) }
+    var showFindBar by remember(document.id, isLocked) { mutableStateOf(false) }
+    var findQuery by remember(document.id, isLocked) { mutableStateOf("") }
+    var findFocusToken by remember(document.id, isLocked) { mutableIntStateOf(0) }
+    var activeFindMatchIndex by remember(document.id, isLocked) { mutableIntStateOf(0) }
+    var showSplitPreview by remember(document.id, isLocked) { mutableStateOf(false) }
+    val scrollState = rememberScrollState()
+    val previewScrollState = rememberScrollState()
+
+    val editFindMatches = remember(textFieldValue.text, findQuery, showFindBar) {
+        if (showFindBar) {
+            NativeNoteFindEngine.findMatches(textFieldValue.text, findQuery)
+        } else {
+            emptyList()
+        }
+    }
+    val clampedFindIndex = if (editFindMatches.isEmpty()) 0 else activeFindMatchIndex.coerceIn(0, editFindMatches.lastIndex)
+
+    LaunchedEffect(toggleFindToken) {
+        if (toggleFindToken > 0 && !isLocked) {
+            showFindBar = true
+            findFocusToken += 1
+        }
+    }
+
+    LaunchedEffect(findQuery) {
+        activeFindMatchIndex = 0
+    }
+
+    fun navigateToFindMatch(nextIndex: Int) {
+        val match = editFindMatches.getOrNull(nextIndex) ?: return
+        activeFindMatchIndex = nextIndex
+        if (textFieldValue.composition == null) {
+            val start = match.start.coerceIn(0, textFieldValue.text.length)
+            val end = match.end.coerceIn(start, textFieldValue.text.length)
+            textFieldValue = textFieldValue.copy(selection = TextRange(start, end))
+        }
+        val totalLines = (textFieldValue.text.count { it == '\n' } + 1).coerceAtLeast(1)
+        val fraction = ((match.lineNumber - 1).toFloat() / totalLines.toFloat()).coerceIn(0f, 1f)
+        val targetScroll = (scrollState.maxValue * fraction).toInt()
+        scope.launch {
+            scrollState.animateScrollTo(targetScroll)
+        }
+    }
+
+    fun handlePickedAttachment(picked: NotesPickedAttachment) {
+        val upload = onUploadAttachment ?: return
+        attachmentLocalError = null
+        scope.launch {
+            val embed = upload(picked)
+            if (!embed.isNullOrBlank()) {
+                val sel = textFieldValue.selection
+                val start = minOf(sel.start, sel.end)
+                val len = kotlin.math.abs(sel.end - sel.start)
+                val res = NativeMarkdownEditorFormatter.insertAttachmentEmbed(
+                    embedText = embed,
+                    text = textFieldValue.text,
+                    selectionLocationUtf16 = start,
+                    selectionLengthUtf16 = len,
+                )
+                textFieldValue = TextFieldValue(
+                    text = res.text,
+                    selection = TextRange(res.selectionLocationUtf16),
+                    composition = null,
+                )
+                onDraftChange(res.text)
+                onHaptic(NativeHapticStyle.SUCCESS)
+            }
+        }
+    }
 
     // Synchronize external store changes (e.g. reload server copy) ONLY when no IME composition is active.
     LaunchedEffect(editorState.draftText) {
@@ -312,19 +417,26 @@ fun NativeNoteEditorScreen(
         )
     }
 
-    Column(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(PocketColors.Background)
+            .background(LocalPocketColors.current.Background)
             .imePadding()
             .testTag("noteEditor.container"),
     ) {
+        val isWideForSplit = maxWidth >= 720.dp
+        val effectiveSplitPreview = isWideForSplit && showSplitPreview
+        val parsedSplitPreview = remember(textFieldValue.text, effectiveSplitPreview) {
+            if (effectiveSplitPreview) NativeNoteRichDocumentParser.parse(textFieldValue.text) else null
+        }
+
+    Column(modifier = Modifier.fillMaxSize()) {
         // ---- Editor Top Bar ----
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp)
-                .background(PocketColors.Background)
+                .background(LocalPocketColors.current.Background)
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -336,7 +448,7 @@ fun NativeNoteEditorScreen(
                 Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                     contentDescription = "Exit Quick Edit",
-                    tint = PocketColors.Text,
+                    tint = LocalPocketColors.current.Text,
                 )
             }
 
@@ -349,7 +461,7 @@ fun NativeNoteEditorScreen(
                         text = document.title,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
@@ -359,16 +471,99 @@ fun NativeNoteEditorScreen(
                             modifier = Modifier
                                 .size(7.dp)
                                 .clip(CircleShape)
-                                .background(PocketColors.Warn)
+                                .background(LocalPocketColors.current.Warn)
                                 .testTag("noteEditor.dirtyDot"),
                         )
                     }
                 }
+                val editorSubtitle = when {
+                    editorState.isAutosavePending -> "Quick Edit · Autosaving…"
+                    editorState.isDirty -> "Quick Edit · Unsaved"
+                    editorState.isAutosaveEnabled -> "Quick Edit · Auto ON"
+                    else -> "Quick Edit · Saved"
+                }
                 Text(
-                    text = if (editorState.isDirty) "Quick Edit · Unsaved" else "Quick Edit · Saved",
+                    text = editorSubtitle,
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (editorState.isDirty) PocketColors.Warn else PocketColors.TextDim,
+                    color = if (editorState.isDirty) LocalPocketColors.current.Warn else LocalPocketColors.current.TextDim,
                     maxLines = 1,
+                )
+            }
+
+            if (onToggleAutosave != null) {
+                FilterChip(
+                    selected = editorState.isAutosaveEnabled,
+                    onClick = {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        onToggleAutosave(!editorState.isAutosaveEnabled)
+                    },
+                    label = {
+                        Text(
+                            text = if (editorState.isAutosaveEnabled) "Auto ON" else "Auto",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("noteEditor.autosaveToggle"),
+                )
+            }
+
+            if (isWideForSplit) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        showSplitPreview = !showSplitPreview
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("noteEditor.splitPreviewButton"),
+                ) {
+                    Icon(
+                        imageVector = if (showSplitPreview) Icons.Rounded.ViewStream else Icons.Rounded.ViewColumn,
+                        contentDescription = if (showSplitPreview) "Hide split preview" else "Show split preview",
+                        tint = if (showSplitPreview) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
+                    )
+                }
+            }
+
+            if (onRequestVersionHistory != null) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onRequestVersionHistory()
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("noteEditor.historyButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = "Version history",
+                        tint = LocalPocketColors.current.TextDim,
+                    )
+                }
+            }
+
+            IconButton(
+                onClick = {
+                    onHaptic(NativeHapticStyle.LIGHT)
+                    if (showFindBar) {
+                        showFindBar = false
+                        findQuery = ""
+                    } else {
+                        showFindBar = true
+                        findFocusToken += 1
+                    }
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("noteEditor.findButton"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = "Find in note (Ctrl+F)",
+                    tint = if (showFindBar) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
                 )
             }
 
@@ -382,7 +577,7 @@ fun NativeNoteEditorScreen(
                 Icon(
                     imageVector = Icons.Rounded.EditNote,
                     contentDescription = "Open Full Editor / Ink",
-                    tint = PocketColors.TextDim,
+                    tint = LocalPocketColors.current.TextDim,
                 )
             }
 
@@ -395,7 +590,7 @@ fun NativeNoteEditorScreen(
                 enabled = editorState.canSave,
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = PocketColors.Accent,
+                    containerColor = LocalPocketColors.current.Accent,
                     contentColor = Color.White,
                 ),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -420,11 +615,49 @@ fun NativeNoteEditorScreen(
                 }
             }
         }
-        HorizontalDivider(color = PocketColors.Border)
+        HorizontalDivider(color = LocalPocketColors.current.Border)
 
-        // ---- Status / Error / Conflict Banners ----
+        // ---- In-Note Find Bar (Edit Mode, PA-457) ----
+        if (showFindBar && !isLocked) {
+            NotesFindBar(
+                query = findQuery,
+                activeMatchIndex = clampedFindIndex,
+                matchCount = editFindMatches.size,
+                focusToken = findFocusToken,
+                onQueryChange = { findQuery = it },
+                onPrevious = {
+                    if (editFindMatches.isNotEmpty()) {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        val next = NativeNoteFindEngine.stepIndex(
+                            current = clampedFindIndex,
+                            matchCount = editFindMatches.size,
+                            delta = -1,
+                        )
+                        navigateToFindMatch(next)
+                    }
+                },
+                onNext = {
+                    if (editFindMatches.isNotEmpty()) {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        val next = NativeNoteFindEngine.stepIndex(
+                            current = clampedFindIndex,
+                            matchCount = editFindMatches.size,
+                            delta = 1,
+                        )
+                        navigateToFindMatch(next)
+                    }
+                },
+                onClose = {
+                    showFindBar = false
+                    findQuery = ""
+                },
+            )
+            HorizontalDivider(color = LocalPocketColors.current.Border)
+        }
+
+        // ---- Status / Error / Conflict / Remote SSE Banners ----
         val conflict = editorState.parkedConflict
-        val editorError = editorState.errorMessage
+        val editorError = attachmentLocalError ?: editorState.errorMessage
         val editorStatus = editorState.statusMessage
         if (conflict != null) {
             NoteEditorConflictCard(
@@ -439,25 +672,47 @@ fun NativeNoteEditorScreen(
                 },
                 onKeepMine = { showKeepMineConfirmDialog = true },
             )
-            HorizontalDivider(color = PocketColors.Border)
-        } else if (editorError != null) {
-            NotesStatusBanner(
-                icon = Icons.Rounded.ErrorOutline,
-                tint = PocketColors.Danger,
-                background = PocketColors.Danger.copy(alpha = 0.10f),
-                text = editorError,
-                onDismiss = onDismissMessages,
-                tag = "noteEditor.errorBanner",
-            )
-        } else if (editorStatus != null) {
-            NotesStatusBanner(
-                icon = Icons.Rounded.Check,
-                tint = PocketColors.Ok,
-                background = PocketColors.Ok.copy(alpha = 0.10f),
-                text = editorStatus,
-                onDismiss = onDismissMessages,
-                tag = "noteEditor.statusBanner",
-            )
+            HorizontalDivider(color = LocalPocketColors.current.Border)
+        } else {
+            if (remoteUpdateNotice != null && onReloadRemoteUpdate != null && onCompareRemoteUpdate != null) {
+                NotesRemoteUpdateBanner(
+                    notice = remoteUpdateNotice,
+                    isLoadingCompare = isLoadingRemoteCompare,
+                    onReload = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onReloadRemoteUpdate()
+                    },
+                    onCompare = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        showRemoteCompareDialog = true
+                        onCompareRemoteUpdate()
+                    },
+                    onDismiss = { onDismissRemoteUpdate?.invoke() },
+                )
+                HorizontalDivider(color = LocalPocketColors.current.Border)
+            }
+            if (editorError != null) {
+                NotesStatusBanner(
+                    icon = Icons.Rounded.ErrorOutline,
+                    tint = LocalPocketColors.current.Danger,
+                    background = LocalPocketColors.current.Danger.copy(alpha = 0.10f),
+                    text = editorError,
+                    onDismiss = {
+                        attachmentLocalError = null
+                        onDismissMessages()
+                    },
+                    tag = "noteEditor.errorBanner",
+                )
+            } else if (editorStatus != null) {
+                NotesStatusBanner(
+                    icon = Icons.Rounded.Check,
+                    tint = LocalPocketColors.current.Ok,
+                    background = LocalPocketColors.current.Ok.copy(alpha = 0.10f),
+                    text = editorStatus,
+                    onDismiss = onDismissMessages,
+                    tag = "noteEditor.statusBanner",
+                )
+            }
         }
 
         val speechDisclosure = speechRecognizer?.activeDisclosureBanner
@@ -465,71 +720,128 @@ fun NativeNoteEditorScreen(
         if (!speechDisclosure.isNullOrBlank()) {
             NotesStatusBanner(
                 icon = Icons.Rounded.Info,
-                tint = PocketColors.Accent,
-                background = PocketColors.Accent.copy(alpha = 0.08f),
+                tint = LocalPocketColors.current.Accent,
+                background = LocalPocketColors.current.Accent.copy(alpha = 0.08f),
                 text = speechDisclosure,
             )
         } else if (!speechError.isNullOrBlank()) {
             NotesStatusBanner(
                 icon = Icons.Rounded.MicOff,
-                tint = PocketColors.Danger,
-                background = PocketColors.Danger.copy(alpha = 0.10f),
+                tint = LocalPocketColors.current.Danger,
+                background = LocalPocketColors.current.Danger.copy(alpha = 0.10f),
                 text = speechError,
             )
         }
 
-        // ---- CJK/IME-Safe Markdown Text Field ----
-        val scrollState = rememberScrollState()
-        Box(
+        // ---- CJK/IME-Safe Markdown Text Field (+ Optional Wide Tablet Split Preview, PA-459) ----
+        val findVisualTransformation = remember(showFindBar, editFindMatches, clampedFindIndex, colors.isDark) {
+            if (showFindBar && editFindMatches.isNotEmpty()) {
+                NotesFindHighlightVisualTransformation(
+                    matches = editFindMatches,
+                    activeMatchIndex = clampedFindIndex,
+                    isDark = colors.isDark,
+                )
+            } else {
+                VisualTransformation.None
+            }
+        }
+        Row(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(PocketColors.Background)
-                .verticalScroll(scrollState)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .background(LocalPocketColors.current.Background),
         ) {
-            BasicTextField(
-                value = textFieldValue,
-                onValueChange = { next ->
-                    isEditingInternally = true
-                    textFieldValue = next
-                    if (next.text != editorState.draftText) {
-                        onDraftChange(next.text)
-                    }
-                    isEditingInternally = false
-                },
-                enabled = !isLocked && !editorState.isReloadingConflict,
-                textStyle = TextStyle(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 14.sp,
-                    lineHeight = 22.sp,
-                    color = PocketColors.Text,
-                ),
-                cursorBrush = SolidColor(PocketColors.Accent),
-                decorationBox = { innerTextField ->
-                    if (textFieldValue.text.isEmpty()) {
-                        Text(
-                            text = "Write Markdown… (supports [[wikilinks]], - [ ] tasks, headings)",
-                            style = TextStyle(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 14.sp,
-                                lineHeight = 22.sp,
-                                color = PocketColors.TextDim,
-                            ),
-                        )
-                    }
-                    innerTextField()
-                },
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 320.dp)
-                    .testTag("noteEditor.textField"),
-            )
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(LocalPocketColors.current.Background)
+                    .notesEditorAttachmentDropTarget(
+                        enabled = onUploadAttachment != null && !isUploadingAttachment,
+                        isLocked = isLocked,
+                        onPicked = ::handlePickedAttachment,
+                        onError = { attachmentLocalError = it },
+                    )
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                BasicTextField(
+                    value = textFieldValue,
+                    onValueChange = { next ->
+                        isEditingInternally = true
+                        textFieldValue = next
+                        if (next.text != editorState.draftText) {
+                            onDraftChange(next.text)
+                        }
+                        isEditingInternally = false
+                    },
+                    enabled = !isLocked && !editorState.isReloadingConflict,
+                    visualTransformation = findVisualTransformation,
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 14.sp,
+                        lineHeight = 22.sp,
+                        color = LocalPocketColors.current.Text,
+                    ),
+                    cursorBrush = SolidColor(LocalPocketColors.current.Accent),
+                    decorationBox = { innerTextField ->
+                        if (textFieldValue.text.isEmpty()) {
+                            Text(
+                                text = "Write Markdown… (supports [[wikilinks]], - [ ] tasks, headings)",
+                                style = TextStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 14.sp,
+                                    lineHeight = 22.sp,
+                                    color = LocalPocketColors.current.TextDim,
+                                ),
+                            )
+                        }
+                        innerTextField()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 320.dp)
+                        .testTag("noteEditor.textField"),
+                )
+            }
+
+            if (effectiveSplitPreview && parsedSplitPreview != null) {
+                VerticalDivider(color = colors.Border)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(colors.Background)
+                        .verticalScroll(previewScrollState)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .testTag("noteEditor.splitPreviewPane"),
+                ) {
+                    Text(
+                        text = "LIVE PREVIEW",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.TextDim,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    NotesRichMarkdownBlocksColumn(
+                        blocks = parsedSplitPreview.blocks,
+                        richContext = richContext,
+                        inFlightCheckboxLines = emptySet(),
+                        interactiveCheckboxes = false,
+                        annotations = emptyList(),
+                        findQuery = "",
+                        onToggleCheckbox = {},
+                        onWikilinkTap = {},
+                        onTagTap = null,
+                        onCopySource = { _, _ -> },
+                    )
+                }
+            }
         }
 
         // ---- Live [[wikilink]] Autocomplete Strip ----
         if (activeWikilinkToken != null && wikilinkSuggestions.isNotEmpty()) {
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
             WikilinkAutocompleteStrip(
                 suggestions = wikilinkSuggestions,
                 onSelect = { suggestion ->
@@ -550,24 +862,48 @@ fun NativeNoteEditorScreen(
         }
 
         // ---- Markdown Formatting & Dictation Toolbar ----
-        HorizontalDivider(color = PocketColors.Border)
+        HorizontalDivider(color = LocalPocketColors.current.Border)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(PocketColors.Elevated)
+                .background(LocalPocketColors.current.Elevated)
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 8.dp, vertical = 6.dp)
                 .testTag("noteEditor.toolbar"),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            if (onRequestTranslate != null && !textFieldValue.selection.collapsed) {
+                ToolbarChipButton(
+                    label = "Translate",
+                    icon = Icons.Rounded.Translate,
+                    highlighted = true,
+                    highlightColor = LocalPocketColors.current.Accent,
+                    tag = "noteEditor.tool.translate",
+                    onClick = {
+                        val sel = textFieldValue.selection
+                        val start = minOf(sel.start, sel.end).coerceIn(0, textFieldValue.text.length)
+                        val end = maxOf(sel.start, sel.end).coerceIn(start, textFieldValue.text.length)
+                        val chosen = textFieldValue.text.substring(start, end).trim()
+                        if (chosen.isNotEmpty()) {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            val ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                                markdown = textFieldValue.text,
+                                selectedText = chosen,
+                                articleTitle = document.title,
+                            )
+                            onRequestTranslate(chosen, ctx)
+                        }
+                    },
+                )
+            }
             if (speechRecognizer != null) {
                 val listening = speechRecognizer.isListening
                 ToolbarChipButton(
                     label = if (listening) "Stop" else "Dictate",
                     icon = if (listening) Icons.Rounded.MicOff else Icons.Rounded.Mic,
                     highlighted = listening,
-                    highlightColor = PocketColors.Danger,
+                    highlightColor = LocalPocketColors.current.Danger,
                     tag = "noteEditor.tool.dictate",
                     onClick = {
                         if (isLocked) return@ToolbarChipButton
@@ -583,6 +919,16 @@ fun NativeNoteEditorScreen(
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         }
                     },
+                )
+            }
+            if (onUploadAttachment != null) {
+                NotesEditorAttachMenuButton(
+                    isLocked = isLocked,
+                    isUploading = isUploadingAttachment,
+                    enabled = !editorState.isReloadingConflict,
+                    onPicked = ::handlePickedAttachment,
+                    onError = { attachmentLocalError = it },
+                    onHaptic = onHaptic,
                 )
             }
             ToolbarTextButton("H1", "noteEditor.tool.h1") {
@@ -617,6 +963,7 @@ fun NativeNoteEditorScreen(
             }
         }
     }
+    }
 
     if (showDiscardDialog) {
         AlertDialog(
@@ -635,7 +982,7 @@ fun NativeNoteEditorScreen(
                     },
                     modifier = Modifier.testTag("noteEditor.confirmDiscardButton"),
                 ) {
-                    Text("Discard", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Discard", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -665,7 +1012,7 @@ fun NativeNoteEditorScreen(
                     },
                     modifier = Modifier.testTag("noteEditor.confirmKeepMineButton"),
                 ) {
-                    Text("Overwrite", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Overwrite", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -690,11 +1037,57 @@ fun NativeNoteEditorScreen(
                         speechRecognizer.start(isLocked = isLocked, allowCloudFallback = true)
                     },
                 ) {
-                    Text("Continue", color = PocketColors.Accent, fontWeight = FontWeight.SemiBold)
+                    Text("Continue", color = LocalPocketColors.current.Accent, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { speechRecognizer.dismissCloudDisclosure() }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    if (showRemoteCompareDialog && remoteUpdateNotice != null && onReloadRemoteUpdate != null) {
+        NotesRemoteCompareDialog(
+            notice = remoteUpdateNotice,
+            localDraft = editorState.draftText,
+            isBusy = isLoadingRemoteCompare || editorState.isSaving,
+            onDismiss = { showRemoteCompareDialog = false },
+            onReloadServer = {
+                showRemoteCompareDialog = false
+                onReloadRemoteUpdate()
+            },
+            onOverwriteWithMine = { serverVersion ->
+                showRemoteCompareDialog = false
+                pendingRemoteOverwriteVersion = serverVersion
+            },
+        )
+    }
+
+    pendingRemoteOverwriteVersion?.let { version ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoteOverwriteVersion = null },
+            title = { Text("Overwrite remote update?") },
+            text = {
+                Text("Your local draft will overwrite the remote version on the server. This cannot be undone here.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingRemoteOverwriteVersion = null
+                        onOverwriteRemoteUpdate?.invoke(version)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Overwrite", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingRemoteOverwriteVersion = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Cancel")
                 }
             },
@@ -715,7 +1108,7 @@ private fun NoteEditorConflictCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(PocketColors.Warn.copy(alpha = 0.12f))
+            .background(LocalPocketColors.current.Warn.copy(alpha = 0.12f))
             .padding(12.dp)
             .testTag("noteEditor.conflictCard"),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -724,18 +1117,18 @@ private fun NoteEditorConflictCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = PocketColors.Warn, modifier = Modifier.size(20.dp))
+            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = LocalPocketColors.current.Warn, modifier = Modifier.size(20.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Version Conflict (HTTP 409)",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.Bold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
                 Text(
                     text = conflict.message,
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
             }
         }
@@ -743,8 +1136,8 @@ private fun NoteEditorConflictCard(
         if (serverContent != null && showDiff) {
             Surface(
                 shape = RoundedCornerShape(8.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 160.dp),
@@ -758,14 +1151,14 @@ private fun NoteEditorConflictCard(
                         text = "Latest server copy (${conflict.resolvedServerVersion?.take(8) ?: "?"}):",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                     Spacer(Modifier.height(4.dp))
                     SelectionContainer {
                         Text(
                             text = serverContent,
                             style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -795,7 +1188,7 @@ private fun NoteEditorConflictCard(
                 onClick = onKeepMine,
                 enabled = !isReloading && !isSaving,
                 shape = RoundedCornerShape(8.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Danger, contentColor = Color.White),
+                colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Danger, contentColor = Color.White),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                 modifier = Modifier.testTag("noteEditor.keepMineButton"),
             ) {
@@ -809,7 +1202,7 @@ private fun NoteEditorConflictCard(
                     Text(
                         text = if (showDiff) "Hide Server" else "Compare",
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                 }
             }
@@ -827,14 +1220,14 @@ private fun WikilinkAutocompleteStrip(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         modifier = Modifier
             .fillMaxWidth()
-            .background(PocketColors.Background)
+            .background(LocalPocketColors.current.Background)
             .testTag("noteEditor.wikilinkStrip"),
     ) {
         items(suggestions, key = { it.id }) { item ->
             Surface(
                 shape = RoundedCornerShape(8.dp),
-                color = PocketColors.Accent.copy(alpha = 0.10f),
-                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.30f)),
+                color = LocalPocketColors.current.Accent.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.30f)),
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .clickable { onSelect(item) }
@@ -845,7 +1238,7 @@ private fun WikilinkAutocompleteStrip(
                         text = "[[${item.insertTarget}]]",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                         maxLines = 1,
                     )
                     val hint = item.matchedAlias ?: item.folderHint.takeIf { it.isNotBlank() }
@@ -853,7 +1246,7 @@ private fun WikilinkAutocompleteStrip(
                         Text(
                             text = hint,
                             style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             maxLines = 1,
                         )
                     }
@@ -867,8 +1260,8 @@ private fun WikilinkAutocompleteStrip(
 private fun ToolbarTextButton(label: String, tag: String, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
@@ -880,7 +1273,7 @@ private fun ToolbarTextButton(label: String, tag: String, onClick: () -> Unit) {
                 fontFamily = if (label.startsWith("`")) FontFamily.Monospace else FontFamily.Default,
                 fontWeight = FontWeight.SemiBold,
             ),
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
             modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
         )
     }
@@ -895,15 +1288,15 @@ private fun ToolbarIconButton(
 ) {
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
             .testTag(tag),
     ) {
         Box(modifier = Modifier.padding(7.dp)) {
-            Icon(icon, contentDescription = contentDescription, tint = PocketColors.Text, modifier = Modifier.size(16.dp))
+            Icon(icon, contentDescription = contentDescription, tint = LocalPocketColors.current.Text, modifier = Modifier.size(16.dp))
         }
     }
 }
@@ -919,8 +1312,8 @@ private fun ToolbarChipButton(
 ) {
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = if (highlighted) highlightColor.copy(alpha = 0.14f) else PocketColors.Background,
-        border = BorderStroke(1.dp, if (highlighted) highlightColor else PocketColors.Border),
+        color = if (highlighted) highlightColor.copy(alpha = 0.14f) else LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, if (highlighted) highlightColor else LocalPocketColors.current.Border),
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
@@ -934,14 +1327,14 @@ private fun ToolbarChipButton(
             Icon(
                 icon,
                 contentDescription = label,
-                tint = if (highlighted) highlightColor else PocketColors.Accent,
+                tint = if (highlighted) highlightColor else LocalPocketColors.current.Accent,
                 modifier = Modifier.size(15.dp),
             )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = if (highlighted) highlightColor else PocketColors.Accent,
+                color = if (highlighted) highlightColor else LocalPocketColors.current.Accent,
             )
         }
     }
@@ -960,8 +1353,8 @@ fun NativeUnsavedDraftBanner(
     var confirmingDiscard by remember { mutableStateOf(false) }
 
     Surface(
-        color = PocketColors.Warn.copy(alpha = 0.13f),
-        border = BorderStroke(1.dp, PocketColors.Warn.copy(alpha = 0.35f)),
+        color = LocalPocketColors.current.Warn.copy(alpha = 0.13f),
+        border = BorderStroke(1.dp, LocalPocketColors.current.Warn.copy(alpha = 0.35f)),
         shape = RoundedCornerShape(10.dp),
         modifier = modifier
             .fillMaxWidth()
@@ -975,7 +1368,7 @@ fun NativeUnsavedDraftBanner(
             Icon(
                 imageVector = if (editorState.parkedConflict != null) Icons.Rounded.WarningAmber else Icons.Rounded.Edit,
                 contentDescription = null,
-                tint = PocketColors.Warn,
+                tint = LocalPocketColors.current.Warn,
                 modifier = Modifier.size(18.dp),
             )
             Column(modifier = Modifier.weight(1f)) {
@@ -983,12 +1376,12 @@ fun NativeUnsavedDraftBanner(
                     text = if (editorState.parkedConflict != null) "Unresolved conflict draft" else "Unsaved draft in memory",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Bold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
                 Text(
                     text = summary,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -998,14 +1391,14 @@ fun NativeUnsavedDraftBanner(
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                 modifier = Modifier.testTag("noteEditor.resumeDraftButton"),
             ) {
-                Text("Resume", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = PocketColors.Accent)
+                Text("Resume", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = LocalPocketColors.current.Accent)
             }
             TextButton(
                 onClick = { confirmingDiscard = true },
                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                 modifier = Modifier.testTag("noteEditor.discardDraftButton"),
             ) {
-                Text("Discard", style = MaterialTheme.typography.labelSmall, color = PocketColors.Danger)
+                Text("Discard", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Danger)
             }
         }
     }
@@ -1022,7 +1415,7 @@ fun NativeUnsavedDraftBanner(
                         onDiscardConfirmed()
                     },
                 ) {
-                    Text("Discard", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Discard", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -1036,12 +1429,25 @@ fun NativeUnsavedDraftBanner(
 
 // ---- Personal Note Annotations Colors & Bottom Sheet / Editor Dialog ----
 
-internal fun annotationHighlightBackground(color: NativeNoteAnnotationColor): Color = when (color) {
-    NativeNoteAnnotationColor.YELLOW -> Color(0xFFFFF3B0)
-    NativeNoteAnnotationColor.GREEN -> Color(0xFFD3F9D8)
-    NativeNoteAnnotationColor.BLUE -> Color(0xFFD0EBFF)
-    NativeNoteAnnotationColor.PINK -> Color(0xFFFFDEEB)
-    NativeNoteAnnotationColor.PURPLE -> Color(0xFFE5DBFF)
+internal fun annotationHighlightBackground(
+    color: NativeNoteAnnotationColor,
+    isDark: Boolean = false,
+): Color = if (isDark) {
+    when (color) {
+        NativeNoteAnnotationColor.YELLOW -> Color(0xFF5C4B16)
+        NativeNoteAnnotationColor.GREEN -> Color(0xFF1F472B)
+        NativeNoteAnnotationColor.BLUE -> Color(0xFF1B3B5C)
+        NativeNoteAnnotationColor.PINK -> Color(0xFF59203A)
+        NativeNoteAnnotationColor.PURPLE -> Color(0xFF39235C)
+    }
+} else {
+    when (color) {
+        NativeNoteAnnotationColor.YELLOW -> Color(0xFFFFF3B0)
+        NativeNoteAnnotationColor.GREEN -> Color(0xFFD3F9D8)
+        NativeNoteAnnotationColor.BLUE -> Color(0xFFD0EBFF)
+        NativeNoteAnnotationColor.PINK -> Color(0xFFFFDEEB)
+        NativeNoteAnnotationColor.PURPLE -> Color(0xFFE5DBFF)
+    }
 }
 
 internal fun annotationAccentColor(color: NativeNoteAnnotationColor): Color = when (color) {
@@ -1072,7 +1478,7 @@ internal fun NativeAnnotationsBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = PocketColors.Background,
+        containerColor = LocalPocketColors.current.Background,
         modifier = Modifier.testTag("annotations.sheet"),
     ) {
         Column(
@@ -1087,22 +1493,22 @@ internal fun NativeAnnotationsBottomSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Rounded.BorderColor, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(20.dp))
+                Icon(Icons.Rounded.BorderColor, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(20.dp))
                 Text(
                     text = "Annotations (${annotationsState.annotations.size})",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = onRefresh, enabled = !annotationsState.isLoading) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Reload annotations", tint = PocketColors.TextDim)
+                    Icon(Icons.Rounded.Refresh, contentDescription = "Reload annotations", tint = LocalPocketColors.current.TextDim)
                 }
                 Button(
                     onClick = { showingCreateDialog = true },
                     enabled = annotationsState.canMutateAnnotations,
                     shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent, contentColor = Color.White),
+                    colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent, contentColor = Color.White),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("annotations.addButton"),
                 ) {
@@ -1116,8 +1522,8 @@ internal fun NativeAnnotationsBottomSheet(
             if (annotationsState.isSidecarReadOnly) {
                 NotesStatusBanner(
                     icon = Icons.Rounded.WarningAmber,
-                    tint = PocketColors.Warn,
-                    background = PocketColors.Warn.copy(alpha = 0.12f),
+                    tint = LocalPocketColors.current.Warn,
+                    background = LocalPocketColors.current.Warn.copy(alpha = 0.12f),
                     text = annotationsState.sidecarError
                         ?: "Annotation sidecar is invalid or from a newer version — read-only mode.",
                     tag = "annotations.readOnlyBanner",
@@ -1125,8 +1531,8 @@ internal fun NativeAnnotationsBottomSheet(
             } else if (annError != null) {
                 NotesStatusBanner(
                     icon = Icons.Rounded.ErrorOutline,
-                    tint = PocketColors.Danger,
-                    background = PocketColors.Danger.copy(alpha = 0.10f),
+                    tint = LocalPocketColors.current.Danger,
+                    background = LocalPocketColors.current.Danger.copy(alpha = 0.10f),
                     text = annError,
                 )
             }
@@ -1134,7 +1540,7 @@ internal fun NativeAnnotationsBottomSheet(
             when {
                 annotationsState.isLoading && annotationsState.annotations.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = PocketColors.Accent)
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = LocalPocketColors.current.Accent)
                     }
                 }
 
@@ -1147,7 +1553,7 @@ internal fun NativeAnnotationsBottomSheet(
                                 "No highlights or remarks yet. Tap Add to anchor a quote from this note."
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                 }
@@ -1223,7 +1629,7 @@ internal fun NativeAnnotationsBottomSheet(
                         onDelete(target.id)
                     },
                 ) {
-                    Text("Delete", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Delete", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -1245,10 +1651,10 @@ internal fun AnnotationItemCard(
     modifier: Modifier = Modifier,
 ) {
     val accent = annotationAccentColor(annotation.color)
-    val bg = annotationHighlightBackground(annotation.color).copy(alpha = 0.45f)
+    val bg = annotationHighlightBackground(annotation.color, LocalPocketColors.current.isDark).copy(alpha = 0.45f)
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Background,
+        color = LocalPocketColors.current.Background,
         border = BorderStroke(1.dp, accent.copy(alpha = 0.38f)),
         modifier = modifier
             .fillMaxWidth()
@@ -1274,10 +1680,10 @@ internal fun AnnotationItemCard(
                 )
                 if (annotation.isEditableNatively && canMutate) {
                     IconButton(onClick = onEdit, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Rounded.Edit, contentDescription = "Edit annotation", tint = PocketColors.TextDim, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.Edit, contentDescription = "Edit annotation", tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(16.dp))
                     }
                     IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete annotation", tint = PocketColors.Danger, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete annotation", tint = LocalPocketColors.current.Danger, modifier = Modifier.size(16.dp))
                     }
                 }
             }
@@ -1294,7 +1700,7 @@ internal fun AnnotationItemCard(
                     Text(
                         text = annotation.quote.exact,
                         style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         maxLines = 4,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1304,7 +1710,7 @@ internal fun AnnotationItemCard(
                 Text(
                     text = annotation.body,
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
             }
             if (onAskVaultAI != null && annotation.quote.exact.isNotBlank()) {
@@ -1314,9 +1720,9 @@ internal fun AnnotationItemCard(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         modifier = Modifier.height(28.dp).testTag("annotations.askAi.${annotation.id}"),
                     ) {
-                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(14.dp))
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Ask Vault AI", style = MaterialTheme.typography.labelSmall, color = PocketColors.Accent, fontWeight = FontWeight.SemiBold)
+                        Text("Ask Vault AI", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Accent, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -1390,10 +1796,10 @@ private fun NativeAnnotationEditorDialog(
                             modifier = Modifier
                                 .size(28.dp)
                                 .clip(CircleShape)
-                                .background(annotationHighlightBackground(c))
+                                .background(annotationHighlightBackground(c, LocalPocketColors.current.isDark))
                                 .border(
                                     width = if (selected) 2.5.dp else 1.dp,
-                                    color = if (selected) annotationAccentColor(c) else PocketColors.BorderStrong,
+                                    color = if (selected) annotationAccentColor(c) else LocalPocketColors.current.BorderStrong,
                                     shape = CircleShape,
                                 )
                                 .clickable { color = c }
@@ -1438,8 +1844,8 @@ private fun NativeAnnotationEditorDialog(
                     maxLines = 4,
                     textStyle = MaterialTheme.typography.bodySmall,
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = PocketColors.Accent,
-                        unfocusedBorderColor = PocketColors.Border,
+                        focusedBorderColor = LocalPocketColors.current.Accent,
+                        unfocusedBorderColor = LocalPocketColors.current.Border,
                     ),
                     modifier = Modifier.fillMaxWidth().testTag("annotations.quoteField"),
                 )
@@ -1465,7 +1871,7 @@ private fun NativeAnnotationEditorDialog(
                 }
 
                 draft.validationError?.let { err ->
-                    Text(err, style = MaterialTheme.typography.labelSmall, color = PocketColors.TextDim)
+                    Text(err, style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.TextDim)
                 }
             }
         },
@@ -1475,7 +1881,7 @@ private fun NativeAnnotationEditorDialog(
                 enabled = draft.validationError == null,
                 modifier = Modifier.testTag("annotations.saveButton"),
             ) {
-                Text("Save", color = PocketColors.Accent, fontWeight = FontWeight.SemiBold)
+                Text("Save", color = LocalPocketColors.current.Accent, fontWeight = FontWeight.SemiBold)
             }
         },
         dismissButton = {

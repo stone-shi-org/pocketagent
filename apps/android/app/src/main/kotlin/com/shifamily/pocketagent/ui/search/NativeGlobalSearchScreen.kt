@@ -118,7 +118,8 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.chrome.composeColor
-import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
+import com.shifamily.pocketagent.ui.theme.PocketColorPalette
 import kotlinx.coroutines.launch
 
 private data class HostFilterOption(
@@ -238,7 +239,7 @@ fun NativeGlobalSearchScreen(
     }
 
     Surface(
-        color = PocketColors.Elevated,
+        color = LocalPocketColors.current.Elevated,
         tonalElevation = 0.dp,
         modifier = modifier
             .fillMaxSize()
@@ -263,7 +264,7 @@ fun NativeGlobalSearchScreen(
                 .imePadding(),
         ) {
             // ---- Top Bar ----
-            Surface(color = PocketColors.Background, tonalElevation = 0.dp) {
+            Surface(color = LocalPocketColors.current.Background, tonalElevation = 0.dp) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -279,7 +280,7 @@ fun NativeGlobalSearchScreen(
                     ) {
                         Text(
                             text = "Done",
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
@@ -288,7 +289,7 @@ fun NativeGlobalSearchScreen(
                         text = "Global Search",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         textAlign = TextAlign.Center,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -305,7 +306,7 @@ fun NativeGlobalSearchScreen(
                         ) {
                             Text(
                                 text = "Reset",
-                                color = PocketColors.Accent,
+                                color = LocalPocketColors.current.Accent,
                                 style = MaterialTheme.typography.labelLarge,
                             )
                         }
@@ -334,7 +335,7 @@ fun NativeGlobalSearchScreen(
                 },
             )
 
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
 
             // ---- Structured Filter Chip Rows ----
             GlobalSearchFilterChipRows(
@@ -368,7 +369,7 @@ fun NativeGlobalSearchScreen(
                 },
             )
 
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
 
             // ---- Grouped Results Scroll Area ----
             GlobalSearchResultsList(
@@ -413,7 +414,7 @@ private fun GlobalSearchInputBar(
     onSubmit: () -> Unit,
     onClear: () -> Unit,
 ) {
-    Surface(color = PocketColors.Background, tonalElevation = 0.dp) {
+    Surface(color = LocalPocketColors.current.Background, tonalElevation = 0.dp) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -424,7 +425,7 @@ private fun GlobalSearchInputBar(
             Icon(
                 imageVector = Icons.Rounded.Search,
                 contentDescription = null,
-                tint = PocketColors.Accent,
+                tint = LocalPocketColors.current.Accent,
                 modifier = Modifier.size(18.dp),
             )
 
@@ -440,7 +441,7 @@ private fun GlobalSearchInputBar(
                             "Search chat transcripts & Notes vaults…"
                         },
                         style = MaterialTheme.typography.bodyLarge,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -450,11 +451,11 @@ private fun GlobalSearchInputBar(
                     onValueChange = onQueryChange,
                     singleLine = true,
                     textStyle = TextStyle(
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Normal,
                     ),
-                    cursorBrush = SolidColor(PocketColors.Accent),
+                    cursorBrush = SolidColor(LocalPocketColors.current.Accent),
                     keyboardOptions = KeyboardOptions(
                         capitalization = KeyboardCapitalization.None,
                         autoCorrectEnabled = false,
@@ -471,7 +472,7 @@ private fun GlobalSearchInputBar(
             if (isSearching) {
                 CircularProgressIndicator(
                     strokeWidth = 2.dp,
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                     modifier = Modifier
                         .size(16.dp)
                         .testTag("globalSearch.loadingSpinner"),
@@ -488,7 +489,7 @@ private fun GlobalSearchInputBar(
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Clear search",
-                        tint = PocketColors.TextDim,
+                        tint = LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(17.dp),
                     )
                 }
@@ -515,7 +516,7 @@ private fun GlobalSearchFilterChipRows(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(PocketColors.Elevated)
+            .background(LocalPocketColors.current.Elevated)
             .padding(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
@@ -540,14 +541,14 @@ private fun GlobalSearchFilterChipRows(
             if (uiState.scope.includesTranscripts) {
                 VerticalDivider(
                     modifier = Modifier.height(18.dp),
-                    color = PocketColors.BorderStrong,
+                    color = LocalPocketColors.current.BorderStrong,
                 )
 
                 for (window in NativeGlobalSearchDateWindow.entries) {
                     SearchFilterChip(
                         title = window.title,
                         isSelected = uiState.dateWindow == window,
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                         tag = "globalSearch.date.${window.wireValue}",
                         onClick = { onSelectDateWindow(window) },
                     )
@@ -555,14 +556,14 @@ private fun GlobalSearchFilterChipRows(
 
                 VerticalDivider(
                     modifier = Modifier.height(18.dp),
-                    color = PocketColors.BorderStrong,
+                    color = LocalPocketColors.current.BorderStrong,
                 )
 
                 Box {
                     Surface(
                         shape = CircleShape,
-                        color = PocketColors.Background,
-                        border = BorderStroke(0.75.dp, PocketColors.BorderStrong),
+                        color = LocalPocketColors.current.Background,
+                        border = BorderStroke(0.75.dp, LocalPocketColors.current.BorderStrong),
                         modifier = Modifier
                             .clip(CircleShape)
                             .clickable(role = Role.DropdownList) { sortMenuExpanded = true }
@@ -576,14 +577,14 @@ private fun GlobalSearchFilterChipRows(
                             Icon(
                                 imageVector = Icons.Rounded.SwapVert,
                                 contentDescription = null,
-                                tint = PocketColors.Text,
+                                tint = LocalPocketColors.current.Text,
                                 modifier = Modifier.size(13.dp),
                             )
                             Text(
                                 text = uiState.sort.title,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 maxLines = 1,
                             )
                         }
@@ -601,7 +602,7 @@ private fun GlobalSearchFilterChipRows(
                                         Icon(
                                             imageVector = Icons.Rounded.Check,
                                             contentDescription = null,
-                                            tint = PocketColors.Accent,
+                                            tint = LocalPocketColors.current.Accent,
                                             modifier = Modifier.size(16.dp),
                                         )
                                     }
@@ -638,7 +639,7 @@ private fun GlobalSearchFilterChipRows(
                 for (host in hostOptions) {
                     val colorTag = HostColorTagResolver.resolveTag(profile = profile, hostId = host.id)
                     val dotColor = colorTag?.composeColor(isDarkSurface = false)
-                        ?: if (host.online) PocketColors.Ok else PocketColors.TextDim
+                        ?: if (host.online) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim
                     SearchFilterChip(
                         title = host.label,
                         isSelected = uiState.selectedHostId == host.id,
@@ -678,7 +679,7 @@ private fun GlobalSearchFilterChipRows(
                 if (showAgents && vaults.isNotEmpty()) {
                     VerticalDivider(
                         modifier = Modifier.height(18.dp),
-                        color = PocketColors.BorderStrong,
+                        color = LocalPocketColors.current.BorderStrong,
                     )
                 }
 
@@ -710,7 +711,7 @@ private fun GlobalSearchFilterChipRows(
 private fun SearchFilterChip(
     title: String,
     isSelected: Boolean,
-    tint: Color = PocketColors.Accent,
+    tint: Color = LocalPocketColors.current.Accent,
     leadingDotColor: Color? = null,
     leadingIcon: ImageVector? = null,
     tag: String,
@@ -718,10 +719,10 @@ private fun SearchFilterChip(
 ) {
     Surface(
         shape = CircleShape,
-        color = if (isSelected) tint.copy(alpha = 0.13f) else PocketColors.Background,
+        color = if (isSelected) tint.copy(alpha = 0.13f) else LocalPocketColors.current.Background,
         border = BorderStroke(
             width = if (isSelected) 1.15.dp else 0.75.dp,
-            color = if (isSelected) tint else PocketColors.BorderStrong,
+            color = if (isSelected) tint else LocalPocketColors.current.BorderStrong,
         ),
         modifier = Modifier
             .clip(CircleShape)
@@ -747,7 +748,7 @@ private fun SearchFilterChip(
                 Icon(
                     imageVector = leadingIcon,
                     contentDescription = null,
-                    tint = if (isSelected) tint else PocketColors.TextDim,
+                    tint = if (isSelected) tint else LocalPocketColors.current.TextDim,
                     modifier = Modifier.size(12.dp),
                 )
             }
@@ -755,7 +756,7 @@ private fun SearchFilterChip(
                 text = title,
                 fontSize = 12.sp,
                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (isSelected) tint else PocketColors.Text,
+                color = if (isSelected) tint else LocalPocketColors.current.Text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -787,7 +788,7 @@ private fun GlobalSearchResultsList(
                 val isDegraded = transcriptStatus.state == NativeTranscriptSearchState.DEGRADED
                 SearchInfoBanner(
                     icon = if (isDegraded) Icons.Rounded.WarningAmber else Icons.Rounded.Info,
-                    tint = if (isDegraded) PocketColors.Warn else PocketColors.Accent,
+                    tint = if (isDegraded) LocalPocketColors.current.Warn else LocalPocketColors.current.Accent,
                     message = statusNotice,
                     tag = "globalSearch.transcriptStatusBanner",
                 )
@@ -799,7 +800,7 @@ private fun GlobalSearchResultsList(
             item(key = "banner.transcriptDegraded") {
                 SearchInfoBanner(
                     icon = Icons.Rounded.WarningAmber,
-                    tint = PocketColors.Warn,
+                    tint = LocalPocketColors.current.Warn,
                     message = "Chat search degraded to keyword mode: $txDegraded",
                     tag = "globalSearch.transcriptDegradedBanner",
                 )
@@ -811,7 +812,7 @@ private fun GlobalSearchResultsList(
             item(key = "banner.notesDegraded") {
                 SearchInfoBanner(
                     icon = Icons.Rounded.WarningAmber,
-                    tint = PocketColors.Warn,
+                    tint = LocalPocketColors.current.Warn,
                     message = "Notes search degraded to keyword mode: $notesDegraded",
                     tag = "globalSearch.notesDegradedBanner",
                 )
@@ -861,13 +862,13 @@ private fun GlobalSearchResultsList(
                     ) {
                         CircularProgressIndicator(
                             strokeWidth = 2.dp,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
                             text = "Searching transcripts and notes…",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                 }
@@ -971,7 +972,7 @@ private fun SearchInfoBanner(
             Text(
                 text = message,
                 style = MaterialTheme.typography.bodySmall,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
             )
         }
     }
@@ -985,8 +986,8 @@ private fun PartialWarningBanner(
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = PocketColors.Warn.copy(alpha = 0.09f),
-        border = BorderStroke(0.75.dp, PocketColors.Warn.copy(alpha = 0.28f)),
+        color = LocalPocketColors.current.Warn.copy(alpha = 0.09f),
+        border = BorderStroke(0.75.dp, LocalPocketColors.current.Warn.copy(alpha = 0.28f)),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("globalSearch.partialWarningBanner"),
@@ -1003,7 +1004,7 @@ private fun PartialWarningBanner(
                     Icon(
                         imageVector = Icons.Rounded.WifiOff,
                         contentDescription = null,
-                        tint = PocketColors.Warn,
+                        tint = LocalPocketColors.current.Warn,
                         modifier = Modifier
                             .padding(top = 1.dp)
                             .size(14.dp),
@@ -1016,7 +1017,7 @@ private fun PartialWarningBanner(
                     Text(
                         text = "${issue.effectiveHostLabel} ($sourceLabel): ${issue.message}",
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -1028,7 +1029,7 @@ private fun PartialWarningBanner(
                     Icon(
                         imageVector = Icons.Rounded.Info,
                         contentDescription = null,
-                        tint = PocketColors.TextDim,
+                        tint = LocalPocketColors.current.TextDim,
                         modifier = Modifier
                             .padding(top = 1.dp)
                             .size(14.dp),
@@ -1036,7 +1037,7 @@ private fun PartialWarningBanner(
                     Text(
                         text = "${issue.effectiveHostLabel}: ${issue.message}",
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -1048,7 +1049,7 @@ private fun PartialWarningBanner(
                     Icon(
                         imageVector = Icons.Rounded.WarningAmber,
                         contentDescription = null,
-                        tint = PocketColors.Warn,
+                        tint = LocalPocketColors.current.Warn,
                         modifier = Modifier
                             .padding(top = 1.dp)
                             .size(14.dp),
@@ -1056,7 +1057,7 @@ private fun PartialWarningBanner(
                     Text(
                         text = warning,
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -1082,24 +1083,24 @@ private fun SearchSectionHeader(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = PocketColors.Accent,
+            tint = LocalPocketColors.current.Accent,
             modifier = Modifier.size(15.dp),
         )
         Text(
             text = title,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
         )
         Surface(
             shape = CircleShape,
-            color = PocketColors.Background,
+            color = LocalPocketColors.current.Background,
         ) {
             Text(
                 text = count.toString(),
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
             )
         }
@@ -1121,8 +1122,9 @@ private fun TranscriptResultCard(
             hostLabel = hit.hostLabel,
         )
     }
-    val snippetAnnotated = remember(hit.snippet, query) {
-        buildHighlightedSnippet(hit.snippetSegments(query))
+    val colors = LocalPocketColors.current
+    val snippetAnnotated = remember(hit.snippet, query, colors) {
+        buildHighlightedSnippet(hit.snippetSegments(query), colors)
     }
     val relativeTime = remember(hit.effectiveTimestampMs) {
         formatRelativeTimestamp(hit.effectiveTimestampMs)
@@ -1130,8 +1132,8 @@ private fun TranscriptResultCard(
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(0.75.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(0.75.dp, LocalPocketColors.current.Border),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -1154,7 +1156,7 @@ private fun TranscriptResultCard(
                     Icon(
                         imageVector = if (hit.isPlannerChat) Icons.Rounded.AutoAwesome else Icons.Rounded.Code,
                         contentDescription = null,
-                        tint = if (hit.isPlannerChat) PocketColors.Accent else PocketColors.Ok,
+                        tint = if (hit.isPlannerChat) LocalPocketColors.current.Accent else LocalPocketColors.current.Ok,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
@@ -1165,20 +1167,20 @@ private fun TranscriptResultCard(
                         },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (hit.isLive) {
                         Surface(
                             shape = CircleShape,
-                            color = PocketColors.Ok.copy(alpha = 0.12f),
+                            color = LocalPocketColors.current.Ok.copy(alpha = 0.12f),
                         ) {
                             Text(
                                 text = "Live",
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Ok,
+                                color = LocalPocketColors.current.Ok,
                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                             )
                         }
@@ -1194,7 +1196,7 @@ private fun TranscriptResultCard(
                         Text(
                             text = relativeTime,
                             fontSize = 11.sp,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             maxLines = 1,
                         )
                     }
@@ -1204,7 +1206,7 @@ private fun TranscriptResultCard(
                     text = hit.displayTitle,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1240,13 +1242,13 @@ private fun TranscriptResultCard(
                                 Icon(
                                     imageVector = if (hit.isPlannerChat) Icons.Rounded.Folder else Icons.Rounded.Terminal,
                                     contentDescription = null,
-                                    tint = PocketColors.TextDim,
+                                    tint = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.size(12.dp),
                                 )
                                 Text(
                                     text = workspace,
                                     fontSize = 11.sp,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1258,7 +1260,7 @@ private fun TranscriptResultCard(
                                 text = branch,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -1273,14 +1275,14 @@ private fun TranscriptResultCard(
                             text = "+${hit.additionalMatches} more",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             maxLines = 1,
                         )
                     }
                 }
             }
 
-            HorizontalDivider(color = PocketColors.Border.copy(alpha = 0.7f))
+            HorizontalDivider(color = LocalPocketColors.current.Border.copy(alpha = 0.7f))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1289,7 +1291,7 @@ private fun TranscriptResultCard(
                 Text(
                     text = "Turn ${hit.turnIndex + 1}",
                     fontSize = 11.sp,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
                 Spacer(modifier = Modifier.weight(1f))
                 Row(
@@ -1304,14 +1306,14 @@ private fun TranscriptResultCard(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                         contentDescription = null,
-                        tint = PocketColors.Accent,
+                        tint = LocalPocketColors.current.Accent,
                         modifier = Modifier.size(13.dp),
                     )
                     Text(
                         text = "Full Web View",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                 }
             }
@@ -1334,14 +1336,15 @@ private fun NoteResultCard(
             hostLabel = hit.hostLabel,
         )
     }
-    val snippetAnnotated = remember(hit.snippet, query) {
-        buildHighlightedSnippet(hit.snippetSegments(query))
+    val colors = LocalPocketColors.current
+    val snippetAnnotated = remember(hit.snippet, query, colors) {
+        buildHighlightedSnippet(hit.snippetSegments(query), colors)
     }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(0.75.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(0.75.dp, LocalPocketColors.current.Border),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -1373,14 +1376,14 @@ private fun NoteResultCard(
                                 else -> Icons.Rounded.Description
                             },
                             contentDescription = null,
-                            tint = PocketColors.Accent,
+                            tint = LocalPocketColors.current.Accent,
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
                             text = hit.vaultName,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false),
@@ -1402,7 +1405,7 @@ private fun NoteResultCard(
                     text = hit.displayTitle,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1426,7 +1429,7 @@ private fun NoteResultCard(
                         text = hit.path,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
@@ -1436,7 +1439,7 @@ private fun NoteResultCard(
                         Text(
                             text = "· ${hit.location}",
                             fontSize = 11.sp,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1444,14 +1447,14 @@ private fun NoteResultCard(
                         Text(
                             text = "· Page ${inkMatch.page}",
                             fontSize = 11.sp,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             maxLines = 1,
                         )
                     }
                 }
             }
 
-            HorizontalDivider(color = PocketColors.Border.copy(alpha = 0.7f))
+            HorizontalDivider(color = LocalPocketColors.current.Border.copy(alpha = 0.7f))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1460,7 +1463,7 @@ private fun NoteResultCard(
                 Text(
                     text = hit.kind.replaceFirstChar { it.uppercase() },
                     fontSize = 11.sp,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
                 Spacer(modifier = Modifier.weight(1f))
                 Row(
@@ -1475,14 +1478,14 @@ private fun NoteResultCard(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                         contentDescription = null,
-                        tint = PocketColors.Accent,
+                        tint = LocalPocketColors.current.Accent,
                         modifier = Modifier.size(13.dp),
                     )
                     Text(
                         text = "Full Editor",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                 }
             }
@@ -1494,14 +1497,14 @@ private fun NoteResultCard(
 private fun NeutralHostPill(label: String) {
     Surface(
         shape = CircleShape,
-        color = PocketColors.Elevated,
-        border = BorderStroke(0.5.dp, PocketColors.BorderStrong),
+        color = LocalPocketColors.current.Elevated,
+        border = BorderStroke(0.5.dp, LocalPocketColors.current.BorderStrong),
     ) {
         Text(
             text = label,
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
-            color = PocketColors.TextDim,
+            color = LocalPocketColors.current.TextDim,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
@@ -1513,13 +1516,13 @@ private fun NeutralHostPill(label: String) {
 private fun MatchTypePill(label: String) {
     Surface(
         shape = CircleShape,
-        color = PocketColors.Accent.copy(alpha = 0.10f),
+        color = LocalPocketColors.current.Accent.copy(alpha = 0.10f),
     ) {
         Text(
             text = label,
             fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
-            color = PocketColors.Accent,
+            color = LocalPocketColors.current.Accent,
             maxLines = 1,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
         )
@@ -1543,20 +1546,20 @@ private fun InitialPromptCard(
         Icon(
             imageVector = Icons.Rounded.Search,
             contentDescription = null,
-            tint = PocketColors.Accent,
+            tint = LocalPocketColors.current.Accent,
             modifier = Modifier.size(36.dp),
         )
         Text(
             text = "Search All Transcripts & Notes",
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
             textAlign = TextAlign.Center,
         )
         Text(
             text = "Find any historical Claude, Codex, Gemini, or Pocket Agent turn alongside Notes vault content across your ${if (isHub) "Fleet" else "host"}. Queries stay strictly in memory.",
             style = MaterialTheme.typography.bodySmall,
-            color = PocketColors.TextDim,
+            color = LocalPocketColors.current.TextDim,
             textAlign = TextAlign.Center,
             modifier = Modifier.widthIn(max = 360.dp),
         )
@@ -1564,7 +1567,7 @@ private fun InitialPromptCard(
             Text(
                 text = "$sourceCount indexed chats · $chunkCount turns",
                 fontSize = 11.sp,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
         }
     }
@@ -1587,14 +1590,14 @@ private fun EmptyResultsCard(
         Icon(
             imageVector = Icons.Rounded.Search,
             contentDescription = null,
-            tint = PocketColors.TextDim,
+            tint = LocalPocketColors.current.TextDim,
             modifier = Modifier.size(28.dp),
         )
         Text(
             text = "No matches for \"$query\"",
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
             textAlign = TextAlign.Center,
         )
         if (hasActiveFilters) {
@@ -1621,13 +1624,13 @@ private fun SearchErrorCard(
         Icon(
             imageVector = Icons.Rounded.WarningAmber,
             contentDescription = null,
-            tint = PocketColors.Warn,
+            tint = LocalPocketColors.current.Warn,
             modifier = Modifier.size(28.dp),
         )
         Text(
             text = message,
             style = MaterialTheme.typography.bodyMedium,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
             textAlign = TextAlign.Center,
         )
         OutlinedButton(onClick = onRetry) {
@@ -1636,17 +1639,20 @@ private fun SearchErrorCard(
     }
 }
 
-private fun buildHighlightedSnippet(segments: List<GlobalSearchSnippetSegment>): AnnotatedString =
+private fun buildHighlightedSnippet(
+    segments: List<GlobalSearchSnippetSegment>,
+    colors: PocketColorPalette,
+): AnnotatedString =
     buildAnnotatedString {
         for (segment in segments) {
             val style = if (segment.isHighlighted) {
                 SpanStyle(
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Accent,
-                    background = PocketColors.Accent.copy(alpha = 0.10f),
+                    color = colors.Accent,
+                    background = colors.Accent.copy(alpha = if (colors.isDark) 0.22f else 0.10f),
                 )
             } else {
-                SpanStyle(color = PocketColors.TextDim)
+                SpanStyle(color = colors.TextDim)
             }
             pushStyle(style)
             append(segment.text)

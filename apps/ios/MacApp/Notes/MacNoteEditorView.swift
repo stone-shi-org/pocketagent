@@ -3,6 +3,7 @@ import AppKit
 import Foundation
 import PocketAgentCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - CJK-IME-Safe Syntax-Tinted NSTextView (TextKit 1)
 
@@ -25,9 +26,16 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
     @Binding var selectionLocationUTF16: Int
     @Binding var selectionLengthUTF16: Int
     let isEditable: Bool
+    var findMatches: [NativeNoteFindMatch] = []
+    var activeFindMatchIndex: Int = -1
+    var findScrollNonce: UInt64 = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
+    }
+
+    private var findSignature: String {
+        "\(findMatches.count):\(activeFindMatchIndex):\(findMatches.first?.utf16Location ?? -1):\(findMatches.first?.utf16Length ?? 0)"
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -82,6 +90,8 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
         textView.setAccessibilityIdentifier("macNoteEditor.textView")
 
         scrollView.documentView = textView
+        context.coordinator.lastFindSignature = findSignature
+        context.coordinator.lastFindScrollNonce = findScrollNonce
         context.coordinator.replaceTextAndTint(in: textView, rawText: text)
         return scrollView
     }
@@ -89,6 +99,15 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? NSTextView else { return }
+        let currentFindSig = findSignature
+        if context.coordinator.lastFindSignature != currentFindSig {
+            context.coordinator.lastFindSignature = currentFindSig
+            if !textView.hasMarkedText() {
+                context.coordinator.isEditingInternally = true
+                context.coordinator.applySyntaxAttributesInPlace(to: textView, rawText: textView.string)
+                context.coordinator.isEditingInternally = false
+            }
+        }
         Self.syncFromBinding(
             textView: textView,
             coordinator: context.coordinator,
@@ -97,6 +116,23 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
             selectionLengthUTF16: selectionLengthUTF16,
             isEditable: isEditable
         )
+        if context.coordinator.lastFindScrollNonce != findScrollNonce {
+            context.coordinator.lastFindScrollNonce = findScrollNonce
+            if !textView.hasMarkedText(),
+               activeFindMatchIndex >= 0,
+               activeFindMatchIndex < findMatches.count {
+                let match = findMatches[activeFindMatchIndex]
+                let total = (textView.string as NSString).length
+                let loc = max(0, min(total, match.utf16Location))
+                let len = max(0, min(total - loc, match.utf16Length))
+                let targetRange = NSRange(location: loc, length: len)
+                context.coordinator.isEditingInternally = true
+                textView.setSelectedRange(targetRange)
+                textView.scrollRangeToVisible(targetRange)
+                textView.showFindIndicator(for: targetRange)
+                context.coordinator.isEditingInternally = false
+            }
+        }
     }
 
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
@@ -163,6 +199,8 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
 
         var parent: MacMarkdownNSTextView
         var isEditingInternally = false
+        var lastFindSignature: String = ""
+        var lastFindScrollNonce: UInt64 = 0
 
         init(parent: MacMarkdownNSTextView) {
             self.parent = parent
@@ -296,6 +334,18 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
                     }
                 }
             }
+
+            // Overlay case-insensitive in-note Find highlights (PA-457).
+            if !parent.findMatches.isEmpty {
+                let inactiveBg = NSColor.systemYellow.withAlphaComponent(0.35)
+                let activeBg = NSColor.systemOrange.withAlphaComponent(0.60)
+                for match in parent.findMatches {
+                    guard match.utf16Location >= 0,
+                          match.utf16Location + match.utf16Length <= fullLength else { continue }
+                    let bg = (match.index == parent.activeFindMatchIndex) ? activeBg : inactiveBg
+                    storage.addAttribute(.backgroundColor, value: bg, range: match.nsRange)
+                }
+            }
             storage.endEditing()
             textView.typingAttributes = baseAttributes
         }
@@ -328,6 +378,8 @@ public struct MacNoteEditorView: View {
     public let onExitEditMode: () -> Void
     public let onOpenFullWebEditor: () -> Void
     public let onOpenWikilinkFromPreview: ((String) -> Void)?
+    public let onRequestTranslate: ((String, NativeNoteTranslateContext?) -> Void)?
+    public let onRequestVersionHistory: (() -> Void)?
 
     @State private var selectionLocationUTF16: Int = 0
     @State private var selectionLengthUTF16: Int = 0
@@ -335,8 +387,15 @@ public struct MacNoteEditorView: View {
     @State private var dictationBaseText: String = ""
     @State private var dictationInsertLocation: Int = 0
     @State private var showingConflictCompareSheet = false
+    @State private var showingRemoteCompareSheet = false
     @State private var showingDiscardAlert = false
     @State private var pendingPreviewWikilink: String?
+    @State private var isDropTargeted = false
+    @State private var attachmentErrorMessage: String?
+    @State private var showFindBar = false
+    @State private var findQuery: String = ""
+    @State private var activeFindMatchIndex: Int = -1
+    @State private var findScrollNonce: UInt64 = 0
 
     public init(
         appState: MacAppState,
@@ -346,7 +405,9 @@ public struct MacNoteEditorView: View {
         onSaved: @escaping (NativeNoteSavedSnapshot) -> Void,
         onExitEditMode: @escaping () -> Void,
         onOpenFullWebEditor: @escaping () -> Void,
-        onOpenWikilinkFromPreview: ((String) -> Void)? = nil
+        onOpenWikilinkFromPreview: ((String) -> Void)? = nil,
+        onRequestTranslate: ((String, NativeNoteTranslateContext?) -> Void)? = nil,
+        onRequestVersionHistory: (() -> Void)? = nil
     ) {
         self.appState = appState
         self.editorStore = editorStore
@@ -356,6 +417,18 @@ public struct MacNoteEditorView: View {
         self.onExitEditMode = onExitEditMode
         self.onOpenFullWebEditor = onOpenFullWebEditor
         self.onOpenWikilinkFromPreview = onOpenWikilinkFromPreview
+        self.onRequestTranslate = onRequestTranslate
+        self.onRequestVersionHistory = onRequestVersionHistory
+    }
+
+    private var selectedEditorSubstring: String {
+        guard selectionLengthUTF16 > 0 else { return "" }
+        let ns = editorStore.draftText as NSString
+        let loc = max(0, min(ns.length, selectionLocationUTF16))
+        let len = max(0, min(ns.length - loc, selectionLengthUTF16))
+        guard len > 0 else { return "" }
+        return ns.substring(with: NSRange(location: loc, length: len))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var activeWikilinkToken: NativeActiveWikilinkToken? {
@@ -377,12 +450,44 @@ public struct MacNoteEditorView: View {
     }
 
     public var body: some View {
+        attachEditorSheets(
+            to: attachEditorAlerts(
+                to: attachEditorLifecycle(to: editorMainContent)
+            )
+        )
+    }
+
+    private var editorMainContent: some View {
         VStack(spacing: 0) {
             editorHeaderBar
 
             if let conflict = editorStore.parkedConflict {
                 conflictBanner(conflict)
-            } else if let err = editorStore.errorMessage ?? dictation.errorMessage {
+            } else if let remoteNotice = matchingRemoteUpdateNotice {
+                SharedNotesRemoteUpdateBanner(
+                    notice: remoteNotice,
+                    isLoadingCompare: notesStore.isLoadingRemoteCompare,
+                    isLocked: appState.isLocked,
+                    onReload: {
+                        Task { @MainActor in
+                            if let latest = await notesStore.reloadActiveNoteFromRemoteNotice(profile: profile) {
+                                editorStore.applyRemoteReload(document: latest)
+                            }
+                        }
+                    },
+                    onCompare: {
+                        Task { @MainActor in
+                            _ = await notesStore.fetchServerContentForRemoteCompare(profile: profile)
+                            if !appState.isLocked && matchingRemoteUpdateNotice != nil {
+                                showingRemoteCompareSheet = true
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        notesStore.dismissRemoteUpdateNotice()
+                    }
+                )
+            } else if let err = attachmentErrorMessage ?? editorStore.errorMessage ?? dictation.errorMessage {
                 statusStrip(icon: "exclamationmark.circle.fill", tint: .red, text: err)
                     .accessibilityIdentifier("macNoteEditor.errorBanner")
             } else if let status = editorStore.statusMessage {
@@ -408,6 +513,43 @@ public struct MacNoteEditorView: View {
                 .background(Color.accentColor.opacity(0.08))
             }
 
+            let editorFindMatches = showFindBar
+                ? NativeNoteFindEngine.findMatches(in: editorStore.draftText, query: findQuery)
+                : []
+            let clampedFindIdx = (activeFindMatchIndex >= 0 && activeFindMatchIndex < editorFindMatches.count)
+                ? activeFindMatchIndex
+                : (editorFindMatches.isEmpty ? -1 : 0)
+
+            if showFindBar {
+                SharedNotesFindBar(
+                    query: $findQuery,
+                    matchCount: editorFindMatches.count,
+                    activeMatchIndex: clampedFindIdx,
+                    isLocked: appState.isLocked,
+                    onNext: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: editorFindMatches.count,
+                            delta: 1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onPrevious: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: editorFindMatches.count,
+                            delta: -1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onClose: {
+                        showFindBar = false
+                        findQuery = ""
+                        activeFindMatchIndex = -1
+                    }
+                )
+            }
+
             formattingToolbar
 
             if let token = activeWikilinkToken, !wikilinkSuggestions.isEmpty {
@@ -416,117 +558,206 @@ public struct MacNoteEditorView: View {
 
             Divider()
 
-            editorWorkspace
+            editorWorkspace(findMatches: editorFindMatches, activeFindIndex: clampedFindIdx)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: editorStore.draftText) { _, _ in
+                    editorStore.scheduleAutosaveIfEnabled(profile: profile) { snapshot in
+                        onSaved(snapshot)
+                    }
+                }
+                .onChange(of: findQuery) { _, _ in
+                    let matches = NativeNoteFindEngine.findMatches(in: editorStore.draftText, query: findQuery)
+                    activeFindMatchIndex = matches.isEmpty ? -1 : 0
+                    if !matches.isEmpty {
+                        findScrollNonce &+= 1
+                    }
+                }
         }
         .background(Color(nsColor: .textBackgroundColor))
         .accessibilityIdentifier("macNoteEditor.container")
-        .onAppear {
-            selectionLocationUTF16 = (editorStore.draftText as NSString).length
-            selectionLengthUTF16 = 0
-            dictation.onTranscriptUpdate = { recognized in
-                guard !appState.isLocked else { return }
-                let ns = dictationBaseText as NSString
-                let insertLoc = max(0, min(ns.length, dictationInsertLocation))
-                let prefix = ns.substring(to: insertLoc)
-                let suffix = ns.substring(from: insertLoc)
-                let mergedPrefix = OnDeviceSpeechPolicy.mergeDictatedText(base: prefix, dictated: recognized)
-                editorStore.draftText = mergedPrefix + suffix
-                selectionLocationUTF16 = (mergedPrefix as NSString).length
+    }
+
+    private func attachEditorLifecycle<Content: View>(to content: Content) -> some View {
+        content
+            .onAppear {
+                selectionLocationUTF16 = (editorStore.draftText as NSString).length
                 selectionLengthUTF16 = 0
-            }
-        }
-        .onChange(of: appState.isLocked) { _, locked in
-            if locked { clearTransientEditorUI() }
-        }
-        .onChange(of: appState.memoryWipeSequence) { _, _ in
-            clearTransientEditorUI()
-        }
-        .onChange(of: appState.authLogoutSequence) { _, _ in
-            clearTransientEditorUI()
-        }
-        .onDisappear {
-            dictation.cancel()
-            dictationBaseText = ""
-        }
-        .alert(
-            "On-Device Dictation Unavailable",
-            isPresented: Binding(
-                get: { dictation.cloudDisclosureMessage != nil && !appState.isLocked },
-                set: { if !$0 { dictation.cloudDisclosureMessage = nil } }
-            )
-        ) {
-            Button("Use Cloud Dictation") {
-                dictation.cloudDisclosureMessage = nil
-                Task { @MainActor in
-                    await dictation.start(allowCloudFallback: true)
+                dictation.onTranscriptUpdate = { recognized in
+                    guard !appState.isLocked else { return }
+                    let ns = dictationBaseText as NSString
+                    let insertLoc = max(0, min(ns.length, dictationInsertLocation))
+                    let prefix = ns.substring(to: insertLoc)
+                    let suffix = ns.substring(from: insertLoc)
+                    let mergedPrefix = OnDeviceSpeechPolicy.mergeDictatedText(base: prefix, dictated: recognized)
+                    editorStore.draftText = mergedPrefix + suffix
+                    selectionLocationUTF16 = (mergedPrefix as NSString).length
+                    selectionLengthUTF16 = 0
                 }
             }
-            Button("Cancel", role: .cancel) {
-                dictation.cloudDisclosureMessage = nil
+            .onChange(of: appState.isLocked) { _, locked in
+                if locked { clearTransientEditorUI() }
             }
-        } message: {
-            Text(dictation.cloudDisclosureMessage ?? "On-device speech recognition is unavailable.")
-        }
-        .alert("Discard Unsaved Edits?", isPresented: Binding(
-            get: { showingDiscardAlert && !appState.isLocked },
-            set: { if !$0 { showingDiscardAlert = false } }
-        )) {
-            Button("Discard & Return to Read", role: .destructive) {
-                showingDiscardAlert = false
-                editorStore.exitEditMode()
-                onExitEditMode()
+            .onChange(of: appState.memoryWipeSequence) { _, _ in
+                clearTransientEditorUI()
             }
-            Button("Keep Editing", role: .cancel) {
-                showingDiscardAlert = false
+            .onChange(of: appState.authLogoutSequence) { _, _ in
+                clearTransientEditorUI()
             }
-        } message: {
-            Text("You have unsaved changes in this note. Save first or discard them?")
-        }
-        .alert("Discard Unsaved Edits?", isPresented: Binding(
-            get: { pendingPreviewWikilink != nil && !appState.isLocked },
-            set: { if !$0 { pendingPreviewWikilink = nil } }
-        )) {
-            Button("Discard & Follow Link", role: .destructive) {
-                if let target = pendingPreviewWikilink {
-                    pendingPreviewWikilink = nil
+            .onDisappear {
+                dictation.cancel()
+                dictationBaseText = ""
+                editorStore.cancelPendingAutosave()
+            }
+            .onDrop(of: SharedNotesAttachmentLoader.acceptedDropTypes, isTargeted: $isDropTargeted) { providers in
+                guard !appState.isLocked, editorStore.parkedConflict == nil else { return false }
+                SharedNotesAttachmentLoader.loadDroppedProviders(providers) { items in
+                    guard !appState.isLocked else { return }
+                    Task { @MainActor in
+                        await uploadPickedAttachments(items)
+                    }
+                }
+                return true
+            }
+    }
+
+    private func attachEditorAlerts<Content: View>(to content: Content) -> some View {
+        content
+            .alert(
+                "On-Device Dictation Unavailable",
+                isPresented: Binding(
+                    get: { dictation.cloudDisclosureMessage != nil && !appState.isLocked },
+                    set: { if !$0 { dictation.cloudDisclosureMessage = nil } }
+                )
+            ) {
+                Button("Use Cloud Dictation") {
+                    dictation.cloudDisclosureMessage = nil
+                    Task { @MainActor in
+                        await dictation.start(allowCloudFallback: true)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    dictation.cloudDisclosureMessage = nil
+                }
+            } message: {
+                Text(dictation.cloudDisclosureMessage ?? "On-device speech recognition is unavailable.")
+            }
+            .alert("Discard Unsaved Edits?", isPresented: Binding(
+                get: { showingDiscardAlert && !appState.isLocked },
+                set: { if !$0 { showingDiscardAlert = false } }
+            )) {
+                Button("Discard & Return to Read", role: .destructive) {
+                    showingDiscardAlert = false
                     editorStore.exitEditMode()
-                    onOpenWikilinkFromPreview?(target)
+                    onExitEditMode()
+                }
+                Button("Keep Editing", role: .cancel) {
+                    showingDiscardAlert = false
+                }
+            } message: {
+                Text("You have unsaved changes in this note. Save first or discard them?")
+            }
+            .alert("Discard Unsaved Edits?", isPresented: Binding(
+                get: { pendingPreviewWikilink != nil && !appState.isLocked },
+                set: { if !$0 { pendingPreviewWikilink = nil } }
+            )) {
+                Button("Discard & Follow Link", role: .destructive) {
+                    if let target = pendingPreviewWikilink {
+                        pendingPreviewWikilink = nil
+                        editorStore.exitEditMode()
+                        onOpenWikilinkFromPreview?(target)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingPreviewWikilink = nil
+                }
+            } message: {
+                Text("Following this wikilink will leave the current note and discard your unsaved edits.")
+            }
+    }
+
+    private func attachEditorSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(isPresented: Binding(
+                get: { showingRemoteCompareSheet && !appState.isLocked && matchingRemoteUpdateNotice != nil },
+                set: { showingRemoteCompareSheet = $0 }
+            )) {
+                if let notice = matchingRemoteUpdateNotice {
+                    SharedNoteConflictComparisonSheet(
+                        title: "Updated Remotely",
+                        subtitle: "This note was edited remotely by \(notice.actorLabel). Reload the remote copy or explicitly overwrite it with your draft.",
+                        localDraft: editorStore.draftText,
+                        serverContent: notice.serverContent,
+                        serverLabel: "Latest Server Version (\(notice.actorLabel))",
+                        isReloading: notesStore.isLoadingRemoteCompare || editorStore.isSaving,
+                        showOverwriteAction: notice.version.count >= 8,
+                        onClose: {
+                            showingRemoteCompareSheet = false
+                        },
+                        onReloadServer: {
+                            showingRemoteCompareSheet = false
+                            Task { @MainActor in
+                                if let latest = await notesStore.reloadActiveNoteFromRemoteNotice(profile: profile) {
+                                    editorStore.applyRemoteReload(document: latest)
+                                }
+                            }
+                        },
+                        onOverwriteWithMine: {
+                            showingRemoteCompareSheet = false
+                            Task { @MainActor in
+                                let outcome = await editorStore.overwriteRemoteUpdateWithMine(
+                                    profile: profile,
+                                    serverVersion: notice.version,
+                                    explicitConfirmation: true
+                                )
+                                if case .saved(let snapshot) = outcome {
+                                    notesStore.dismissRemoteUpdateNotice()
+                                    onSaved(snapshot)
+                                }
+                            }
+                        }
+                    )
                 }
             }
-            Button("Cancel", role: .cancel) {
-                pendingPreviewWikilink = nil
+            .sheet(isPresented: Binding(
+                get: { showingConflictCompareSheet && !appState.isLocked && editorStore.parkedConflict != nil },
+                set: { showingConflictCompareSheet = $0 }
+            )) {
+                if let conflict = editorStore.parkedConflict {
+                    conflictComparisonSheet(conflict)
+                }
             }
-        } message: {
-            Text("Following this wikilink will leave the current note and discard your unsaved edits.")
-        }
-        .sheet(isPresented: Binding(
-            get: { showingConflictCompareSheet && !appState.isLocked && editorStore.parkedConflict != nil },
-            set: { showingConflictCompareSheet = $0 }
-        )) {
-            if let conflict = editorStore.parkedConflict {
-                conflictComparisonSheet(conflict)
-            }
-        }
     }
 
     private func clearTransientEditorUI() {
         dictation.cancel()
         dictationBaseText = ""
         showingConflictCompareSheet = false
+        showingRemoteCompareSheet = false
         showingDiscardAlert = false
         pendingPreviewWikilink = nil
+        isDropTargeted = false
+        attachmentErrorMessage = nil
+        showFindBar = false
+        findQuery = ""
+        activeFindMatchIndex = -1
+        editorStore.cancelPendingAutosave()
     }
 
     // MARK: - Workspace (Editor Only vs Split Live Preview)
 
     @ViewBuilder
-    private var editorWorkspace: some View {
+    private func editorWorkspace(
+        findMatches: [NativeNoteFindMatch],
+        activeFindIndex: Int
+    ) -> some View {
         let editorPane = MacMarkdownNSTextView(
             text: $editorStore.draftText,
             selectionLocationUTF16: $selectionLocationUTF16,
             selectionLengthUTF16: $selectionLengthUTF16,
-            isEditable: !appState.isLocked && editorStore.parkedConflict == nil
+            isEditable: !appState.isLocked && editorStore.parkedConflict == nil,
+            findMatches: findMatches,
+            activeFindMatchIndex: activeFindIndex,
+            findScrollNonce: findScrollNonce
         )
         .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
 
@@ -549,6 +780,22 @@ public struct MacNoteEditorView: View {
                             markdown: editorStore.draftText,
                             isInteractiveCheckboxesEnabled: false,
                             isLocked: appState.isLocked,
+                            findQuery: showFindBar ? findQuery : "",
+                            richContext: notesStore.activeVault.map { vault in
+                                SharedNoteRichContext(
+                                    profile: profile,
+                                    cookieProvider: appState.cookieProvider,
+                                    vaultID: vault.vaultID,
+                                    hostID: vault.hostID,
+                                    sourcePath: editorStore.notePath,
+                                    entries: notesStore.entries,
+                                    aliasesByPath: notesStore.aliasesByPath,
+                                    embeddedNoteContents: notesStore.embeddedNoteContents,
+                                    failedEmbeddedNotePaths: notesStore.failedEmbeddedNotePaths,
+                                    isTreeTruncated: notesStore.isTreeTruncated,
+                                    isOnline: appState.networkObserver.isOnline
+                                )
+                            },
                             onTapWikilink: onOpenWikilinkFromPreview.map { handler in
                                 { rawInner in
                                     if editorStore.hasUnsavedChanges {
@@ -607,13 +854,67 @@ public struct MacNoteEditorView: View {
                     }
                 }
                 Text(
-                    "\(editorStore.isDirty ? "Unsaved changes" : "Saved") · \(MacNotesPolicy.formatLineAndWordCount(editorStore.draftText))"
+                    "\(editorStore.isAutosavePending ? "Autosaving…" : (editorStore.isDirty ? "Unsaved changes" : "Saved")) · \(MacNotesPolicy.formatLineAndWordCount(editorStore.draftText))"
                 )
                 .font(.caption2)
                 .foregroundStyle(editorStore.isDirty ? .orange : .secondary)
             }
 
             Spacer(minLength: 4)
+
+            Toggle(
+                "Autosave",
+                isOn: Binding(
+                    get: { editorStore.isAutosaveEnabled },
+                    set: { enabled in
+                        editorStore.isAutosaveEnabled = enabled
+                        if enabled {
+                            editorStore.scheduleAutosaveIfEnabled(profile: profile) { snapshot in
+                                onSaved(snapshot)
+                            }
+                        } else {
+                            editorStore.cancelPendingAutosave()
+                        }
+                    }
+                )
+            )
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            .disabled(appState.isLocked || editorStore.parkedConflict != nil)
+            .help("Opt-in debounced autosave (respects baseVersion conflict detection)")
+            .accessibilityIdentifier("macNoteEditor.autosaveToggle")
+
+            if let onRequestVersionHistory {
+                Button {
+                    guard !appState.isLocked else { return }
+                    onRequestVersionHistory()
+                } label: {
+                    Label("History", systemImage: "clock.arrow.circlepath")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("File Version History & Restore")
+                .accessibilityIdentifier("macNoteEditor.versionHistoryButton")
+            }
+
+            Button {
+                guard !appState.isLocked else { return }
+                showFindBar.toggle()
+                if !showFindBar {
+                    findQuery = ""
+                    activeFindMatchIndex = -1
+                }
+            } label: {
+                Label("Find", systemImage: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(showFindBar ? .accentColor : nil)
+            .controlSize(.small)
+            .keyboardShortcut("f", modifiers: [.command])
+            .help("Find in note (⌘F)")
+            .accessibilityIdentifier("macNoteEditor.findButton")
 
             Button {
                 layoutMode = (layoutMode == .editorOnly) ? .sideBySidePreview : .editorOnly
@@ -710,6 +1011,28 @@ public struct MacNoteEditorView: View {
 
                 Button {
                     guard !appState.isLocked else { return }
+                    let picked = SharedNotesMacAttachmentPanel.pickFilesIntoRAM(isLocked: appState.isLocked)
+                    if !picked.isEmpty {
+                        Task { @MainActor in
+                            await uploadPickedAttachments(picked)
+                        }
+                    }
+                } label: {
+                    if notesStore.isUploadingAttachment {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label("Attach", systemImage: "paperclip")
+                            .font(.caption.weight(.medium))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked || editorStore.parkedConflict != nil || notesStore.isUploadingAttachment)
+                .help("Upload image or file into vault and insert ![[filename]]")
+                .accessibilityIdentifier("macNoteEditor.toolbar.attach")
+
+                Button {
+                    guard !appState.isLocked else { return }
                     if dictation.isListening {
                         dictation.stop()
                     } else {
@@ -732,6 +1055,28 @@ public struct MacNoteEditorView: View {
                 .disabled(appState.isLocked || editorStore.parkedConflict != nil)
                 .help("Dictate at cursor (prefers on-device speech recognition)")
                 .accessibilityIdentifier("macNoteEditor.toolbar.dictate")
+
+                if let onRequestTranslate, !selectedEditorSubstring.isEmpty {
+                    Button {
+                        guard !appState.isLocked else { return }
+                        let sel = selectedEditorSubstring
+                        let title = editorStore.notePath.map(NativeNotesPathPolicy.displayTitle(for:))
+                        let ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                            markdown: editorStore.draftText,
+                            selectedText: sel,
+                            articleTitle: title
+                        )
+                        onRequestTranslate(sel, ctx)
+                    } label: {
+                        Label("Translate", systemImage: "globe")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(appState.isLocked)
+                    .help("Fast AI Translate selected text")
+                    .accessibilityIdentifier("macNoteEditor.toolbar.translate")
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -884,88 +1229,64 @@ public struct MacNoteEditorView: View {
     }
 
     private func conflictComparisonSheet(_ conflict: NativeNoteEditorConflict) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Resolve Version Conflict")
-                        .font(.headline)
-                    Text("This note changed on the server while you were editing. Choose whether to reload the server copy or explicitly overwrite it with your edits.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        SharedNoteConflictComparisonSheet(
+            conflict: conflict,
+            isReloading: editorStore.isReloadingConflict,
+            onClose: {
+                showingConflictCompareSheet = false
+            },
+            onReloadServer: {
+                showingConflictCompareSheet = false
+                reloadFromServer()
+            },
+            onOverwriteWithMine: {
+                showingConflictCompareSheet = false
+                Task { @MainActor in
+                    let outcome = await editorStore.resolveConflictKeepMine(
+                        profile: profile,
+                        explicitConfirmation: true
+                    )
+                    if case .saved(let snapshot) = outcome {
+                        onSaved(snapshot)
+                    }
                 }
-                Spacer()
-                Button("Close") {
-                    showingConflictCompareSheet = false
-                }
-                .keyboardShortcut(.escape, modifiers: [])
             }
+        )
+    }
 
-            HSplitView {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Your Local Draft")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(Color.accentColor)
-                    ScrollView {
-                        Text(conflict.localDraft)
-                            .font(.system(size: 12, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .padding(10)
-                    }
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
-                }
-                .frame(minWidth: 260)
+    private var matchingRemoteUpdateNotice: NativeRemoteNoteUpdateNotice? {
+        guard let notice = notesStore.remoteUpdateNotice,
+              editorStore.matches(vaultID: notice.vaultID, hostID: notice.hostID, path: notice.path) else {
+            return nil
+        }
+        return notice
+    }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Latest Server Version\(conflict.actorLabel.map { " (\($0))" } ?? "")")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.orange)
-                    ScrollView {
-                        Text(conflict.serverContent ?? "(Unable to preview server content — click Reload Server to refresh)")
-                            .font(.system(size: 12, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .padding(10)
-                    }
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
-                }
-                .frame(minWidth: 260)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            HStack(spacing: 10) {
-                Spacer()
-                Button {
-                    showingConflictCompareSheet = false
-                    reloadFromServer()
-                } label: {
-                    Label("Reload Server", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .disabled(editorStore.isReloadingConflict)
-
-                Button(role: .destructive) {
-                    showingConflictCompareSheet = false
-                    Task { @MainActor in
-                        let outcome = await editorStore.resolveConflictKeepMine(
-                            profile: profile,
-                            explicitConfirmation: true
-                        )
-                        if case .saved(let snapshot) = outcome {
-                            onSaved(snapshot)
-                        }
-                    }
-                } label: {
-                    Label("Overwrite with Mine", systemImage: "exclamationmark.triangle")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
+    private func uploadPickedAttachments(_ items: [SharedNotesPickedAttachment]) async {
+        guard !appState.isLocked, !items.isEmpty else { return }
+        attachmentErrorMessage = nil
+        for item in items {
+            guard !appState.isLocked else { return }
+            if let uploaded = await notesStore.uploadAttachment(
+                profile: profile,
+                fileName: item.fileName,
+                mimeType: item.mimeType,
+                data: item.data,
+                notePath: editorStore.notePath
+            ) {
+                let res = NativeMarkdownEditorFormatter.insertAttachmentEmbed(
+                    uploaded.effectiveEmbedText,
+                    in: editorStore.draftText,
+                    selectionLocationUTF16: selectionLocationUTF16,
+                    selectionLengthUTF16: selectionLengthUTF16
+                )
+                editorStore.draftText = res.text
+                selectionLocationUTF16 = res.selectionLocationUTF16
+                selectionLengthUTF16 = res.selectionLengthUTF16
+            } else {
+                attachmentErrorMessage = notesStore.errorMessage ?? "Could not upload attachment."
             }
         }
-        .padding(16)
-        .frame(minWidth: 700, idealWidth: 860, minHeight: 460, idealHeight: 580)
     }
 
     private func statusStrip(icon: String, tint: Color, text: String) -> some View {
@@ -977,6 +1298,7 @@ public struct MacNoteEditorView: View {
                 .lineLimit(2)
             Spacer()
             Button {
+                attachmentErrorMessage = nil
                 editorStore.dismissMessages()
                 dictation.errorMessage = nil
             } label: {

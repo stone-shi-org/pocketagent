@@ -406,6 +406,7 @@ class PocketWebViewController(
                 pendingNetworkChange = null
                 shellState.hasLoadedOnce = false
                 shellState.hasFinishedInitialPaint = false
+                shellState.isAuthenticated = false
                 shellState.currentUrl = desiredUrl
                 applyThemeSurface(ThemeSurfacePayload.DEFAULT_LIGHT)
             }

@@ -302,7 +302,7 @@ class WorkspaceSplitAndWorktreeTest {
         store.setPrimaryRatio(0.66)
 
         store.updateDeviceClass(WorkspaceDeviceClass.FOLD_OPEN)
-        assertEquals(WorkspaceInspectorTab.DIFF, store.currentState.selectedTab)
+        assertEquals(WorkspaceInspectorTab.INFO, store.currentState.selectedTab)
         assertEquals(WorkspaceSplitLayoutCalculator.DEFAULT_PRIMARY_RATIO, store.currentState.primaryRatio, 1e-6)
         store.selectTab(WorkspaceInspectorTab.CODE)
         store.setPrimaryRatio(0.45)

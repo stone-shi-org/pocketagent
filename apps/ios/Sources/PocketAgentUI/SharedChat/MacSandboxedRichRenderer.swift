@@ -386,7 +386,7 @@ public final class MacSandboxedRichRenderer {
         let logicalSize = CGSize(width: clampedW, height: clampedH)
 
         var pngData: Data?
-        if kind == .mermaid,
+        if (kind == .mermaid || kind == .mathBlock),
            let cgImage = ChatPlatformImageOps.cgImage(from: rawImage) {
             pngData = encodePNG(from: cgImage)
         }
@@ -1150,20 +1150,33 @@ struct MacMathBlockCardView: View {
         VStack(alignment: .leading, spacing: 0) {
             if let rendered {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    Image(chatPlatformImage: rendered.image)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                        .frame(
-                            width: rendered.logicalSize.width,
-                            height: rendered.logicalSize.height
+                    Button {
+                        guard !isLocked, let png = rendered.pngData else { return }
+                        ChatPlatformQuickLook.presentInlineData(
+                            data: png,
+                            filename: "equation.png",
+                            mimeType: "image/png",
+                            isLockedProvider: { isLocked }
                         )
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        // `maxWidth: .infinity` does not expand inside a horizontal ScrollView.
-                        .containerRelativeFrame(.horizontal) { length, _ in
-                            max(length, rendered.logicalSize.width + 24)
-                        }
+                    } label: {
+                        Image(chatPlatformImage: rendered.image)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(
+                                width: rendered.logicalSize.width,
+                                height: rendered.logicalSize.height
+                            )
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            // `maxWidth: .infinity` does not expand inside a horizontal ScrollView.
+                            .containerRelativeFrame(.horizontal) { length, _ in
+                                max(length, rendered.logicalSize.width + 24)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isLocked || rendered.pngData == nil)
+                    .help("Tap to inspect equation in Quick Look")
                 }
                 .accessibilityLabel("Math expression: \(tex)")
                 .accessibilityIdentifier("macNativeChat.mathBlockImage.\(blockID)")

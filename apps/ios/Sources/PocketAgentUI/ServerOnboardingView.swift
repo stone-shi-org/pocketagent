@@ -1282,11 +1282,21 @@ public struct ServerOnboardingView: View {
                 )
             case .edit(let existing):
                 let wasActive = existing.id == store.activeProfileID
+                let normalizedURL = (try? ServerURLNormalizer.normalize(urlInput)) ?? urlInput
+                let sameOrigin = existing.origin != nil && existing.origin == Origin(urlString: normalizedURL)
+                let resolvedEditKind: ServerKind
+                if probedKind != .unknown {
+                    resolvedEditKind = probedKind
+                } else if sameOrigin {
+                    resolvedEditKind = existing.kind
+                } else {
+                    resolvedEditKind = .unknown
+                }
                 saved = try store.update(
                     id: existing.id,
                     name: nameInput,
                     urlString: urlInput,
-                    kind: probedKind == .unknown ? existing.kind : probedKind,
+                    kind: resolvedEditKind,
                     lastVersion: probedVersion ?? existing.lastVersion,
                     colorTag: .some(selectedColorTag)
                 )
@@ -1301,6 +1311,8 @@ public struct ServerOnboardingView: View {
                         remainingProfiles: store.profiles,
                         wasActive: wasActive
                     )
+                } else if existing.urlString != saved.urlString {
+                    NativeNotesTreePreferences.shared.wipeServer(serverID: existing.id)
                 }
                 // Same-origin edits (display name, kind, or path-only URL edits) revoke
                 // and discard NOTHING per `ServerLifecycleCleanupPolicy`.

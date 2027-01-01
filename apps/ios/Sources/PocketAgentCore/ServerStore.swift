@@ -62,6 +62,39 @@ public final class InMemoryServerStorePersistence: ServerStorePersistence, @unch
     }
 }
 
+/// Pure policy determining whether an authenticated, origin-validated `syncNavState`
+/// bridge message should update a saved profile's `ServerKind` (PA-448).
+///
+/// Rules:
+/// - Requires `isAuthenticated == true` and `sourceOrigin == profileOrigin` (non-nil).
+/// - `payload.isHub == true` promotes any non-hub profile (`.unknown` or `.standalone`) to `.hub`.
+/// - `payload.isHub == false` promotes to `.standalone` ONLY when `currentKind == .unknown`
+///   and `payload != .empty` (ignoring the empty reset `apps/web` emits on logout immediately
+///   before `setAuthenticated(false)`). Never downgrades a known `.hub` to `.standalone`.
+public enum ServerKindReconciliationPolicy {
+    public static func resolveFromNavState(
+        currentKind: ServerKind,
+        payload: NavStateSyncPayload,
+        isAuthenticated: Bool,
+        sourceOrigin: Origin?,
+        profileOrigin: Origin?
+    ) -> ServerKind? {
+        guard isAuthenticated,
+              let sourceOrigin,
+              let profileOrigin,
+              sourceOrigin == profileOrigin else {
+            return nil
+        }
+        if payload.isHub {
+            return currentKind != .hub ? .hub : nil
+        }
+        guard currentKind == .unknown, payload != .empty else {
+            return nil
+        }
+        return .standalone
+    }
+}
+
 private struct PersistedServerState: Codable {
     var profiles: [ServerProfile]
     var activeProfileID: UUID?
@@ -524,8 +557,33 @@ public final class ServerStore: ObservableObject {
         if let connectedAt {
             updated.lastConnectedAt = connectedAt
         }
+        guard updated != profiles[index] else { return }
         profiles[index] = updated
         persist()
+    }
+
+    /// Reconciles a saved profile's `ServerKind` from an authenticated, origin-validated
+    /// `syncNavState` bridge message (PA-448). Returns the newly persisted kind if changed,
+    /// or `nil` when unchanged or rejected by `ServerKindReconciliationPolicy`.
+    @discardableResult
+    public func reconcileKindFromNavState(
+        id: UUID,
+        payload: NavStateSyncPayload,
+        isAuthenticated: Bool,
+        sourceOrigin: Origin?
+    ) -> ServerKind? {
+        guard let existing = profile(id: id) else { return nil }
+        guard let nextKind = ServerKindReconciliationPolicy.resolveFromNavState(
+            currentKind: existing.kind,
+            payload: payload,
+            isAuthenticated: isAuthenticated,
+            sourceOrigin: sourceOrigin,
+            profileOrigin: existing.origin
+        ) else {
+            return nil
+        }
+        updateProbeMetadata(id: id, kind: nextKind)
+        return nextKind
     }
 
     /// Reorders profiles using the same `(fromOffsets, toOffset)` semantics as SwiftUI `List.onMove`.

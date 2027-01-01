@@ -151,6 +151,7 @@ public struct NativeNoteVault: Identifiable, Equatable, Hashable, Sendable {
     public let pinned: Bool
     public let isGitRepo: Bool
     public let gitBranch: String?
+    public let syncStatus: NativeVaultSyncStatus?
     public let isOfflineFallback: Bool
 
     public init(
@@ -162,6 +163,7 @@ public struct NativeNoteVault: Identifiable, Equatable, Hashable, Sendable {
         pinned: Bool = false,
         isGitRepo: Bool = false,
         gitBranch: String? = nil,
+        syncStatus: NativeVaultSyncStatus? = nil,
         isOfflineFallback: Bool = false
     ) {
         self.id = "\(hostID ?? "local"):\(vaultID)"
@@ -173,6 +175,7 @@ public struct NativeNoteVault: Identifiable, Equatable, Hashable, Sendable {
         self.pinned = pinned
         self.isGitRepo = isGitRepo
         self.gitBranch = gitBranch
+        self.syncStatus = syncStatus
         self.isOfflineFallback = isOfflineFallback
     }
 
@@ -588,6 +591,7 @@ public struct NativeVaultTreeSnapshot: Equatable, Sendable {
     public let vault: NativeNoteVault
     public let entries: [NativeVaultTreeEntry]
     public let aliasesByPath: [String: [String]]
+    public let indexNotes: [NativeVaultIndexNote]
     public let truncated: Bool
     public let isOfflineFallback: Bool
 
@@ -595,12 +599,14 @@ public struct NativeVaultTreeSnapshot: Equatable, Sendable {
         vault: NativeNoteVault,
         entries: [NativeVaultTreeEntry],
         aliasesByPath: [String: [String]] = [:],
+        indexNotes: [NativeVaultIndexNote] = [],
         truncated: Bool = false,
         isOfflineFallback: Bool = false
     ) {
         self.vault = vault
         self.entries = entries
         self.aliasesByPath = aliasesByPath
+        self.indexNotes = indexNotes
         self.truncated = truncated
         self.isOfflineFallback = isOfflineFallback
     }
@@ -995,10 +1001,37 @@ public enum NativeNoteMarkdownBlock: Equatable, Hashable, Sendable {
 public struct ParsedNativeMarkdownDocument: Equatable, Sendable {
     public let frontmatter: NativeNoteFrontmatter
     public let blocks: [NativeNoteMarkdownBlock]
+    /// 1-based inclusive line range for each block in `blocks` (empty when constructed directly).
+    public let blockLineRanges: [ClosedRange<Int>]
 
-    public init(frontmatter: NativeNoteFrontmatter, blocks: [NativeNoteMarkdownBlock]) {
+    public init(
+        frontmatter: NativeNoteFrontmatter,
+        blocks: [NativeNoteMarkdownBlock],
+        blockLineRanges: [ClosedRange<Int>] = []
+    ) {
         self.frontmatter = frontmatter
         self.blocks = blocks
+        self.blockLineRanges = blockLineRanges
+    }
+
+    /// Returns the index in `blocks` covering 1-based `line` (or the nearest preceding block).
+    public func blockIndex(forLine line: Int) -> Int? {
+        guard line >= 1, !blocks.isEmpty else { return nil }
+        guard blockLineRanges.count == blocks.count else {
+            return nil
+        }
+        if let exact = blockLineRanges.firstIndex(where: { $0.contains(line) }) {
+            return exact
+        }
+        var nearestBefore: Int?
+        for (idx, range) in blockLineRanges.enumerated() {
+            if range.lowerBound <= line {
+                nearestBefore = idx
+            } else {
+                break
+            }
+        }
+        return nearestBefore ?? 0
     }
 }
 
@@ -1134,7 +1167,8 @@ public enum NativeNoteMarkdownParser {
     public static func parse(
         _ raw: String,
         parseFrontmatter shouldParseFrontmatter: Bool = true,
-        parseObsidianInline: Bool = true
+        parseObsidianInline: Bool = true,
+        startingLineNumber: Int = 1
     ) -> ParsedNativeMarkdownDocument {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -1143,19 +1177,30 @@ public enum NativeNoteMarkdownParser {
         let (frontmatter, startIdx) = shouldParseFrontmatter
             ? parseFrontmatter(from: raw)
             : (NativeNoteFrontmatter(), 0)
+        let lineOffset = max(1, startingLineNumber) - 1
 
         func inline(_ text: String) -> [NativeMarkdownInlineSegment] {
             parseObsidianInline ? parseInlineSegments(text) : [.text(text)]
         }
 
         var blocks: [NativeNoteMarkdownBlock] = []
+        var blockLineRanges: [ClosedRange<Int>] = []
         var paragraphBuffer: [String] = []
+        var paragraphStartLine: Int = max(1, startingLineNumber)
+        var paragraphEndLine: Int = max(1, startingLineNumber)
+
+        func appendBlock(_ block: NativeNoteMarkdownBlock, startLine: Int, endLine: Int) {
+            let safeStart = max(1, startLine)
+            let safeEnd = max(safeStart, endLine)
+            blocks.append(block)
+            blockLineRanges.append(safeStart...safeEnd)
+        }
 
         func flushParagraph() {
             guard !paragraphBuffer.isEmpty else { return }
             let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             if !joined.isEmpty {
-                blocks.append(.paragraph(segments: inline(joined)))
+                appendBlock(.paragraph(segments: inline(joined)), startLine: paragraphStartLine, endLine: paragraphEndLine)
             }
             paragraphBuffer.removeAll()
         }
@@ -1164,10 +1209,12 @@ public enum NativeNoteMarkdownParser {
         while idx < lines.count {
             let rawLine = lines[idx]
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let currentLine = lineOffset + idx + 1
 
             // 1. Fenced code block (``` or ~~~)
             if let fence = openingCodeFence(for: trimmed) {
                 flushParagraph()
+                let startLine = currentLine
                 var codeLines: [String] = []
                 idx += 1
                 while idx < lines.count {
@@ -1179,7 +1226,7 @@ public enum NativeNoteMarkdownParser {
                     codeLines.append(candidate)
                     idx += 1
                 }
-                blocks.append(.codeBlock(language: fence.language, code: codeLines.joined(separator: "\n")))
+                appendBlock(.codeBlock(language: fence.language, code: codeLines.joined(separator: "\n")), startLine: startLine, endLine: max(startLine, lineOffset + idx))
                 continue
             }
 
@@ -1193,7 +1240,7 @@ public enum NativeNoteMarkdownParser {
             // 3. Horizontal rule
             if isHorizontalRule(trimmed) {
                 flushParagraph()
-                blocks.append(.divider)
+                appendBlock(.divider, startLine: currentLine, endLine: currentLine)
                 idx += 1
                 continue
             }
@@ -1201,11 +1248,11 @@ public enum NativeNoteMarkdownParser {
             // 4. ATX Heading (# ... ######)
             if let heading = parseHeading(trimmed) {
                 flushParagraph()
-                blocks.append(.heading(
+                appendBlock(.heading(
                     level: heading.level,
                     text: heading.text,
                     anchorSlug: NativeWikilinkResolver.headingSlug(heading.text)
-                ))
+                ), startLine: currentLine, endLine: currentLine)
                 idx += 1
                 continue
             }
@@ -1217,6 +1264,7 @@ public enum NativeNoteMarkdownParser {
                 let headerCells = splitTableRow(rawLine)
                 if !headerCells.isEmpty && headerCells.count == alignments.count {
                     flushParagraph()
+                    let startLine = currentLine
                     let parsedHeaders = headerCells.map { inline($0) }
                     var parsedRows: [[[NativeMarkdownInlineSegment]]] = []
                     idx += 2
@@ -1236,7 +1284,7 @@ public enum NativeNoteMarkdownParser {
                         parsedRows.append(normalizedCells)
                         idx += 1
                     }
-                    blocks.append(.table(headers: parsedHeaders, alignments: alignments, rows: parsedRows))
+                    appendBlock(.table(headers: parsedHeaders, alignments: alignments, rows: parsedRows), startLine: startLine, endLine: max(startLine, lineOffset + idx))
                     continue
                 }
             }
@@ -1244,6 +1292,7 @@ public enum NativeNoteMarkdownParser {
             // 6. Obsidian Callout (`> [!note|tip|warning|...] Optional Title`)
             if let calloutHeader = parseCalloutHeader(trimmed) {
                 flushParagraph()
+                let startLine = currentLine
                 var bodyLines: [String] = []
                 idx += 1
                 while idx < lines.count {
@@ -1257,19 +1306,20 @@ public enum NativeNoteMarkdownParser {
                         break
                     }
                 }
-                blocks.append(.callout(
+                appendBlock(.callout(
                     kind: calloutHeader.kind,
                     title: calloutHeader.title,
                     foldable: calloutHeader.foldable,
                     initiallyCollapsed: calloutHeader.initiallyCollapsed,
                     bodyLines: bodyLines
-                ))
+                ), startLine: startLine, endLine: max(startLine, lineOffset + idx))
                 continue
             }
 
             // 7. Blockquote
             if trimmed.hasPrefix(">") {
                 flushParagraph()
+                let startLine = currentLine
                 var quoteLines: [String] = []
                 while idx < lines.count {
                     let qt = lines[idx].trimmingCharacters(in: .whitespaces)
@@ -1282,21 +1332,21 @@ public enum NativeNoteMarkdownParser {
                 }
                 let joined = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !joined.isEmpty {
-                    blocks.append(.blockquote(segments: inline(joined)))
+                    appendBlock(.blockquote(segments: inline(joined)), startLine: startLine, endLine: max(startLine, lineOffset + idx))
                 }
                 continue
             }
 
             // 8. Checklist Item (`- [ ]`, `- [x]`, `* [ ]`, `1. [ ]`) — exact 1-based line number!
-            if let task = parseChecklistLine(rawLine, lineNumber: idx + 1) {
+            if let task = parseChecklistLine(rawLine, lineNumber: currentLine) {
                 flushParagraph()
-                blocks.append(.checklistItem(
+                appendBlock(.checklistItem(
                     line: task.line,
                     statusChar: task.statusChar,
                     checked: task.checked,
                     segments: inline(task.text),
                     indentLevel: task.indentLevel
-                ))
+                ), startLine: currentLine, endLine: currentLine)
                 idx += 1
                 continue
             }
@@ -1304,10 +1354,10 @@ public enum NativeNoteMarkdownParser {
             // 9. Bullet List Item (`- `, `* `, `+ `)
             if let bullet = parseBulletLine(rawLine) {
                 flushParagraph()
-                blocks.append(.bulletItem(
+                appendBlock(.bulletItem(
                     segments: inline(bullet.text),
                     indentLevel: bullet.indentLevel
-                ))
+                ), startLine: currentLine, endLine: currentLine)
                 idx += 1
                 continue
             }
@@ -1315,22 +1365,30 @@ public enum NativeNoteMarkdownParser {
             // 10. Numbered List Item (`1. `, `2) `)
             if let numbered = parseNumberedLine(rawLine) {
                 flushParagraph()
-                blocks.append(.numberedItem(
+                appendBlock(.numberedItem(
                     number: numbered.number,
                     segments: inline(numbered.text),
                     indentLevel: numbered.indentLevel
-                ))
+                ), startLine: currentLine, endLine: currentLine)
                 idx += 1
                 continue
             }
 
             // 11. Paragraph prose
+            if paragraphBuffer.isEmpty {
+                paragraphStartLine = currentLine
+            }
+            paragraphEndLine = currentLine
             paragraphBuffer.append(rawLine)
             idx += 1
         }
 
         flushParagraph()
-        return ParsedNativeMarkdownDocument(frontmatter: frontmatter, blocks: blocks)
+        return ParsedNativeMarkdownDocument(
+            frontmatter: frontmatter,
+            blocks: blocks,
+            blockLineRanges: blockLineRanges
+        )
     }
 
     /// Splits an inline markdown string into plain markdown text, `[[wikilinks]]` /
@@ -1932,6 +1990,33 @@ public protocol NativeNotesService: Sendable {
         hostID: String?
     ) async -> NativeQuickAppendOutcome
     func searchNotes(profile: ServerProfile, vaultID: String, query: String, hostID: String?) async throws -> [NativeNoteSearchResult]
+
+    // PA-456: File/Folder CRUD, Pin/Star, Trash, Attachment Upload & Vault SSE
+    func createNote(profile: ServerProfile, vaultID: String, vaultName: String?, path: String, content: String, hostID: String?) async throws -> NativeNoteDocument
+    func createFolder(profile: ServerProfile, vaultID: String, path: String, hostID: String?) async throws -> String
+    func previewRename(profile: ServerProfile, vaultID: String, fromPath: String, toPath: String, hostID: String?) async throws -> NativeRenamePreview
+    func executeRename(profile: ServerProfile, vaultID: String, fromPath: String, toPath: String, updateLinks: Bool, hostID: String?) async throws -> NativeRenameResult
+    func undoVaultChange(profile: ServerProfile, vaultID: String, changeId: String, confirmConflicts: Bool, hostID: String?) async throws -> NativeUndoChangeResult
+    func deleteEntry(profile: ServerProfile, vaultID: String, path: String, baseVersion: String?, hostID: String?) async throws -> String
+    func listTrash(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> [NativeTrashEntry]
+    func restoreTrash(profile: ServerProfile, vaultID: String, versionId: String, path: String?, overwrite: Bool, hostID: String?) async throws -> NativeTrashRestoreResult
+    func purgeTrashItem(profile: ServerProfile, vaultID: String, versionId: String, hostID: String?) async throws -> NativeTrashPurgeResult
+    func emptyTrash(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> NativeTrashPurgeResult
+    func setNotePin(profile: ServerProfile, vaultID: String, path: String, pinned: Bool, hostID: String?) async throws -> Bool
+    func setNoteStar(profile: ServerProfile, vaultID: String, path: String, starred: Bool, hostID: String?) async throws -> Bool
+    func uploadAttachment(profile: ServerProfile, vaultID: String, fileName: String, mimeType: String?, notePath: String?, data: Data, hostID: String?) async throws -> NativeNoteAttachmentUploadResult
+    func subscribeVaultEvents(profile: ServerProfile, vaultID: String, hostID: String?, onEvent: @escaping @Sendable (NativeVaultEvent) -> Void) async throws
+
+    // PA-458: Backlinks, Local Links, Tags Tree, Index Notes, Daily Note & Git Sync
+    func fetchBacklinks(profile: ServerProfile, vaultID: String, notePath: String, includeUnlinked: Bool, hostID: String?) async throws -> NativeNoteBacklinksSnapshot
+    func fetchLocalLinks(profile: ServerProfile, vaultID: String, notePath: String, hostID: String?) async throws -> NativeNoteLocalLinksSnapshot
+    func fetchVaultTags(profile: ServerProfile, vaultID: String, filterTag: String?, hostID: String?) async throws -> NativeVaultTagsSnapshot
+    func fetchVaultIndexNotes(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> [NativeVaultIndexNote]
+    func openPeriodicNote(profile: ServerProfile, vaultID: String, kind: NativePeriodicNoteKind, date: String, createIfMissing: Bool, timeZone: String?, timezoneOffsetMinutes: Int?, hostID: String?) async throws -> NativePeriodicNoteResult
+    func fetchVaultSyncStatus(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> NativeVaultSyncStatus
+    func triggerVaultSyncNow(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> NativeVaultSyncStatus
+    func setVaultSyncPaused(profile: ServerProfile, vaultID: String, paused: Bool, hostID: String?) async throws -> NativeNoteVault
+    func fetchVaultSyncConflicts(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> NativeVaultSyncConflictsSnapshot
 }
 
 // Private wire DTOs matching `packages/protocol/src/notes.ts` and `notes-tasks.ts`.
@@ -1942,6 +2027,7 @@ private struct NativeVaultInfoDTO: Decodable {
     let pinned: Bool?
     let isGitRepo: Bool?
     let gitBranch: String?
+    let syncStatus: NativeVaultSyncStatusDTO?
 }
 
 private struct NativeVaultListDTO: Decodable {
@@ -1968,7 +2054,11 @@ private struct NativeVaultTreeDTO: Decodable {
 
 private struct NativeIndexNoteItemDTO: Decodable {
     let path: String
+    let title: String?
     let aliases: [String]?
+    let tags: [String]?
+    let isMarkdown: Bool?
+    let mtimeMs: Double?
 }
 
 private struct NativeIndexNotesDTO: Decodable {
@@ -2030,13 +2120,20 @@ private struct NativeAPIErrorEnvelopeDTO: Decodable {
 
 public struct NativeNotesClient: NativeNotesService, Sendable {
     private let transport: HeadlessHTTPTransport
+    private let sseTransport: HeadlessHTTPTransport
     private let cookieProvider: SessionCookieProvider
 
     public init(
         transport: HeadlessHTTPTransport = URLSessionHeadlessTransport(),
+        sseTransport: HeadlessHTTPTransport? = nil,
         cookieProvider: SessionCookieProvider
     ) {
         self.transport = transport
+        self.sseTransport = sseTransport ?? (
+            transport is URLSessionHeadlessTransport
+                ? NativeChatClient.defaultStreamingTransport()
+                : transport
+        )
         self.cookieProvider = cookieProvider
     }
 
@@ -2062,7 +2159,8 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
                 inboxDir: dto.inboxDir ?? "inbox",
                 pinned: dto.pinned ?? false,
                 isGitRepo: dto.isGitRepo ?? false,
-                gitBranch: dto.gitBranch
+                gitBranch: dto.gitBranch,
+                syncStatus: dto.syncStatus?.toDomain()
             )
         }
     }
@@ -2105,8 +2203,9 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
             )
         }
 
-        // Best-effort alias index fetch for Obsidian frontmatter alias wikilink resolution.
+        // Best-effort alias & Quick Switcher index fetch (`GET .../index/notes`).
         var aliasesByPath: [String: [String]] = [:]
+        var indexNotes: [NativeVaultIndexNote] = []
         if let idxReq = NativeNotesRequestBuilder.vaultIndexNotesRequest(
             baseURLString: profile.urlString,
             hostID: hostID,
@@ -2117,10 +2216,23 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
            (200...299).contains(idxHTTP.statusCode),
            let idxDecoded = try? JSONDecoder().decode(NativeIndexNotesDTO.self, from: idxData) {
             for item in idxDecoded.notes {
-                if let safePath = NativeNotesPathPolicy.normalizeSafeVaultPath(item.path),
-                   let aliases = item.aliases, !aliases.isEmpty {
-                    aliasesByPath[safePath] = aliases
+                guard let safePath = NativeNotesPathPolicy.normalizeSafeVaultPath(item.path) else { continue }
+                let cleanAliases = (item.aliases ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                if !cleanAliases.isEmpty {
+                    aliasesByPath[safePath] = cleanAliases
                 }
+                let cleanTitle = (item.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? item.title!
+                    : NativeNotesPathPolicy.displayTitle(for: safePath)
+                let cleanTags = (item.tags ?? []).compactMap(NativeTagTreeBuilder.normalizeTag)
+                indexNotes.append(NativeVaultIndexNote(
+                    path: safePath,
+                    title: cleanTitle,
+                    aliases: cleanAliases,
+                    tags: cleanTags,
+                    isMarkdown: item.isMarkdown ?? NativeNotesPathPolicy.isMarkdownPath(safePath),
+                    mtimeMs: item.mtimeMs ?? 0
+                ))
             }
         }
 
@@ -2131,12 +2243,14 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
             inboxDir: decoded.vault.inboxDir ?? "inbox",
             pinned: decoded.vault.pinned ?? false,
             isGitRepo: decoded.vault.isGitRepo ?? false,
-            gitBranch: decoded.vault.gitBranch
+            gitBranch: decoded.vault.gitBranch,
+            syncStatus: decoded.vault.syncStatus?.toDomain()
         )
         return NativeVaultTreeSnapshot(
             vault: vault,
             entries: entries,
             aliasesByPath: aliasesByPath,
+            indexNotes: indexNotes,
             truncated: decoded.truncated ?? false,
             isOfflineFallback: false
         )
@@ -2332,6 +2446,72 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
         }
     }
 
+    // MARK: - Internal HTTP Helpers (Shared with NativeNotesLifecycleAndSSE)
+
+    func authContextInternal(for profile: ServerProfile) async throws -> (OriginGuard, String) {
+        try await authContext(for: profile)
+    }
+
+    func performInternal(
+        _ request: URLRequest,
+        originGuard: OriginGuard
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await perform(request, originGuard: originGuard)
+    }
+
+    func performUploadInternal(
+        _ request: URLRequest,
+        originGuard: OriginGuard
+    ) async throws -> (Data, HTTPURLResponse) {
+        do {
+            return try await sseTransport.data(for: request, originGuard: originGuard)
+        } catch let err as HeadlessClientError {
+            switch err {
+            case .crossOriginRedirectRefused:
+                throw NativeNotesError.crossOriginRedirectRefused
+            case .signedOut:
+                throw NativeNotesError.unauthorized
+            default:
+                throw NativeNotesError.offline(err.localizedDescription)
+            }
+        } catch {
+            throw NativeNotesError.offline(error.localizedDescription)
+        }
+    }
+
+    func streamSSEInternal(
+        _ request: URLRequest,
+        originGuard: OriginGuard,
+        maxBytes: Int,
+        onLine: @Sendable (String) -> Bool
+    ) async throws -> HTTPURLResponse {
+        do {
+            return try await sseTransport.streamSSE(
+                for: request,
+                originGuard: originGuard,
+                maxBytes: maxBytes,
+                onLine: onLine
+            )
+        } catch let err as HeadlessClientError {
+            switch err {
+            case .crossOriginRedirectRefused:
+                throw NativeNotesError.crossOriginRedirectRefused
+            case .signedOut:
+                throw NativeNotesError.unauthorized
+            default:
+                throw NativeNotesError.offline(err.localizedDescription)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw NativeNotesError.offline(error.localizedDescription)
+        }
+    }
+
+    func checkStatusInternal(_ statusCode: Int, data: Data) throws {
+        try checkStatus(statusCode, data: data)
+    }
+
     // MARK: - Private HTTP Helpers
 
     private func authContext(for profile: ServerProfile) async throws -> (OriginGuard, String) {
@@ -2399,42 +2579,108 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
 /// - **`.obsidian/` no-write/no-read**: strictly blocks `.obsidian/` and `.git/` paths.
 @MainActor
 public final class NativeNotesBrowserStore: ObservableObject {
-    @Published public private(set) var activeVault: NativeNoteVault?
-    @Published public private(set) var entries: [NativeVaultTreeEntry] = []
-    @Published public private(set) var treeNodes: [NativeVaultTreeNode] = []
-    @Published public private(set) var aliasesByPath: [String: [String]] = [:]
-    @Published public private(set) var activeDocument: NativeNoteDocument?
-    @Published public private(set) var navigationBackstack: [String] = []
-    @Published public private(set) var activeHeadingAnchor: String?
+    @Published public internal(set) var activeVault: NativeNoteVault?
+    @Published public internal(set) var entries: [NativeVaultTreeEntry] = []
+    @Published public internal(set) var treeNodes: [NativeVaultTreeNode] = []
+    @Published public internal(set) var aliasesByPath: [String: [String]] = [:]
+    @Published public internal(set) var activeDocument: NativeNoteDocument?
+    @Published public internal(set) var navHistory: NativeNoteNavHistory = .empty
+    @Published public internal(set) var navigationBackstack: [String] = []
+    @Published public internal(set) var navigationForwardStack: [String] = []
+    @Published public internal(set) var activeHeadingAnchor: String?
+    /// Strictly memory-only cache of pre-fetched Markdown bodies for nested `![[Other Note]]` embeds (`PA-457`).
+    @Published public internal(set) var embeddedNoteContents: [String: String] = [:]
+    @Published public internal(set) var failedEmbeddedNotePaths: Set<String> = []
+    /// Tracks connectivity state of the most recent embed prefetch so failed embeds retry on reconnect (`PA-457`).
+    internal var lastEmbedLoadOnline: Bool?
 
     @Published public var searchQuery: String = ""
-    @Published public private(set) var onlineSearchResults: [NativeNoteSearchResult] = []
-    @Published public private(set) var isSearchingOnline: Bool = false
+    @Published public internal(set) var onlineSearchResults: [NativeNoteSearchResult] = []
+    @Published public internal(set) var isSearchingOnline: Bool = false
 
     @Published public var quickAppendDraft: String = ""
-    @Published public private(set) var isAppendingQuickNote: Bool = false
-    @Published public private(set) var inFlightCheckboxLines: Set<Int> = []
+    @Published public internal(set) var isAppendingQuickNote: Bool = false
+    @Published public internal(set) var inFlightCheckboxLines: Set<Int> = []
 
-    @Published public private(set) var isLoadingTree: Bool = false
-    @Published public private(set) var isLoadingNote: Bool = false
-    @Published public private(set) var isOfflineMode: Bool = false
-    @Published public private(set) var conflictBannerMessage: String?
-    @Published public private(set) var statusBannerMessage: String?
-    @Published public private(set) var errorMessage: String?
-    @Published public private(set) var isLocked: Bool = false
-    @Published public private(set) var isAuthenticated: Bool = true
+    @Published public internal(set) var isLoadingTree: Bool = false
+    @Published public internal(set) var isLoadingNote: Bool = false
+    @Published public internal(set) var isOfflineMode: Bool = false
+    @Published public internal(set) var isTreeTruncated: Bool = false
+    @Published public internal(set) var conflictBannerMessage: String?
+    @Published public internal(set) var statusBannerMessage: String?
+    @Published public internal(set) var errorMessage: String?
+    @Published public internal(set) var isLocked: Bool = false
+    @Published public internal(set) var isAuthenticated: Bool = true
     /// Monotonic token bumped when an external launcher (such as Global Search `PA-399`)
     /// requests re-opening a note path so repeated taps on the same search hit reliably
     /// re-open the note even when the vault target ID is unchanged.
-    @Published public private(set) var openNoteRequestNonce: UInt64 = 0
+    @Published public internal(set) var openNoteRequestNonce: UInt64 = 0
+
+    // PA-456: File/Folder CRUD, Pin/Star Filter, Trash, Attachment Upload & Vault SSE state (all strictly memory-only)
+    @Published public internal(set) var treeFilter: NativeVaultTreeFilter = .all
+    @Published public internal(set) var isMutatingVault: Bool = false
+    @Published public internal(set) var undoToast: NativeVaultUndoToast?
+    @Published public internal(set) var trashEntries: [NativeTrashEntry] = []
+    @Published public internal(set) var isLoadingTrash: Bool = false
+    @Published public internal(set) var trashErrorMessage: String?
+    @Published public internal(set) var isUploadingAttachment: Bool = false
+    @Published public internal(set) var sseState: NativeVaultSSEState = .disconnected
+    @Published public internal(set) var remoteUpdateNotice: NativeRemoteNoteUpdateNotice?
+    @Published public internal(set) var isLoadingRemoteCompare: Bool = false
+
+    // PA-458: Backlinks, Tags Tree, Quick Switcher, Daily Note & Git Sync (all strictly memory-only)
+    @Published public internal(set) var sidebarMode: NativeNotesSidebarMode = .files
+    @Published public internal(set) var backlinksSnapshot: NativeNoteBacklinksSnapshot?
+    @Published public internal(set) var localLinksSnapshot: NativeNoteLocalLinksSnapshot?
+    @Published public internal(set) var isLoadingBacklinks: Bool = false
+    @Published public internal(set) var backlinksErrorMessage: String?
+    @Published public internal(set) var activeScrollTargetLine: Int?
+    @Published public internal(set) var scrollTargetNonce: UInt64 = 0
+
+    @Published public internal(set) var vaultTags: [NativeVaultTagItem] = []
+    @Published public var tagFilterQuery: String = ""
+    @Published public internal(set) var tagSortMode: NativeTagSortMode = .count
+    @Published public internal(set) var selectedTagFilter: String?
+    @Published public internal(set) var selectedTagMatchingPaths: [String] = []
+    @Published public internal(set) var isLoadingTags: Bool = false
+    @Published public internal(set) var isLoadingTagMatches: Bool = false
+    @Published public internal(set) var tagsErrorMessage: String?
+
+    @Published public internal(set) var vaultIndexNotes: [NativeVaultIndexNote] = []
+    @Published public internal(set) var isLoadingIndexNotes: Bool = false
+    @Published public internal(set) var recentNotePaths: [String] = []
+
+    @Published public internal(set) var isOpeningDailyNote: Bool = false
+    var pendingDailyNoteVaultKey: String?
+
+    @Published public internal(set) var syncStatus: NativeVaultSyncStatus?
+    @Published public internal(set) var syncConflicts: NativeVaultSyncConflictsSnapshot?
+    @Published public internal(set) var isLoadingSyncStatus: Bool = false
+    @Published public internal(set) var isSyncingVault: Bool = false
+    @Published public internal(set) var isUpdatingSyncPause: Bool = false
+    @Published public internal(set) var isLoadingSyncConflicts: Bool = false
+    @Published public internal(set) var syncActionError: String?
 
     public var onUnauthorized: (@MainActor () -> Void)?
+    public var isActiveNoteDirtyProvider: (@MainActor (_ vaultID: String, _ hostID: String?, _ path: String) -> Bool)?
+    public var onCleanActiveNoteReloaded: (@MainActor (_ document: NativeNoteDocument) -> Void)?
+    public var onRemotePathRenamed: (@MainActor (_ vaultID: String, _ hostID: String?, _ fromPath: String, _ toPath: String) -> Void)?
+    public var onRemotePathDeleted: (@MainActor (_ vaultID: String, _ hostID: String?, _ deletedPath: String) -> Void)?
+    public var onRemoteAnnotationsChanged: (@MainActor (_ vaultID: String, _ hostID: String?, _ path: String) -> Void)?
 
-    private let service: NativeNotesService
-    private let offlineCache: OfflineNotesCache
-    private var stateGeneration: UInt64 = 0
-    private var noteLoadToken: UInt64 = 0
-    private var searchTask: Task<Void, Never>?
+    let service: NativeNotesService
+    let offlineCache: OfflineNotesCache
+    var stateGeneration: UInt64 = 0
+    var noteLoadToken: UInt64 = 0
+    var searchTask: Task<Void, Never>?
+    var sseGeneration: UInt64 = 0
+    /// Strictly in-memory set of `(serverID|hostID|vaultID)` scopes that have established
+    /// an SSE connection in this session. Persists across `stopVaultEvents()` (backgrounding,
+    /// sleep, hide, offline) so re-subscribing reconciles edits missed while SSE was down,
+    /// and wipes immediately on `clearAll()` (App Lock, logout, server switch/delete, 401).
+    var sseConnectedVaultKeys: Set<String> = []
+    var sseTask: Task<Void, Never>?
+    var sseTreeRefreshTask: Task<Void, Never>?
 
     public init(
         service: NativeNotesService,
@@ -2503,12 +2749,18 @@ public final class NativeNotesBrowserStore: ObservableObject {
     }
 
     public var canNavigateBack: Bool {
-        !navigationBackstack.isEmpty
+        navHistory.canGoBack
+    }
+
+    public var canNavigateForward: Bool {
+        navHistory.canGoForward
     }
 
     // MARK: - Lifecycle & App Lock Wipes
 
     public func clearAll() {
+        stopVaultEvents()
+        sseConnectedVaultKeys.removeAll()
         stateGeneration &+= 1
         noteLoadToken &+= 1
         searchTask?.cancel()
@@ -2518,8 +2770,13 @@ public final class NativeNotesBrowserStore: ObservableObject {
         treeNodes = []
         aliasesByPath = [:]
         activeDocument = nil
+        navHistory = .empty
         navigationBackstack = []
+        navigationForwardStack = []
         activeHeadingAnchor = nil
+        embeddedNoteContents = [:]
+        failedEmbeddedNotePaths = []
+        lastEmbedLoadOnline = nil
         searchQuery = ""
         onlineSearchResults = []
         isSearchingOnline = false
@@ -2529,10 +2786,47 @@ public final class NativeNotesBrowserStore: ObservableObject {
         isLoadingTree = false
         isLoadingNote = false
         isOfflineMode = false
+        isTreeTruncated = false
         conflictBannerMessage = nil
         statusBannerMessage = nil
         errorMessage = nil
         openNoteRequestNonce = 0
+        treeFilter = .all
+        isMutatingVault = false
+        undoToast = nil
+        trashEntries = []
+        isLoadingTrash = false
+        trashErrorMessage = nil
+        isUploadingAttachment = false
+        remoteUpdateNotice = nil
+        isLoadingRemoteCompare = false
+        sidebarMode = .files
+        backlinksSnapshot = nil
+        localLinksSnapshot = nil
+        isLoadingBacklinks = false
+        backlinksErrorMessage = nil
+        activeScrollTargetLine = nil
+        scrollTargetNonce = 0
+        vaultTags = []
+        tagFilterQuery = ""
+        tagSortMode = .count
+        selectedTagFilter = nil
+        selectedTagMatchingPaths = []
+        isLoadingTags = false
+        isLoadingTagMatches = false
+        tagsErrorMessage = nil
+        vaultIndexNotes = []
+        isLoadingIndexNotes = false
+        recentNotePaths = []
+        isOpeningDailyNote = false
+        pendingDailyNoteVaultKey = nil
+        syncStatus = nil
+        syncConflicts = nil
+        isLoadingSyncStatus = false
+        isSyncingVault = false
+        isUpdatingSyncPause = false
+        isLoadingSyncConflicts = false
+        syncActionError = nil
     }
 
     public func setLocked(_ locked: Bool) {
@@ -2604,6 +2898,33 @@ public final class NativeNotesBrowserStore: ObservableObject {
         persistToOptInCacheIfEnabled(current, profile: profile)
     }
 
+    /// Synchronizes an in-memory Knowledge Studio mastery update (`PA-459`) back into
+    /// `activeDocument` so subsequent saves/edits carry the server's updated `version`.
+    public func applyMasteryUpdate(
+        vaultID: String,
+        hostID: String?,
+        path: String,
+        version: String,
+        mastery: Int,
+        lastReviewed: String?,
+        nextReview: String?,
+        profile: ServerProfile
+    ) {
+        guard !isLocked,
+              var current = activeDocument,
+              current.vaultID == vaultID,
+              current.hostID == hostID,
+              current.path == path else {
+            return
+        }
+        current.version = version
+        current.mastery = mastery
+        current.lastReviewed = lastReviewed
+        current.nextReview = nextReview
+        activeDocument = current
+        persistToOptInCacheIfEnabled(current, profile: profile)
+    }
+
     // MARK: - Open Vault & Load Tree (Online with Seamless Offline Fallback)
 
     public func openVault(
@@ -2625,13 +2946,39 @@ public final class NativeNotesBrowserStore: ObservableObject {
         errorMessage = nil
         conflictBannerMessage = nil
         statusBannerMessage = nil
+        navHistory = .empty
         navigationBackstack = []
+        navigationForwardStack = []
 
         if activeVault?.vaultID != vaultID || activeVault?.hostID != hostID {
+            stopVaultEvents()
             activeDocument = nil
+            embeddedNoteContents = [:]
+            failedEmbeddedNotePaths = []
+            lastEmbedLoadOnline = nil
             entries = []
             treeNodes = []
             aliasesByPath = [:]
+            treeFilter = .all
+            undoToast = nil
+            trashEntries = []
+            trashErrorMessage = nil
+            remoteUpdateNotice = nil
+            sidebarMode = .files
+            backlinksSnapshot = nil
+            localLinksSnapshot = nil
+            backlinksErrorMessage = nil
+            activeScrollTargetLine = nil
+            vaultTags = []
+            tagFilterQuery = ""
+            selectedTagFilter = nil
+            selectedTagMatchingPaths = []
+            tagsErrorMessage = nil
+            vaultIndexNotes = []
+            recentNotePaths = []
+            syncStatus = nil
+            syncConflicts = nil
+            syncActionError = nil
         }
 
         activeVault = NativeNoteVault(
@@ -2666,7 +3013,17 @@ public final class NativeNotesBrowserStore: ObservableObject {
             entries = snapshot.entries
             treeNodes = NativeVaultTreeBuilder.buildTree(from: snapshot.entries)
             aliasesByPath = snapshot.aliasesByPath
+            vaultIndexNotes = snapshot.indexNotes.isEmpty
+                ? NativeNotesFuzzyMatcher.syntheticIndexNotes(from: snapshot.entries, aliasesByPath: snapshot.aliasesByPath)
+                : snapshot.indexNotes
+            if let snapshotSync = snapshot.vault.syncStatus {
+                syncStatus = snapshotSync
+            } else if !snapshot.vault.isGitRepo {
+                syncStatus = nil
+                syncConflicts = nil
+            }
             isOfflineMode = false
+            isTreeTruncated = snapshot.truncated
             isLoadingTree = false
 
             if let initialNotePath {
@@ -2712,11 +3069,16 @@ public final class NativeNotesBrowserStore: ObservableObject {
             return
         }
 
-        if pushHistory, let currentPath = activeDocument?.path, currentPath != cleanPath {
-            navigationBackstack.append(currentPath)
-            if navigationBackstack.count > 30 {
-                navigationBackstack.removeFirst()
+        if pushHistory {
+            if navHistory.isEmpty, let currentPath = activeDocument?.path, currentPath != cleanPath {
+                navHistory = NativeNoteNavHistory.single(currentPath).pushing(cleanPath)
+            } else {
+                navHistory = navHistory.pushing(cleanPath)
             }
+            syncLegacyNavigationStacks()
+        } else if navHistory.isEmpty {
+            navHistory = NativeNoteNavHistory.single(cleanPath)
+            syncLegacyNavigationStacks()
         }
 
         let startGen = stateGeneration
@@ -2726,12 +3088,17 @@ public final class NativeNotesBrowserStore: ObservableObject {
         errorMessage = nil
         conflictBannerMessage = nil
         activeHeadingAnchor = headingAnchor.map(NativeWikilinkResolver.headingSlug)
+        activeScrollTargetLine = nil
+        backlinksSnapshot = nil
+        localLinksSnapshot = nil
+        backlinksErrorMessage = nil
 
         // Show opt-in cached copy immediately if available while refreshing online.
         let serverID = profile.id.uuidString.lowercased()
         let cachedFallback = findCachedNote(serverID: serverID, hostID: vault.hostID, vaultID: vault.vaultID, path: cleanPath)
         if let cachedFallback, !isOnline {
             activeDocument = makeDocument(from: cachedFallback)
+            recordRecentNotePath(cleanPath)
             isOfflineMode = true
             isLoadingNote = false
             return
@@ -2759,6 +3126,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
             )
             guard !isLocked, stateGeneration == startGen, noteLoadToken == myToken else { return }
             activeDocument = doc
+            recordRecentNotePath(doc.path)
             isOfflineMode = false
             isLoadingNote = false
             persistToOptInCacheIfEnabled(doc, profile: profile)
@@ -2782,8 +3150,10 @@ public final class NativeNotesBrowserStore: ObservableObject {
     }
 
     public func navigateBack(profile: ServerProfile?, isOnline: Bool = true) async {
-        guard !isLocked, let prevPath = navigationBackstack.popLast() else { return }
-        await openNote(profile: profile, path: prevPath, pushHistory: false, isOnline: isOnline)
+        guard !isLocked, let step = navHistory.stepping(-1) else { return }
+        navHistory = step.history
+        syncLegacyNavigationStacks()
+        await openNote(profile: profile, path: step.path, pushHistory: false, isOnline: isOnline)
     }
 
     /// Resolves a tapped `[[wikilink]]` inside the currently open note.
@@ -3140,6 +3510,11 @@ public final class NativeNotesBrowserStore: ObservableObject {
             track: cached.track,
             trackTitle: cached.trackTitle
         )
+    }
+
+    /// Internal bridge so `NativeNotesLifecycleAndSSE` can reuse opt-in offline caching.
+    func persistToOptInCacheIfEnabledInternal(_ doc: NativeNoteDocument, profile: ServerProfile) {
+        persistToOptInCacheIfEnabled(doc, profile: profile)
     }
 
     /// Persists an opened Markdown note to `OfflineNotesCache` STRICTLY when

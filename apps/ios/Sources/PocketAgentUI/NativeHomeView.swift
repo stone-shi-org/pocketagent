@@ -3,13 +3,13 @@ import PocketAgentCore
 import SwiftUI
 import UIKit
 
-/// Pure SwiftUI `NavigationSplitView` Home / Fleet & Sessions browser (PA-361).
+/// Pure SwiftUI `NavigationSplitView` Home / Fleet & Sessions browser (PA-361, PA-449).
 ///
 /// Renders immediately on cold launch (zero WebView wait) with a persistent sidebar
-/// on iPad and native push stack on iPhone. Tapping structured coding sessions or
-/// Pocket Agent chats opens `NativeChatView` inline; tapping PTY terminals, Notes
-/// vaults, or "Full View" transitions instantaneously into the silently pre-warmed
-/// `WKWebView`.
+/// on compact/narrow iPad and native push stack on iPhone. Tapping structured coding
+/// sessions, saved conversations, or Pocket Agent chats opens `IOSSharedChatHostView`
+/// (`MacNativeChatView`) inline; tapping PTY terminals, Notes vaults, or "Full Web"
+/// transitions into native Terminal/Notes or the silently pre-warmed `WKWebView`.
 public struct NativeHomeView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
@@ -21,6 +21,7 @@ public struct NativeHomeView: View {
     @ObservedObject public var notesStore: NativeNotesBrowserStore
     @ObservedObject public var noteEditorStore: NativeNoteEditorStore
     @ObservedObject public var annotationsStore: NativeAnnotationsStore
+    @ObservedObject public var pendingPdfInkStore: NativePendingPdfInkSessionStore
     @ObservedObject public var docWorkspacesStore: NativeDocWorkspacesStore
     @ObservedObject public var terminalStore: NativeTerminalStore
     @ObservedObject public var pairedTerminalStore: NativeTerminalStore
@@ -35,9 +36,12 @@ public struct NativeHomeView: View {
     public let profile: ServerProfile
     public let launcherService: NativeSessionLauncherService
     public let isMultiWindowSupported: Bool
-    public let scrollMemory: NativeChatScrollMemory?
+    public let isManagedByTabPool: Bool
+    public let scrollMemory: NativeChatScrollMemory
     public let shouldKeepChatStreamOnDisappear: ((String) -> Bool)?
     public let shouldKeepTerminalConnectionOnDisappear: ((String) -> Bool)?
+    public let onDraftDidBecomeNonEmpty: ((String) -> Void)?
+    public let onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)?
     public let onOpenWebRoute: (String, WebViewHandoffReason) -> Void
     public let onOpenInNewWindow: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
@@ -57,6 +61,7 @@ public struct NativeHomeView: View {
     public let onOpenCommandPalette: () -> Void
     public let onOpenGlobalSearch: (String?) -> Void
     public let onOpenVoiceMode: () -> Void
+    public let onOpenMeetingRecorder: ((String?) -> Void)?
     public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
     public let onOpenImportTriage: (String, String, String?) -> Void
     public let onAskVaultAI: (String, String, String?) -> Void
@@ -68,6 +73,10 @@ public struct NativeHomeView: View {
     @State private var expandedApprovalIDs: Set<String> = []
     @State private var isScheduledChatsExpanded = false
     @State private var showingDiscardNoteDraftAlert = false
+    @State private var isSchedulingRateLimitContinue = false
+    @State private var rateLimitScheduledSuccess = false
+    @State private var isCancellingWakeTimer = false
+    @State private var isUpdatingDocWorkspace = false
 
     public init(
         profileStore: ServerStore,
@@ -78,6 +87,7 @@ public struct NativeHomeView: View {
         notesStore: NativeNotesBrowserStore,
         noteEditorStore: NativeNoteEditorStore,
         annotationsStore: NativeAnnotationsStore,
+        pendingPdfInkStore: NativePendingPdfInkSessionStore = NativePendingPdfInkSessionStore(),
         docWorkspacesStore: NativeDocWorkspacesStore,
         terminalStore: NativeTerminalStore,
         pairedTerminalStore: NativeTerminalStore,
@@ -90,9 +100,12 @@ public struct NativeHomeView: View {
         profile: ServerProfile,
         launcherService: NativeSessionLauncherService,
         isMultiWindowSupported: Bool,
-        scrollMemory: NativeChatScrollMemory? = nil,
+        isManagedByTabPool: Bool = false,
+        scrollMemory: NativeChatScrollMemory = NativeChatScrollMemory(),
         shouldKeepChatStreamOnDisappear: ((String) -> Bool)? = nil,
         shouldKeepTerminalConnectionOnDisappear: ((String) -> Bool)? = nil,
+        onDraftDidBecomeNonEmpty: ((String) -> Void)? = nil,
+        onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)? = nil,
         onOpenWebRoute: @escaping (String, WebViewHandoffReason) -> Void,
         onOpenInNewWindow: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
@@ -112,6 +125,7 @@ public struct NativeHomeView: View {
         onOpenCommandPalette: @escaping () -> Void,
         onOpenGlobalSearch: @escaping (String?) -> Void = { _ in },
         onOpenVoiceMode: @escaping () -> Void,
+        onOpenMeetingRecorder: ((String?) -> Void)? = nil,
         onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void = { _, _, _, _ in },
         onOpenImportTriage: @escaping (String, String, String?) -> Void = { _, _, _ in },
         onAskVaultAI: @escaping (String, String, String?) -> Void = { _, _, _ in },
@@ -125,6 +139,7 @@ public struct NativeHomeView: View {
         self.notesStore = notesStore
         self.noteEditorStore = noteEditorStore
         self.annotationsStore = annotationsStore
+        self.pendingPdfInkStore = pendingPdfInkStore
         self.docWorkspacesStore = docWorkspacesStore
         self.terminalStore = terminalStore
         self.pairedTerminalStore = pairedTerminalStore
@@ -137,9 +152,12 @@ public struct NativeHomeView: View {
         self.profile = profile
         self.launcherService = launcherService
         self.isMultiWindowSupported = isMultiWindowSupported
+        self.isManagedByTabPool = isManagedByTabPool
         self.scrollMemory = scrollMemory
         self.shouldKeepChatStreamOnDisappear = shouldKeepChatStreamOnDisappear
         self.shouldKeepTerminalConnectionOnDisappear = shouldKeepTerminalConnectionOnDisappear
+        self.onDraftDidBecomeNonEmpty = onDraftDidBecomeNonEmpty
+        self.onSessionResumed = onSessionResumed
         self.onOpenWebRoute = onOpenWebRoute
         self.onOpenInNewWindow = onOpenInNewWindow
         self.onOpenDiffViewer = onOpenDiffViewer
@@ -159,6 +177,7 @@ public struct NativeHomeView: View {
         self.onOpenCommandPalette = onOpenCommandPalette
         self.onOpenGlobalSearch = onOpenGlobalSearch
         self.onOpenVoiceMode = onOpenVoiceMode
+        self.onOpenMeetingRecorder = onOpenMeetingRecorder
         self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onOpenImportTriage = onOpenImportTriage
         self.onAskVaultAI = onAskVaultAI
@@ -265,10 +284,25 @@ public struct NativeHomeView: View {
                 hostLabel: homeStore.selectedHostLabel
             )
         }
+        .onChange(of: profile.kind) { _, newKind in
+            guard !appLock.isLocked, newKind == .hub else { return }
+            Task {
+                if homeStore.hosts.isEmpty && !homeStore.isLoading {
+                    await homeStore.refresh(for: profile)
+                }
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+                await docWorkspacesStore.refreshWorkspaces(
+                    profile: profile,
+                    hostID: homeStore.selectedHostID,
+                    hostLabel: homeStore.selectedHostLabel
+                )
+            }
+        }
         .onChange(of: homeStore.selectedHostID) { _, newHostID in
             noteEditorStore.handleHostChanged(newHostID)
             guard !appLock.isLocked, profile.kind == .hub else { return }
             Task {
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
                 await docWorkspacesStore.refreshWorkspaces(
                     profile: profile,
                     hostID: newHostID,
@@ -281,9 +315,16 @@ public struct NativeHomeView: View {
                 sessionPendingStop = nil
                 showingDiscardNoteDraftAlert = false
                 expandedApprovalIDs.removeAll()
+                isSchedulingRateLimitContinue = false
+                rateLimitScheduledSuccess = false
+                isCancellingWakeTimer = false
+                isUpdatingDocWorkspace = false
                 usageStore.clearAll()
                 docWorkspacesStore.clearAll()
             }
+        }
+        .onChange(of: router.selectedTarget?.id) { _, _ in
+            rateLimitScheduledSuccess = false
         }
     }
 
@@ -378,7 +419,7 @@ public struct NativeHomeView: View {
                 pendingApprovalsSection
             }
 
-            if profile.kind == .hub && homeStore.hosts.count > 1 {
+            if profile.kind == .hub && !homeStore.hosts.isEmpty {
                 hostsSection
             }
 
@@ -2084,6 +2125,7 @@ public struct NativeHomeView: View {
                     notesStore: notesStore,
                     editorStore: noteEditorStore,
                     annotationsStore: annotationsStore,
+                    pendingPdfInkStore: pendingPdfInkStore,
                     appLock: appLock,
                     profile: profile,
                     vaultID: vaultID,
@@ -2162,6 +2204,12 @@ public struct NativeHomeView: View {
                     profile: profile,
                     context: termContext,
                     launcherService: launcherService,
+                    infoTabContent: { isSheet in
+                        AnyView(inspectorInfoTabView(for: target, context: termContext, isSheet: isSheet))
+                    },
+                    onPerformDeferredInspectorAction: { action in
+                        executeDeferredInspectorAction(action)
+                    },
                     onAskAgent: onAskAgentFromInspector,
                     onOpenWorktreeManager: onOpenWorktreeManager,
                     onOpenWebRoute: onOpenWebRoute,
@@ -2238,6 +2286,12 @@ public struct NativeHomeView: View {
                     profile: profile,
                     context: chatContext,
                     launcherService: launcherService,
+                    infoTabContent: { isSheet in
+                        AnyView(inspectorInfoTabView(for: target, context: chatContext, isSheet: isSheet))
+                    },
+                    onPerformDeferredInspectorAction: { action in
+                        executeDeferredInspectorAction(action)
+                    },
                     onAskAgent: onAskAgentFromInspector,
                     onOpenWorktreeManager: onOpenWorktreeManager,
                     onOpenWebRoute: onOpenWebRoute,
@@ -2249,12 +2303,21 @@ public struct NativeHomeView: View {
                         }
                     }
                 ) {
-                    NativeChatView(
+                    IOSSharedChatHostView(
                         chatStore: chatStore,
+                        usageStore: usageStore,
                         appLock: appLock,
+                        scrollMemory: scrollMemory,
                         profile: profile,
                         target: target,
-                        scrollMemory: scrollMemory,
+                        projects: homeStore.projects,
+                        isManagedByTabPool: isManagedByTabPool,
+                        isTabBarVisible: false,
+                        showsCompactNavigationChrome: true,
+                        isInspectorOpen: inspectorStore.isInspectorOpen,
+                        onDraftDidBecomeNonEmpty: {
+                            onDraftDidBecomeNonEmpty?(target.id)
+                        },
                         shouldKeepStreamOnDisappear: {
                             shouldKeepChatStreamOnDisappear?(target.id) ?? false
                         },
@@ -2262,28 +2325,70 @@ public struct NativeHomeView: View {
                             onOpenWebRoute(hashRoute, .fullWebView)
                         },
                         onOpenDiffViewer: { diffReq in
-                            if horizontalSizeClass == .regular {
-                                inspectorStore.openInspector(
-                                    tab: diffReq.initialTab == .artifacts ? .artifacts : .diff,
-                                    isLocked: appLock.isLocked
-                                )
-                            } else {
-                                onOpenDiffViewer(diffReq)
-                            }
+                            inspectorStore.openInspector(
+                                tab: diffReq.initialTab == .artifacts ? .artifacts : .diff,
+                                isLocked: appLock.isLocked
+                            )
                         },
-                        onOpenFileBrowser: { fileReq in
-                            if horizontalSizeClass == .regular {
-                                inspectorStore.openInspector(tab: .code, isLocked: appLock.isLocked)
-                            } else {
-                                onOpenFileBrowser(fileReq)
-                            }
+                        onOpenFileBrowser: { _ in
+                            inspectorStore.openInspector(tab: .code, isLocked: appLock.isLocked)
                         },
                         onOpenBrowser: onOpenBrowser,
-                        onOpenVoiceMode: onOpenVoiceMode,
-                        onShareRouteQR: onShareRouteQR,
-                        isInspectorOpen: inspectorStore.isInspectorOpen,
+                        onOpenParentChat: { parentChatID in
+                            let parentTarget = FastPathTargetSelection.plannerChat(
+                                chatID: parentChatID,
+                                hostID: target.hostID,
+                                title: "Parent Chat",
+                                workspaceName: chatStore.plannerMetadata?.workspaceName
+                            )
+                            router.selectNativeTarget(parentTarget)
+                        },
+                        onSessionStopped: {
+                            Task { @MainActor in
+                                await homeStore.refresh(for: profile)
+                            }
+                        },
                         onToggleInspector: {
                             inspectorStore.toggleInspector(isLocked: appLock.isLocked)
+                        },
+                        onOpenInspectorInfo: {
+                            inspectorStore.openInspector(tab: .info, isLocked: appLock.isLocked)
+                        },
+                        onOpenChangedFileInInspector: { entry in
+                            inspectorStore.openDiffFile(entry.relPath, isLocked: appLock.isLocked)
+                        },
+                        onOpenArtifacts: {
+                            inspectorStore.openInspector(tab: .artifacts, isLocked: appLock.isLocked)
+                        },
+                        onRequestNewSession: { hostID, cwd in
+                            onOpenNewSession(.codingSession, hostID ?? homeStore.selectedHostID, cwd)
+                        },
+                        onSessionResumed: { oldTargetID, newTarget, prompt, attachmentIDs in
+                            guard !appLock.isLocked else { return }
+                            if let onSessionResumed {
+                                onSessionResumed(oldTargetID, newTarget, prompt, attachmentIDs)
+                            } else {
+                                scrollMemory.clear(targetID: oldTargetID)
+                                chatStore.queueInitialPromptForLaunch(
+                                    prompt,
+                                    profileID: profile.id,
+                                    targetID: newTarget.id,
+                                    attachmentIDs: attachmentIDs
+                                )
+                                router.selectNativeTarget(newTarget)
+                                Task { @MainActor in
+                                    await homeStore.refresh(for: profile)
+                                }
+                            }
+                        },
+                        onOpenVoiceMode: onOpenVoiceMode,
+                        onOpenMeetingRecorder: onOpenMeetingRecorder,
+                        onShareRouteQR: onShareRouteQR,
+                        onToast: onShowToast,
+                        onApprovalResolved: { _ in
+                            Task { @MainActor in
+                                await homeStore.refresh(for: profile)
+                            }
                         },
                         onTurnCompleted: {
                             inspectorStore.notifyAdjacentTurnCompleted(isLocked: appLock.isLocked)
@@ -2294,6 +2399,295 @@ public struct NativeHomeView: View {
             }
         } else {
             detailPlaceholder
+        }
+    }
+
+    // MARK: - Inspector Info Tab & Deferred Actions (iPhone / Compact iPad, PA-449)
+
+    private func inspectorInfoSnapshot(
+        for target: FastPathTargetSelection,
+        context: WorkspaceSplitContext
+    ) -> WorkspaceInspectorInfoSnapshot {
+        guard !appLock.isLocked else { return .empty }
+        let hostID = context.hostID
+        let hostLabel: String? = {
+            if profile.kind == .hub {
+                if let hid = hostID {
+                    return homeStore.hosts.first(where: { $0.id == hid })?.label ?? hid
+                }
+                return homeStore.selectedHostLabel ?? profile.name
+            }
+            return profile.name
+        }()
+
+        switch target {
+        case .codingSession(let sid, let hid, _, _, _, _, _):
+            let fallbackItem = homeStore.sessions.first { $0.sessionID == sid && $0.hostID == hid }
+            let meta = (chatStore.sessionMetadata?.id == sid) ? chatStore.sessionMetadata : nil
+            let isLiveChat = (chatStore.target?.id == target.id)
+            let currentModeLabel = isLiveChat
+                ? (chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID)
+                : meta?.agentMode
+            return WorkspaceInspectorInfoBuilder.buildCodingSessionSnapshot(
+                profile: profile,
+                hostLabel: hostLabel,
+                selectedHostID: hid,
+                session: meta,
+                fallbackSessionItem: fallbackItem,
+                projects: homeStore.projects,
+                availableModels: isLiveChat ? chatStore.availableModels : [],
+                activeModelID: isLiveChat ? chatStore.activeModelID : (meta?.model ?? fallbackItem?.model),
+                currentModeID: isLiveChat ? chatStore.effectiveModeID : meta?.agentMode,
+                currentModeLabel: currentModeLabel,
+                contextUsage: isLiveChat ? chatStore.contextUsage : nil,
+                usageProviders: usageStore.providers,
+                rateLimit: isLiveChat ? chatStore.effectiveRateLimit : meta?.rateLimit,
+                observedSpend: isLiveChat ? chatStore.observedSpendSummary : nil,
+                backgroundTasks: isLiveChat ? chatStore.backgroundTasks : [],
+                diffFiles: inspectorDiffStore.document.files,
+                touchedFiles: isLiveChat ? chatStore.touchedFiles : [],
+                artifactsCount: max(chatStore.artifactsTotalCount, inspectorDiffStore.artifacts.count),
+                primaryArtifactsCount: chatStore.primaryArtifactCount,
+                artifactsSupported: chatStore.artifactsSupported || inspectorDiffStore.artifactsSupported,
+                sharedBrowser: isLiveChat ? chatStore.sharedBrowser : nil,
+                sessionStatusLabel: isLiveChat ? chatStore.sessionStatusBadge.label : nil
+            )
+
+        case .plannerChat(let cid, let hid, _, _, _):
+            let fallbackItem = homeStore.plannerChats.first { $0.chatID == cid && $0.hostID == hid }
+            let meta = (chatStore.plannerMetadata?.id == cid) ? chatStore.plannerMetadata : nil
+            let isLiveChat = (chatStore.target?.id == target.id)
+            return WorkspaceInspectorInfoBuilder.buildPlannerChatSnapshot(
+                profile: profile,
+                hostLabel: hostLabel,
+                selectedHostID: hid,
+                planner: meta,
+                fallbackPlannerItem: fallbackItem,
+                availableModels: isLiveChat ? chatStore.availableModels : [],
+                activeModelID: isLiveChat ? chatStore.activeModelID : (meta?.lastModelId ?? fallbackItem?.lastModelID),
+                attachedDocWorkspace: isLiveChat ? chatStore.attachedDocWorkspace : nil,
+                attachedDocWorkspaceFileCount: isLiveChat ? chatStore.attachedDocWorkspaceFileCount : 0,
+                docWorkspaces: isLiveChat ? chatStore.docWorkspaces : [],
+                artifactsCount: max(chatStore.artifactsTotalCount, inspectorDiffStore.artifacts.count),
+                geminiLiveStatus: isLiveChat ? chatStore.geminiLiveStatus : .default,
+                contextUsage: isLiveChat ? chatStore.contextUsage : nil,
+                usageProviders: usageStore.providers,
+                observedSpend: isLiveChat ? chatStore.observedSpendSummary : nil,
+                backgroundTasks: isLiveChat ? chatStore.backgroundTasks : [],
+                sharedBrowser: isLiveChat ? chatStore.sharedBrowser : nil,
+                sessionStatusLabel: isLiveChat ? chatStore.sessionStatusBadge.label : nil
+            )
+
+        case .conversation(_, let hid, _, _, _):
+            let isLiveChat = (chatStore.target?.id == target.id)
+            return WorkspaceInspectorInfoBuilder.buildCodingSessionSnapshot(
+                profile: profile,
+                hostLabel: hostLabel,
+                selectedHostID: hid,
+                session: isLiveChat ? chatStore.sessionMetadata : nil,
+                fallbackSessionItem: nil,
+                projects: homeStore.projects,
+                availableModels: isLiveChat ? chatStore.availableModels : [],
+                activeModelID: isLiveChat ? chatStore.activeModelID : nil,
+                currentModeID: isLiveChat ? chatStore.effectiveModeID : nil,
+                currentModeLabel: isLiveChat ? (chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID) : nil,
+                contextUsage: isLiveChat ? chatStore.contextUsage : nil,
+                usageProviders: usageStore.providers,
+                rateLimit: isLiveChat ? chatStore.effectiveRateLimit : nil,
+                observedSpend: isLiveChat ? chatStore.observedSpendSummary : nil,
+                backgroundTasks: [],
+                diffFiles: inspectorDiffStore.document.files,
+                touchedFiles: isLiveChat ? chatStore.touchedFiles : [],
+                artifactsCount: inspectorDiffStore.artifacts.count,
+                primaryArtifactsCount: inspectorDiffStore.artifacts.filter { !$0.scratch }.count,
+                artifactsSupported: inspectorDiffStore.artifactsSupported,
+                sharedBrowser: nil,
+                sessionStatusLabel: "Saved"
+            )
+
+        case .terminalSession(let sid, let hid, _, _, _, _, _, _):
+            let fallbackItem = (homeStore.shells + homeStore.sessions).first {
+                $0.sessionID == sid && $0.hostID == hid
+            }
+            return WorkspaceInspectorInfoBuilder.buildCodingSessionSnapshot(
+                profile: profile,
+                hostLabel: hostLabel,
+                selectedHostID: hid,
+                session: nil,
+                fallbackSessionItem: fallbackItem,
+                projects: homeStore.projects,
+                availableModels: [],
+                activeModelID: fallbackItem?.model,
+                currentModeID: nil,
+                currentModeLabel: nil,
+                contextUsage: nil,
+                usageProviders: usageStore.providers,
+                rateLimit: nil,
+                observedSpend: nil,
+                backgroundTasks: [],
+                diffFiles: inspectorDiffStore.document.files,
+                touchedFiles: [],
+                artifactsCount: inspectorDiffStore.artifacts.count,
+                primaryArtifactsCount: inspectorDiffStore.artifacts.filter { !$0.scratch }.count,
+                artifactsSupported: inspectorDiffStore.artifactsSupported,
+                sharedBrowser: nil,
+                sessionStatusLabel: terminalStore.isSessionAlive ? "Running" : "Exited"
+            )
+
+        case .notesVault, .docWorkspace:
+            return .empty
+        }
+    }
+
+    private func inspectorInfoTabView(
+        for target: FastPathTargetSelection,
+        context: WorkspaceSplitContext,
+        isSheet: Bool
+    ) -> some View {
+        let isLiveActiveChat = chatStore.target?.id == target.id
+        let hostBadgeLabel = HostColorTagResolver.resolveBadge(for: profile, hostID: context.hostID)?.label
+            ?? homeStore.selectedHostLabel
+        return IPadWorkspaceInspectorInfoView(
+            snapshot: inspectorInfoSnapshot(for: target, context: context),
+            isLoading: isLiveActiveChat && chatStore.isLoadingHistory,
+            isLocked: appLock.isLocked,
+            availableModes: isLiveActiveChat ? chatStore.availableModes : [],
+            currentModeID: isLiveActiveChat ? chatStore.effectiveModeID : nil,
+            currentModeLabel: isLiveActiveChat ? (chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID) : nil,
+            canChangeMode: isLiveActiveChat && chatStore.isConnectedStream && chatStore.sessionIsLive,
+            skipPermissionsEnabled: chatStore.sessionMetadata?.skipPermissionsEnabled == true,
+            isSchedulingRateLimitContinue: isSchedulingRateLimitContinue || chatStore.isSchedulingRateLimitContinue,
+            rateLimitScheduledSuccess: rateLimitScheduledSuccess,
+            isCancellingWakeTimer: isCancellingWakeTimer || chatStore.isCancellingWakeTimer,
+            isUpdatingDocWorkspace: isUpdatingDocWorkspace || chatStore.isUpdatingDocWorkspace,
+            onPickAgentMode: isLiveActiveChat ? { modeID in
+                Task { @MainActor in
+                    await chatStore.setAgentMode(modeID, profile: profile)
+                }
+            } : nil,
+            onScheduleContinueAfterLimit: isLiveActiveChat ? {
+                Task { @MainActor in
+                    isSchedulingRateLimitContinue = true
+                    defer { isSchedulingRateLimitContinue = false }
+                    let ok = await chatStore.scheduleContinueAfterLimit(profile: profile)
+                    if ok {
+                        rateLimitScheduledSuccess = true
+                        onShowToast(NativeToastPayload(kind: .success, message: "Continuation scheduled"))
+                    }
+                }
+            } : nil,
+            onInterruptBackgroundTasks: isLiveActiveChat ? {
+                Task { @MainActor in
+                    await chatStore.interrupt(profile: profile)
+                }
+            } : nil,
+            onCancelWakeTimer: isLiveActiveChat ? {
+                Task { @MainActor in
+                    isCancellingWakeTimer = true
+                    defer { isCancellingWakeTimer = false }
+                    await chatStore.cancelPlannerWakeTimer(profile: profile)
+                }
+            } : nil,
+            onSelectTarget: { nextTarget in
+                performInspectorAction(.selectTarget(nextTarget), fromSheet: isSheet)
+            },
+            onOpenParentChat: { parentChatID in
+                let parentTarget = FastPathTargetSelection.plannerChat(
+                    chatID: parentChatID,
+                    hostID: context.hostID,
+                    title: "Parent Chat",
+                    workspaceName: chatStore.plannerMetadata?.workspaceName
+                )
+                performInspectorAction(.selectTarget(parentTarget), fromSheet: isSheet)
+            },
+            onOpenFileInDiff: { relPath in
+                inspectorStore.openDiffFile(relPath, isLocked: appLock.isLocked)
+            },
+            onOpenFileInCodeReader: { relPath in
+                inspectorStore.openCodeFile(relPath, isLocked: appLock.isLocked)
+            },
+            onOpenArtifactsTab: {
+                inspectorStore.selectTab(.artifacts)
+            },
+            onOpenDocWorkspace: { wsID, wsName in
+                performInspectorAction(
+                    .openDocWorkspace(
+                        workspaceID: wsID,
+                        workspaceName: wsName,
+                        hostID: context.hostID
+                    ),
+                    fromSheet: isSheet
+                )
+            },
+            onAttachDocWorkspace: isLiveActiveChat ? { wsID in
+                Task { @MainActor in
+                    isUpdatingDocWorkspace = true
+                    defer { isUpdatingDocWorkspace = false }
+                    _ = await chatStore.attachDocWorkspace(wsID, profile: profile)
+                }
+            } : nil,
+            onOpenVoiceMode: {
+                performInspectorAction(.openVoiceMode, fromSheet: isSheet)
+            },
+            onOpenSharedBrowser: { browser in
+                let req = browser.openRequest(
+                    hostID: context.hostID,
+                    hostLabel: hostBadgeLabel
+                )
+                performInspectorAction(.openBrowser(req), fromSheet: isSheet)
+            },
+            onToast: onShowToast
+        )
+    }
+
+    private func performInspectorAction(
+        _ action: WorkspaceInspectorDeferredAction,
+        fromSheet: Bool
+    ) {
+        guard !appLock.isLocked,
+              AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked: appLock.isLocked) else {
+            inspectorStore.clearPendingAction()
+            return
+        }
+        if fromSheet {
+            _ = inspectorStore.requestDeferredActionFromSheet(
+                action,
+                profileID: profile.id,
+                isLocked: appLock.isLocked,
+                isAuthenticated: true
+            )
+        } else {
+            executeDeferredInspectorAction(action)
+        }
+    }
+
+    private func executeDeferredInspectorAction(_ action: WorkspaceInspectorDeferredAction) {
+        guard !appLock.isLocked else { return }
+        switch action {
+        case .openWorktreeManager(let hostID, let cwd):
+            guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) else { return }
+            onOpenWorktreeManager(hostID, cwd)
+        case .openFullDiffViewer(let diffReq):
+            onOpenDiffViewer(diffReq)
+        case .openFullFileBrowser(let fileReq):
+            onOpenFileBrowser(fileReq)
+        case .openRouteInWindow(let hashRoute):
+            let reason = FastPathRouteBuilder.classifyWebHandoffReason(for: hashRoute)
+            onOpenWebRoute(hashRoute, reason)
+        case .selectTarget(let nextTarget):
+            router.selectNativeTarget(nextTarget)
+        case .openDocWorkspace(let wsID, let wsName, let hostID):
+            router.selectNativeTarget(.docWorkspace(
+                workspaceID: wsID,
+                hostID: hostID,
+                name: wsName
+            ))
+        case .openVoiceMode:
+            onOpenVoiceMode()
+        case .openBrowser(let browserReq):
+            onOpenBrowser(browserReq)
+        case .openMacroEditor:
+            onOpenMacroEditor()
         }
     }
 

@@ -107,4 +107,74 @@ final class ServerStoreTests: XCTestCase {
         XCTAssertTrue(store.profiles.isEmpty)
         XCTAssertNil(store.activeProfileID)
     }
+
+    func testReconcileKindFromNavStateUpdatesAndPersistsSafely() throws {
+        let persistence = InMemoryServerStorePersistence()
+        let store = ServerStore(persistence: persistence)
+        let hubProfile = try store.add(name: "Home Hub", urlString: "https://hub.example.com", kind: .unknown)
+        let standaloneProfile = try store.add(name: "Dev Box", urlString: "https://dev.example.com", kind: .unknown, select: false)
+
+        let hubOrigin = Origin(urlString: "https://hub.example.com")!
+        let devOrigin = Origin(urlString: "https://dev.example.com")!
+        let evilOrigin = Origin(urlString: "https://evil.example.com")!
+
+        let hubNav = NavStateSyncPayload(
+            routeKind: .home,
+            isHub: true,
+            activeTab: .home,
+            pendingApprovals: 0,
+            runningAgents: 1,
+            showDock: true
+        )
+        let standaloneNav = NavStateSyncPayload(
+            routeKind: .home,
+            isHub: false,
+            activeTab: .home,
+            pendingApprovals: 0,
+            runningAgents: 0,
+            showDock: true
+        )
+
+        // Unauthenticated syncNavState is ignored.
+        XCTAssertNil(store.reconcileKindFromNavState(id: hubProfile.id, payload: hubNav, isAuthenticated: false, sourceOrigin: hubOrigin))
+        XCTAssertEqual(store.profile(id: hubProfile.id)?.kind, .unknown)
+
+        // Mismatched origin is ignored.
+        XCTAssertNil(store.reconcileKindFromNavState(id: hubProfile.id, payload: hubNav, isAuthenticated: true, sourceOrigin: evilOrigin))
+        XCTAssertEqual(store.profile(id: hubProfile.id)?.kind, .unknown)
+
+        // Empty logout reset payload (sent before setAuthenticated(false)) must not stamp UNKNOWN as STANDALONE.
+        XCTAssertNil(store.reconcileKindFromNavState(id: hubProfile.id, payload: .empty, isAuthenticated: true, sourceOrigin: hubOrigin))
+        XCTAssertEqual(store.profile(id: hubProfile.id)?.kind, .unknown)
+
+        // Authenticated matching-origin syncNavState(isHub = true) promotes UNKNOWN -> HUB and persists.
+        XCTAssertEqual(
+            store.reconcileKindFromNavState(id: hubProfile.id, payload: hubNav, isAuthenticated: true, sourceOrigin: hubOrigin),
+            .hub
+        )
+        XCTAssertEqual(store.profile(id: hubProfile.id)?.kind, .hub)
+
+        // Known HUB is never downgraded to STANDALONE when isHub = false.
+        XCTAssertNil(store.reconcileKindFromNavState(id: hubProfile.id, payload: standaloneNav, isAuthenticated: true, sourceOrigin: hubOrigin))
+        XCTAssertEqual(store.profile(id: hubProfile.id)?.kind, .hub)
+
+        // Authenticated matching-origin syncNavState(isHub = false) promotes UNKNOWN -> STANDALONE.
+        XCTAssertEqual(
+            store.reconcileKindFromNavState(id: standaloneProfile.id, payload: standaloneNav, isAuthenticated: true, sourceOrigin: devOrigin),
+            .standalone
+        )
+        XCTAssertEqual(store.profile(id: standaloneProfile.id)?.kind, .standalone)
+
+        // Re-evaluating STANDALONE with isHub = true upgrades it to HUB.
+        XCTAssertEqual(
+            store.reconcileKindFromNavState(id: standaloneProfile.id, payload: hubNav, isAuthenticated: true, sourceOrigin: devOrigin),
+            .hub
+        )
+        XCTAssertEqual(store.profile(id: standaloneProfile.id)?.kind, .hub)
+
+        // Persisted across reload.
+        let reloaded = ServerStore(persistence: persistence)
+        XCTAssertEqual(reloaded.profile(id: hubProfile.id)?.kind, .hub)
+        XCTAssertEqual(reloaded.profile(id: standaloneProfile.id)?.kind, .hub)
+    }
 }

@@ -340,7 +340,7 @@ fun InAppWebSheet(
                     if (!message.authenticated) {
                         (context.applicationContext as? PocketAgentApplication)?.let { app ->
                             app.appLockManager.clearExpectedExternalActivityLease()
-                            app.wipeAllNativeStoresOnLogout()
+                            app.wipeAllNativeStoresOnLogout(loggedOutServerId = profile.id)
                         }
                         toastPresenter.dismiss()
                         sheetControllerRef?.clearPendingNetworkChange()

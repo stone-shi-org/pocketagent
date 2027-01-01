@@ -1,6 +1,7 @@
 package com.shifamily.pocketagent.fastpath
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.shifamily.pocketagent.actions.OkHttpHeadlessTransport
 import com.shifamily.pocketagent.core.FastPathPreferenceStore
 import com.shifamily.pocketagent.core.FastPathRouter
@@ -17,6 +18,8 @@ import com.shifamily.pocketagent.core.NativeChatRequestBuilder
 import com.shifamily.pocketagent.core.NativeStructuredSessionSocket
 import com.shifamily.pocketagent.core.NativeStructuredWSFrame
 import com.shifamily.pocketagent.core.NativeStructuredWebSocketFactory
+import com.shifamily.pocketagent.core.NativeNotesTreePreferenceStore
+import com.shifamily.pocketagent.core.NativeNotesTreePreferencesLimits
 import com.shifamily.pocketagent.core.NativeTerminalError
 import com.shifamily.pocketagent.core.NativeTerminalFontPreferenceConstants
 import com.shifamily.pocketagent.core.NativeTerminalProtocolConstants
@@ -43,20 +46,29 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Backup-excluded SharedPreferences store persisting ONLY the single boolean
- * `fast_path_enabled_v1` opt-in preference (default `false`).
+ * `fast_path_enabled_v1` preference, distinguishing an unset key (`null`) from an explicit
+ * `false` so Android tablets default ON while respecting an explicit opt-out (`PA-454`).
  *
  * Strictly zero secrets, zero transcripts, zero home lists, zero selections persisted.
  */
-class SharedPreferencesFastPathPreferenceStore(
-    context: Context,
+class SharedPreferencesFastPathPreferenceStore internal constructor(
+    private val prefs: SharedPreferences,
 ) : FastPathPreferenceStore {
-    private val prefs = context.applicationContext.getSharedPreferences(
-        FastPathRouter.PREFS_FILE_NAME,
-        Context.MODE_PRIVATE,
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(
+            FastPathRouter.PREFS_FILE_NAME,
+            Context.MODE_PRIVATE,
+        ),
     )
 
-    override fun loadEnabled(): Boolean =
-        prefs.getBoolean(FastPathRouter.PREF_KEY_ENABLED, false)
+    override fun loadEnabledOrNull(): Boolean? =
+        if (!prefs.contains(FastPathRouter.PREF_KEY_ENABLED)) {
+            null
+        } else {
+            prefs.getBoolean(FastPathRouter.PREF_KEY_ENABLED, false)
+        }
+
+    override fun loadEnabled(): Boolean = loadEnabledOrNull() ?: false
 
     override fun saveEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(FastPathRouter.PREF_KEY_ENABLED, enabled).apply()
@@ -87,7 +99,7 @@ class SharedPreferencesWorkspaceSplitPreferenceStore(
 
     override fun loadTab(deviceClass: WorkspaceDeviceClass): WorkspaceInspectorTab =
         WorkspaceInspectorTab.fromWire(prefs.getString(WorkspaceSplitPreferenceStore.tabKey(deviceClass), null))
-            ?: WorkspaceInspectorTab.DIFF
+            ?: WorkspaceSplitLayoutCalculator.defaultTab(deviceClass)
 
     override fun saveTab(tab: WorkspaceInspectorTab, deviceClass: WorkspaceDeviceClass) {
         prefs.edit()
@@ -97,8 +109,9 @@ class SharedPreferencesWorkspaceSplitPreferenceStore(
 
     override fun loadPrimaryRatio(deviceClass: WorkspaceDeviceClass): Double {
         val key = WorkspaceSplitPreferenceStore.ratioKey(deviceClass)
-        if (!prefs.contains(key)) return WorkspaceSplitLayoutCalculator.DEFAULT_PRIMARY_RATIO
-        return WorkspaceSplitLayoutCalculator.clampRatio(prefs.getFloat(key, WorkspaceSplitLayoutCalculator.DEFAULT_PRIMARY_RATIO.toFloat()).toDouble())
+        val defaultRatio = WorkspaceSplitLayoutCalculator.defaultPrimaryRatio(deviceClass)
+        if (!prefs.contains(key)) return defaultRatio
+        return WorkspaceSplitLayoutCalculator.clampRatio(prefs.getFloat(key, defaultRatio.toFloat()).toDouble())
     }
 
     override fun savePrimaryRatio(ratio: Double, deviceClass: WorkspaceDeviceClass) {
@@ -149,6 +162,37 @@ class SharedPreferencesTerminalFontPreferenceStore(
                 TerminalPinchQuantizer.clampFontSize(pt),
             )
             .apply()
+    }
+}
+
+/**
+ * Backup-excluded SharedPreferences store persisting per-vault Native Notes folder tree
+ * expansion, last-opened note path, and sidebar visibility (`PA-455`) inside
+ * `pocketagent_fast_path_prefs.xml` (explicitly excluded in `backup_rules.xml` and
+ * `data_extraction_rules.xml`).
+ *
+ * Wiped immediately on logout, server deletion, URL/origin change, and full sign-out;
+ * never read or mutated while App Lock is active.
+ */
+class SharedPreferencesNativeNotesTreePreferenceStore(
+    context: Context,
+) : NativeNotesTreePreferenceStore {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        FastPathRouter.PREFS_FILE_NAME,
+        Context.MODE_PRIVATE,
+    )
+
+    override fun loadRawJson(): String? =
+        prefs.getString(NativeNotesTreePreferencesLimits.PREF_KEY_TREE_STATE_V1, null)
+
+    override fun saveRawJson(rawJson: String?) {
+        val editor = prefs.edit()
+        if (rawJson.isNullOrEmpty()) {
+            editor.remove(NativeNotesTreePreferencesLimits.PREF_KEY_TREE_STATE_V1)
+        } else {
+            editor.putString(NativeNotesTreePreferencesLimits.PREF_KEY_TREE_STATE_V1, rawJson)
+        }
+        editor.apply()
     }
 }
 
@@ -381,6 +425,61 @@ private class OkHttpStructuredSessionSocket(
     override suspend fun sendInterrupt() {
         val ws = webSocket ?: return
         ws.send(NativeChatRequestBuilder.encodeWsInterruptFrame(sessionId))
+    }
+
+    override suspend fun sendModel(model: String) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsModelFrame(sessionId = sessionId, model = model) ?: return
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to update model on session stream.")
+        }
+    }
+
+    override suspend fun sendEffort(effort: String?) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsEffortFrame(sessionId = sessionId, effort = effort)
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to update effort on session stream.")
+        }
+    }
+
+    override suspend fun sendMode(mode: String) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsModeFrame(sessionId = sessionId, mode = mode) ?: return
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to update agent mode on session stream.")
+        }
+    }
+
+    override suspend fun sendLocalCommand(name: String, args: String) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsLocalCommandFrame(
+            sessionId = sessionId,
+            name = name,
+            args = args,
+        ) ?: return
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to run /$name on session stream.")
+        }
+    }
+
+    override suspend fun sendPermission(
+        requestId: String,
+        choice: com.shifamily.pocketagent.core.NativeChatApprovalChoice,
+        message: String?,
+        answer: com.shifamily.pocketagent.core.NativeChatQuestionAnswer?,
+    ) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsPermissionFrame(
+            sessionId = sessionId,
+            requestId = requestId,
+            choice = choice,
+            message = message,
+            answer = answer,
+        )
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to submit permission decision on session stream.")
+        }
     }
 
     override suspend fun sendQueuedPromptAction(promptId: String, action: String) {

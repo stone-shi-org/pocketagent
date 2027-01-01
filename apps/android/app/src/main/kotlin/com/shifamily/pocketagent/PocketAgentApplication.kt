@@ -49,6 +49,7 @@ import com.shifamily.pocketagent.core.NativeNoteEditorClient
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
+import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeOpsClient
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativeSessionLauncherClient
@@ -70,6 +71,8 @@ import com.shifamily.pocketagent.core.QuickLookLimits
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.SessionDiffApiClient
+import com.shifamily.pocketagent.core.SessionTabSecurityBoundaryReason
+import com.shifamily.pocketagent.core.SessionTabStoreRegistry
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.VoiceMemoLimits
 import com.shifamily.pocketagent.core.VoiceMemoStagingStore
@@ -78,6 +81,7 @@ import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.fastpath.FastPathNetworkFactory
 import com.shifamily.pocketagent.fastpath.SharedPreferencesFastPathPreferenceStore
+import com.shifamily.pocketagent.fastpath.SharedPreferencesNativeNotesTreePreferenceStore
 import com.shifamily.pocketagent.fastpath.SharedPreferencesWorkspaceSplitPreferenceStore
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.meeting.MeetingRecorderCoordinator
@@ -95,6 +99,7 @@ import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AndroidClientIdentityBackend
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
+import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.security.ExternalAutomationManager
@@ -102,6 +107,9 @@ import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
 import com.shifamily.pocketagent.shortcuts.PocketAgentEntityCoordinator
 import com.shifamily.pocketagent.sync.EncryptedTerminalMacroPersistence
 import com.shifamily.pocketagent.sync.ProfileBackupManager
+import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
+import com.shifamily.pocketagent.ui.fastpath.ChatSandboxedRichRenderer
+import com.shifamily.pocketagent.ui.layout.detectDeviceFormFactor
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
@@ -231,6 +239,9 @@ class PocketAgentApplication : Application() {
     lateinit var nativeNotesStore: NativeNotesBrowserStore
         private set
 
+    lateinit var nativeNotesTreePreferences: NativeNotesTreePreferences
+        private set
+
     lateinit var nativeStudyDeckStore: NativeStudyDeckStore
         private set
 
@@ -276,6 +287,9 @@ class PocketAgentApplication : Application() {
     lateinit var workspaceInspectorRegistry: WorkspaceInspectorStoreRegistry
         private set
 
+    lateinit var sessionTabStoreRegistry: SessionTabStoreRegistry
+        private set
+
     lateinit var nativeWorktreeManagerStore: NativeWorktreeManagerStore
         private set
 
@@ -284,6 +298,8 @@ class PocketAgentApplication : Application() {
 
     lateinit var nativeUsageStore: NativeUsageStore
         private set
+
+    val tabletChatScrollMemory: TabletChatScrollMemory = TabletChatScrollMemory()
 
     lateinit var profileBackupManager: ProfileBackupManager
         private set
@@ -305,6 +321,7 @@ class PocketAgentApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        ChatSandboxedRichRenderer.bindApplication(this)
         // Initialize optional Firebase Cloud Messaging ONLY when build-time Firebase
         // client config was provided; strict no-op in default credential-free builds.
         FcmPushManager.initializeIfConfigured(this)
@@ -362,6 +379,12 @@ class PocketAgentApplication : Application() {
                 }
                 if (::workspaceInspectorRegistry.isInitialized) {
                     workspaceInspectorRegistry.recordNetworkReachability(isOnline)
+                }
+                if (::sessionTabStoreRegistry.isInitialized) {
+                    sessionTabStoreRegistry.recordNetworkReachability(
+                        isOnline = isOnline,
+                        profile = serverStore.activeProfile,
+                    )
                 }
                 if (isOnline && !appLockManager.isLocked) {
                     appScope.launch(Dispatchers.IO) {
@@ -519,6 +542,7 @@ class PocketAgentApplication : Application() {
         fastPathRouter = FastPathRouter(
             preferenceStore = SharedPreferencesFastPathPreferenceStore(this),
             initialLocked = appLockManager.isLocked,
+            defaultEnabled = FastPathRouter.defaultFastPathEnabled(detectDeviceFormFactor(this)),
         )
         val fastPathTransport = FastPathNetworkFactory.createStreamingHttpTransport()
         val fastPathCookieProvider: (com.shifamily.pocketagent.core.Origin) -> String? = { origin ->
@@ -528,6 +552,9 @@ class PocketAgentApplication : Application() {
             service = NativeFleetClient(
                 transport = fastPathTransport,
                 cookieHeaderProvider = fastPathCookieProvider,
+                onDetectedServerKind = { profileId, kind ->
+                    serverStore.updateProbeMetadata(id = profileId, kind = kind)
+                },
             ),
             initialLocked = appLockManager.isLocked,
         ).also { store ->
@@ -577,11 +604,17 @@ class PocketAgentApplication : Application() {
         ).also { store ->
             store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
         }
-        val notesHttpTransport = OkHttpSameOriginTransport()
+        nativeNotesTreePreferences = NativeNotesTreePreferences(
+            store = SharedPreferencesNativeNotesTreePreferenceStore(this),
+        )
+        val notesHttpTransport = OkHttpSameOriginTransport(
+            client = OkHttpSameOriginTransport.defaultClient(readTimeoutSeconds = 60),
+        )
         nativeNotesStore = NativeNotesBrowserStore(
             service = NativeNotesClient(
                 transport = notesHttpTransport,
                 cookieHeaderProvider = fastPathCookieProvider,
+                sseTransport = fastPathTransport,
             ),
             offlineCache = offlineNotesCoordinator.cache,
             initialLocked = appLockManager.isLocked,
@@ -746,6 +779,75 @@ class PocketAgentApplication : Application() {
             },
             initialLocked = appLockManager.isLocked,
         )
+        sessionTabStoreRegistry = SessionTabStoreRegistry(
+            chatStoreFactory = { initialLocked, sharedQueueStore ->
+                NativeChatStore(
+                    service = NativeChatClient(
+                        transport = fastPathTransport,
+                        webSocketFactory = FastPathNetworkFactory.createStructuredWebSocketFactory(),
+                        cookieHeaderProvider = fastPathCookieProvider,
+                    ),
+                    initialLocked = initialLocked,
+                    promptQueueStore = sharedQueueStore,
+                    scope = appScope,
+                ).also { store ->
+                    store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+                }
+            },
+            terminalStoreFactory = { initialLocked ->
+                NativeTerminalStore(
+                    service = NativeTerminalClient(
+                        transport = fastPathTransport,
+                        webSocketFactory = FastPathNetworkFactory.createTerminalWebSocketFactory(),
+                        cookieHeaderProvider = fastPathCookieProvider,
+                    ),
+                    initialLocked = initialLocked,
+                    scope = appScope,
+                ).also { store ->
+                    store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+                    store.networkOnlineProvider = { connectivityObserver.uiState.value.isOnline }
+                }
+            },
+            notesStoreFactory = { initialLocked ->
+                NativeNotesBrowserStore(
+                    service = NativeNotesClient(
+                        transport = notesHttpTransport,
+                        cookieHeaderProvider = fastPathCookieProvider,
+                        sseTransport = fastPathTransport,
+                    ),
+                    offlineCache = offlineNotesCoordinator.cache,
+                    initialLocked = initialLocked,
+                    scope = appScope,
+                ).also { store ->
+                    store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+                }
+            },
+            annotationsStoreFactory = { initialLocked ->
+                NativeAnnotationsStore(
+                    service = NativeAnnotationsClient(
+                        transport = notesBatch8DTransport,
+                        cookieHeaderProvider = fastPathCookieProvider,
+                    ),
+                    initialLocked = initialLocked,
+                ).also { store ->
+                    store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+                }
+            },
+            docWorkspacesStoreFactory = { initialLocked ->
+                NativeDocWorkspacesStore(
+                    service = NativeDocWorkspacesClient(
+                        transport = notesBatch8DTransport,
+                        cookieHeaderProvider = fastPathCookieProvider,
+                    ),
+                    initialLocked = initialLocked,
+                    scope = appScope,
+                ).also { store ->
+                    store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
+                }
+            },
+            initialLocked = appLockManager.isLocked,
+            scope = appScope,
+        )
         nativeWorktreeManagerStore = NativeWorktreeManagerStore(
             service = NativeWorktreeClient(
                 transport = fastPathTransport,
@@ -844,7 +946,12 @@ class PocketAgentApplication : Application() {
                     nativeMissionControlStore.setLocked(state.isLocked)
                     nativeUsageStore.setLocked(state.isLocked)
                     workspaceInspectorRegistry.setLocked(state.isLocked)
+                    sessionTabStoreRegistry.setLocked(state.isLocked)
                     nativeWorktreeManagerStore.setLocked(state.isLocked)
+                    if (state.isLocked) {
+                        ChatSandboxedRichRenderer.wipeAll()
+                        tabletChatScrollMemory.clearAll()
+                    }
                     onDeviceSummaryManager.setLocked(state.isLocked)
                     if (state.isLocked) {
                         appScope.launch(Dispatchers.IO) {
@@ -893,7 +1000,9 @@ class PocketAgentApplication : Application() {
             nativeMissionControlStore = nativeMissionControlStore,
             nativeUsageStore = nativeUsageStore,
             workspaceInspectorRegistry = workspaceInspectorRegistry,
+            sessionTabStoreRegistry = sessionTabStoreRegistry,
             nativeWorktreeManagerStore = nativeWorktreeManagerStore,
+            tabletChatScrollMemory = tabletChatScrollMemory,
             onDeviceSummaryManager = onDeviceSummaryManager,
         )
 
@@ -918,14 +1027,22 @@ class PocketAgentApplication : Application() {
 
         appScope.launch {
             var previousActiveId = serverStore.activeProfileId
+            var previousActiveUrl = serverStore.activeProfile?.urlString
             var previousProfileIds = serverStore.profiles.map { it.id }.toSet()
             serverStore.state.collect { snapshot ->
                 val currentProfileIds = snapshot.profiles.map { it.id }.toSet()
+                val currentActiveUrl = snapshot.profiles.firstOrNull { it.id == snapshot.activeProfileId }?.urlString
                 val switched = snapshot.activeProfileId != previousActiveId
                 val deleted = previousProfileIds.any { it !in currentProfileIds }
-                if (switched || deleted) {
+                val activeUrlChanged = !switched &&
+                    snapshot.activeProfileId != null &&
+                    previousActiveUrl != null &&
+                    currentActiveUrl != previousActiveUrl
+                if (switched || deleted || activeUrlChanged) {
+                    ChatImageCache.wipeAll()
+                    ChatSandboxedRichRenderer.wipeAll()
                     appLockManager.clearExpectedExternalActivityLease()
-                    if (switched) {
+                    if (switched || activeUrlChanged) {
                         entityCoordinator.onServerSwitched()
                         diffViewerStoreRegistry.handleServerSwitched()
                         fastPathRouter.handleServerSwitched()
@@ -951,7 +1068,15 @@ class PocketAgentApplication : Application() {
                         nativeMissionControlStore.handleServerSwitched()
                         nativeUsageStore.handleServerSwitched()
                         workspaceInspectorRegistry.handleServerSwitched()
+                        sessionTabStoreRegistry.wipeAllForSecurityBoundary(
+                            if (activeUrlChanged) {
+                                SessionTabSecurityBoundaryReason.ACTIVE_SERVER_URL_EDIT
+                            } else {
+                                SessionTabSecurityBoundaryReason.SERVER_SWITCH
+                            },
+                        )
                         nativeWorktreeManagerStore.handleServerSwitched()
+                        tabletChatScrollMemory.clearAll()
                         onDeviceSummaryManager.clearAll()
                     }
                     if (deleted) {
@@ -979,11 +1104,16 @@ class PocketAgentApplication : Application() {
                         nativeMissionControlStore.handleServerDeleted()
                         nativeUsageStore.handleServerDeleted()
                         workspaceInspectorRegistry.handleServerDeleted()
+                        sessionTabStoreRegistry.wipeAllForSecurityBoundary(
+                            SessionTabSecurityBoundaryReason.SERVER_DELETE,
+                        )
                         nativeWorktreeManagerStore.handleServerDeleted()
+                        tabletChatScrollMemory.clearAll()
                         onDeviceSummaryManager.clearAll()
                     }
                 }
                 previousActiveId = snapshot.activeProfileId
+                previousActiveUrl = currentActiveUrl
                 previousProfileIds = currentProfileIds
                 appSearchIndexManager.syncServerProfiles(snapshot.profiles)
             }
@@ -993,6 +1123,8 @@ class PocketAgentApplication : Application() {
             object : DefaultLifecycleObserver {
                 override fun onStop(owner: LifecycleOwner) {
                     keepAwakeManager.setBackgrounded(true)
+                    nativeNotesStore.stopVaultEvents()
+                    sessionTabStoreRegistry.stopAllVaultEvents()
                     appLockManager.onAppBackgrounded()
                 }
 
@@ -1012,13 +1144,20 @@ class PocketAgentApplication : Application() {
         )
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        ChatImageCache.wipeAll()
+        ChatSandboxedRichRenderer.wipeAll()
+        tabletChatScrollMemory.clearAll()
+    }
+
     /**
      * Immediately wipes every process-scoped native store, on-device summary buffer, and
      * Fast-Path router auth state on logout. Shared across [BreakoutActivity], `InAppWebSheet`,
      * and (via [Companion.wipeAllNativeStoresOnLogout]) `RootShellScreen` so no window can
      * leave prompt drafts, queues, summaries, or native caches behind.
      */
-    fun wipeAllNativeStoresOnLogout() {
+    fun wipeAllNativeStoresOnLogout(loggedOutServerId: String? = null) {
         Companion.wipeAllNativeStoresOnLogout(
             attentionInboxStore = attentionInboxStore,
             diffViewerStoreRegistry = diffViewerStoreRegistry,
@@ -1029,6 +1168,8 @@ class PocketAgentApplication : Application() {
             nativeBrowserStore = nativeBrowserStore,
             nativeGlobalSearchStore = nativeGlobalSearchStore,
             nativeNotesStore = nativeNotesStore,
+            nativeNotesTreePreferences = nativeNotesTreePreferences,
+            loggedOutServerId = loggedOutServerId,
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
             nativeAnnotationsStore = nativeAnnotationsStore,
@@ -1044,7 +1185,9 @@ class PocketAgentApplication : Application() {
             nativeMissionControlStore = nativeMissionControlStore,
             nativeUsageStore = nativeUsageStore,
             workspaceInspectorRegistry = workspaceInspectorRegistry,
+            sessionTabStoreRegistry = sessionTabStoreRegistry,
             nativeWorktreeManagerStore = nativeWorktreeManagerStore,
+            tabletChatScrollMemory = tabletChatScrollMemory,
             onDeviceSummaryManager = onDeviceSummaryManager,
         )
         appScope.launch(Dispatchers.IO) { quickLookTempStaging.cleanupAll() }
@@ -1068,6 +1211,8 @@ class PocketAgentApplication : Application() {
             nativeBrowserStore: NativeBrowserStore,
             nativeGlobalSearchStore: NativeGlobalSearchStore,
             nativeNotesStore: NativeNotesBrowserStore,
+            nativeNotesTreePreferences: NativeNotesTreePreferences,
+            loggedOutServerId: String? = null,
             nativeStudyDeckStore: NativeStudyDeckStore,
             nativeNoteEditorStore: NativeNoteEditorStore,
             nativeAnnotationsStore: NativeAnnotationsStore,
@@ -1083,10 +1228,15 @@ class PocketAgentApplication : Application() {
             nativeMissionControlStore: NativeMissionControlStore,
             nativeUsageStore: NativeUsageStore,
             workspaceInspectorRegistry: WorkspaceInspectorStoreRegistry,
+            sessionTabStoreRegistry: SessionTabStoreRegistry? = null,
             nativeWorktreeManagerStore: NativeWorktreeManagerStore,
+            tabletChatScrollMemory: TabletChatScrollMemory? = null,
             onDeviceSummaryManager: OnDeviceSummaryManager?,
         ) {
             attentionInboxStore.setAuthenticated(false)
+            ChatImageCache.wipeAll()
+            ChatSandboxedRichRenderer.wipeAll()
+            tabletChatScrollMemory?.clearAll()
             diffViewerStoreRegistry.handleLogout()
             fastPathRouter.handleAuthenticatedChanged(false)
             nativeHomeStore.setAuthenticated(false)
@@ -1095,6 +1245,11 @@ class PocketAgentApplication : Application() {
             nativeBrowserStore.setAuthenticated(false)
             nativeGlobalSearchStore.setAuthenticated(false)
             nativeNotesStore.setAuthenticated(false)
+            if (loggedOutServerId.isNullOrBlank()) {
+                nativeNotesTreePreferences.wipeAll()
+            } else {
+                nativeNotesTreePreferences.wipeServer(loggedOutServerId)
+            }
             nativeStudyDeckStore.setAuthenticated(false)
             nativeNoteEditorStore.setAuthenticated(false)
             nativeAnnotationsStore.setAuthenticated(false)
@@ -1110,6 +1265,7 @@ class PocketAgentApplication : Application() {
             nativeMissionControlStore.setAuthenticated(false)
             nativeUsageStore.setAuthenticated(false)
             workspaceInspectorRegistry.handleLogout()
+            sessionTabStoreRegistry?.wipeAllForSecurityBoundary(SessionTabSecurityBoundaryReason.LOGOUT)
             nativeWorktreeManagerStore.setAuthenticated(false)
             onDeviceSummaryManager?.clearAll()
         }
@@ -1154,11 +1310,16 @@ class PocketAgentApplication : Application() {
             nativeMissionControlStore: NativeMissionControlStore? = null,
             nativeUsageStore: NativeUsageStore? = null,
             workspaceInspectorRegistry: WorkspaceInspectorStoreRegistry? = null,
+            sessionTabStoreRegistry: SessionTabStoreRegistry? = null,
             nativeWorktreeManagerStore: NativeWorktreeManagerStore? = null,
+            tabletChatScrollMemory: TabletChatScrollMemory? = null,
             onDeviceSummaryManager: OnDeviceSummaryManager? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
                 if (effectivelyLocked) {
+                    ChatImageCache.wipeAll()
+                    ChatSandboxedRichRenderer.wipeAll()
+                    tabletChatScrollMemory?.clearAll()
                     liveUpdateManager?.clearAll()
                     diffViewerStoreRegistry?.setLocked(true)
                     fastPathRouter?.setLocked(true)
@@ -1183,6 +1344,7 @@ class PocketAgentApplication : Application() {
                     nativeMissionControlStore?.setLocked(true)
                     nativeUsageStore?.setLocked(true)
                     workspaceInspectorRegistry?.setLocked(true)
+                    sessionTabStoreRegistry?.wipeAllForSecurityBoundary(SessionTabSecurityBoundaryReason.APP_LOCK)
                     nativeWorktreeManagerStore?.setLocked(true)
                     onDeviceSummaryManager?.setLocked(true)
                 } else {
@@ -1209,6 +1371,7 @@ class PocketAgentApplication : Application() {
                     nativeMissionControlStore?.setLocked(false)
                     nativeUsageStore?.setLocked(false)
                     workspaceInspectorRegistry?.setLocked(false)
+                    sessionTabStoreRegistry?.setLocked(false)
                     nativeWorktreeManagerStore?.setLocked(false)
                     onDeviceSummaryManager?.setLocked(false)
                 }

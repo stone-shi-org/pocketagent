@@ -282,6 +282,30 @@ public enum AppLockPolicy {
         !isLocked
     }
 
+    /// Fast AI Selection Translate (`PA-459`) must stay hidden and strictly wiped
+    /// from memory while App Lock is active.
+    public static func allowsNativeNotesTranslate(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// File Version History & diff compare/restore (`PA-459`) must stay hidden and
+    /// strictly wiped from memory while App Lock is active.
+    public static func allowsNativeNotesVersionHistory(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Vault Settings & Knowledge config (`PA-459`) must stay hidden and strictly
+    /// wiped from memory while App Lock is active.
+    public static func allowsNativeNotesVaultSettings(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
+    /// Embedded Vault AI Chat drawer (`PA-459`) must stay hidden and strictly wiped
+    /// from memory while App Lock is active.
+    public static func allowsNativeNotesVaultChat(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
     /// 120 Hz Knowledge Studio Flashcard Study Mode (`PA-396`) must stay hidden and
     /// wiped from memory while App Lock is active.
     public static func allowsFlashcardStudyPresentation(isLocked: Bool) -> Bool {

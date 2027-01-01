@@ -154,6 +154,8 @@ sealed class NativePromptQueueError(val userMessage: String) : IllegalStateExcep
 /** Strictly in-memory snapshot published by [NativePromptQueueStore]. */
 data class NativePromptQueueSnapshot(
     val draftsBySession: Map<NativePromptSessionKey, NativePromptDraft> = emptyMap(),
+    val stagedAttachmentsBySession: Map<NativePromptSessionKey, List<NativeChatComposerAttachment>> = emptyMap(),
+    val uploadedAttachmentIdsBySession: Map<NativePromptSessionKey, List<String>> = emptyMap(),
     val queuesBySession: Map<NativePromptSessionKey, List<NativeQueuedPromptItem>> = emptyMap(),
     val isLocked: Boolean = false,
     val isMutatingQueue: Boolean = false,
@@ -256,6 +258,8 @@ class NativePromptQueueStore(
         stateGeneration += 1L
         _state.value = NativePromptQueueSnapshot(
             draftsBySession = emptyMap(),
+            stagedAttachmentsBySession = emptyMap(),
+            uploadedAttachmentIdsBySession = emptyMap(),
             queuesBySession = emptyMap(),
             isLocked = locked,
             isMutatingQueue = false,
@@ -304,6 +308,90 @@ class NativePromptQueueStore(
         val cur = _state.value
         if (key !in cur.draftsBySession) return@synchronized
         _state.value = cur.copy(draftsBySession = cur.draftsBySession - key)
+    }
+
+    // ---- Per-Session In-Memory Staged Attachments & Pre-Uploaded Attachment IDs (PA-453) ----
+
+    fun saveStagedAttachments(
+        attachments: List<NativeChatComposerAttachment>,
+        key: NativePromptSessionKey,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        if (!AppLockPolicy.allowsPromptQueueMutation(isLocked = cur.isLocked)) return@synchronized
+        val next = cur.stagedAttachmentsBySession.toMutableMap()
+        if (attachments.isEmpty()) {
+            next.remove(key)
+        } else {
+            next[key] = attachments.take(SharePayloadExtractor.MAX_ATTACHMENTS)
+            if (next.size > MAX_STORED_DRAFT_SESSIONS) {
+                next.keys.firstOrNull { it != key }?.let { next.remove(it) }
+            }
+        }
+        _state.value = cur.copy(stagedAttachmentsBySession = next)
+    }
+
+    fun stagedAttachments(key: NativePromptSessionKey): List<NativeChatComposerAttachment> = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) emptyList() else cur.stagedAttachmentsBySession[key].orEmpty()
+    }
+
+    fun clearStagedAttachments(key: NativePromptSessionKey) = synchronized(lock) {
+        val cur = _state.value
+        if (key !in cur.stagedAttachmentsBySession) return@synchronized
+        _state.value = cur.copy(stagedAttachmentsBySession = cur.stagedAttachmentsBySession - key)
+    }
+
+    fun saveUploadedAttachmentIds(
+        ids: List<String>,
+        key: NativePromptSessionKey,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        if (!AppLockPolicy.allowsPromptQueueMutation(isLocked = cur.isLocked)) return@synchronized
+        val cleaned = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val next = cur.uploadedAttachmentIdsBySession.toMutableMap()
+        if (cleaned.isEmpty()) {
+            next.remove(key)
+        } else {
+            next[key] = cleaned
+            if (next.size > MAX_STORED_DRAFT_SESSIONS) {
+                next.keys.firstOrNull { it != key }?.let { next.remove(it) }
+            }
+        }
+        _state.value = cur.copy(uploadedAttachmentIdsBySession = next)
+    }
+
+    fun uploadedAttachmentIds(key: NativePromptSessionKey): List<String> = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) emptyList() else cur.uploadedAttachmentIdsBySession[key].orEmpty()
+    }
+
+    fun clearUploadedAttachmentIds(key: NativePromptSessionKey) = synchronized(lock) {
+        val cur = _state.value
+        if (key !in cur.uploadedAttachmentIdsBySession) return@synchronized
+        _state.value = cur.copy(uploadedAttachmentIdsBySession = cur.uploadedAttachmentIdsBySession - key)
+    }
+
+    /**
+     * Returns all target IDs currently holding non-empty drafts, staged attachments,
+     * pre-uploaded attachment IDs, or queued prompts in memory (empty while locked).
+     */
+    fun protectedTargetIds(): Set<String> = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized emptySet()
+        val ids = LinkedHashSet<String>()
+        for ((k, draft) in cur.draftsBySession) {
+            if (draft.text.trim().isNotEmpty()) ids.add(k.targetId)
+        }
+        for ((k, staged) in cur.stagedAttachmentsBySession) {
+            if (staged.isNotEmpty()) ids.add(k.targetId)
+        }
+        for ((k, uploaded) in cur.uploadedAttachmentIdsBySession) {
+            if (uploaded.isNotEmpty()) ids.add(k.targetId)
+        }
+        for ((k, queue) in cur.queuesBySession) {
+            if (queue.isNotEmpty()) ids.add(k.targetId)
+        }
+        ids
     }
 
     // ---- Queue Inspection ----

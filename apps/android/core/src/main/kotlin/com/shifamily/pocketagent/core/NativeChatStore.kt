@@ -474,22 +474,336 @@ data class NativeChatUiState(
     val highlightedTimelineItemId: String? = null,
     val jumpScrollTick: Long = 0L,
     val skipApprovalsEnabled: Boolean = false,
+    // ---- PA-450 Native Chat Parity State (Strictly Memory-Only) ----
+    val sessionMetadata: NativeChatSessionMetadata? = null,
+    val plannerMetadata: NativeChatPlannerMetadata? = null,
+    val conversationMetadata: NativeChatConversationMetadata? = null,
+    val hasLoadedSessionOrConvMetadata: Boolean = false,
+    val transcriptAgentSessionId: String? = null,
+    val transcriptCwd: String? = null,
+    val availableModes: List<NativeAgentModeInfo> = emptyList(),
+    val activeModeId: String? = null,
+    val availableModels: List<NativeChatModelInfo> = emptyList(),
+    val activeModelId: String? = null,
+    val activeEffort: String? = null,
+    val thinkingEnabled: Boolean = true,
+    val resumeModelOverride: String? = null,
+    val resumeEffortOverride: NativeNullablePatchValue<String> = NativeNullablePatchValue.Unchanged,
+    val agentsCatalog: List<NativeResumeAgentInfo> = emptyList(),
+    val isResumingSession: Boolean = false,
+    val liveSlashCommands: List<NativeSlashCommandInfo> = emptyList(),
+    val commandsLive: Boolean = false,
+    val cachedAgentCommands: NativeCachedAgentCommands = NativeCachedAgentCommands.EMPTY,
+    val latestTurnSuggestions: List<String> = emptyList(),
+    val promptSuggestion: String? = null,
+    val sentPromptHistory: List<String> = emptyList(),
+    val pendingUploadedAttachmentIds: List<String> = emptyList(),
+    val mentionableWorkspaceFiles: List<String> = emptyList(),
+    val isLoadingMentionFiles: Boolean = false,
+    val turnChangedFilesByFooterId: Map<String, NativeTurnChangedFileRecord> = emptyMap(),
+    val toolMutationsByToolId: Map<String, List<NativeToolFileMutation>> = emptyMap(),
+    val undoingTurnId: String? = null,
+    val pendingUndoConflict: NativePendingTurnUndoConflict? = null,
+    val undoErrorByTurnId: Map<String, String> = emptyMap(),
+    val contextUsage: NativeContextUsage? = null,
+    val rateLimit: NativeRateLimitInfo? = null,
+    val isSchedulingRateLimitContinue: Boolean = false,
+    val rateLimitScheduledSuccess: Boolean = false,
+    val isStoppingSession: Boolean = false,
+    val promptImagesByTimelineId: Map<String, NativeInlineImageData> = emptyMap(),
+    val toolImagesByToolId: Map<String, NativeInlineImageData> = emptyMap(),
+    val compactionDetailsById: Map<String, NativeChatCompactionDetail> = emptyMap(),
+    val commandOutputIds: Set<String> = emptySet(),
+    val pageDeltasById: Map<String, NativeChatPageDeltaItem> = emptyMap(),
+    val docWorkspaces: List<NativeChatAttachedDocWorkspace> = emptyList(),
+    val attachedDocWorkspaceFileCount: Int = 0,
+    val geminiLiveStatus: NativeChatGeminiLiveStatus = NativeChatGeminiLiveStatus.DEFAULT,
+    val touchedFiles: List<String> = emptyList(),
+    val plannerSubagentTasks: List<NativeChatBackgroundTaskItem> = emptyList(),
+    val isCancellingWakeTimer: Boolean = false,
+    val isUpdatingDocWorkspace: Boolean = false,
+    val artifactsSupported: Boolean = false,
+    val artifactsTotalCount: Int = 0,
+    val primaryArtifactsCount: Int = 0,
+    val hasPendingInitialPrompt: Boolean = false,
 ) {
+    val connectionBadgeState: NativeChatConnectionBadgeState
+        get() = when {
+            isConnectedStream -> NativeChatConnectionBadgeState.CONNECTED
+            isReconnecting -> NativeChatConnectionBadgeState.RECONNECTING
+            isLoadingHistory -> NativeChatConnectionBadgeState.CONNECTING
+            target is FastPathTargetSelection.CodingSession && sessionIsLive ->
+                NativeChatConnectionBadgeState.CONNECTING
+            target is FastPathTargetSelection.PlannerChat && !requiresWebLogin ->
+                NativeChatConnectionBadgeState.CONNECTING
+            else -> NativeChatConnectionBadgeState.DISCONNECTED
+        }
+
+    val sessionStatusBadge: NativeChatSessionStatusBadge
+        get() = when (val t = target) {
+            is FastPathTargetSelection.CodingSession -> when {
+                sessionMetadata?.resuming == true -> NativeChatSessionStatusBadge.RESUMING
+                else -> when (sessionMetadata?.status ?: if (sessionIsLive) "running" else "exited") {
+                    "starting" -> NativeChatSessionStatusBadge.STARTING
+                    "running" -> if (isStreaming || sessionMetadata?.busy == true) {
+                        NativeChatSessionStatusBadge.RUNNING
+                    } else {
+                        NativeChatSessionStatusBadge.IDLE
+                    }
+                    "exited" -> NativeChatSessionStatusBadge.EXITED
+                    "killed" -> NativeChatSessionStatusBadge.KILLED
+                    "error" -> NativeChatSessionStatusBadge.ERROR
+                    "interrupted" -> NativeChatSessionStatusBadge.INTERRUPTED
+                    else -> if (sessionIsLive) {
+                        if (isStreaming) NativeChatSessionStatusBadge.RUNNING else NativeChatSessionStatusBadge.IDLE
+                    } else {
+                        NativeChatSessionStatusBadge.EXITED
+                    }
+                }
+            }
+            is FastPathTargetSelection.PlannerChat ->
+                if (isStreaming || plannerMetadata?.busy == true) {
+                    NativeChatSessionStatusBadge.RUNNING
+                } else {
+                    NativeChatSessionStatusBadge.IDLE
+                }
+            is FastPathTargetSelection.Conversation -> NativeChatSessionStatusBadge.EXITED
+            else -> NativeChatSessionStatusBadge.IDLE
+        }
+
+    val resumeState: NativeChatResumeState
+        get() = NativeChatResumePolicy.resolveState(
+            target = target,
+            sessionIsLive = sessionIsLive,
+            sessionMetadata = sessionMetadata,
+            conversationMetadata = conversationMetadata,
+            transcriptAgentSessionId = transcriptAgentSessionId,
+            transcriptCwd = transcriptCwd,
+            isLoadingHistory = isLoadingHistory,
+            hasLoadedMetadata = hasLoadedSessionOrConvMetadata,
+        )
+
+    val canResumeInComposer: Boolean
+        get() = !isLocked && resumeState.isResumable
+
+    val isBootResuming: Boolean
+        get() = resumeState is NativeChatResumeState.BootResuming
+
+    val effectiveAgentId: String?
+        get() = when (target) {
+            is FastPathTargetSelection.CodingSession -> sessionMetadata?.agent?.trim()?.takeIf { it.isNotEmpty() }
+            is FastPathTargetSelection.Conversation -> "claude"
+            else -> null
+        }
+
+    val effectiveResumeModelState: NativeEffectiveResumeModelState
+        get() = NativeResumeModelResolver.resolve(
+            alive = sessionIsLive && target is FastPathTargetSelection.CodingSession,
+            canResume = canResumeInComposer,
+            sessionAgent = effectiveAgentId,
+            resumeModelOverride = resumeModelOverride,
+            resumeEffortOverride = resumeEffortOverride,
+            agents = agentsCatalog,
+            transcriptModels = availableModels,
+            transcriptModel = activeModelId ?: sessionMetadata?.model,
+            transcriptEffort = activeEffort,
+        )
+
+    val effectiveModels: List<NativeChatModelInfo>
+        get() = when (target) {
+            is FastPathTargetSelection.PlannerChat -> availableModels
+            is FastPathTargetSelection.CodingSession,
+            is FastPathTargetSelection.Conversation,
+            -> effectiveResumeModelState.models
+            else -> emptyList()
+        }
+
+    val effectiveModelId: String?
+        get() = when (target) {
+            is FastPathTargetSelection.PlannerChat -> activeModelId ?: plannerMetadata?.lastModelId
+            is FastPathTargetSelection.CodingSession,
+            is FastPathTargetSelection.Conversation,
+            -> effectiveResumeModelState.model ?: activeModelId ?: sessionMetadata?.model
+            else -> null
+        }
+
+    val currentModelInfo: NativeChatModelInfo?
+        get() = NativeChatHeaderFormatter.resolveCurrentModel(effectiveModels, effectiveModelId)
+
+    val effectiveEffort: String?
+        get() = when (target) {
+            is FastPathTargetSelection.PlannerChat -> activeEffort ?: plannerMetadata?.lastEffort
+            is FastPathTargetSelection.CodingSession,
+            is FastPathTargetSelection.Conversation,
+            -> effectiveResumeModelState.effort
+            else -> null
+        }
+
+    val effectiveThinkingEnabled: Boolean
+        get() = when (target) {
+            is FastPathTargetSelection.PlannerChat -> plannerMetadata?.thinkingEnabled ?: thinkingEnabled
+            is FastPathTargetSelection.CodingSession,
+            is FastPathTargetSelection.Conversation,
+            -> !effectiveEffort.equals("off", ignoreCase = true)
+            else -> true
+        }
+
+    val supportsEffortControl: Boolean
+        get() = currentModelInfo?.supportsEffort == true
+
+    val resolvedModelLabel: String?
+        get() = NativeChatHeaderFormatter.modelDisplayName(effectiveModels, effectiveModelId)
+
+    val effectiveModeId: String?
+        get() = activeModeId ?: sessionMetadata?.agentMode
+
+    val currentModeInfo: NativeAgentModeInfo?
+        get() = NativeChatHeaderFormatter.resolveCurrentMode(availableModes, effectiveModeId)
+
+    val effectiveRateLimit: NativeRateLimitInfo?
+        get() = rateLimit ?: sessionMetadata?.rateLimit
+
+    val attachedDocWorkspace: NativeChatAttachedDocWorkspace?
+        get() {
+            val wsId = plannerMetadata?.docWorkspaceId?.takeIf { it.isNotEmpty() } ?: return null
+            docWorkspaces.firstOrNull { it.id == wsId }?.let { return it }
+            val name = plannerMetadata.docWorkspaceName?.takeIf { it.isNotEmpty() } ?: return null
+            return NativeChatAttachedDocWorkspace(
+                id = wsId,
+                name = name,
+                autoApproveEdits = plannerMetadata.docWorkspaceAutoApproveEdits,
+                versionStoreAvailable = true,
+            )
+        }
+
+    /** Live background commands, pending wake timers, and subagents summarized for the Info inspector (`PA-453`). */
+    val backgroundTasks: List<NativeChatBackgroundTaskItem>
+        get() {
+            if (isLocked) return emptyList()
+            return when (target) {
+                is FastPathTargetSelection.CodingSession -> {
+                    val commands = if (sessionIsLive) sessionMetadata?.backgroundCommands.orEmpty() else emptyList()
+                    commands.mapIndexed { idx, cmd ->
+                        NativeChatBackgroundTaskItem.Command(
+                            id = "bg-cmd-$idx-${cmd.take(24)}",
+                            command = cmd,
+                        )
+                    }
+                }
+                is FastPathTargetSelection.PlannerChat -> {
+                    val items = mutableListOf<NativeChatBackgroundTaskItem>()
+                    plannerMetadata?.pendingWakeTimer?.let { timer ->
+                        items.add(
+                            NativeChatBackgroundTaskItem.WakeTimer(
+                                id = "timer-${timer.dueAtMs}",
+                                dueAtMs = timer.dueAtMs,
+                                delaySeconds = timer.safeDelaySeconds,
+                            ),
+                        )
+                    }
+                    items.addAll(plannerSubagentTasks)
+                    items
+                }
+                else -> emptyList()
+            }
+        }
+
+    /** True while an in-place resume or pending launch/post-resume initial prompt is in flight (`PA-453`). */
+    val hasInFlightResumeOrInitialPrompt: Boolean
+        get() = !isLocked && (isResumingSession || hasPendingInitialPrompt)
+
+    val effectiveSlashCommandsResolution: NativeSlashCommandResolution
+        get() {
+            if (isLocked || target == null) {
+                return NativeSlashCommandResolution(emptyList(), isStale = false, staleNotice = null)
+            }
+            return when (target) {
+                is FastPathTargetSelection.PlannerChat -> NativeSlashCommandResolution(
+                    commands = NativeSlashCommandCatalog.plannerSlashCommands,
+                    isStale = false,
+                    staleNotice = null,
+                )
+                is FastPathTargetSelection.CodingSession -> {
+                    val base = NativeSlashCommandEngine.resolveEffectiveCommands(
+                        liveCommands = liveSlashCommands,
+                        commandsLive = commandsLive,
+                        sessionAlive = sessionIsLive || isBootResuming,
+                        cached = cachedAgentCommands,
+                    )
+                    val merged = NativeSlashCommandEngine.mergeCommandsForAgent(
+                        agentCommands = base.commands,
+                        agentId = effectiveAgentId,
+                        artifactsSupported = artifactsSupported,
+                        hasArtifacts = artifactsTotalCount > 0,
+                    )
+                    NativeSlashCommandResolution(merged, base.isStale, base.staleNotice)
+                }
+                is FastPathTargetSelection.Conversation -> {
+                    val base = NativeSlashCommandEngine.resolveEffectiveCommands(
+                        liveCommands = emptyList(),
+                        commandsLive = false,
+                        sessionAlive = false,
+                        cached = cachedAgentCommands,
+                    )
+                    val merged = NativeSlashCommandEngine.mergeCommandsForAgent(
+                        agentCommands = base.commands,
+                        agentId = "claude",
+                        artifactsSupported = false,
+                        hasArtifacts = false,
+                    )
+                    NativeSlashCommandResolution(merged, base.isStale, base.staleNotice)
+                }
+                else -> NativeSlashCommandResolution(emptyList(), isStale = false, staleNotice = null)
+            }
+        }
+
+    val activeTurnSuggestions: List<String>
+        get() {
+            if (isLocked || isStreaming || pendingApprovals.isNotEmpty()) return emptyList()
+            if (latestTurnSuggestions.isNotEmpty()) return latestTurnSuggestions
+            val single = promptSuggestion?.trim()?.takeIf { it.isNotEmpty() }
+            return if (single != null) listOf(single) else emptyList()
+        }
+
+    val lastAssistantReplyText: String?
+        get() {
+            if (isLocked) return null
+            for (i in timeline.lastIndex downTo 0) {
+                val msg = timeline[i] as? NativeChatTimelineItem.Message ?: continue
+                if (msg.role == NativeChatEntryRole.ASSISTANT && msg.text.trim().isNotEmpty()) {
+                    return msg.text
+                }
+            }
+            return null
+        }
+
     val canSendCurrentDraft: Boolean
         get() {
             if (isLocked || !AppLockPolicy.allowsFastPathPresentation(isLocked = isLocked)) return false
             val currentTarget = target ?: return false
-            val hasContent = draftText.trim().isNotEmpty() || stagedAttachments.isNotEmpty()
-            if (!hasContent || isSending) return false
+            val hasContent = draftText.trim().isNotEmpty() ||
+                stagedAttachments.isNotEmpty() ||
+                pendingUploadedAttachmentIds.isNotEmpty()
+            if (!hasContent || isSending || isResumingSession) return false
             return when (currentTarget) {
                 is FastPathTargetSelection.PlannerChat -> true
-                is FastPathTargetSelection.CodingSession -> sessionIsLive && isConnectedStream
-                is FastPathTargetSelection.Conversation,
+                is FastPathTargetSelection.CodingSession ->
+                    (sessionIsLive && isConnectedStream) || canResumeInComposer
+                is FastPathTargetSelection.Conversation -> canResumeInComposer
                 is FastPathTargetSelection.NotesVault,
                 is FastPathTargetSelection.DocWorkspace,
                 is FastPathTargetSelection.TerminalSession,
                 -> false
             }
+        }
+
+    /** True when the composer should be shown (live chats plus resumable ended sessions/conversations). */
+    val showsComposer: Boolean
+        get() = !isLocked && when (target) {
+            is FastPathTargetSelection.PlannerChat -> true
+            is FastPathTargetSelection.CodingSession -> sessionIsLive || isBootResuming || canResumeInComposer || hasLoadedSessionOrConvMetadata
+            is FastPathTargetSelection.Conversation -> true
+            else -> false
         }
 
     /** Strictly memory-only sum of cost and tokens observed in the active chat timeline (`PA-406`). */
@@ -555,11 +869,32 @@ class NativeChatStore(
     @Volatile
     var onUnauthorized: (() -> Unit)? = null
 
+    /**
+     * Strictly memory-only visible note/selection context attached by Embedded Native Vault
+     * Chat (`PA-459`). Appended to outgoing prompt text on the wire without mutating composer
+     * draft/history, and wiped immediately on `clearLocked`.
+     */
+    @Volatile
+    var activeNotePromptContext: NativeNotePromptContext? = null
+
+    /** Fired when a prompt is sent with [activeNotePromptContext] attached so one-shot selection chips clear. */
+    @Volatile
+    var onDidSendWithNoteContext: (() -> Unit)? = null
+
     @Volatile
     var onRequiresFullView: ((hashRoute: String) -> Unit)? = null
 
     @Volatile
     var onApprovalHaptic: ((NativeHapticStyle) -> Unit)? = null
+
+    /** Called when continuing an ended coding session or saved conversation creates a live session. */
+    @Volatile
+    var onSessionResumed: ((
+        oldTargetId: String,
+        newTarget: FastPathTargetSelection,
+        pendingPrompt: String,
+        pendingAttachmentIds: List<String>,
+    ) -> Unit)? = null
 
     private var activeProfile: ServerProfile? = null
     private var stateGeneration: Long = 0L
@@ -569,6 +904,13 @@ class NativeChatStore(
     private var observerJob: Job? = null
     private var activeTurnJob: Job? = null
     private var reconnectJob: Job? = null
+    private var metadataRefreshJob: Job? = null
+    private var mentionFilesJob: Job? = null
+    private var mentionFilesRequestToken: Long = 0L
+    private var hasLoadedMentionFiles: Boolean = false
+    private val resumeFlightGuard = NativeResumeSingleFlightGuard()
+    private val undoFlightGuard = NativeTurnUndoSingleFlightGuard()
+    private var latestTurnId: String? = null
     private var structuredSocket: NativeStructuredSessionSocket? = null
     private var lastStructuredSeq: Int = 0
     private var lastStructuredEpoch: String? = null
@@ -586,6 +928,8 @@ class NativeChatStore(
     private var isStreamClosedForSessionEnd: Boolean = false
     private var pendingAskAgentPrefill: PendingAskAgentPrefill? = null
     private var pendingLaunchInitialPrompt: PendingLaunchInitialPrompt? = null
+    private var inFlightLaunchOpenJob: Job? = null
+    private var inFlightLaunchOpenKey: NativePromptSessionKey? = null
     private var pendingJumpTarget: NativeChatJumpTarget? = null
     private var jumpNonceCounter: Long = 0L
     private var isHistoryWindowed: Boolean = false
@@ -611,6 +955,20 @@ class NativeChatStore(
         if (cur.isLocked) return
         val key = activeSessionKeyLocked() ?: return
         promptQueueStore.saveDraft(cur.draftText, key)
+    }
+
+    private fun persistActiveStagedAttachmentsInMemoryLocked() {
+        val cur = _state.value
+        if (cur.isLocked) return
+        val key = activeSessionKeyLocked() ?: return
+        promptQueueStore.saveStagedAttachments(cur.stagedAttachments, key)
+    }
+
+    private fun persistActiveUploadedAttachmentIdsInMemoryLocked() {
+        val cur = _state.value
+        if (cur.isLocked) return
+        val key = activeSessionKeyLocked() ?: return
+        promptQueueStore.saveUploadedAttachmentIds(cur.pendingUploadedAttachmentIds, key)
     }
 
     private fun syncPublishedQueueFromStoreLocked() {
@@ -640,6 +998,12 @@ class NativeChatStore(
         _state.value = cur.copy(errorMessage = message)
     }
 
+    fun clearErrorMessage() = synchronized(lock) {
+        if (_state.value.errorMessage != null) {
+            _state.value = _state.value.copy(errorMessage = null)
+        }
+    }
+
     fun updateDraftText(text: String) = synchronized(lock) {
         val cur = _state.value
         if (cur.isLocked) return@synchronized
@@ -665,6 +1029,32 @@ class NativeChatStore(
         val next = if (cur.draftText.trim().isEmpty()) trimmed else "${cur.draftText}\n$trimmed"
         _state.value = cur.copy(draftText = next)
         persistActiveDraftInMemoryLocked()
+    }
+
+    /**
+     * Applies a tapped follow-up suggestion chip to the composer strictly in memory without
+     * EVER auto-sending, overwriting a non-empty draft, or touching staged/uploaded attachments
+     * (`PA-450`).
+     */
+    fun applyFollowUpSuggestion(suggestion: String): NativeFollowUpSuggestionResult = synchronized(lock) {
+        val cur = _state.value
+        val result = NativeFollowUpSuggestionPolicy.resolve(
+            currentDraft = cur.draftText,
+            suggestion = suggestion,
+            isLocked = cur.isLocked,
+        )
+        when (result) {
+            is NativeFollowUpSuggestionResult.FilledEmptyDraft -> {
+                _state.value = cur.copy(draftText = result.nextDraft)
+                persistActiveDraftInMemoryLocked()
+            }
+            is NativeFollowUpSuggestionResult.AppendedToNonEmptyDraft -> {
+                _state.value = cur.copy(draftText = result.nextDraft)
+                persistActiveDraftInMemoryLocked()
+            }
+            NativeFollowUpSuggestionResult.Ignored -> Unit
+        }
+        result
     }
 
     /**
@@ -759,21 +1149,65 @@ class NativeChatStore(
         prompt: String,
         profileId: String,
         targetId: String,
+        attachmentIds: List<String> = emptyList(),
     ): Boolean = synchronized(lock) {
         val cur = _state.value
         if (cur.isLocked || !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)) {
             return@synchronized false
         }
         val trimmed = prompt.trim()
-        if (trimmed.isEmpty() || profileId.isBlank() || targetId.isBlank()) {
+        if ((trimmed.isEmpty() && attachmentIds.isEmpty()) || profileId.isBlank() || targetId.isBlank()) {
             return@synchronized false
         }
         pendingLaunchInitialPrompt = PendingLaunchInitialPrompt(
             profileId = profileId,
             targetId = targetId,
             text = trimmed,
+            attachmentIds = attachmentIds,
         )
+        _state.value = cur.copy(hasPendingInitialPrompt = true)
         true
+    }
+
+    /** Pre-fills strictly memory-only staged attachments for `(profileId, targetId)`. */
+    fun prefillStagedAttachmentsInMemory(
+        attachments: List<NativeChatComposerAttachment>,
+        profileId: String,
+        targetId: String,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || attachments.isEmpty() || profileId.isBlank() || targetId.isBlank()) return@synchronized
+        val key = NativePromptSessionKey(profileId = profileId, targetId = targetId)
+        val merged = promptQueueStore.stagedAttachments(key).toMutableList()
+        for (att in attachments) {
+            if (merged.none { it.id == att.id } && merged.size < SharePayloadExtractor.MAX_ATTACHMENTS) {
+                merged.add(att)
+            }
+        }
+        promptQueueStore.saveStagedAttachments(merged, key)
+        if (activeProfile?.id == profileId && cur.target?.id == targetId) {
+            _state.value = cur.copy(stagedAttachments = merged)
+        }
+    }
+
+    /** Pre-fills strictly memory-only uploaded attachment IDs for `(profileId, targetId)`. */
+    fun prefillUploadedAttachmentIdsInMemory(
+        ids: List<String>,
+        profileId: String,
+        targetId: String,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || ids.isEmpty() || profileId.isBlank() || targetId.isBlank()) return@synchronized
+        val key = NativePromptSessionKey(profileId = profileId, targetId = targetId)
+        val merged = promptQueueStore.uploadedAttachmentIds(key).toMutableList()
+        for (raw in ids) {
+            val cleaned = raw.trim()
+            if (cleaned.isNotEmpty() && cleaned !in merged) merged.add(cleaned)
+        }
+        promptQueueStore.saveUploadedAttachmentIds(merged, key)
+        if (activeProfile?.id == profileId && cur.target?.id == targetId) {
+            _state.value = cur.copy(pendingUploadedAttachmentIds = merged)
+        }
     }
 
     fun addAttachment(attachment: NativeChatComposerAttachment) = synchronized(lock) {
@@ -795,11 +1229,13 @@ class NativeChatStore(
             stagedAttachments = cur.stagedAttachments + attachment,
             errorMessage = null,
         )
+        persistActiveStagedAttachmentsInMemoryLocked()
     }
 
     fun removeAttachment(id: String) = synchronized(lock) {
         val cur = _state.value
         _state.value = cur.copy(stagedAttachments = cur.stagedAttachments.filterNot { it.id == id })
+        persistActiveStagedAttachmentsInMemoryLocked()
     }
 
     // ---- Lifecycle & Memory-Only Wipes ----
@@ -886,13 +1322,15 @@ class NativeChatStore(
 
     /**
      * Tears down live streams and clears the active native chat [target] when leaving or
-     * disposing the chat screen, while retaining any unsent draft strictly in memory inside
-     * [promptQueueStore] (if unlocked) so accidental navigation recovers cleanly.
+     * disposing the chat screen, while retaining any unsent draft & attachments strictly in
+     * memory inside [promptQueueStore] (if unlocked) so accidental navigation recovers cleanly.
      */
     fun disconnectStreamsForDisappear(targetId: String) = synchronized(lock) {
         if (_state.value.target?.id != targetId) return@synchronized
         if (!_state.value.isLocked) {
             persistActiveDraftInMemoryLocked()
+            persistActiveStagedAttachmentsInMemoryLocked()
+            persistActiveUploadedAttachmentIdsInMemoryLocked()
         }
         val preservedPrefill = pendingAskAgentPrefill?.takeIf { it.targetId != targetId }
         val preservedJump = pendingJumpTarget?.takeIf { !_state.value.isLocked && it.targetId != targetId }
@@ -903,6 +1341,121 @@ class NativeChatStore(
         )
         pendingAskAgentPrefill = preservedPrefill
         pendingJumpTarget = preservedJump
+    }
+
+    /**
+     * Disconnects and wipes this store's timeline and streams without clearing sibling tabs'
+     * drafts inside the shared [promptQueueStore] (used by [SessionTabStore] on LRU eviction
+     * or single-tab close, `PA-453`).
+     */
+    fun disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: Boolean) = synchronized(lock) {
+        if (saveActiveDraftFirst && !_state.value.isLocked) {
+            persistActiveDraftInMemoryLocked()
+            persistActiveStagedAttachmentsInMemoryLocked()
+            persistActiveUploadedAttachmentIdsInMemoryLocked()
+        }
+        clearLocked(
+            locked = _state.value.isLocked,
+            clearPromptQueueStore = false,
+            deferSessionEditSocketClose = false,
+        )
+    }
+
+    /**
+     * Detaches the Compose view when switching to another connected tablet session tab while
+     * keeping this tab's live SSE/WS stream, timeline, draft, and staged attachments warm in RAM (`PA-453`).
+     */
+    fun detachViewKeepingStreamWarm(targetId: String) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.target?.id != targetId) return@synchronized
+        if (!cur.isLocked) {
+            persistActiveDraftInMemoryLocked()
+            persistActiveStagedAttachmentsInMemoryLocked()
+            persistActiveUploadedAttachmentIdsInMemoryLocked()
+        }
+        isViewAttached = false
+        if (cur.highlightedTimelineItemId != null) {
+            _state.value = cur.copy(highlightedTimelineItemId = null)
+        }
+    }
+
+    /**
+     * Re-attaches a Compose view to an already-warm pooled [NativeChatStore] for `(profile.id, target.id)`
+     * without tearing down live streams or refetching history (`PA-453`).
+     * Returns `true` if the warm session was re-attached, or `false` if [open] should run.
+     */
+    fun reattachViewIfWarm(
+        target: FastPathTargetSelection,
+        profile: ServerProfile?,
+    ): Boolean = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || profile == null) return@synchronized false
+        if (activeProfile?.id != profile.id || cur.target?.id != target.id) return@synchronized false
+        val isWarm = cur.isConnectedStream ||
+            cur.isLoadingHistory ||
+            cur.isStreaming ||
+            cur.timeline.isNotEmpty() ||
+            cur.hasLoadedSessionOrConvMetadata
+        if (!isWarm) return@synchronized false
+        isViewAttached = true
+        applyPendingJumpTargetIfMatchingLocked(
+            profileId = profile.id,
+            targetId = target.id,
+            keepIfUnmatched = false,
+        )
+        true
+    }
+
+    /**
+     * Starts [open] inside this store's coroutine scope when a launch or post-resume initial prompt
+     * is staged for `(profile.id, target.id)` so switching tabs never cancels first-prompt delivery (`PA-453`).
+     */
+    fun ensureOpenForPendingInitialPrompt(
+        target: FastPathTargetSelection,
+        profile: ServerProfile,
+        attachView: Boolean = false,
+    ): Boolean {
+        val shouldStart = synchronized(lock) {
+            val cur = _state.value
+            val pending = pendingLaunchInitialPrompt
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked) ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                pending == null ||
+                pending.profileId != profile.id ||
+                pending.targetId != target.id
+            ) {
+                false
+            } else {
+                val key = NativePromptSessionKey(profile.id, target.id)
+                if (inFlightLaunchOpenKey == key && inFlightLaunchOpenJob?.isActive == true) {
+                    if (attachView) isViewAttached = true
+                    return true
+                }
+                inFlightLaunchOpenKey = key
+                true
+            }
+        }
+        if (!shouldStart) return false
+        val job = scope.launch {
+            try {
+                open(target = target, profile = profile)
+            } finally {
+                synchronized(lock) {
+                    if (!attachView) {
+                        isViewAttached = false
+                    }
+                    if (inFlightLaunchOpenKey == NativePromptSessionKey(profile.id, target.id)) {
+                        inFlightLaunchOpenKey = null
+                        inFlightLaunchOpenJob = null
+                    }
+                }
+            }
+        }
+        synchronized(lock) {
+            inFlightLaunchOpenJob = job
+        }
+        return true
     }
 
     // ---- Jump-to-Turn Navigation from Global Search (PA-411, Strictly Memory-Only) ----
@@ -1233,6 +1786,8 @@ class NativeChatStore(
             }
             if (!cur.isLocked && prevProfile != null && prevProfile.id == resolvedProfile.id) {
                 persistActiveDraftInMemoryLocked()
+                persistActiveStagedAttachmentsInMemoryLocked()
+                persistActiveUploadedAttachmentIdsInMemoryLocked()
             } else if ((prevProfile != null && prevProfile.id != resolvedProfile.id) ||
                 (inFlightSessionServerEditProfileId != null && inFlightSessionServerEditProfileId != resolvedProfile.id)
             ) {
@@ -1301,17 +1856,22 @@ class NativeChatStore(
                 combinedDraft
             }
             val queued = promptQueueStore.queuedPrompts(sessionKey)
+            val restoredStaged = promptQueueStore.stagedAttachments(sessionKey)
+            val restoredUploaded = promptQueueStore.uploadedAttachmentIds(sessionKey)
             _state.value = NativeChatUiState(
                 target = target,
                 isLoadingHistory = true,
                 sessionIsLive = live,
                 isLocked = cur.isLocked,
                 draftText = initialDraft,
+                stagedAttachments = restoredStaged,
+                pendingUploadedAttachmentIds = restoredUploaded,
                 draftRecoveredBanner = restoredDraft.trim().isNotEmpty(),
                 queuedPrompts = queued,
                 queuedPromptCount = queued.size,
                 isMutatingQueue = promptQueueStore.isMutatingQueue,
                 skipApprovalsEnabled = target.initialSkipApprovalsEnabled(),
+                hasPendingInitialPrompt = matchedLaunchPrompt != null,
             )
             if (prefillText.isNotEmpty() || matchedLaunchPrompt != null) {
                 promptQueueStore.saveDraft(initialDraft, sessionKey)
@@ -1320,13 +1880,13 @@ class NativeChatStore(
         }
 
         try {
-            val (history, targetMetadata) = coroutineScope {
+            val (parsedHistory, targetMetadata) = coroutineScope {
                 val metadataDeferred = if (target is FastPathTargetSelection.CodingSession ||
                     target is FastPathTargetSelection.PlannerChat
                 ) {
                     async {
                         try {
-                            service.fetchTargetMetadata(profile = resolvedProfile, target = target)
+                            service.fetchFullTargetMetadata(profile = resolvedProfile, target = target)
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (err: NativeChatError) {
@@ -1343,7 +1903,7 @@ class NativeChatStore(
                 } else {
                     null
                 }
-                val fetchedHistory = service.fetchHistory(
+                val fetchedHistory = service.fetchHistoryWithMetadata(
                     profile = resolvedProfile,
                     target = target,
                     historyWindow = historyWindow,
@@ -1351,6 +1911,7 @@ class NativeChatStore(
                 val fetchedMetadata = metadataDeferred?.await()
                 fetchedHistory to fetchedMetadata
             }
+            val history = parsedHistory.events
             val stillValid = synchronized(lock) {
                 val cur = _state.value
                 if (cur.isLocked || stateGeneration != capturedGen) return
@@ -1365,9 +1926,23 @@ class NativeChatStore(
                 } else {
                     _state.value.target
                 }
-                _state.value = _state.value.copy(
+                val sessMeta = targetMetadata?.sessionMetadata
+                val planMeta = targetMetadata?.plannerMetadata
+                val curAfter = _state.value
+                _state.value = curAfter.copy(
                     target = updatedTarget,
                     skipApprovalsEnabled = effectiveSkip,
+                    sessionMetadata = sessMeta?.mergingGitMetadata(curAfter.sessionMetadata) ?: curAfter.sessionMetadata,
+                    plannerMetadata = planMeta ?: curAfter.plannerMetadata,
+                    conversationMetadata = parsedHistory.conversation ?: curAfter.conversationMetadata,
+                    transcriptAgentSessionId = parsedHistory.agentSessionId ?: curAfter.transcriptAgentSessionId,
+                    transcriptCwd = parsedHistory.cwd ?: curAfter.transcriptCwd,
+                    hasLoadedSessionOrConvMetadata = true,
+                    activeModelId = curAfter.activeModelId ?: planMeta?.lastModelId ?: sessMeta?.model,
+                    activeEffort = curAfter.activeEffort ?: planMeta?.lastEffort,
+                    thinkingEnabled = planMeta?.thinkingEnabled ?: curAfter.thinkingEnabled,
+                    activeModeId = curAfter.activeModeId ?: sessMeta?.agentMode,
+                    rateLimit = curAfter.rateLimit ?: sessMeta?.rateLimit,
                     isLoadingHistory = false,
                     highlightedTimelineItemId = null,
                 )
@@ -1398,6 +1973,11 @@ class NativeChatStore(
             }
             if (stillValid) {
                 scope.launch { service.markRead(resolvedProfile, target) }
+                scheduleHeaderMetadataRefresh(
+                    profile = resolvedProfile,
+                    target = target,
+                    generation = capturedGen,
+                )
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -1411,13 +1991,17 @@ class NativeChatStore(
                         true
                     }
                     is NativeChatError.NotFound -> {
-                        if (pendingLaunchInitialPrompt?.profileId == resolvedProfile.id &&
+                        val clearedLaunchPrompt = pendingLaunchInitialPrompt?.profileId == resolvedProfile.id &&
                             pendingLaunchInitialPrompt?.targetId == target.id
-                        ) {
+                        if (clearedLaunchPrompt) {
                             pendingLaunchInitialPrompt = null
                         }
                         isStreamClosedForSessionEnd = true
-                        _state.value = cur.copy(isLoadingHistory = false, errorMessage = err.userMessage)
+                        _state.value = cur.copy(
+                            isLoadingHistory = false,
+                            errorMessage = err.userMessage,
+                            hasPendingInitialPrompt = if (clearedLaunchPrompt) false else cur.hasPendingInitialPrompt,
+                        )
                         return
                     }
                     else -> {
@@ -1530,6 +2114,7 @@ class NativeChatStore(
         val key = activeSessionKeyLocked() ?: NativePromptSessionKey(profileId = profile.id, targetId = targetId)
         restoreFailedDraftInMemoryLocked(text = p.text, sessionKey = key, generation = generation)
         pendingLaunchInitialPrompt = null
+        _state.value = _state.value.copy(hasPendingInitialPrompt = false)
     }
 
     private fun clearPendingLaunchPromptIfMatchingLocked(launchPrompt: PendingLaunchInitialPrompt?) {
@@ -1537,6 +2122,7 @@ class NativeChatStore(
         val current = pendingLaunchInitialPrompt ?: return
         if (current.profileId == lp.profileId && current.targetId == lp.targetId && current.text == lp.text) {
             pendingLaunchInitialPrompt = null
+            _state.value = _state.value.copy(hasPendingInitialPrompt = false)
         }
     }
 
@@ -1545,6 +2131,7 @@ class NativeChatStore(
         attachments: List<NativeChatComposerAttachment> = emptyList(),
         sessionKey: NativePromptSessionKey?,
         generation: Long,
+        uploadedAttachmentIds: List<String> = emptyList(),
     ) {
         val cur = _state.value
         if (cur.isLocked ||
@@ -1563,10 +2150,38 @@ class NativeChatStore(
         }
         if (attachments.isNotEmpty() && _state.value.stagedAttachments.isEmpty()) {
             _state.value = _state.value.copy(stagedAttachments = attachments)
+            if (sessionKey != null) {
+                promptQueueStore.saveStagedAttachments(attachments, sessionKey)
+            }
+        }
+        if (uploadedAttachmentIds.isNotEmpty()) {
+            val merged = _state.value.pendingUploadedAttachmentIds.toMutableList()
+            for (id in uploadedAttachmentIds) {
+                if (id !in merged) merged.add(id)
+            }
+            _state.value = _state.value.copy(pendingUploadedAttachmentIds = merged)
+            if (sessionKey != null) {
+                promptQueueStore.saveUploadedAttachmentIds(merged, sessionKey)
+            }
         }
     }
 
-    // ---- Send Message / Prompt ----
+    private fun recordSentPromptHistoryLocked(text: String) {
+        val cur = _state.value
+        if (cur.isLocked) return
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        val updated = buildList {
+            add(trimmed)
+            for (existing in cur.sentPromptHistory) {
+                if (existing != trimmed) add(existing)
+                if (size >= 50) break
+            }
+        }
+        _state.value = cur.copy(sentPromptHistory = updated)
+    }
+
+    // ---- Send Message / Prompt (Including In-Place Resume & Single-Flight Guard) ----
 
     suspend fun sendDraft(profile: ServerProfile?) {
         sendDraftInternal(profile = profile, launchPrompt = null)
@@ -1576,7 +2191,7 @@ class NativeChatStore(
         profile: ServerProfile?,
         launchPrompt: PendingLaunchInitialPrompt?,
     ) {
-        val (target, text, attachmentsToSend, capturedGen) = synchronized(lock) {
+        val snapshot = synchronized(lock) {
             val cur = _state.value
             if (cur.isLocked ||
                 !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
@@ -1585,25 +2200,100 @@ class NativeChatStore(
             ) {
                 return
             }
+            // Double-send guard for live sends and in-place resumes.
+            if (launchPrompt == null && (cur.isSending || cur.isResumingSession)) {
+                return
+            }
             val rawText = if (launchPrompt != null && cur.draftText.trim().isEmpty()) {
                 launchPrompt.text
             } else {
                 cur.draftText
             }
             val trimmed = rawText.trim()
-            if (trimmed.isEmpty() && cur.stagedAttachments.isEmpty()) return
+            val attachmentsToSend = if (launchPrompt == null) cur.stagedAttachments else emptyList()
+            val preUploadedIds = launchPrompt?.attachmentIds ?: cur.pendingUploadedAttachmentIds
+            if (trimmed.isEmpty() && attachmentsToSend.isEmpty() && preUploadedIds.isEmpty()) return
+
+            val attachedNoteCtx = activeNotePromptContext?.takeIf { it.hasAnyActiveChip }
+            val wireText = if (attachedNoteCtx != null && trimmed.isNotEmpty()) {
+                NativeNotePromptContextFormatter.appendNoteContext(trimmed, attachedNoteCtx)
+            } else {
+                trimmed
+            }
+
+            val needsResume = when (cur.target) {
+                is FastPathTargetSelection.CodingSession -> !cur.sessionIsLive
+                is FastPathTargetSelection.Conversation -> true
+                else -> false
+            }
+
+            var resumeDescriptor: NativeChatResumeDescriptor? = null
+            if (needsResume) {
+                when (val rState = cur.resumeState) {
+                    is NativeChatResumeState.BootResuming -> {
+                        _state.value = cur.copy(
+                            errorMessage = rState.reason ?: "Session is resuming after a server restart — please wait.",
+                        )
+                        return
+                    }
+                    NativeChatResumeState.LoadingMetadata -> {
+                        _state.value = cur.copy(errorMessage = "Loading session details — please wait a moment.")
+                        return
+                    }
+                    is NativeChatResumeState.CannotResume -> {
+                        _state.value = cur.copy(errorMessage = rState.reason)
+                        return
+                    }
+                    is NativeChatResumeState.CanResume -> {
+                        if (!resumeFlightGuard.tryBegin()) return
+                        resumeDescriptor = rState.descriptor
+                    }
+                    NativeChatResumeState.Live -> Unit
+                }
+            }
+
             jumpHighlightClearJob?.cancel()
             jumpHighlightClearJob = null
             _state.value = cur.copy(
                 draftText = rawText,
                 isSending = true,
+                isResumingSession = resumeDescriptor != null,
                 errorMessage = null,
                 highlightedTimelineItemId = null,
             )
-            SendSnapshot(cur.target, trimmed, cur.stagedAttachments, stateGeneration)
+            SendSnapshot(
+                target = cur.target,
+                text = trimmed,
+                wireText = wireText,
+                hadNoteContext = attachedNoteCtx != null,
+                attachments = attachmentsToSend,
+                preUploadedIds = preUploadedIds,
+                resumeDescriptor = resumeDescriptor,
+                generation = stateGeneration,
+            )
         }
 
-        val uploadedIds = mutableListOf<String>()
+        val target = snapshot.target
+        val text = snapshot.text
+        val wireText = snapshot.wireText
+        val hadNoteContext = snapshot.hadNoteContext
+        val attachmentsToSend = snapshot.attachments
+        val preUploadedIds = snapshot.preUploadedIds
+        val resumeDescriptor = snapshot.resumeDescriptor
+        val capturedGen = snapshot.generation
+
+        fun finishResumeGuardOnFailure() {
+            if (resumeDescriptor != null) {
+                resumeFlightGuard.finish()
+                synchronized(lock) {
+                    if (stateGeneration == capturedGen) {
+                        _state.value = _state.value.copy(isResumingSession = false)
+                    }
+                }
+            }
+        }
+
+        val uploadedIds = preUploadedIds.toMutableList()
         for (att in attachmentsToSend) {
             try {
                 val attId = service.uploadAttachment(
@@ -1614,12 +2304,17 @@ class NativeChatStore(
                     bytes = att.bytes,
                 )
                 synchronized(lock) {
-                    if (_state.value.isLocked || stateGeneration != capturedGen) return
+                    if (_state.value.isLocked || stateGeneration != capturedGen) {
+                        finishResumeGuardOnFailure()
+                        return
+                    }
                 }
                 uploadedIds.add(attId)
             } catch (ce: CancellationException) {
+                finishResumeGuardOnFailure()
                 throw ce
             } catch (err: NativeChatError) {
+                finishResumeGuardOnFailure()
                 val notifyUnauthorized = synchronized(lock) {
                     val cur = _state.value
                     if (cur.isLocked || stateGeneration != capturedGen) return
@@ -1637,6 +2332,7 @@ class NativeChatStore(
                 if (notifyUnauthorized) onUnauthorized?.invoke()
                 return
             } catch (err: Exception) {
+                finishResumeGuardOnFailure()
                 synchronized(lock) {
                     val cur = _state.value
                     if (cur.isLocked || stateGeneration != capturedGen) return
@@ -1647,6 +2343,140 @@ class NativeChatStore(
                 }
                 return
             }
+        }
+
+        // In-place resume of an ended coding session or saved conversation via `POST /api/sessions`.
+        if (resumeDescriptor != null) {
+            val oldTargetId = target.id
+            val modelState = synchronized(lock) { _state.value.effectiveResumeModelState }
+            val payload = NativeChatResumePolicy.buildRequestPayload(
+                descriptor = resumeDescriptor,
+                model = modelState.resumeModelForRequest,
+                effort = modelState.resumeEffortForRequest,
+            )
+            try {
+                val created = service.resumeSession(
+                    profile = profile!!,
+                    hostId = resumeDescriptor.hostId,
+                    payload = payload,
+                )
+                val shouldOpenInPlace = synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != capturedGen) {
+                        resumeFlightGuard.finish()
+                        return
+                    }
+                    recordSentPromptHistoryLocked(text)
+                    val key = activeSessionKeyLocked()
+                    key?.let {
+                        promptQueueStore.clearDraft(it)
+                        promptQueueStore.clearStagedAttachments(it)
+                        promptQueueStore.clearUploadedAttachmentIds(it)
+                    }
+                    clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
+                    _state.value = _state.value.copy(
+                        draftText = if (_state.value.draftText.trim() == text) "" else _state.value.draftText,
+                        draftRecoveredBanner = false,
+                        stagedAttachments = emptyList(),
+                        pendingUploadedAttachmentIds = emptyList(),
+                    )
+                    true
+                }
+                if (!shouldOpenInPlace) return
+
+                val resolvedTitle = created.title.trim().ifEmpty {
+                    resumeDescriptor.title ?: resumeDescriptor.agentDisplayName
+                }
+                val resolvedAgentName = created.agentDisplayName.trim().ifEmpty {
+                    resumeDescriptor.agentDisplayName
+                }
+                val resolvedCwd = created.cwd.trim().ifEmpty { resumeDescriptor.cwd }
+                // Carry over exact skipPermissions from the created/original session (never silently flipped).
+                val newTarget = FastPathTargetSelection.CodingSession(
+                    sessionId = created.id,
+                    hostId = resumeDescriptor.hostId,
+                    title = resolvedTitle,
+                    agentDisplayName = resolvedAgentName,
+                    cwd = resolvedCwd,
+                    isLive = true,
+                    skipPermissionsEnabled = created.skipPermissionsEnabled,
+                )
+                val resumedCb = onSessionResumed
+                if (resumedCb != null) {
+                    resumedCb(oldTargetId, newTarget, wireText, uploadedIds)
+                    if (hadNoteContext) onDidSendWithNoteContext?.invoke()
+                    resumeFlightGuard.finish()
+                    synchronized(lock) {
+                        if (stateGeneration == capturedGen) {
+                            _state.value = _state.value.copy(isResumingSession = false, isSending = false)
+                        }
+                    }
+                } else {
+                    queueInitialPromptForLaunch(
+                        prompt = wireText,
+                        profileId = profile.id,
+                        targetId = newTarget.id,
+                        attachmentIds = uploadedIds,
+                    )
+                    if (hadNoteContext) onDidSendWithNoteContext?.invoke()
+                    resumeFlightGuard.finish()
+                    synchronized(lock) {
+                        if (stateGeneration == capturedGen) {
+                            _state.value = _state.value.copy(isResumingSession = false, isSending = false)
+                        }
+                    }
+                    open(target = newTarget, profile = profile)
+                }
+            } catch (ce: CancellationException) {
+                resumeFlightGuard.finish()
+                throw ce
+            } catch (err: NativeChatError) {
+                resumeFlightGuard.finish()
+                val notifyUnauth = synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != capturedGen) return
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true)
+                        true
+                    } else {
+                        restoreFailedDraftInMemoryLocked(
+                            text = text,
+                            attachments = attachmentsToSend,
+                            uploadedAttachmentIds = preUploadedIds,
+                            sessionKey = activeSessionKeyLocked(),
+                            generation = capturedGen,
+                        )
+                        clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
+                        _state.value = _state.value.copy(
+                            isResumingSession = false,
+                            isSending = false,
+                            errorMessage = err.userMessage,
+                        )
+                        false
+                    }
+                }
+                if (notifyUnauth) onUnauthorized?.invoke()
+            } catch (err: Exception) {
+                resumeFlightGuard.finish()
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != capturedGen) return
+                    restoreFailedDraftInMemoryLocked(
+                        text = text,
+                        attachments = attachmentsToSend,
+                        uploadedAttachmentIds = preUploadedIds,
+                        sessionKey = activeSessionKeyLocked(),
+                        generation = capturedGen,
+                    )
+                    clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
+                    _state.value = _state.value.copy(
+                        isResumingSession = false,
+                        isSending = false,
+                        errorMessage = err.message ?: "Failed to resume session.",
+                    )
+                }
+            }
+            return
         }
 
         when (target) {
@@ -1661,21 +2491,26 @@ class NativeChatStore(
                             profile = profile!!,
                             chatId = target.chatId,
                             hostId = target.hostId,
-                            content = text,
+                            content = wireText,
                             attachmentIds = uploadedIds,
                         )
+                        if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                         synchronized(lock) {
                             val cur = _state.value
                             if (cur.isLocked || stateGeneration != capturedGen) return
                             val key = activeSessionKeyLocked()
                             if (key != null) {
                                 promptQueueStore.clearDraft(key)
+                                promptQueueStore.clearStagedAttachments(key)
+                                promptQueueStore.clearUploadedAttachmentIds(key)
                                 promptQueueStore.applyPlannerQueueSnapshot(snapshot, key)
                             }
-                            _state.value = cur.copy(
+                            recordSentPromptHistoryLocked(text)
+                            _state.value = _state.value.copy(
                                 draftText = "",
                                 draftRecoveredBanner = false,
                                 stagedAttachments = emptyList(),
+                                pendingUploadedAttachmentIds = emptyList(),
                                 queuedPromptCount = maxOf(1, snapshot.size),
                                 isSending = false,
                             )
@@ -1730,26 +2565,36 @@ class NativeChatStore(
                             profile = profile!!,
                             chatId = target.chatId,
                             hostId = target.hostId,
-                            content = text,
+                            content = wireText,
                             attachmentIds = uploadedIds,
                             onEvent = { ev ->
+                                var notifyNoteCtx = false
                                 synchronized(lock) {
                                     val cur = _state.value
                                     if (cur.isLocked || stateGeneration != capturedGen) return@synchronized
                                     didConfirmDelivery = true
                                     if (!clearedComposer) {
                                         clearedComposer = true
-                                        activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+                                        notifyNoteCtx = hadNoteContext
+                                        recordSentPromptHistoryLocked(text)
+                                        activeSessionKeyLocked()?.let {
+                                            promptQueueStore.clearDraft(it)
+                                            promptQueueStore.clearStagedAttachments(it)
+                                            promptQueueStore.clearUploadedAttachmentIds(it)
+                                        }
                                         clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
-                                        _state.value = cur.copy(
-                                            draftText = if (cur.draftText.trim() == text) "" else cur.draftText,
+                                        val afterHist = _state.value
+                                        _state.value = afterHist.copy(
+                                            draftText = if (afterHist.draftText.trim() == text) "" else afterHist.draftText,
                                             draftRecoveredBanner = false,
                                             stagedAttachments = emptyList(),
+                                            pendingUploadedAttachmentIds = emptyList(),
                                             isSending = false,
                                         )
                                     }
                                     applyEventLocked(ev, NativeChatStreamSource.ACTIVE_TURN)
                                 }
+                                if (notifyNoteCtx) onDidSendWithNoteContext?.invoke()
                             },
                         )
                         synchronized(lock) {
@@ -1757,12 +2602,17 @@ class NativeChatStore(
                             if (cur.isLocked || stateGeneration != capturedGen) return@synchronized
                             didConfirmDelivery = true
                             if (!clearedComposer) {
-                                activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+                                activeSessionKeyLocked()?.let {
+                                    promptQueueStore.clearDraft(it)
+                                    promptQueueStore.clearStagedAttachments(it)
+                                    promptQueueStore.clearUploadedAttachmentIds(it)
+                                }
                                 clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                 _state.value = cur.copy(
                                     draftText = if (cur.draftText.trim() == text) "" else cur.draftText,
                                     draftRecoveredBanner = false,
                                     stagedAttachments = emptyList(),
+                                    pendingUploadedAttachmentIds = emptyList(),
                                 )
                             }
                             finishOpenStreamingMessagesLocked()
@@ -1790,21 +2640,25 @@ class NativeChatStore(
                                         profile = profile!!,
                                         chatId = target.chatId,
                                         hostId = target.hostId,
-                                        content = text,
+                                        content = wireText,
                                         attachmentIds = uploadedIds,
                                     )
+                                    if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                                     synchronized(lock) {
                                         val cur = _state.value
                                         if (!cur.isLocked && stateGeneration == capturedGen) {
                                             val key = activeSessionKeyLocked()
                                             if (key != null) {
                                                 promptQueueStore.clearDraft(key)
+                                                promptQueueStore.clearStagedAttachments(key)
+                                                promptQueueStore.clearUploadedAttachmentIds(key)
                                                 promptQueueStore.applyPlannerQueueSnapshot(snapshot, key)
                                             }
                                             _state.value = cur.copy(
                                                 draftText = "",
                                                 draftRecoveredBanner = false,
                                                 stagedAttachments = emptyList(),
+                                                pendingUploadedAttachmentIds = emptyList(),
                                                 queuedPromptCount = maxOf(1, snapshot.size),
                                             )
                                             clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
@@ -1894,19 +2748,24 @@ class NativeChatStore(
                         val cur = _state.value
                         if (cur.isLocked || stateGeneration != capturedGen) return
                         runCatching {
-                            promptQueueStore.enqueueSessionLocalFollowUp(text, sessionKey)
+                            promptQueueStore.enqueueSessionLocalFollowUp(wireText, sessionKey)
                         }.isSuccess
                     }
                     if (queuedLocally) {
+                        if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                         synchronized(lock) {
                             val cur = _state.value
                             if (!cur.isLocked && stateGeneration == capturedGen) {
+                                recordSentPromptHistoryLocked(text)
                                 promptQueueStore.clearDraft(sessionKey)
+                                promptQueueStore.clearStagedAttachments(sessionKey)
+                                promptQueueStore.clearUploadedAttachmentIds(sessionKey)
                                 clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
-                                _state.value = cur.copy(
+                                _state.value = _state.value.copy(
                                     draftText = "",
                                     draftRecoveredBanner = false,
                                     stagedAttachments = emptyList(),
+                                    pendingUploadedAttachmentIds = emptyList(),
                                     isSending = false,
                                 )
                                 syncPublishedQueueFromStoreLocked()
@@ -1916,16 +2775,24 @@ class NativeChatStore(
                     }
                 }
                 try {
-                    socket.sendPrompt(text = text, attachmentIds = uploadedIds)
+                    socket.sendPrompt(text = wireText, attachmentIds = uploadedIds)
+                    if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                     synchronized(lock) {
                         val cur = _state.value
                         if (!cur.isLocked && stateGeneration == capturedGen) {
-                            sessionKey?.let { promptQueueStore.clearDraft(it) }
+                            recordSentPromptHistoryLocked(text)
+                            sessionKey?.let {
+                                promptQueueStore.clearDraft(it)
+                                promptQueueStore.clearStagedAttachments(it)
+                                promptQueueStore.clearUploadedAttachmentIds(it)
+                            }
                             clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
-                            _state.value = cur.copy(
-                                draftText = if (cur.draftText.trim() == text) "" else cur.draftText,
+                            val afterHist = _state.value
+                            _state.value = afterHist.copy(
+                                draftText = if (afterHist.draftText.trim() == text) "" else afterHist.draftText,
                                 draftRecoveredBanner = false,
                                 stagedAttachments = emptyList(),
+                                pendingUploadedAttachmentIds = emptyList(),
                                 isStreaming = true,
                                 isSending = false,
                             )
@@ -2002,6 +2869,28 @@ class NativeChatStore(
     fun launchForceQueuedPrompt(itemId: String): Job =
         scope.launch { forceQueuedPrompt(itemId) }
 
+    fun queuedPromptEditRejectionReason(newText: String): String? = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized null
+        val target = cur.target ?: return@synchronized null
+        when (target) {
+            is FastPathTargetSelection.PlannerChat ->
+                NativeSlashCommandEngine.validateQueuedPlannerPromptEdit(text = newText, isBusy = cur.isStreaming)
+            is FastPathTargetSelection.CodingSession,
+            is FastPathTargetSelection.Conversation,
+            -> NativeSlashCommandEngine.validateQueuedCodingPromptEdit(
+                text = newText,
+                agentId = cur.effectiveAgentId,
+                sessionAlive = cur.sessionIsLive,
+                bootResuming = cur.isBootResuming,
+                artifactsSupported = cur.artifactsSupported,
+                hasArtifacts = cur.artifactsTotalCount > 0,
+                effectiveCommands = cur.effectiveSlashCommandsResolution.commands,
+            )
+            else -> null
+        }
+    }
+
     suspend fun editQueuedPrompt(
         itemId: String,
         newText: String,
@@ -2017,6 +2906,11 @@ class NativeChatStore(
                 profile == null ||
                 cur.target == null
             ) {
+                return
+            }
+            val rejection = queuedPromptEditRejectionReason(newText)
+            if (rejection != null) {
+                _state.value = cur.copy(errorMessage = rejection)
                 return
             }
             val sessionKey = activeSessionKeyLocked() ?: return
@@ -2450,7 +3344,7 @@ class NativeChatStore(
             val currentTarget = cur.target ?: return false
             if (profile == null) return false
             val approval = cur.pendingApprovals.firstOrNull { it.id == approvalId } ?: return false
-            if (approval.hasQuestions) {
+            if (approval.effectiveHasQuestions) {
                 onRequiresFullView?.invoke(currentTarget.fullWebHashRoute)
                 return false
             }
@@ -2677,21 +3571,47 @@ class NativeChatStore(
         var pendingBrowserHelps = cur.pendingBrowserHelps
         var isStreaming = cur.isStreaming
         var queuedPromptCount = cur.queuedPromptCount
+        var availableModes = cur.availableModes
+        var activeModeId = cur.activeModeId
+        var availableModels = cur.availableModels
+        var activeModelId = cur.activeModelId
+        var activeEffort = cur.activeEffort
+        var liveSlashCommands = cur.liveSlashCommands
+        var commandsLive = cur.commandsLive
+        var latestTurnSuggestions = cur.latestTurnSuggestions
+        var promptSuggestion = cur.promptSuggestion
+        var contextUsage = cur.contextUsage
+        var rateLimit = cur.rateLimit
+        var rateLimitScheduledSuccess = cur.rateLimitScheduledSuccess
+        var promptImagesByTimelineId = cur.promptImagesByTimelineId
+        var toolImagesByToolId = cur.toolImagesByToolId
+        var compactionDetailsById = cur.compactionDetailsById
+        var commandOutputIds = cur.commandOutputIds
+        var pageDeltasById = cur.pageDeltasById
+        var turnChangedFilesByFooterId = cur.turnChangedFilesByFooterId
+        var toolMutationsByToolId = cur.toolMutationsByToolId
+        var touchedFiles = cur.touchedFiles
 
         when (event) {
             is NativeChatEvent.UserPrompt -> {
                 finishOpenStreamingInList(timeline)
-                timeline.add(
-                    NativeChatTimelineItem.Message(
-                        id = event.id,
-                        role = NativeChatEntryRole.USER,
-                        text = event.text,
-                        attachmentNames = event.attachmentNames,
-                        isStreaming = false,
-                        isInterim = false,
-                    ),
+                val msg = NativeChatTimelineItem.Message(
+                    id = event.id,
+                    role = NativeChatEntryRole.USER,
+                    text = event.text,
+                    attachmentNames = event.attachmentNames,
+                    isStreaming = false,
+                    isInterim = false,
                 )
-                if (!isReplayOrHistory) isStreaming = true
+                timeline.add(msg)
+                if (event.image != null) {
+                    promptImagesByTimelineId = promptImagesByTimelineId + (msg.stableId to event.image)
+                }
+                if (!isReplayOrHistory) {
+                    isStreaming = true
+                    latestTurnSuggestions = emptyList()
+                    promptSuggestion = null
+                }
             }
 
             is NativeChatEvent.TextDelta -> {
@@ -2781,6 +3701,13 @@ class NativeChatStore(
 
             is NativeChatEvent.ToolUse -> {
                 finishOpenStreamingInList(timeline)
+                if (event.fileMutations.isNotEmpty()) {
+                    toolMutationsByToolId = toolMutationsByToolId + (event.id to event.fileMutations)
+                }
+                val touchedPath = event.filePath?.trim()?.takeIf { it.isNotEmpty() }
+                if (touchedPath != null && touchedPath !in touchedFiles) {
+                    touchedFiles = touchedFiles + touchedPath
+                }
                 timeline.add(
                     NativeChatTimelineItem.ToolCall(
                         NativeChatToolCallItem(
@@ -2800,6 +3727,9 @@ class NativeChatStore(
             }
 
             is NativeChatEvent.ToolResult -> {
+                if (event.image != null && event.toolUseId.isNotEmpty()) {
+                    toolImagesByToolId = toolImagesByToolId + (event.toolUseId to event.image)
+                }
                 val idx = timeline.indexOfLast {
                     it is NativeChatTimelineItem.ToolCall && it.tool.id == event.toolUseId
                 }
@@ -2846,6 +3776,10 @@ class NativeChatStore(
                     isStreaming = false
                     hapticToEmit = if (event.isError) NativeHapticStyle.ERROR else NativeHapticStyle.SUCCESS
                 }
+                latestTurnId = event.turnId
+                if (event.suggestions.isNotEmpty()) {
+                    latestTurnSuggestions = event.suggestions
+                }
                 val stats = NativeChatTurnStats(
                     durationMs = event.durationMs,
                     inputTokens = event.inputTokens,
@@ -2853,14 +3787,38 @@ class NativeChatStore(
                     costUsd = event.costUsd,
                     isError = event.isError,
                 )
-                if (stats.compactLabel != null || event.isError) {
+                val needsFooter = stats.compactLabel != null ||
+                    event.isError ||
+                    event.changedFiles.isNotEmpty() ||
+                    event.turnId != null
+                if (needsFooter) {
+                    val footerId = UUID.randomUUID().toString()
                     timeline.add(
                         NativeChatTimelineItem.TurnFooter(
-                            id = UUID.randomUUID().toString(),
+                            id = footerId,
                             stats = stats,
                         ),
                     )
+                    if (event.changedFiles.isNotEmpty()) {
+                        turnChangedFilesByFooterId = turnChangedFilesByFooterId + (
+                            footerId to NativeTurnChangedFileRecord(
+                                turnId = event.turnId,
+                                docFiles = event.changedFiles,
+                                undone = event.undone,
+                            )
+                            )
+                    }
                 }
+            }
+
+            is NativeChatEvent.TurnSuggestions -> {
+                if (event.turnId.isEmpty() || latestTurnId == null || event.turnId == latestTurnId) {
+                    latestTurnSuggestions = event.suggestions
+                }
+            }
+
+            is NativeChatEvent.PromptSuggestion -> {
+                promptSuggestion = event.suggestion
             }
 
             is NativeChatEvent.Notice -> {
@@ -2875,17 +3833,25 @@ class NativeChatStore(
             }
 
             is NativeChatEvent.CommandOutput -> {
+                commandOutputIds = commandOutputIds + event.id
                 timeline.add(
                     NativeChatTimelineItem.Notice(id = event.id, level = "info", text = event.text),
                 )
             }
 
             is NativeChatEvent.ContextCompaction -> {
+                val detail = NativeChatCompactionDetail(
+                    summary = event.summary,
+                    tokensBefore = event.tokensBefore,
+                    tokensAfter = event.tokensAfter,
+                    reason = event.reason,
+                )
+                compactionDetailsById = compactionDetailsById + (event.id to detail)
                 timeline.add(
                     NativeChatTimelineItem.Notice(
                         id = event.id,
                         level = "info",
-                        text = "Context compacted (${event.tokensBefore} → ${event.tokensAfter} tokens).",
+                        text = detail.headlineText,
                     ),
                 )
             }
@@ -2939,6 +3905,77 @@ class NativeChatStore(
                 }
             }
 
+            is NativeChatEvent.CommandsAvailable -> {
+                // Replace, NEVER merge (mirrors web Transcript.tsx & iOS NativeChatStore).
+                liveSlashCommands = event.commands
+                commandsLive = true
+            }
+
+            is NativeChatEvent.ModelsAvailable -> {
+                availableModels = event.models
+            }
+
+            is NativeChatEvent.ModelChanged -> {
+                activeModelId = event.model
+            }
+
+            is NativeChatEvent.EffortChanged -> {
+                activeEffort = event.effort
+            }
+
+            is NativeChatEvent.ModesAvailable -> {
+                availableModes = event.modes
+            }
+
+            is NativeChatEvent.ModeChanged -> {
+                activeModeId = event.mode
+            }
+
+            is NativeChatEvent.ContextUsage -> {
+                contextUsage = NativeContextUsage(
+                    usedTokens = event.usedTokens,
+                    contextWindow = event.contextWindow,
+                )
+            }
+
+            is NativeChatEvent.RateLimit -> {
+                rateLimit = event.limit
+                rateLimitScheduledSuccess = false
+            }
+
+            is NativeChatEvent.ConversationReset -> {
+                timeline.clear()
+                promptImagesByTimelineId = emptyMap()
+                toolImagesByToolId = emptyMap()
+                compactionDetailsById = emptyMap()
+                commandOutputIds = emptySet()
+                pageDeltasById = emptyMap()
+                turnChangedFilesByFooterId = emptyMap()
+                toolMutationsByToolId = emptyMap()
+                touchedFiles = emptyList()
+                latestTurnSuggestions = emptyList()
+                promptSuggestion = null
+                seenEventKeys.clear()
+                timeline.add(
+                    NativeChatTimelineItem.Notice(
+                        id = "reset_${UUID.randomUUID()}",
+                        level = "info",
+                        text = "Conversation reset.",
+                    ),
+                )
+            }
+
+            is NativeChatEvent.PageDelta -> {
+                pageDeltasById = pageDeltasById + (event.item.id to event.item)
+                timeline.add(
+                    NativeChatTimelineItem.Notice(
+                        id = event.item.id,
+                        level = "info",
+                        text = event.item.collapsedSummaryLine,
+                    ),
+                )
+            }
+
             is NativeChatEvent.Unknown -> return null
         }
 
@@ -2961,6 +3998,26 @@ class NativeChatStore(
             isStreaming = isStreaming,
             queuedPromptCount = effectiveQueuedCount,
             queuedPrompts = liveQueuedItems,
+            availableModes = availableModes,
+            activeModeId = activeModeId,
+            availableModels = availableModels,
+            activeModelId = activeModelId,
+            activeEffort = activeEffort,
+            liveSlashCommands = liveSlashCommands,
+            commandsLive = commandsLive,
+            latestTurnSuggestions = latestTurnSuggestions,
+            promptSuggestion = promptSuggestion,
+            contextUsage = contextUsage,
+            rateLimit = rateLimit,
+            rateLimitScheduledSuccess = rateLimitScheduledSuccess,
+            promptImagesByTimelineId = promptImagesByTimelineId,
+            toolImagesByToolId = toolImagesByToolId,
+            compactionDetailsById = compactionDetailsById,
+            commandOutputIds = commandOutputIds,
+            pageDeltasById = pageDeltasById,
+            turnChangedFilesByFooterId = turnChangedFilesByFooterId,
+            toolMutationsByToolId = toolMutationsByToolId,
+            touchedFiles = touchedFiles,
             streamTick = cur.streamTick + 1L,
         )
         if (event is NativeChatEvent.TurnComplete && !isReplayOrHistory && !event.isError) {
@@ -3034,9 +4091,17 @@ class NativeChatStore(
                     } else {
                         _state.value.target
                     }
-                    _state.value = _state.value.copy(
+                    val curAfterReplay = _state.value
+                    val mergedMeta = frame.sessionMetadata?.mergingGitMetadata(curAfterReplay.sessionMetadata)
+                        ?: curAfterReplay.sessionMetadata
+                    _state.value = curAfterReplay.copy(
                         target = updatedTarget,
                         skipApprovalsEnabled = effectiveSkip,
+                        sessionMetadata = mergedMeta,
+                        hasLoadedSessionOrConvMetadata = true,
+                        activeModeId = curAfterReplay.activeModeId ?: mergedMeta?.agentMode,
+                        activeModelId = curAfterReplay.activeModelId ?: mergedMeta?.model,
+                        rateLimit = curAfterReplay.rateLimit ?: mergedMeta?.rateLimit,
                         isConnectedStream = true,
                         isReconnecting = false,
                         reconnectAttempt = 0,
@@ -3079,9 +4144,15 @@ class NativeChatStore(
 
                 is NativeStructuredWSFrame.Status -> {
                     val live = frame.status == "running" || frame.status == "starting"
+                    val mergedMeta = frame.sessionMetadata?.mergingGitMetadata(cur.sessionMetadata)
+                        ?: cur.sessionMetadata
                     _state.value = cur.copy(
                         sessionIsLive = live,
                         isStreaming = frame.busy ?: cur.isStreaming,
+                        sessionMetadata = mergedMeta,
+                        activeModeId = mergedMeta?.agentMode ?: cur.activeModeId,
+                        activeModelId = mergedMeta?.model ?: cur.activeModelId,
+                        rateLimit = mergedMeta?.rateLimit ?: cur.rateLimit,
                     )
                 }
 
@@ -3159,6 +4230,1346 @@ class NativeChatStore(
 
         if (notifyUnauth) onUnauthorized?.invoke()
         hapticToEmit?.let { onApprovalHaptic?.invoke(it) }
+    }
+
+    // ---- PA-450 Parity Actions: Model, Effort, Thinking, Mode, Slash, Questions, Undo, Mentions, Rate-Limit, Export ----
+
+    private fun scheduleHeaderMetadataRefresh(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        generation: Long,
+    ) {
+        metadataRefreshJob?.cancel()
+        metadataRefreshJob = scope.launch {
+            try {
+                when (target) {
+                    is FastPathTargetSelection.PlannerChat -> {
+                        val (workspaceId, docWorkspaceId) = synchronized(lock) {
+                            val meta = _state.value.plannerMetadata
+                            meta?.workspaceId to meta?.docWorkspaceId
+                        }
+                        val modelsDef = async {
+                            runCatching { service.fetchPlannerModelsAndProviders(profile, target.hostId) }.getOrNull()
+                        }
+                        val docWsDef = async {
+                            runCatching { service.fetchDocWorkspaces(profile, target.hostId) }.getOrNull()
+                        }
+                        val docWsCountDef = if (!docWorkspaceId.isNullOrBlank()) {
+                            async {
+                                runCatching {
+                                    service.fetchDocWorkspaceFileCount(profile, docWorkspaceId, target.hostId)
+                                }.getOrNull()
+                            }
+                        } else {
+                            null
+                        }
+                        val geminiDef = async {
+                            runCatching {
+                                service.fetchGeminiLiveStatus(profile, target.hostId, workspaceId)
+                            }.getOrNull()
+                        }
+                        val subagentsDef = async {
+                            runCatching {
+                                service.fetchPlannerSubagents(profile, target.chatId, target.hostId)
+                            }.getOrNull()
+                        }
+                        val artDef = async {
+                            runCatching { service.fetchArtifactsSummary(profile, target) }.getOrNull()
+                        }
+                        val models = modelsDef.await()
+                        val docWs = docWsDef.await()
+                        val docWsCount = docWsCountDef?.await()
+                        val gemini = geminiDef.await()
+                        val subagents = subagentsDef.await()
+                        val art = artDef.await()
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (cur.isLocked || stateGeneration != generation) return@synchronized
+                            _state.value = cur.copy(
+                                availableModels = models?.takeIf { it.isNotEmpty() } ?: cur.availableModels,
+                                docWorkspaces = docWs ?: cur.docWorkspaces,
+                                attachedDocWorkspaceFileCount = docWsCount?.second ?: cur.attachedDocWorkspaceFileCount,
+                                geminiLiveStatus = gemini ?: cur.geminiLiveStatus,
+                                plannerSubagentTasks = subagents ?: cur.plannerSubagentTasks,
+                                artifactsSupported = art?.supported ?: cur.artifactsSupported,
+                                artifactsTotalCount = art?.totalCount ?: cur.artifactsTotalCount,
+                                primaryArtifactsCount = art?.primaryCount ?: cur.primaryArtifactsCount,
+                            )
+                        }
+                    }
+
+                    is FastPathTargetSelection.CodingSession -> {
+                        val (agentId, cwd, isLiveNow) = synchronized(lock) {
+                            val cur = _state.value
+                            Triple(
+                                cur.effectiveAgentId,
+                                cur.sessionMetadata?.cwd?.takeIf { it.isNotEmpty() }
+                                    ?: cur.transcriptCwd
+                                    ?: target.cwd,
+                                cur.sessionIsLive,
+                            )
+                        }
+                        val commandsDef = if (!agentId.isNullOrEmpty()) {
+                            async {
+                                runCatching {
+                                    service.fetchAgentCommands(profile, agentId, cwd, target.hostId)
+                                }.getOrNull()
+                            }
+                        } else {
+                            null
+                        }
+                        val agentsDef = if (!isLiveNow) {
+                            async {
+                                runCatching { service.fetchAgentsCatalog(profile, target.hostId) }.getOrNull()
+                            }
+                        } else {
+                            null
+                        }
+                        val artDef = async {
+                            runCatching { service.fetchArtifactsSummary(profile, target) }.getOrNull()
+                        }
+                        val cachedCmds = commandsDef?.await()
+                        val agents = agentsDef?.await()
+                        val art = artDef.await()
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (cur.isLocked || stateGeneration != generation) return@synchronized
+                            _state.value = cur.copy(
+                                cachedAgentCommands = cachedCmds ?: cur.cachedAgentCommands,
+                                agentsCatalog = agents?.takeIf { it.isNotEmpty() } ?: cur.agentsCatalog,
+                                artifactsSupported = art?.supported ?: cur.artifactsSupported,
+                                artifactsTotalCount = art?.totalCount ?: cur.artifactsTotalCount,
+                                primaryArtifactsCount = art?.primaryCount ?: cur.primaryArtifactsCount,
+                            )
+                        }
+                    }
+
+                    is FastPathTargetSelection.Conversation -> {
+                        val cwd = synchronized(lock) {
+                            val cur = _state.value
+                            cur.conversationMetadata?.cwd ?: cur.transcriptCwd ?: target.cwd
+                        }
+                        val agentsDef = async {
+                            runCatching { service.fetchAgentsCatalog(profile, target.hostId) }.getOrNull()
+                        }
+                        val commandsDef = async {
+                            runCatching {
+                                service.fetchAgentCommands(profile, "claude", cwd, target.hostId)
+                            }.getOrNull()
+                        }
+                        val agents = agentsDef.await()
+                        val cachedCmds = commandsDef.await()
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (cur.isLocked || stateGeneration != generation) return@synchronized
+                            _state.value = cur.copy(
+                                hasLoadedSessionOrConvMetadata = true,
+                                agentsCatalog = agents?.takeIf { it.isNotEmpty() } ?: cur.agentsCatalog,
+                                cachedAgentCommands = cachedCmds ?: cur.cachedAgentCommands,
+                            )
+                        }
+                    }
+
+                    else -> Unit
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    suspend fun setModel(modelValue: String, profile: ServerProfile?) {
+        val trimmed = modelValue.trim()
+        if (trimmed.isEmpty()) return
+        val (target, capturedGen, effectiveProfile, prevModel, socket, isLive, canResume) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked)) return
+            val t = cur.target ?: return
+            val p = profile ?: activeProfile
+            val live = cur.sessionIsLive
+            val resumable = cur.canResumeInComposer
+            when (t) {
+                is FastPathTargetSelection.PlannerChat -> {
+                    if (p == null) return
+                    _state.value = cur.copy(activeModelId = trimmed)
+                }
+                is FastPathTargetSelection.CodingSession -> {
+                    if (live && structuredSocket != null) {
+                        _state.value = cur.copy(activeModelId = trimmed)
+                    } else if (resumable) {
+                        _state.value = cur.copy(resumeModelOverride = trimmed)
+                        return
+                    } else {
+                        return
+                    }
+                }
+                is FastPathTargetSelection.Conversation -> {
+                    if (resumable) {
+                        _state.value = cur.copy(resumeModelOverride = trimmed)
+                    }
+                    return
+                }
+                else -> return
+            }
+            ModelUpdateCtx(t, stateGeneration, p, cur.activeModelId, structuredSocket, live, resumable)
+        }
+
+        when (target) {
+            is FastPathTargetSelection.PlannerChat -> {
+                try {
+                    val updated = service.updatePlannerChatSettings(
+                        profile = effectiveProfile!!,
+                        chatId = target.chatId,
+                        hostId = target.hostId,
+                        patch = NativePlannerChatSettingsPatch(modelId = trimmed),
+                    )
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (cur.isLocked || stateGeneration != capturedGen) return
+                        if (updated != null) {
+                            _state.value = cur.copy(
+                                plannerMetadata = updated,
+                                activeModelId = updated.lastModelId ?: trimmed,
+                                activeEffort = updated.lastEffort,
+                                thinkingEnabled = updated.thinkingEnabled,
+                            )
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: NativeChatError) {
+                    var notifyUnauth = false
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (!cur.isLocked && stateGeneration == capturedGen) {
+                            if (err == NativeChatError.Unauthorized) {
+                                clearLocked(cur.isLocked, requiresWebLogin = true)
+                                notifyUnauth = true
+                            } else {
+                                _state.value = cur.copy(activeModelId = prevModel, errorMessage = err.userMessage)
+                            }
+                        }
+                    }
+                    if (notifyUnauth) onUnauthorized?.invoke()
+                } catch (err: Exception) {
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (!cur.isLocked && stateGeneration == capturedGen) {
+                            _state.value = cur.copy(activeModelId = prevModel, errorMessage = err.message)
+                        }
+                    }
+                }
+            }
+
+            is FastPathTargetSelection.CodingSession -> {
+                if (isLive && socket != null) {
+                    try {
+                        socket.sendModel(trimmed)
+                    } catch (err: Exception) {
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (!cur.isLocked && stateGeneration == capturedGen) {
+                                _state.value = cur.copy(activeModelId = prevModel, errorMessage = err.message)
+                            }
+                        }
+                    }
+                }
+            }
+
+            else -> Unit
+        }
+    }
+
+    suspend fun setEffort(effort: String?, profile: ServerProfile?) {
+        val cleanEffort = effort?.trim()?.takeIf { it.isNotEmpty() }
+        val (target, capturedGen, effectiveProfile, prevEffort, prevThinking, socket) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked)) return
+            val t = cur.target ?: return
+            val p = profile ?: activeProfile
+            when (t) {
+                is FastPathTargetSelection.PlannerChat -> {
+                    if (p == null) return
+                    val enableThinking = if (cleanEffort != null && !cleanEffort.equals("off", ignoreCase = true)) {
+                        true
+                    } else {
+                        null
+                    }
+                    _state.value = cur.copy(
+                        activeEffort = cleanEffort,
+                        thinkingEnabled = enableThinking ?: cur.thinkingEnabled,
+                    )
+                }
+                is FastPathTargetSelection.CodingSession -> {
+                    if (cur.sessionIsLive && structuredSocket != null) {
+                        _state.value = cur.copy(activeEffort = cleanEffort)
+                    } else if (cur.canResumeInComposer) {
+                        val override = if (cleanEffort != null) {
+                            NativeNullablePatchValue.Value(cleanEffort)
+                        } else {
+                            NativeNullablePatchValue.Null
+                        }
+                        _state.value = cur.copy(resumeEffortOverride = override)
+                        return
+                    } else {
+                        return
+                    }
+                }
+                is FastPathTargetSelection.Conversation -> {
+                    if (cur.canResumeInComposer) {
+                        val override = if (cleanEffort != null) {
+                            NativeNullablePatchValue.Value(cleanEffort)
+                        } else {
+                            NativeNullablePatchValue.Null
+                        }
+                        _state.value = cur.copy(resumeEffortOverride = override)
+                    }
+                    return
+                }
+                else -> return
+            }
+            EffortUpdateCtx(t, stateGeneration, p, cur.activeEffort, cur.thinkingEnabled, structuredSocket)
+        }
+
+        when (target) {
+            is FastPathTargetSelection.PlannerChat -> {
+                val enableThinking = if (cleanEffort != null && !cleanEffort.equals("off", ignoreCase = true)) true else null
+                val patch = NativePlannerChatSettingsPatch(
+                    effort = if (cleanEffort != null) NativeNullablePatchValue.Value(cleanEffort) else NativeNullablePatchValue.Null,
+                    thinking = enableThinking,
+                )
+                try {
+                    val updated = service.updatePlannerChatSettings(
+                        profile = effectiveProfile!!,
+                        chatId = target.chatId,
+                        hostId = target.hostId,
+                        patch = patch,
+                    )
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (cur.isLocked || stateGeneration != capturedGen) return
+                        if (updated != null) {
+                            _state.value = cur.copy(
+                                plannerMetadata = updated,
+                                activeEffort = updated.lastEffort,
+                                thinkingEnabled = updated.thinkingEnabled,
+                            )
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: NativeChatError) {
+                    var notifyUnauth = false
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (!cur.isLocked && stateGeneration == capturedGen) {
+                            if (err == NativeChatError.Unauthorized) {
+                                clearLocked(cur.isLocked, requiresWebLogin = true)
+                                notifyUnauth = true
+                            } else {
+                                _state.value = cur.copy(
+                                    activeEffort = prevEffort,
+                                    thinkingEnabled = prevThinking,
+                                    errorMessage = err.userMessage,
+                                )
+                            }
+                        }
+                    }
+                    if (notifyUnauth) onUnauthorized?.invoke()
+                } catch (err: Exception) {
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (!cur.isLocked && stateGeneration == capturedGen) {
+                            _state.value = cur.copy(
+                                activeEffort = prevEffort,
+                                thinkingEnabled = prevThinking,
+                                errorMessage = err.message,
+                            )
+                        }
+                    }
+                }
+            }
+
+            is FastPathTargetSelection.CodingSession -> {
+                try {
+                    socket?.sendEffort(cleanEffort)
+                } catch (err: Exception) {
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (!cur.isLocked && stateGeneration == capturedGen) {
+                            _state.value = cur.copy(activeEffort = prevEffort, errorMessage = err.message)
+                        }
+                    }
+                }
+            }
+
+            else -> Unit
+        }
+    }
+
+    suspend fun toggleThinking(profile: ServerProfile?) {
+        var plannerTarget: FastPathTargetSelection.PlannerChat? = null
+        var capturedGen = 0L
+        var effectiveProfile: ServerProfile? = null
+        var nextThinking = true
+        var prevThinking = true
+        var shouldToggleCodingEffort = false
+        var nextCodingEffort: String? = null
+
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked)) return
+            when (val t = cur.target) {
+                is FastPathTargetSelection.PlannerChat -> {
+                    val p = profile ?: activeProfile ?: return
+                    val next = !cur.effectiveThinkingEnabled
+                    _state.value = cur.copy(thinkingEnabled = next)
+                    plannerTarget = t
+                    capturedGen = stateGeneration
+                    effectiveProfile = p
+                    nextThinking = next
+                    prevThinking = cur.thinkingEnabled
+                }
+                is FastPathTargetSelection.CodingSession,
+                is FastPathTargetSelection.Conversation,
+                -> {
+                    if (!cur.supportsEffortControl) return
+                    shouldToggleCodingEffort = true
+                    nextCodingEffort = if (cur.effectiveEffort.equals("off", ignoreCase = true)) null else "off"
+                }
+                else -> return
+            }
+        }
+        if (shouldToggleCodingEffort) {
+            setEffort(nextCodingEffort, profile)
+            return
+        }
+        val target = plannerTarget ?: return
+        val prof = effectiveProfile ?: return
+        try {
+            val updated = service.updatePlannerChatSettings(
+                profile = prof,
+                chatId = target.chatId,
+                hostId = target.hostId,
+                patch = NativePlannerChatSettingsPatch(thinking = nextThinking),
+            )
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen && updated != null) {
+                    _state.value = cur.copy(
+                        plannerMetadata = updated,
+                        thinkingEnabled = updated.thinkingEnabled,
+                        activeEffort = updated.lastEffort,
+                    )
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeChatError) {
+            var notifyUnauth = false
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true)
+                        notifyUnauth = true
+                    } else {
+                        _state.value = cur.copy(thinkingEnabled = prevThinking, errorMessage = err.userMessage)
+                    }
+                }
+            }
+            if (notifyUnauth) onUnauthorized?.invoke()
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(thinkingEnabled = prevThinking, errorMessage = err.message)
+                }
+            }
+        }
+    }
+
+    suspend fun setAgentMode(modeId: String) {
+        val trimmed = modeId.trim()
+        if (trimmed.isEmpty()) return
+        val (socket, prevMode, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                cur.connectionBadgeState != NativeChatConnectionBadgeState.CONNECTED ||
+                !cur.sessionIsLive ||
+                structuredSocket == null
+            ) {
+                return
+            }
+            val prev = cur.activeModeId
+            _state.value = cur.copy(activeModeId = trimmed)
+            Triple(structuredSocket!!, prev, stateGeneration)
+        }
+        try {
+            socket.sendMode(trimmed)
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(activeModeId = prevMode, errorMessage = err.message)
+                }
+            }
+        }
+    }
+
+    suspend fun sendLocalCommand(name: String, args: String): Boolean {
+        val (socket, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                cur.target !is FastPathTargetSelection.CodingSession ||
+                !cur.sessionIsLive ||
+                structuredSocket == null
+            ) {
+                return false
+            }
+            structuredSocket!! to stateGeneration
+        }
+        return try {
+            socket.sendLocalCommand(name = name, args = args)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+                _state.value = cur.copy(draftText = "", draftRecoveredBanner = false)
+                true
+            }
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(errorMessage = err.message ?: "Command /$name failed.")
+                }
+            }
+            false
+        }
+    }
+
+    suspend fun executePlannerClear(profile: ServerProfile?): Boolean {
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.PlannerChat ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked || !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked)) return false
+            Triple(t, p, stateGeneration)
+        }
+        return try {
+            service.clearPlannerChatHistory(effectiveProfile, target.chatId, target.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+                seenEventKeys.clear()
+                undoFlightGuard.finish()
+                resetMentionFilesLocked(clearFiles = true)
+                _state.value = cur.copy(
+                    draftText = "",
+                    draftRecoveredBanner = false,
+                    timeline = listOf(
+                        NativeChatTimelineItem.Notice(
+                            id = "reset_${UUID.randomUUID()}",
+                            level = "info",
+                            text = "Conversation cleared.",
+                        ),
+                    ),
+                    promptImagesByTimelineId = emptyMap(),
+                    toolImagesByToolId = emptyMap(),
+                    compactionDetailsById = emptyMap(),
+                    commandOutputIds = emptySet(),
+                    pageDeltasById = emptyMap(),
+                    turnChangedFilesByFooterId = emptyMap(),
+                    toolMutationsByToolId = emptyMap(),
+                    undoingTurnId = null,
+                    pendingUndoConflict = null,
+                    undoErrorByTurnId = emptyMap(),
+                    latestTurnSuggestions = emptyList(),
+                    promptSuggestion = null,
+                    streamTick = cur.streamTick + 1L,
+                )
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeChatError) {
+            var notifyUnauth = false
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true)
+                        notifyUnauth = true
+                    } else {
+                        _state.value = cur.copy(errorMessage = err.userMessage)
+                    }
+                }
+            }
+            if (notifyUnauth) onUnauthorized?.invoke()
+            false
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(errorMessage = err.message)
+                }
+            }
+            false
+        }
+    }
+
+    suspend fun executePlannerCompact(focus: String?, profile: ServerProfile?): Boolean {
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.PlannerChat ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked || !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked)) return false
+            activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+            _state.value = cur.copy(
+                draftText = "",
+                draftRecoveredBanner = false,
+                timeline = cur.timeline + NativeChatTimelineItem.Notice(
+                    id = "compact_${UUID.randomUUID()}",
+                    level = "info",
+                    text = "Summarizing the conversation…",
+                ),
+                streamTick = cur.streamTick + 1L,
+            )
+            Triple(t, p, stateGeneration)
+        }
+        return try {
+            val result = service.compactPlannerChat(effectiveProfile, target.chatId, target.hostId, focus)
+            val refreshed = runCatching { service.fetchHistory(effectiveProfile, target) }.getOrNull()
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                if (refreshed != null) {
+                    applyRefetchedPlannerHistoryLocked(refreshed)
+                }
+                if (!result.compacted) {
+                    val after = _state.value
+                    _state.value = after.copy(
+                        timeline = after.timeline + NativeChatTimelineItem.Notice(
+                            id = "compact_warn_${UUID.randomUUID()}",
+                            level = "warn",
+                            text = result.message,
+                        ),
+                        streamTick = after.streamTick + 1L,
+                    )
+                }
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeChatError) {
+            var notifyUnauth = false
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true)
+                        notifyUnauth = true
+                    } else {
+                        _state.value = cur.copy(errorMessage = err.userMessage)
+                    }
+                }
+            }
+            if (notifyUnauth) onUnauthorized?.invoke()
+            false
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(errorMessage = err.message)
+                }
+            }
+            false
+        }
+    }
+
+    suspend fun executePlannerMcp(profile: ServerProfile?): Boolean {
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.PlannerChat ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked || !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked)) return false
+            Triple(t, p, stateGeneration)
+        }
+        return try {
+            val summary = service.fetchMcpRegistriesSummary(effectiveProfile, target.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+                val outId = "mcp_${UUID.randomUUID()}"
+                _state.value = cur.copy(
+                    draftText = "",
+                    draftRecoveredBanner = false,
+                    commandOutputIds = cur.commandOutputIds + outId,
+                    timeline = cur.timeline + NativeChatTimelineItem.Notice(id = outId, level = "info", text = summary),
+                    streamTick = cur.streamTick + 1L,
+                )
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeChatError) {
+            var notifyUnauth = false
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true)
+                        notifyUnauth = true
+                    } else {
+                        _state.value = cur.copy(errorMessage = err.userMessage)
+                    }
+                }
+            }
+            if (notifyUnauth) onUnauthorized?.invoke()
+            false
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(errorMessage = err.message)
+                }
+            }
+            false
+        }
+    }
+
+    /**
+     * Submits an explicit human answer to a pending `AskUserQuestion` permission prompt over WS.
+     * Never auto-answers; zero timers; strictly requires [explicitUserAction] == true and unlocked state.
+     */
+    suspend fun submitQuestionAnswer(
+        approvalId: String,
+        answer: NativeChatQuestionAnswer,
+        explicitUserAction: Boolean,
+    ): Boolean {
+        if (!explicitUserAction) return false
+        val (socket, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathApprovalDecision(isLocked = cur.isLocked) ||
+                cur.target !is FastPathTargetSelection.CodingSession ||
+                structuredSocket == null ||
+                cur.pendingApprovals.none { it.id == approvalId } ||
+                approvalId in cur.inFlightApprovalIds
+            ) {
+                return false
+            }
+            _state.value = cur.copy(inFlightApprovalIds = cur.inFlightApprovalIds + approvalId)
+            structuredSocket!! to stateGeneration
+        }
+        return try {
+            socket.sendPermission(
+                requestId = approvalId,
+                choice = NativeChatApprovalChoice.ALLOW_ONCE,
+                message = null,
+                answer = answer,
+            )
+            val ok = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                _state.value = cur.copy(
+                    pendingApprovals = cur.pendingApprovals.filterNot { it.id == approvalId },
+                    inFlightApprovalIds = cur.inFlightApprovalIds - approvalId,
+                )
+                true
+            }
+            if (ok) onApprovalHaptic?.invoke(NativeHapticStyle.SUCCESS)
+            ok
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(
+                        inFlightApprovalIds = cur.inFlightApprovalIds - approvalId,
+                        errorMessage = err.message ?: "Failed to submit answer.",
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    /** Declines a pending `AskUserQuestion` prompt with an optional human-provided note. */
+    suspend fun declineQuestion(
+        approvalId: String,
+        reason: String?,
+        explicitUserAction: Boolean,
+    ): Boolean {
+        if (!explicitUserAction) return false
+        val (socket, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathApprovalDecision(isLocked = cur.isLocked) ||
+                cur.target !is FastPathTargetSelection.CodingSession ||
+                structuredSocket == null ||
+                cur.pendingApprovals.none { it.id == approvalId } ||
+                approvalId in cur.inFlightApprovalIds
+            ) {
+                return false
+            }
+            _state.value = cur.copy(inFlightApprovalIds = cur.inFlightApprovalIds + approvalId)
+            structuredSocket!! to stateGeneration
+        }
+        return try {
+            socket.sendPermission(
+                requestId = approvalId,
+                choice = NativeChatApprovalChoice.DENY,
+                message = reason,
+                answer = null,
+            )
+            val ok = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                _state.value = cur.copy(
+                    pendingApprovals = cur.pendingApprovals.filterNot { it.id == approvalId },
+                    inFlightApprovalIds = cur.inFlightApprovalIds - approvalId,
+                )
+                true
+            }
+            if (ok) onApprovalHaptic?.invoke(NativeHapticStyle.WARNING)
+            ok
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(
+                        inFlightApprovalIds = cur.inFlightApprovalIds - approvalId,
+                        errorMessage = err.message ?: "Failed to decline question.",
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    /** Computes per-turn changed files summary for one finished turn group. */
+    fun changedFilesSummary(
+        group: NativeChatTurnGroup,
+        isTurnFinished: Boolean,
+    ): NativeTurnChangedFilesSummary? = synchronized(lock) {
+        val cur = _state.value
+        if (!isTurnFinished || cur.isLocked) return@synchronized null
+
+        var footerRecord: NativeTurnChangedFileRecord? = null
+        val tools = mutableListOf<NativeChatToolCallItem>()
+        for (item in group.bodyItems) {
+            when (item) {
+                is NativeChatTimelineItem.ToolCall -> tools.add(item.tool)
+                is NativeChatTimelineItem.TurnFooter -> {
+                    cur.turnChangedFilesByFooterId[item.id]?.let { footerRecord = it }
+                }
+                else -> Unit
+            }
+        }
+        if (tools.any { it.status == NativeChatToolStatus.RUNNING }) return@synchronized null
+
+        val roots = buildList {
+            cur.sessionMetadata?.cwd?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            cur.conversationMetadata?.cwd?.takeIf { it.isNotEmpty() && it !in this }?.let { add(it) }
+            cur.transcriptCwd?.takeIf { it.isNotEmpty() && it !in this }?.let { add(it) }
+            cwdFromTarget(cur.target)?.takeIf { it.isNotEmpty() && it !in this }?.let { add(it) }
+        }
+        NativeTurnChangedFilesExtractor.buildTurnSummary(
+            docFiles = footerRecord?.docFiles.orEmpty(),
+            turnId = footerRecord?.turnId,
+            undone = footerRecord?.undone ?: false,
+            tools = tools,
+            toolMutationsByToolId = cur.toolMutationsByToolId,
+            rootPaths = roots,
+        )
+    }
+
+    /** Executes `POST [/h/<hostId>]/api/planner/chats/:id/turns/:turnId/undo` with single-flight guard. */
+    suspend fun undoPlannerTurn(
+        turnId: String,
+        confirm: Boolean = false,
+        profile: ServerProfile?,
+    ): Boolean {
+        val trimmedTurn = turnId.trim()
+        if (trimmedTurn.isEmpty()) return false
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.PlannerChat ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                cur.isStreaming
+            ) {
+                return false
+            }
+            if (!undoFlightGuard.tryBegin(trimmedTurn)) return false
+            _state.value = cur.copy(
+                undoingTurnId = trimmedTurn,
+                undoErrorByTurnId = cur.undoErrorByTurnId - trimmedTurn,
+                pendingUndoConflict = if (confirm) null else cur.pendingUndoConflict,
+            )
+            Triple(t, p, stateGeneration)
+        }
+
+        return try {
+            val response = service.undoPlannerTurn(
+                profile = effectiveProfile,
+                chatId = target.chatId,
+                hostId = target.hostId,
+                turnId = trimmedTurn,
+                confirm = confirm,
+            )
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                if (!response.ok && response.skippedConflicts.isNotEmpty() && !confirm) {
+                    _state.value = cur.copy(
+                        pendingUndoConflict = NativePendingTurnUndoConflict(
+                            turnId = trimmedTurn,
+                            conflicts = response.skippedConflicts,
+                        ),
+                    )
+                    return@synchronized false
+                }
+                if (!response.ok) {
+                    val reason = response.skippedConflicts.firstOrNull()?.reason
+                        ?: "Server could not undo this turn."
+                    _state.value = cur.copy(
+                        undoErrorByTurnId = cur.undoErrorByTurnId + (trimmedTurn to reason),
+                        errorMessage = reason,
+                    )
+                    return@synchronized false
+                }
+                val updatedRecords = cur.turnChangedFilesByFooterId.mapValues { (_, rec) ->
+                    if (rec.turnId == trimmedTurn) rec.copy(undone = true) else rec
+                }
+                _state.value = cur.copy(
+                    turnChangedFilesByFooterId = updatedRecords,
+                    pendingUndoConflict = null,
+                    undoErrorByTurnId = cur.undoErrorByTurnId - trimmedTurn,
+                    streamTick = cur.streamTick + 1L,
+                )
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeChatError) {
+            var notifyUnauth = false
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true)
+                        notifyUnauth = true
+                    } else {
+                        _state.value = cur.copy(
+                            undoErrorByTurnId = cur.undoErrorByTurnId + (trimmedTurn to err.userMessage),
+                            errorMessage = err.userMessage,
+                        )
+                    }
+                }
+            }
+            if (notifyUnauth) onUnauthorized?.invoke()
+            false
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    val msg = err.message?.takeIf { it.isNotBlank() } ?: "Could not undo turn."
+                    _state.value = cur.copy(
+                        undoErrorByTurnId = cur.undoErrorByTurnId + (trimmedTurn to msg),
+                        errorMessage = msg,
+                    )
+                }
+            }
+            false
+        } finally {
+            synchronized(lock) {
+                if (stateGeneration == capturedGen) {
+                    undoFlightGuard.finish()
+                    _state.value = _state.value.copy(undoingTurnId = null)
+                }
+            }
+        }
+    }
+
+    fun dismissPendingUndoConflict() = synchronized(lock) {
+        if (_state.value.pendingUndoConflict != null) {
+            _state.value = _state.value.copy(pendingUndoConflict = null)
+        }
+    }
+
+    fun clearUndoError(turnId: String) = synchronized(lock) {
+        if (turnId in _state.value.undoErrorByTurnId) {
+            _state.value = _state.value.copy(undoErrorByTurnId = _state.value.undoErrorByTurnId - turnId)
+        }
+    }
+
+    /** Lazily loads workspace/doc-workspace file paths in RAM when the user triggers `@` mentions. */
+    fun ensureMentionFilesLoaded(profile: ServerProfile?, forceRefresh: Boolean = false) {
+        val params = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked)) return
+            val effectiveProfile = profile ?: activeProfile ?: return
+            val currentTarget = cur.target ?: return
+            if (!forceRefresh && (hasLoadedMentionFiles || cur.isLoadingMentionFiles)) return
+            mentionFilesRequestToken += 1L
+            val token = mentionFilesRequestToken
+            mentionFilesJob?.cancel()
+            val cwd = cur.sessionMetadata?.cwd?.takeIf { it.isNotEmpty() }
+                ?: cur.conversationMetadata?.cwd?.takeIf { it.isNotEmpty() }
+                ?: cur.transcriptCwd
+                ?: cwdFromTarget(currentTarget)
+            val docWsId = cur.plannerMetadata?.docWorkspaceId
+            _state.value = cur.copy(isLoadingMentionFiles = true)
+            MentionLoadParams(effectiveProfile, currentTarget, cwd, docWsId, stateGeneration, token)
+        }
+
+        mentionFilesJob = scope.launch {
+            try {
+                val files = service.fetchMentionableWorkspaceFiles(
+                    profile = params.profile,
+                    target = params.target,
+                    cwd = params.cwd,
+                    docWorkspaceId = params.docWorkspaceId,
+                )
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked ||
+                        stateGeneration != params.generation ||
+                        mentionFilesRequestToken != params.token
+                    ) {
+                        return@synchronized
+                    }
+                    hasLoadedMentionFiles = true
+                    _state.value = cur.copy(
+                        mentionableWorkspaceFiles = files,
+                        isLoadingMentionFiles = false,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: NativeChatError) {
+                var notifyUnauth = false
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked &&
+                        stateGeneration == params.generation &&
+                        mentionFilesRequestToken == params.token
+                    ) {
+                        if (err == NativeChatError.Unauthorized) {
+                            clearLocked(cur.isLocked, requiresWebLogin = true)
+                            notifyUnauth = true
+                        } else {
+                            _state.value = cur.copy(isLoadingMentionFiles = false)
+                        }
+                    }
+                }
+                if (notifyUnauth) onUnauthorized?.invoke()
+            } catch (_: Exception) {
+                synchronized(lock) {
+                    if (stateGeneration == params.generation && mentionFilesRequestToken == params.token) {
+                        _state.value = _state.value.copy(isLoadingMentionFiles = false)
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun scheduleContinueAfterLimit(profile: ServerProfile?): Boolean {
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.CodingSession ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                cur.isSchedulingRateLimitContinue
+            ) {
+                return false
+            }
+            _state.value = cur.copy(isSchedulingRateLimitContinue = true)
+            Triple(t, p, stateGeneration)
+        }
+        return try {
+            service.scheduleContinueAfterLimit(effectiveProfile, target.sessionId, target.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                _state.value = cur.copy(
+                    isSchedulingRateLimitContinue = false,
+                    rateLimitScheduledSuccess = true,
+                )
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeChatError) {
+            var notifyUnauth = false
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true)
+                        notifyUnauth = true
+                    } else {
+                        _state.value = cur.copy(
+                            isSchedulingRateLimitContinue = false,
+                            errorMessage = err.userMessage,
+                        )
+                    }
+                }
+            }
+            if (notifyUnauth) onUnauthorized?.invoke()
+            false
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(
+                        isSchedulingRateLimitContinue = false,
+                        errorMessage = err.message,
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    suspend fun stopActiveCodingSession(profile: ServerProfile?): Boolean {
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.CodingSession ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                cur.isStoppingSession
+            ) {
+                return false
+            }
+            _state.value = cur.copy(isStoppingSession = true)
+            Triple(t, p, stateGeneration)
+        }
+        return try {
+            service.stopSession(effectiveProfile, target.sessionId, target.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                isStreamClosedForSessionEnd = true
+                reconnectJob?.cancel()
+                reconnectJob = null
+                finishOpenStreamingMessagesLocked()
+                val updatedMeta = cur.sessionMetadata?.copy(
+                    status = "killed",
+                    busy = false,
+                    resuming = false,
+                    resumingReason = null,
+                    backgroundCommands = emptyList(),
+                )
+                _state.value = _state.value.copy(
+                    sessionIsLive = false,
+                    isStreaming = false,
+                    isStoppingSession = false,
+                    sessionMetadata = updatedMeta,
+                )
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(isStoppingSession = false, errorMessage = err.message)
+                }
+            }
+            false
+        }
+    }
+
+    /** Attaches, switches, or detaches (`docWorkspaceId == null`) a document workspace on the active Pocket Agent chat (`PA-453`). */
+    suspend fun attachDocWorkspace(
+        docWorkspaceId: String?,
+        profile: ServerProfile?,
+    ): Boolean {
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.PlannerChat ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                cur.isUpdatingDocWorkspace
+            ) {
+                return false
+            }
+            _state.value = cur.copy(isUpdatingDocWorkspace = true)
+            Triple(t, p, stateGeneration)
+        }
+        return try {
+            val updated = service.updatePlannerChatDocWorkspace(
+                profile = effectiveProfile,
+                chatId = target.chatId,
+                hostId = target.hostId,
+                docWorkspaceId = docWorkspaceId,
+            )
+            val fileCountPair = if (!docWorkspaceId.isNullOrBlank()) {
+                runCatching {
+                    service.fetchDocWorkspaceFileCount(
+                        profile = effectiveProfile,
+                        workspaceId = docWorkspaceId,
+                        hostId = target.hostId,
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                resetMentionFilesLocked(clearFiles = true)
+                val updatedDocWsList = fileCountPair?.first?.let { ws ->
+                    val existingIdx = cur.docWorkspaces.indexOfFirst { it.id == ws.id }
+                    if (existingIdx >= 0) {
+                        cur.docWorkspaces.toMutableList().also { it[existingIdx] = ws }
+                    } else {
+                        cur.docWorkspaces + ws
+                    }
+                } ?: cur.docWorkspaces
+                val nextPlannerMeta = updated ?: cur.plannerMetadata?.copy(
+                    docWorkspaceId = docWorkspaceId,
+                    docWorkspaceName = docWorkspaceId?.let { id ->
+                        updatedDocWsList.firstOrNull { it.id == id }?.name
+                    },
+                    docWorkspaceAutoApproveEdits = docWorkspaceId?.let { id ->
+                        updatedDocWsList.firstOrNull { it.id == id }?.autoApproveEdits
+                    } ?: false,
+                )
+                _state.value = cur.copy(
+                    plannerMetadata = nextPlannerMeta,
+                    docWorkspaces = updatedDocWsList,
+                    attachedDocWorkspaceFileCount = if (docWorkspaceId.isNullOrBlank()) 0 else (fileCountPair?.second ?: 0),
+                    isUpdatingDocWorkspace = false,
+                )
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeChatError) {
+            var notifyUnauth = false
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true)
+                        notifyUnauth = true
+                    } else {
+                        _state.value = cur.copy(
+                            isUpdatingDocWorkspace = false,
+                            errorMessage = err.userMessage,
+                        )
+                    }
+                }
+            }
+            if (notifyUnauth) onUnauthorized?.invoke()
+            false
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(
+                        isUpdatingDocWorkspace = false,
+                        errorMessage = err.message ?: "Could not update document workspace.",
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    /** Cancels a pending Pocket Agent `check_back_in` wake timer (`PA-453`). */
+    suspend fun cancelPlannerWakeTimer(profile: ServerProfile?): Boolean {
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.PlannerChat ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                cur.isCancellingWakeTimer
+            ) {
+                return false
+            }
+            _state.value = cur.copy(isCancellingWakeTimer = true)
+            Triple(t, p, stateGeneration)
+        }
+        return try {
+            service.interruptPlannerChat(effectiveProfile, target.chatId, target.hostId)
+            val refreshed = runCatching {
+                service.fetchFullTargetMetadata(effectiveProfile, target)?.plannerMetadata
+            }.getOrNull()
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                _state.value = cur.copy(
+                    plannerMetadata = refreshed ?: cur.plannerMetadata?.copy(pendingWakeTimer = null),
+                    isCancellingWakeTimer = false,
+                )
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(
+                        isCancellingWakeTimer = false,
+                        errorMessage = err.message ?: "Could not cancel wake timer.",
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    fun exportTranscriptMarkdown(titleOverride: String? = null): String = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized ""
+        val title = titleOverride?.trim()?.takeIf { it.isNotEmpty() }
+            ?: cur.target?.displayTitle
+        NativeChatTranscriptExporter.toMarkdown(
+            title = title,
+            timeline = cur.timeline,
+            compactionSummaries = cur.compactionDetailsById,
+            commandOutputIds = cur.commandOutputIds,
+            pageDeltaIds = cur.pageDeltasById.keys,
+        )
+    }
+
+    private fun resetMentionFilesLocked(clearFiles: Boolean) {
+        mentionFilesRequestToken += 1L
+        mentionFilesJob?.cancel()
+        mentionFilesJob = null
+        hasLoadedMentionFiles = false
+        if (clearFiles) {
+            _state.value = _state.value.copy(
+                mentionableWorkspaceFiles = emptyList(),
+                isLoadingMentionFiles = false,
+            )
+        } else {
+            _state.value = _state.value.copy(isLoadingMentionFiles = false)
+        }
+    }
+
+    private fun cwdFromTarget(selection: FastPathTargetSelection?): String? = when (selection) {
+        is FastPathTargetSelection.CodingSession -> selection.cwd
+        is FastPathTargetSelection.Conversation -> selection.cwd
+        is FastPathTargetSelection.TerminalSession -> selection.cwd
+        else -> null
     }
 
     // ---- Private Stream Management & Exponential Reconnect ----
@@ -3581,6 +5992,12 @@ class NativeChatStore(
         observerJob = null
         activeTurnJob?.cancel()
         activeTurnJob = null
+        metadataRefreshJob?.cancel()
+        metadataRefreshJob = null
+        mentionFilesJob?.cancel()
+        mentionFilesJob = null
+        mentionFilesRequestToken += 1L
+        hasLoadedMentionFiles = false
         jumpHighlightClearJob?.cancel()
         jumpHighlightClearJob = null
         jumpRefetchJob?.cancel()
@@ -3636,9 +6053,16 @@ class NativeChatStore(
         isStreamClosedForSessionEnd = false
         pendingAskAgentPrefill = null
         pendingLaunchInitialPrompt = null
+        activeNotePromptContext = null
+        inFlightLaunchOpenJob?.cancel()
+        inFlightLaunchOpenJob = null
+        inFlightLaunchOpenKey = null
         pendingJumpTarget = null
         isHistoryWindowed = false
         isViewAttached = false
+        latestTurnId = null
+        resumeFlightGuard.finish()
+        undoFlightGuard.finish()
         _state.value = NativeChatUiState(
             isLocked = locked,
             requiresWebLogin = requiresWebLogin,
@@ -3696,8 +6120,40 @@ class NativeChatStore(
     private data class SendSnapshot(
         val target: FastPathTargetSelection,
         val text: String,
+        val wireText: String,
+        val hadNoteContext: Boolean,
         val attachments: List<NativeChatComposerAttachment>,
+        val preUploadedIds: List<String>,
+        val resumeDescriptor: NativeChatResumeDescriptor?,
         val generation: Long,
+    )
+
+    private data class ModelUpdateCtx(
+        val target: FastPathTargetSelection,
+        val generation: Long,
+        val profile: ServerProfile?,
+        val prevModel: String?,
+        val socket: NativeStructuredSessionSocket?,
+        val isLive: Boolean,
+        val canResume: Boolean,
+    )
+
+    private data class EffortUpdateCtx(
+        val target: FastPathTargetSelection,
+        val generation: Long,
+        val profile: ServerProfile?,
+        val prevEffort: String?,
+        val prevThinking: Boolean,
+        val socket: NativeStructuredSessionSocket?,
+    )
+
+    private data class MentionLoadParams(
+        val profile: ServerProfile,
+        val target: FastPathTargetSelection,
+        val cwd: String?,
+        val docWorkspaceId: String?,
+        val generation: Long,
+        val token: Long,
     )
 
     private data class PendingAskAgentPrefill(
@@ -3710,6 +6166,7 @@ class NativeChatStore(
         val profileId: String,
         val targetId: String,
         val text: String,
+        val attachmentIds: List<String> = emptyList(),
     )
 
     private data class QueueEditContext(

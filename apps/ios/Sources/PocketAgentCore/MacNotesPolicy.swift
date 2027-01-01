@@ -10,16 +10,18 @@ public struct MacNotesOpenRequest: Identifiable, Equatable, Hashable, Sendable {
     public let hostID: String?
     public let vaultName: String?
     public let notePath: String?
+    public let openTodayDailyNote: Bool
 
     public var id: String {
-        "\(hostID ?? "local"):\(vaultID ?? "default"):\(notePath ?? "")"
+        "\(hostID ?? "local"):\(vaultID ?? "default"):\(notePath ?? ""):\(openTodayDailyNote ? "daily" : "note")"
     }
 
     public init(
         vaultID: String? = nil,
         hostID: String? = nil,
         vaultName: String? = nil,
-        notePath: String? = nil
+        notePath: String? = nil,
+        openTodayDailyNote: Bool = false
     ) {
         let trimmedVault = vaultID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.vaultID = (trimmedVault?.isEmpty == false) ? trimmedVault : nil
@@ -29,6 +31,7 @@ public struct MacNotesOpenRequest: Identifiable, Equatable, Hashable, Sendable {
         self.vaultName = (trimmedName?.isEmpty == false) ? trimmedName : nil
         let trimmedPath = notePath?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.notePath = (trimmedPath?.isEmpty == false) ? trimmedPath : nil
+        self.openTodayDailyNote = openTodayDailyNote
     }
 }
 
@@ -105,12 +108,13 @@ public struct MacParsedNotesRoute: Equatable, Hashable, Sendable {
         self.isBreakout = isBreakout
     }
 
-    /// True when the route targets a standard Notes vault or Markdown note that can be
-    /// opened directly inside `MacNotesBrowserView` (instead of requiring WebView
-    /// for breakouts, `?date=today` daily-note template resolution, `.ink`, `.excalidraw`,
-    /// `.canvas`, `.pdf`, or images).
+    /// True when the route targets a standard Notes vault, Markdown note, or `?date=today`
+    /// daily note (`PA-458`) that can be opened directly inside `MacNotesBrowserView`
+    /// (instead of requiring WebView for breakouts, `.ink`, `.excalidraw`, `.canvas`,
+    /// `.pdf`, or images).
     public var canOpenNatively: Bool {
-        guard !isBreakout, !isDailyNoteQuery else { return false }
+        guard !isBreakout else { return false }
+        if isDailyNoteQuery { return true }
         if let notePath {
             return !NativeNotesPathPolicy.prefersFullWebEditor(notePath)
         }

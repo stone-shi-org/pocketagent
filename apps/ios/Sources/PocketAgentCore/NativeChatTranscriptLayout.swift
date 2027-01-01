@@ -883,3 +883,78 @@ public enum NativeChatCopyFormatter {
         return String(attributed.characters)
     }
 }
+
+// MARK: - Compact Floating Composer Layout Policy (Foundation-Only, PA-449)
+
+/// Adaptive control-row arrangement for `MacNativeChatView`'s floating composer across
+/// macOS, wide iPad, compact iPad, and 375–402 pt iPhone widths (including large Dynamic Type).
+public enum NativeChatCompactComposerLayoutMode: String, Equatable, Hashable, Sendable {
+    /// Single 5-control row (`Attach`, `Approval Mode`, `Model/Effort`, `Dictate`, `Send/Stop`).
+    /// Always used on macOS and regular-width iPad, and on wide landscape iPhone when room permits.
+    case singleRow
+    /// Two-row compact composer: quiet inline metadata chip row (`Approval Mode` prioritized +
+    /// `Model/Effort`, auto-wrapping if tight) above the crisp 44×44 `Attach / Dictate / Send` row.
+    case twoRowInlineChips
+    /// Two-row compact composer with `Approval Mode` stacked above `Model/Effort` so orange
+    /// Auto-approve warnings never truncate or clip at large accessibility Dynamic Type sizes.
+    case twoRowStackedChips
+}
+
+/// Pure, Foundation-only responsive layout rules for the shared chat composer on compact
+/// iPhone and narrow iPad windows (PA-449).
+public enum NativeChatCompactComposerPolicy {
+    public static let defaultMaxPickerHeight: Double = 240
+    public static let minCompactPickerHeight: Double = 100
+
+    public static func resolveLayout(
+        isCompactWidth: Bool,
+        availableWidth: Double,
+        hasApprovalMode: Bool,
+        isApprovalWarning: Bool,
+        hasModelPicker: Bool,
+        isAccessibilityDynamicType: Bool
+    ) -> NativeChatCompactComposerLayoutMode {
+        guard isCompactWidth else {
+            return .singleRow
+        }
+        guard hasApprovalMode || hasModelPicker else {
+            return .singleRow
+        }
+
+        let safeWidth = (availableWidth.isFinite && availableWidth > 0) ? availableWidth : 360
+
+        if !isAccessibilityDynamicType {
+            let singleRowThreshold: Double
+            if hasApprovalMode && hasModelPicker {
+                singleRowThreshold = isApprovalWarning ? 560 : 520
+            } else {
+                singleRowThreshold = isApprovalWarning ? 360 : 320
+            }
+            if safeWidth >= singleRowThreshold {
+                return .singleRow
+            }
+        }
+
+        if hasApprovalMode && hasModelPicker {
+            if isAccessibilityDynamicType || (isApprovalWarning && safeWidth < 340) {
+                return .twoRowStackedChips
+            }
+        }
+
+        return .twoRowInlineChips
+    }
+
+    /// Computes a safe max height for floating `/` slash-command and `@` file-mention pickers
+    /// so they never clip behind the top navigation bar on compact or landscape iPhone screens.
+    public static func maxPickerHeight(
+        visibleTranscriptHeight: Double,
+        isCompactWidth: Bool,
+        defaultHeight: Double = defaultMaxPickerHeight
+    ) -> Double {
+        guard isCompactWidth, visibleTranscriptHeight.isFinite, visibleTranscriptHeight > 0 else {
+            return defaultHeight
+        }
+        let available = max(minCompactPickerHeight, (visibleTranscriptHeight - 24) * 0.45)
+        return min(defaultHeight, available.rounded())
+    }
+}

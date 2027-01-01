@@ -37,6 +37,7 @@ public struct WebShellView: View {
     public var onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     public var onTerminalTextCaptured: ((String) -> Void)?
     public var onAuthenticatedChanged: ((Bool) -> Void)?
+    public var onNavStateSynced: ((UUID, Origin?, NavStateSyncPayload, Bool) -> Void)?
     public var onOpenWindow: ((WindowLaunchRequest) -> Void)?
     public var onRequestNewWindow: (() -> Void)?
     public var onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)?
@@ -67,6 +68,7 @@ public struct WebShellView: View {
         onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
         onTerminalTextCaptured: ((String) -> Void)? = nil,
         onAuthenticatedChanged: ((Bool) -> Void)? = nil,
+        onNavStateSynced: ((UUID, Origin?, NavStateSyncPayload, Bool) -> Void)? = nil,
         onOpenWindow: ((WindowLaunchRequest) -> Void)? = nil,
         onRequestNewWindow: (() -> Void)? = nil,
         onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)? = nil
@@ -96,6 +98,7 @@ public struct WebShellView: View {
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onTerminalTextCaptured = onTerminalTextCaptured
         self.onAuthenticatedChanged = onAuthenticatedChanged
+        self.onNavStateSynced = onNavStateSynced
         self.onOpenWindow = onOpenWindow
         self.onRequestNewWindow = onRequestNewWindow
         self.onShellHardwareKeyAction = onShellHardwareKeyAction
@@ -133,6 +136,7 @@ public struct WebShellView: View {
                 onOpenDiffViewer: onOpenDiffViewer,
                 onTerminalTextCaptured: onTerminalTextCaptured,
                 onAuthenticatedChanged: onAuthenticatedChanged,
+                onNavStateSynced: onNavStateSynced,
                 onOpenWindow: onOpenWindow,
                 onRequestNewWindow: onRequestNewWindow,
                 onShellHardwareKeyAction: onShellHardwareKeyAction
@@ -179,6 +183,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
     let onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)?
     let onTerminalTextCaptured: ((String) -> Void)?
     let onAuthenticatedChanged: ((Bool) -> Void)?
+    let onNavStateSynced: ((UUID, Origin?, NavStateSyncPayload, Bool) -> Void)?
     let onOpenWindow: ((WindowLaunchRequest) -> Void)?
     let onRequestNewWindow: (() -> Void)?
     let onShellHardwareKeyAction: ((HardwareKeyAction) -> Void)?
@@ -236,6 +241,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onOpenAttentionInbox: onOpenAttentionInbox,
             onOpenDiffViewer: onOpenDiffViewer,
             onAuthenticatedChanged: onAuthenticatedChanged,
+            onNavStateSynced: onNavStateSynced,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow,
             onShellHardwareKeyAction: onShellHardwareKeyAction
@@ -272,6 +278,7 @@ private struct WebViewRepresentable: UIViewControllerRepresentable {
             onOpenAttentionInbox: onOpenAttentionInbox,
             onOpenDiffViewer: onOpenDiffViewer,
             onAuthenticatedChanged: onAuthenticatedChanged,
+            onNavStateSynced: onNavStateSynced,
             onOpenWindow: onOpenWindow,
             onRequestNewWindow: onRequestNewWindow,
             onShellHardwareKeyAction: onShellHardwareKeyAction

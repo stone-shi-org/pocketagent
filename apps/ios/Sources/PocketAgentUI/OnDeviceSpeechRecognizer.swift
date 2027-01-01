@@ -228,6 +228,18 @@ public final class OnDeviceSpeechRecognizer: NSObject, ObservableObject {
         cancel()
     }
 
+    #if DEBUG
+    func _seedTransientStateForTesting(
+        transcript: String,
+        errorMessage: String? = nil,
+        cloudDisclosureMessage: String? = nil
+    ) {
+        self.transcript = transcript
+        self.errorMessage = errorMessage
+        self.cloudDisclosureMessage = cloudDisclosureMessage
+    }
+    #endif
+
     /// Immediately stops and releases the mic lease when entering the background.
     public func handleBackground() {
         guard isListening || cloudDisclosureMessage != nil else { return }

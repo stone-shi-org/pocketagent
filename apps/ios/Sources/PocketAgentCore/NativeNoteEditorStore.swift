@@ -451,6 +451,33 @@ public enum NativeMarkdownEditorFormatter {
 
         return Array(scored.prefix(max(1, limit)).map(\.suggestion))
     }
+
+    /// Inserts an uploaded vault attachment embed (e.g. `![[image.png]]`) cleanly at the
+    /// current UTF-16 selection range in Quick Editor (`PA-456`).
+    public static func insertAttachmentEmbed(
+        _ embedText: String,
+        in text: String,
+        selectionLocationUTF16: Int,
+        selectionLengthUTF16: Int
+    ) -> NativeMarkdownEditResult {
+        let trimmed = embedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ns = text as NSString
+        let total = ns.length
+        let loc = max(0, min(total, selectionLocationUTF16))
+        let len = max(0, min(total - loc, selectionLengthUTF16))
+        guard !trimmed.isEmpty else {
+            return NativeMarkdownEditResult(text: text, selectionLocationUTF16: loc + len, selectionLengthUTF16: 0)
+        }
+        let needsLeadingNewline = loc > 0 && ns.character(at: loc - 1) != 0x0A
+        let needsTrailingNewline = (loc + len) < total && ns.character(at: loc + len) != 0x0A
+        let replacement = "\(needsLeadingNewline ? "\n" : "")\(trimmed)\(needsTrailingNewline ? "\n" : "")"
+        let updated = ns.replacingCharacters(in: NSRange(location: loc, length: len), with: replacement)
+        return NativeMarkdownEditResult(
+            text: updated,
+            selectionLocationUTF16: loc + (replacement as NSString).length,
+            selectionLengthUTF16: 0
+        )
+    }
 }
 
 // MARK: - Authenticated Save-Note Request Builder (PUT /api/notes/vaults/:id/note)
@@ -694,11 +721,19 @@ public final class NativeNoteEditorStore: ObservableObject {
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var isLocked: Bool = false
     @Published public private(set) var isAuthenticated: Bool = true
+    /// Opt-in debounced autosave toggle (PA-459). Strictly OFF by default; respects
+    /// `baseVersion` conflict detection and immediately pauses on HTTP 409 without
+    /// ever silently overwriting stale edits.
+    @Published public var isAutosaveEnabled: Bool = false
+    @Published public private(set) var isAutosavePending: Bool = false
 
     public var onUnauthorized: (@MainActor () -> Void)?
+    public var autosaveDebounceNanoseconds: UInt64 = 1_800_000_000
 
     private let service: NativeNoteEditorService
     private var stateGeneration: UInt64 = 0
+    private var autosaveNonce: UInt64 = 0
+    private var autosaveTask: Task<Void, Never>?
 
     public init(service: NativeNoteEditorService) {
         self.service = service
@@ -790,6 +825,10 @@ public final class NativeNoteEditorStore: ObservableObject {
 
     public func clearAll() {
         stateGeneration &+= 1
+        autosaveNonce &+= 1
+        autosaveTask?.cancel()
+        autosaveTask = nil
+        isAutosavePending = false
         isEditing = false
         vaultID = nil
         vaultName = nil
@@ -803,6 +842,72 @@ public final class NativeNoteEditorStore: ObservableObject {
         parkedConflict = nil
         statusMessage = nil
         errorMessage = nil
+    }
+
+    public func cancelPendingAutosave() {
+        autosaveNonce &+= 1
+        autosaveTask?.cancel()
+        autosaveTask = nil
+        isAutosavePending = false
+    }
+
+    /// Schedules an opt-in debounced autosave (`PA-459`) strictly when `isAutosaveEnabled`
+    /// is ON, the editor is unlocked/authenticated/dirty, and no `409` conflict is parked.
+    /// Never overwrites silently — any `409` conflict cancels autosave and parks `parkedConflict`.
+    /// Drops the debounce task handle before calling `save(profile:)` so `save()`'s
+    /// `cancelPendingAutosave()` only cancels *waiting* debounce timers and never cancels
+    /// the in-flight autosave itself.
+    public func scheduleAutosaveIfEnabled(
+        profile: ServerProfile?,
+        onSaved: (@MainActor (NativeNoteSavedSnapshot) -> Void)? = nil
+    ) {
+        autosaveNonce &+= 1
+        autosaveTask?.cancel()
+        autosaveTask = nil
+        guard isAutosaveEnabled,
+              !isLocked,
+              isAuthenticated,
+              isEditing,
+              isDirty,
+              parkedConflict == nil,
+              !baseVersion.isEmpty,
+              let profile else {
+            isAutosavePending = false
+            return
+        }
+        let startGen = stateGeneration
+        let capturedNonce = autosaveNonce
+        let debounceNs = autosaveDebounceNanoseconds
+        isAutosavePending = true
+        autosaveTask = Task { @MainActor [weak self] in
+            if debounceNs > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self, self.autosaveNonce == capturedNonce else { return }
+            // Drop the debounce task reference BEFORE entering `save(profile:)` so
+            // `cancelPendingAutosave()` inside `save()` cannot cancel this running task.
+            self.autosaveTask = nil
+            self.isAutosavePending = false
+            guard !self.isLocked,
+                  self.isAuthenticated,
+                  self.stateGeneration == startGen,
+                  self.isAutosaveEnabled,
+                  self.isEditing,
+                  self.isDirty,
+                  self.parkedConflict == nil,
+                  !self.isSaving else {
+                return
+            }
+            let outcome = await self.save(profile: profile)
+            guard !Task.isCancelled, !self.isLocked, self.stateGeneration == startGen else { return }
+            if case .saved(let snapshot) = outcome {
+                onSaved?(snapshot)
+            }
+        }
     }
 
     public func setLocked(_ locked: Bool) {
@@ -834,6 +939,95 @@ public final class NativeNoteEditorStore: ObservableObject {
     public func dismissMessages() {
         statusMessage = nil
         errorMessage = nil
+    }
+
+    /// Silently syncs a clean (undirtied, no parked conflict) quick-editor session with a
+    /// freshly reloaded remote SSE update (`PA-456`). Never touches dirty drafts.
+    public func syncCleanExternalUpdate(document: NativeNoteDocument) {
+        guard !isLocked,
+              isAuthenticated,
+              matches(document: document),
+              !isDirty,
+              parkedConflict == nil,
+              !isSaving else {
+            return
+        }
+        baseVersion = document.version
+        originalContent = document.content
+        draftText = document.content
+    }
+
+    /// Explicitly reloads the remote server copy after the user chooses **Reload** on
+    /// SSE's non-destructive "Updated remotely — Reload / Compare" banner (`PA-456`).
+    public func applyRemoteReload(document: NativeNoteDocument) {
+        guard !isLocked, isAuthenticated, matches(document: document) else { return }
+        baseVersion = document.version
+        originalContent = document.content
+        draftText = document.content
+        parkedConflict = nil
+        errorMessage = nil
+        statusMessage = "Reloaded latest version from server."
+    }
+
+    /// Explicitly confirms overwriting a remote SSE update with the user's local draft,
+    /// using the freshly fetched `serverVersion` as `baseVersion` (`PA-456`).
+    @discardableResult
+    public func overwriteRemoteUpdateWithMine(
+        profile: ServerProfile?,
+        serverVersion: String,
+        explicitConfirmation: Bool
+    ) async -> NativeNoteSaveOutcome {
+        guard explicitConfirmation else {
+            return .failed("Explicit confirmation is required before overwriting a remote update.")
+        }
+        guard AppLockPolicy.allowsNoteEditorMutation(isLocked: isLocked),
+              isAuthenticated else {
+            clearAll()
+            return .failed("Unlock PocketAgent before saving edits.")
+        }
+        guard let profile,
+              let vaultID,
+              let notePath else {
+            return .failed("No note is open for editing.")
+        }
+        let trimmedVersion = serverVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedVersion.count >= 8 else {
+            return .failed("Missing latest server version.")
+        }
+        guard !isSaving else {
+            return .failed("Save already in progress.")
+        }
+        return await performSave(
+            profile: profile,
+            vaultID: vaultID,
+            path: notePath,
+            content: draftText,
+            expectedVersion: trimmedVersion
+        )
+    }
+
+    /// Remaps the open editor's `notePath` when the open file or its ancestor folder is
+    /// renamed or moved (`PA-456`).
+    public func remapOpenPathAfterRename(
+        fromPath: String,
+        toPath: String,
+        vaultID: String,
+        hostID: String?
+    ) {
+        guard !isLocked,
+              isEditing,
+              self.vaultID == vaultID,
+              self.hostID == hostID,
+              let currentPath = self.notePath,
+              let remapped = NativeNotesTreePathHelper.remapPathOnRename(
+                  currentPath,
+                  fromPath: fromPath,
+                  toPath: toPath
+              ),
+              remapped != currentPath else {
+            return
+        }
+        self.notePath = remapped
     }
 
     // MARK: - Enter Edit Mode
@@ -915,6 +1109,7 @@ public final class NativeNoteEditorStore: ObservableObject {
         guard !isSaving else {
             return .failed("Save already in progress.")
         }
+        cancelPendingAutosave()
 
         return await performSave(
             profile: profile,
@@ -1034,6 +1229,11 @@ public final class NativeNoteEditorStore: ObservableObject {
         isSaving = true
         errorMessage = nil
         statusMessage = nil
+        defer {
+            if stateGeneration == startGen {
+                isSaving = false
+            }
+        }
 
         let outcome = await service.saveNote(
             profile: profile,
@@ -1046,7 +1246,6 @@ public final class NativeNoteEditorStore: ObservableObject {
         guard !isLocked, stateGeneration == startGen else {
             return .failed("Save discarded due to lock or server switch.")
         }
-        isSaving = false
 
         switch outcome {
         case .saved(let snapshot):

@@ -960,6 +960,19 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             })
 
             observers.append(nc.addObserver(
+                forName: .pocketAgentMacGoForwardActiveWindow,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.appState.isLocked, !self.isHiddenForFastPath, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
+                    if webView.canGoForward {
+                        webView.goForward()
+                    }
+                }
+            })
+
+            observers.append(nc.addObserver(
                 forName: .pocketAgentMacAttentionAction,
                 object: nil,
                 queue: .main
@@ -1282,6 +1295,14 @@ struct MacWebViewRepresentable: NSViewRepresentable {
                     runningAgents: payload.runningAgents,
                     pendingApprovals: payload.pendingApprovals
                 )
+                if appState.serverStore.reconcileKindFromNavState(
+                    id: profile.id,
+                    payload: payload,
+                    isAuthenticated: appState.isAuthenticated,
+                    sourceOrigin: originGuard?.allowedOrigin
+                ) != nil {
+                    appState.syncSharedServerSnapshot()
+                }
 
             case .showApprovalBanner(let payload):
                 voiceModeStore.notePendingApprovalArrived()
@@ -1774,7 +1795,19 @@ public struct MacShellWindowView: View {
         )
         let router = FastPathRouter(startInWebView: startInWeb)
         router.setLocked(appState.isLocked)
-        let home = NativeHomeStore(service: NativeFleetClient(cookieProvider: appState.cookieProvider))
+        let macAppStateRef = appState
+        let home = NativeHomeStore(
+            service: NativeFleetClient(
+                cookieProvider: appState.cookieProvider,
+                onDetectedServerKind: { [weak macAppStateRef] profileID, kind in
+                    Task { @MainActor in
+                        guard let macAppStateRef else { return }
+                        macAppStateRef.serverStore.updateProbeMetadata(id: profileID, kind: kind)
+                        macAppStateRef.syncSharedServerSnapshot()
+                    }
+                }
+            )
+        )
         home.setLocked(appState.isLocked)
         let netObserver = appState.networkObserver
         let tabs = MacSessionTabStore(
@@ -4726,7 +4759,8 @@ public struct MacShellWindowView: View {
             presentNotes(MacNotesOpenRequest(
                 vaultID: parsedNote.vaultID,
                 hostID: parsedNote.hostID,
-                notePath: parsedNote.notePath
+                notePath: parsedNote.notePath,
+                openTodayDailyNote: parsedNote.isDailyNoteQuery
             ))
             return
         }
@@ -4839,6 +4873,15 @@ public struct MacShellWindowView: View {
                 ?? nativeHomeStore.vaults.first(where: { $0.vaultID == explicitVaultID && $0.hostID == request.hostID })?.name
                 ?? cachedNotes.first(where: { $0.vaultId == explicitVaultID && $0.hostId == request.hostID })?.vaultName
                 ?? explicitVaultID
+        } else if request.openTodayDailyNote,
+                  let activeVault = tabStore.resolveNotesStore(
+                      for: tabStore.activeTarget ?? fastPathRouter.selectedTarget,
+                      useTabPool: fastPathRouter.isFastPathEnabled
+                  ).activeVault,
+                  request.hostID == nil || activeVault.hostID == request.hostID {
+            resolvedVaultID = activeVault.vaultID
+            resolvedHostID = activeVault.hostID
+            resolvedVaultName = activeVault.name
         } else if let fallback = MacNotesPolicy.resolveDefaultVault(
             onlineVaults: nativeHomeStore.vaults,
             offlineNotes: cachedNotes,
@@ -4866,17 +4909,27 @@ public struct MacShellWindowView: View {
                 vaultID: resolvedVaultID,
                 hostID: resolvedHostID,
                 name: resolvedVaultName,
-                initialNotePath: request.notePath
+                initialNotePath: request.openTodayDailyNote ? nil : request.notePath
             )
-            tabStore.notesStore(for: vaultTarget.id).bumpOpenNoteRequestNonce()
             openPermanentTab(vaultTarget)
+            let targetStore = tabStore.resolveNotesStore(for: vaultTarget, useTabPool: true)
+            if request.openTodayDailyNote {
+                targetStore.requestDailyNoteOnAppear(vaultID: resolvedVaultID, hostID: resolvedHostID)
+            } else {
+                targetStore.bumpOpenNoteRequestNonce()
+            }
         } else {
-            tabStore.fallbackNotesStore.bumpOpenNoteRequestNonce()
+            if request.openTodayDailyNote {
+                tabStore.fallbackNotesStore.requestDailyNoteOnAppear(vaultID: resolvedVaultID, hostID: resolvedHostID)
+            } else {
+                tabStore.fallbackNotesStore.bumpOpenNoteRequestNonce()
+            }
             notesBrowserSheetRequest = MacNotesOpenRequest(
                 vaultID: resolvedVaultID,
                 hostID: resolvedHostID,
                 vaultName: resolvedVaultName,
-                notePath: request.notePath
+                notePath: request.openTodayDailyNote ? nil : request.notePath,
+                openTodayDailyNote: request.openTodayDailyNote
             )
         }
     }
@@ -6425,6 +6478,9 @@ private struct MacServerSwitcherSheet: View {
                             newName = ""
                             newColorTag = nil
                             isPresented = false
+                            Task { @MainActor in
+                                await appState.refreshAll()
+                            }
                         } catch {
                             addError = error.localizedDescription
                         }

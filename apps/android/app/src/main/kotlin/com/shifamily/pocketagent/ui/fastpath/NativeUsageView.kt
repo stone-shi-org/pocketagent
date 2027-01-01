@@ -82,6 +82,9 @@ import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
+import com.shifamily.pocketagent.ui.theme.PocketColorPalette
+import com.shifamily.pocketagent.ui.theme.PocketLightColorPalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -122,6 +125,7 @@ fun NativeUsageRingGauge(
         "$hostPrefix${snapshot.resolvedDisplayName}: $windowsText"
     }
 
+    val colors = LocalPocketColors.current
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
@@ -140,7 +144,7 @@ fun NativeUsageRingGauge(
                 val arcSize = Size(radiusPx * 2f, radiusPx * 2f)
 
                 drawArc(
-                    color = PocketColors.Border,
+                    color = colors.Border,
                     startAngle = -90f,
                     sweepAngle = 360f,
                     useCenter = false,
@@ -152,7 +156,7 @@ fun NativeUsageRingGauge(
                 val fraction = animatedFractions[idx]
                 if (fraction > 0f) {
                     drawArc(
-                        color = usageStrokeColor(spec.severity),
+                        color = usageStrokeColor(spec.severity, colors),
                         startAngle = -90f,
                         sweepAngle = 360f * fraction.coerceIn(0f, 1f),
                         useCenter = false,
@@ -169,22 +173,28 @@ fun NativeUsageRingGauge(
             text = snapshot.abbreviation,
             fontSize = ((if (snapshot.isDenseFourRing) 9.5f else 11f) * labelScale).sp,
             fontWeight = FontWeight.Bold,
-            color = usageLabelColor(snapshot.worstSeverity),
+            color = usageLabelColor(snapshot.worstSeverity, colors),
             maxLines = 1,
         )
     }
 }
 
-fun usageStrokeColor(severity: NativeUsageSeverity): Color = when (severity) {
-    NativeUsageSeverity.OK -> PocketColors.Accent
-    NativeUsageSeverity.WARN -> PocketColors.Warn
-    NativeUsageSeverity.DANGER -> PocketColors.Danger
+fun usageStrokeColor(
+    severity: NativeUsageSeverity,
+    colors: PocketColorPalette = PocketLightColorPalette,
+): Color = when (severity) {
+    NativeUsageSeverity.OK -> colors.Accent
+    NativeUsageSeverity.WARN -> colors.Warn
+    NativeUsageSeverity.DANGER -> colors.Danger
 }
 
-fun usageLabelColor(severity: NativeUsageSeverity): Color = when (severity) {
-    NativeUsageSeverity.OK -> PocketColors.Text
-    NativeUsageSeverity.WARN -> PocketColors.Warn
-    NativeUsageSeverity.DANGER -> PocketColors.Danger
+fun usageLabelColor(
+    severity: NativeUsageSeverity,
+    colors: PocketColorPalette = PocketLightColorPalette,
+): Color = when (severity) {
+    NativeUsageSeverity.OK -> colors.Text
+    NativeUsageSeverity.WARN -> colors.Warn
+    NativeUsageSeverity.DANGER -> colors.Danger
 }
 
 // ---- Compact Summary Card Embedded in `NativeHomeScreen` Header ----
@@ -200,8 +210,8 @@ fun NativeUsageSummaryCard(
     Surface(
         onClick = onTapExpand,
         shape = RoundedCornerShape(12.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = modifier
             .fillMaxWidth()
             .testTag("nativeHome.usageSummaryCard")
@@ -223,14 +233,14 @@ fun NativeUsageSummaryCard(
                 Icon(
                     imageVector = Icons.Rounded.Speed,
                     contentDescription = null,
-                    tint = PocketColors.Accent,
+                    tint = LocalPocketColors.current.Accent,
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
                     text = "Usage & Quotas",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -240,7 +250,7 @@ fun NativeUsageSummaryCard(
                     Text(
                         text = hostLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -250,14 +260,14 @@ fun NativeUsageSummaryCard(
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Medium,
                         fontFamily = FontFamily.Monospace,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         maxLines = 1,
                     )
                 }
                 Icon(
                     imageVector = Icons.Rounded.ChevronRight,
                     contentDescription = null,
-                    tint = PocketColors.TextDim,
+                    tint = LocalPocketColors.current.TextDim,
                     modifier = Modifier.size(16.dp),
                 )
             }
@@ -272,7 +282,7 @@ fun NativeUsageSummaryCard(
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                 }
             } else {
@@ -292,7 +302,7 @@ fun NativeUsageSummaryCard(
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 fontFamily = FontFamily.Monospace,
-                                color = usageLabelColor(snapshot.worstSeverity),
+                                color = usageLabelColor(snapshot.worstSeverity, LocalPocketColors.current),
                                 maxLines = 1,
                             )
                         }
@@ -363,7 +373,7 @@ fun NativeUsageDetailSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = PocketColors.Elevated,
+        containerColor = LocalPocketColors.current.Elevated,
         dragHandle = null,
     ) {
         Column(
@@ -374,7 +384,7 @@ fun NativeUsageDetailSheet(
                 .testTag("usageDetail.sheet"),
         ) {
             // Sheet header bar
-            Surface(color = PocketColors.Background) {
+            Surface(color = LocalPocketColors.current.Background) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -392,14 +402,14 @@ fun NativeUsageDetailSheet(
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Refresh Usage",
-                            tint = PocketColors.Text,
+                            tint = LocalPocketColors.current.Text,
                         )
                     }
                     Text(
                         text = "Usage & Quotas",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.weight(1f),
                     )
@@ -407,11 +417,11 @@ fun NativeUsageDetailSheet(
                         onClick = onDismiss,
                         modifier = Modifier.testTag("usageDetail.doneButton"),
                     ) {
-                        Text("Done", fontWeight = FontWeight.SemiBold, color = PocketColors.Accent)
+                        Text("Done", fontWeight = FontWeight.SemiBold, color = LocalPocketColors.current.Accent)
                     }
                 }
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
 
             Column(
                 modifier = Modifier
@@ -431,13 +441,13 @@ fun NativeUsageDetailSheet(
                         CircularProgressIndicator(
                             modifier = Modifier.size(20.dp),
                             strokeWidth = 2.dp,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                         )
                         Spacer(Modifier.width(10.dp))
                         Text(
                             text = "Fetching provider quotas…",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                 } else if (state.providers.isEmpty()) {
@@ -462,7 +472,7 @@ fun NativeUsageDetailSheet(
                                             text = group.hostLabel,
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Bold,
-                                            color = PocketColors.TextDim,
+                                            color = LocalPocketColors.current.TextDim,
                                         )
                                     }
                                 }
@@ -492,13 +502,13 @@ fun NativeUsageDetailSheet(
                                 Icon(
                                     imageVector = Icons.Rounded.Info,
                                     contentDescription = null,
-                                    tint = PocketColors.TextDim,
+                                    tint = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.size(14.dp),
                                 )
                                 Text(
                                     text = warning,
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             }
                         }
@@ -523,8 +533,8 @@ private fun ProviderDetailCard(
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("usageDetail.provider.${provider.provider.wireValue}"),
@@ -545,7 +555,7 @@ private fun ProviderDetailCard(
                     Surface(
                         shape = CircleShape,
                         color = Color.Transparent,
-                        border = BorderStroke(3.dp, PocketColors.Border),
+                        border = BorderStroke(3.dp, LocalPocketColors.current.Border),
                         modifier = Modifier.size(48.dp),
                     ) {
                         Box(contentAlignment = Alignment.Center) {
@@ -553,7 +563,7 @@ private fun ProviderDetailCard(
                                 text = provider.abbreviation,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                     }
@@ -568,10 +578,10 @@ private fun ProviderDetailCard(
                             text = provider.resolvedDisplayName,
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                         if (provider.isRenderable) {
-                            val sevColor = usageStrokeColor(provider.worstSeverity)
+                            val sevColor = usageStrokeColor(provider.worstSeverity, LocalPocketColors.current)
                             Surface(
                                 shape = CircleShape,
                                 color = sevColor.copy(alpha = 0.12f),
@@ -581,17 +591,17 @@ private fun ProviderDetailCard(
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     fontFamily = FontFamily.Monospace,
-                                    color = usageLabelColor(provider.worstSeverity),
+                                    color = usageLabelColor(provider.worstSeverity, LocalPocketColors.current),
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                 )
                             }
                         } else {
-                            Surface(shape = CircleShape, color = PocketColors.Elevated) {
+                            Surface(shape = CircleShape, color = LocalPocketColors.current.Elevated) {
                                 Text(
                                     text = "Unavailable",
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
                                 )
                             }
@@ -604,13 +614,13 @@ private fun ProviderDetailCard(
                         Text(
                             text = "Host: $hostLbl",
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     } else if (!provider.available && !errMsg.isNullOrBlank()) {
                         Text(
                             text = errMsg,
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             maxLines = 3,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -627,7 +637,7 @@ private fun ProviderDetailCard(
 
                 val spend = provider.spend
                 if (spend != null && spend.hasAnyMetric) {
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                     SpendMetricsRow(title = "Provider Billing & Tokens", breakdown = spend)
                 }
             }
@@ -640,7 +650,7 @@ private fun UsageWindowRow(
     window: NativeUsageWindow,
     nowMs: Long,
 ) {
-    val color = usageStrokeColor(window.severity)
+    val color = usageStrokeColor(window.severity, LocalPocketColors.current)
     val countdown = remember(window, nowMs) {
         NativeUsageGaugeLayout.formatResetCountdown(window = window, nowMs = nowMs)
     }
@@ -654,7 +664,7 @@ private fun UsageWindowRow(
                 text = window.label.ifEmpty { "Quota Window" },
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
                 modifier = Modifier.weight(1f),
             )
             Text(
@@ -669,7 +679,7 @@ private fun UsageWindowRow(
                 text = "(${window.percentRemaining.roundToInt()}% left)",
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
         }
 
@@ -678,7 +688,7 @@ private fun UsageWindowRow(
                 .fillMaxWidth()
                 .height(7.dp)
                 .clip(CircleShape)
-                .background(PocketColors.Border),
+                .background(LocalPocketColors.current.Border),
         ) {
             val fraction = (window.clampedPercentUsed / 100.0).toFloat().coerceIn(0f, 1f)
             if (fraction > 0f) {
@@ -705,14 +715,14 @@ private fun UsageWindowRow(
                     Icon(
                         imageVector = Icons.Rounded.Schedule,
                         contentDescription = null,
-                        tint = PocketColors.Accent,
+                        tint = LocalPocketColors.current.Accent,
                         modifier = Modifier.size(12.dp),
                     )
                     Text(
                         text = "Resets $countdown",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Medium,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                         maxLines = 1,
                     )
                 }
@@ -724,7 +734,7 @@ private fun UsageWindowRow(
                 Text(
                     text = if (countdown != null) "($resetLbl)" else "Resets $resetLbl",
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -736,7 +746,7 @@ private fun UsageWindowRow(
                 Text(
                     text = tz,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -789,8 +799,8 @@ private fun SpendBreakdownSection(
 
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("usageDetail.spendSection"),
@@ -808,14 +818,14 @@ private fun SpendBreakdownSection(
                 Icon(
                     imageVector = Icons.Rounded.BarChart,
                     contentDescription = null,
-                    tint = PocketColors.Accent,
+                    tint = LocalPocketColors.current.Accent,
                     modifier = Modifier.size(18.dp),
                 )
                 Text(
                     text = "Spend & Token Breakdown",
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
             }
 
@@ -831,7 +841,7 @@ private fun SpendBreakdownSection(
                 Text(
                     text = "Connected CLI providers report percentage rate-limit windows rather than live USD/token billing totals. Active Native Chat turn costs and token counts appear here automatically during a session.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
             }
         }
@@ -849,7 +859,7 @@ private fun SpendMetricsRow(
                 text = title,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -874,19 +884,19 @@ private fun SpendMetricsRow(
 private fun MetricChip(label: String, value: String) {
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = PocketColors.Elevated,
+        color = LocalPocketColors.current.Elevated,
     ) {
         Column(
             modifier = Modifier.padding(PaddingValues(horizontal = 10.dp, vertical = 6.dp)),
             verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
-            Text(text = label, fontSize = 10.sp, color = PocketColors.TextDim)
+            Text(text = label, fontSize = 10.sp, color = LocalPocketColors.current.TextDim)
             Text(
                 text = value,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
             )
         }
     }
@@ -896,8 +906,8 @@ private fun MetricChip(label: String, value: String) {
 private fun EmptyUsageCard() {
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("usageDetail.emptyState"),
@@ -912,20 +922,20 @@ private fun EmptyUsageCard() {
             Icon(
                 imageVector = Icons.Rounded.Speed,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(28.dp),
             )
             Text(
                 text = "No provider quota readings available yet.",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
                 textAlign = TextAlign.Center,
             )
             Text(
                 text = "Claude, Codex, and Antigravity CLI report rate-limit rings once authenticated on the host.",
                 style = MaterialTheme.typography.bodySmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 textAlign = TextAlign.Center,
             )
         }

@@ -247,8 +247,8 @@ final class WorkspaceSplitAndWorktreeTests: XCTestCase {
             WorkspaceSplitLayoutCalculator.maxPrimaryRatio,
             accuracy: 0.0001
         )
-        // Unset iPhone defaults cleanly
-        XCTAssertEqual(prefs.loadTab(for: .iphone), .diff)
+        // Unset iPhone defaults cleanly to Info (PA-449)
+        XCTAssertEqual(prefs.loadTab(for: .iphone), .info)
         XCTAssertEqual(
             prefs.loadPrimaryRatio(for: .iphone),
             WorkspaceSplitLayoutCalculator.defaultPrimaryRatio,

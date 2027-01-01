@@ -13,6 +13,8 @@ public enum OnDeviceSummaryConfig {
     public static let maxOutputChars = 4_000
     /// Minimum meaningful trimmed character length required to summarize.
     public static let minInputChars = 16
+    /// Minimum character length for non-error tool outputs to show per-tool summarization (PA-397 / PA-449).
+    public static let toolOutputSummaryMinChars = 240
 }
 
 /// Content source supported for 1-tap strictly on-device summarization.
@@ -196,6 +198,37 @@ public enum OnDeviceSummaryPolicy {
         AppLockPolicy.allowsOnDeviceSummary(isLocked: isLocked)
             && isEnabled
             && availability.isAvailable
+    }
+
+    /// Returns whether a tool call's output qualifies for the per-tool
+    /// "Summarize Error Log On Device" action (PA-397 / PA-449): any non-empty output
+    /// on an errored tool call, or long output (`>= toolOutputSummaryMinChars` chars).
+    public static func isToolOutputEligibleForSummary(
+        status: NativeChatToolStatus,
+        outputPreview: String?
+    ) -> Bool {
+        guard let output = outputPreview, !output.isEmpty else {
+            return false
+        }
+        return status == .error || output.count >= OnDeviceSummaryConfig.toolOutputSummaryMinChars
+    }
+
+    /// Combines runtime availability / opt-in / App Lock gating with per-tool output eligibility.
+    public static func shouldShowToolOutputSummaryAction(
+        status: NativeChatToolStatus,
+        outputPreview: String?,
+        isEnabled: Bool,
+        isLocked: Bool,
+        availability: OnDeviceSummaryAvailability
+    ) -> Bool {
+        shouldShowSummarizeAction(
+            isEnabled: isEnabled,
+            isLocked: isLocked,
+            availability: availability
+        ) && isToolOutputEligibleForSummary(
+            status: status,
+            outputPreview: outputPreview
+        )
     }
 
     /// Evaluates whether an on-device summarization request may proceed.

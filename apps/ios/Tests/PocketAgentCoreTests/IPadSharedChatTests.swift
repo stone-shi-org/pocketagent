@@ -265,7 +265,7 @@ final class IPadSharedChatTests: XCTestCase {
         let validFile = tempDir1.appendingPathComponent("sample.txt")
         try Data("hello memory-only".utf8).write(to: validFile)
         XCTAssertTrue(IPadComposerKeyboardPolicy.isTemporaryPickedCopyURL(validFile))
-        let okResult = IPadSharedChatHostView.readFileAttachment(url: validFile)
+        let okResult = IOSSharedChatHostView.readFileAttachment(url: validFile)
         switch okResult {
         case .success(let attachment):
             XCTAssertEqual(attachment.fileName, "sample.txt")
@@ -283,7 +283,7 @@ final class IPadSharedChatTests: XCTestCase {
         let emptyFile = tempDir2.appendingPathComponent("empty.txt")
         try Data().write(to: emptyFile)
         XCTAssertTrue(fm.fileExists(atPath: emptyFile.path))
-        let emptyResult = IPadSharedChatHostView.readFileAttachment(url: emptyFile)
+        let emptyResult = IOSSharedChatHostView.readFileAttachment(url: emptyFile)
         if case .success = emptyResult {
             XCTFail("Expected empty file read to fail")
         }

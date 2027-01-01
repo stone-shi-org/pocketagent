@@ -392,6 +392,7 @@ targets:
           - "**/README.md"
       - path: MacApp/Assets.xcassets
       - path: Sources/PocketAgentUI/SharedChat
+      - path: Sources/PocketAgentUI/SharedNotes
       - path: Sources/PocketAgentUI/Resources/RichRenderers
         type: folder
         buildPhase: resources
@@ -569,6 +570,7 @@ targets:
           - "**/README.md"
       - path: MacApp/Assets.xcassets
       - path: Sources/PocketAgentUI/SharedChat
+      - path: Sources/PocketAgentUI/SharedNotes
       - path: Sources/PocketAgentUI/Resources/RichRenderers
         type: folder
         buildPhase: resources

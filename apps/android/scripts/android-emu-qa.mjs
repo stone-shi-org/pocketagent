@@ -28,6 +28,7 @@
  *   node apps/android/scripts/android-emu-qa.mjs inspect-png <file.png> --expect=<light-chat|dark-terminal|light-notes|lock-screen>
  *   node apps/android/scripts/android-emu-qa.mjs check-leaks --token=<token> [--prompt=<str>] [--text=<str> | --text-file=<path>]
  *   node apps/android/scripts/android-emu-qa.mjs check-overlaps (--self-test | --layout=<layout.json> [--mode=all] [--device=...] [--posture=...])
+ *   node apps/android/scripts/android-emu-qa.mjs check-tablet-wide (--self-test | --layout=<layout.json> | [--devices=tablet,fold,pixel] [--skip-build] [--keep-emulators] [--expect-tablet-default-on])
  *   node apps/android/scripts/android-emu-qa.mjs write-report --input=<results.json> [--output=...]
  */
 
@@ -306,8 +307,14 @@ async function seedScratchFixtures(localBaseUrl, token, workspaceDir, notesParen
     cwd: workspaceDir,
   });
 
-  // 2. Seed structured fake-claude chat session (`AgentPage`, light `#ffffff`)
+  // 2. Seed two structured fake-claude chat sessions (`AgentPage`, light `#ffffff`) so multi-tab
+  //    wide-tablet flows (PA-454) can open 2+ concurrent session tabs cleanly.
   const structuredSession = await api('POST', '/api/sessions', {
+    agent: 'claude',
+    transport: 'structured',
+    cwd: workspaceDir,
+  });
+  const structuredSession2 = await api('POST', '/api/sessions', {
     agent: 'claude',
     transport: 'structured',
     cwd: workspaceDir,
@@ -437,6 +444,7 @@ async function seedScratchFixtures(localBaseUrl, token, workspaceDir, notesParen
 
   return {
     structuredSessionId: structuredSession.id,
+    structuredSessionId2: structuredSession2.id,
     ptySessionId: ptySession.id,
     notesVaultId: vault.id,
     notesNotePath: notePath,
@@ -536,6 +544,7 @@ async function startThrowawayServer({ reportDir, port = 0, serverRootOverride })
       workspaceDir,
       notesParentDir,
       structuredSessionId: fixtures.structuredSessionId,
+      structuredSessionId2: fixtures.structuredSessionId2,
       ptySessionId: fixtures.ptySessionId,
       notesVaultId: fixtures.notesVaultId,
       notesNotePath: fixtures.notesNotePath,
@@ -543,6 +552,7 @@ async function startThrowawayServer({ reportDir, port = 0, serverRootOverride })
         home: '#/',
         agents: '#/agents',
         structuredChat: `#/s/${fixtures.structuredSessionId}`,
+        structuredChat2: `#/s/${fixtures.structuredSessionId2}`,
         ptyTerminal: `#/s/${fixtures.ptySessionId}`,
         notesVault: `#/notes/${fixtures.notesVaultId}/${fixtures.notesNotePath}`,
       },
@@ -743,6 +753,16 @@ function inspectPNG(filePath, expect) {
   } else if (expect === 'lock-screen') {
     assertions.fullViewportCoveredLight =
       topBar.meanLuminance >= 0.78 && center.meanLuminance >= 0.75 && bottom.meanLuminance >= 0.78;
+    passed = Object.values(assertions).every(Boolean);
+  } else if (expect === 'light-tablet') {
+    assertions.topBarIsLight = topBar.meanLuminance >= 0.72;
+    assertions.centerIsLight = center.meanLuminance >= 0.65 && center.lightPct >= 50;
+    assertions.bottomIsLight = bottom.meanLuminance >= 0.65;
+    passed = Object.values(assertions).every(Boolean);
+  } else if (expect === 'dark-tablet') {
+    assertions.topBarIsDark = topBar.meanLuminance <= 0.30;
+    assertions.centerIsDark = center.meanLuminance <= 0.30 && center.darkPct >= 45;
+    assertions.bottomIsDark = bottom.meanLuminance <= 0.32;
     passed = Object.values(assertions).every(Boolean);
   }
 
@@ -1536,6 +1556,506 @@ function getDisplayDimensions(serial) {
   return { width: Number(last[1]), height: Number(last[2]) };
 }
 
+function getCurrentViewportDimensions(serial) {
+  const out = runCmd('adb', ['-s', serial, 'shell', 'dumpsys', 'window', 'displays'], {
+    timeout: 10_000,
+    allowFail: true,
+  });
+  const curMatch = out.match(/cur=(\d+)x(\d+)/);
+  if (curMatch) {
+    return { width: Number(curMatch[1]), height: Number(curMatch[2]) };
+  }
+  const appMatch = out.match(/app=(\d+)x(\d+)/);
+  if (appMatch) {
+    return { width: Number(appMatch[1]), height: Number(appMatch[2]) };
+  }
+  return getDisplayDimensions(serial);
+}
+
+function getDisplayDensityDpi(serial) {
+  const out = runCmd('adb', ['-s', serial, 'shell', 'wm', 'density'], { timeout: 10_000, allowFail: true });
+  const matches = [...out.matchAll(/(\d+)/g)];
+  const last = matches[matches.length - 1];
+  return last ? Number(last[1]) : 320;
+}
+
+// ---------------------------------------------------------------------------
+// Wide-Tablet Layout, Overlap, Clipping & Touch-Target Engine (PA-454)
+// ---------------------------------------------------------------------------
+
+function checkTabletWideLayout(
+  rawLayout,
+  {
+    device = 'tablet',
+    posture = 'landscape-light',
+    expectWide = true,
+    expectSidebar = 'docked', // 'docked' | 'overlay' | 'hidden' | 'none'
+    expectTabBar = false,
+    expectInspector = 'closed', // 'docked' | 'sheet' | 'closed' | 'none'
+    expectTabletop = false,
+    screenWidth = null,
+    screenHeight = null,
+    densityDpi = 320,
+    minTouchTargetDp = 48,
+    tolerancePx = 2,
+  } = {}
+) {
+  const nodes = flattenLayoutNodes(rawLayout).filter((n) => n.bounds && !n.offScreen);
+  const densityScale = Math.max(0.75, Number(densityDpi || 320) / 160);
+  const minTargetPx = Math.floor((minTouchTargetDp - 1) * densityScale);
+
+  const byTagExact = (tag) =>
+    nodes.find((n) => n.resourceId === tag || n.resourceId.endsWith(`/${tag}`) || n.resourceId.endsWith(`:${tag}`)) ||
+    null;
+  const allByTagPrefix = (prefix) =>
+    nodes.filter(
+      (n) =>
+        n.resourceId.startsWith(prefix) ||
+        n.resourceId.includes(`/${prefix}`) ||
+        n.resourceId.includes(`:${prefix}`)
+    );
+
+  const shellNode = byTagExact('tabletWide.shell');
+  const toolbarNode = byTagExact('tabletWide.toolbar');
+  const sidebarNode = byTagExact('tabletWide.sidebar');
+  const sidebarListNode = byTagExact('tabletWide.sidebar.list');
+  const scrimNode = byTagExact('tabletWide.sidebar.scrim');
+  const tabBarNode = byTagExact('tabletWide.sessionTabBar');
+  const primaryPaneNode = byTagExact('workspaceSplit.primaryPane');
+  const dockedInspectorNode = byTagExact('workspaceSplit.dockedInspector');
+  const inspectorSheetNode = byTagExact('workspaceSplit.inspectorSheet');
+  const inspectorDividerNode = byTagExact('workspaceSplit.divider');
+  const inspectorTabPickerNode = byTagExact('workspaceSplit.tabPicker');
+
+  const missingRequired = [];
+  const unexpectedNodes = [];
+  const paneCollisions = [];
+  const controlCollisions = [];
+  const clippedControls = [];
+  const undersizedTargets = [];
+
+  if (!expectWide) {
+    if (shellNode) {
+      unexpectedNodes.push({ reason: 'wide shell must not appear on compact/tabletop layout', resourceId: shellNode.resourceId });
+    }
+    if (expectTabletop) {
+      const tabletopNode =
+        byTagExact('shell.tabletopSplitDeck') ||
+        byTagExact('tabletop.postureBadge') ||
+        byTagExact('tabletop.terminalDeck') ||
+        nodes.find((n) => n.text.trim() === 'Tabletop Split' || n.text.trim() === 'Tabletop Terminal');
+      if (!tabletopNode) {
+        missingRequired.push('tabletop.splitDeck');
+      }
+    }
+    return {
+      passed: unexpectedNodes.length === 0 && missingRequired.length === 0,
+      device,
+      posture,
+      expectWide,
+      missingRequired,
+      unexpectedNodes,
+      paneCollisions,
+      controlCollisions,
+      clippedControls,
+      undersizedTargets,
+    };
+  }
+
+  // 1. Required structural wide chrome nodes
+  // Note: ModalBottomSheet (`expectInspector === 'sheet'`) lives in its own dialog window,
+  // so Android UIAutomator dumps only the foreground dialog hierarchy while the sheet is open.
+  // Similarly, when the portrait overlay sidebar is open (`expectSidebar === 'overlay'`), the
+  // occluded detail toolbar behind the scrim intentionally calls `hideFromAccessibility()` for TalkBack.
+  if (expectInspector !== 'sheet') {
+    if (!shellNode) missingRequired.push('tabletWide.shell');
+    if (expectSidebar !== 'overlay' && !toolbarNode) missingRequired.push('tabletWide.toolbar');
+  }
+
+  if (expectSidebar === 'docked') {
+    if (!sidebarNode) missingRequired.push('tabletWide.sidebar (docked)');
+    if (scrimNode) unexpectedNodes.push({ reason: 'docked sidebar must not render overlay scrim', resourceId: scrimNode.resourceId });
+  } else if (expectSidebar === 'overlay') {
+    if (!sidebarNode) missingRequired.push('tabletWide.sidebar (overlay)');
+    if (!scrimNode) missingRequired.push('tabletWide.sidebar.scrim');
+  } else if (expectSidebar === 'hidden') {
+    if (sidebarNode) unexpectedNodes.push({ reason: 'hidden sidebar still mounted', resourceId: sidebarNode.resourceId });
+    if (scrimNode) unexpectedNodes.push({ reason: 'hidden sidebar scrim still mounted', resourceId: scrimNode.resourceId });
+  }
+
+  const tabNodes = allByTagPrefix('tabletWide.sessionTabBar.tab.');
+  if (expectTabBar) {
+    if (!tabBarNode) missingRequired.push('tabletWide.sessionTabBar');
+    if (tabNodes.length < 2) missingRequired.push(`tabletWide.sessionTabBar.tab.* (found ${tabNodes.length}, need >= 2)`);
+  }
+
+  if (expectInspector === 'docked') {
+    if (!dockedInspectorNode) missingRequired.push('workspaceSplit.dockedInspector');
+    if (!inspectorTabPickerNode) missingRequired.push('workspaceSplit.tabPicker');
+    if (!inspectorDividerNode) missingRequired.push('workspaceSplit.divider');
+    if (inspectorSheetNode) unexpectedNodes.push({ reason: 'docked inspector must not render sheet', resourceId: inspectorSheetNode.resourceId });
+  } else if (expectInspector === 'sheet') {
+    if (!inspectorSheetNode) missingRequired.push('workspaceSplit.inspectorSheet');
+    if (!inspectorTabPickerNode) missingRequired.push('workspaceSplit.tabPicker');
+    if (dockedInspectorNode) unexpectedNodes.push({ reason: 'sheet inspector must not render docked pane', resourceId: dockedInspectorNode.resourceId });
+  } else if (expectInspector === 'closed') {
+    if (dockedInspectorNode) unexpectedNodes.push({ reason: 'closed inspector still docked', resourceId: dockedInspectorNode.resourceId });
+    if (inspectorSheetNode) unexpectedNodes.push({ reason: 'closed inspector sheet still open', resourceId: inspectorSheetNode.resourceId });
+  }
+
+  // 2. Structural pane non-overlap assertions
+  const checkPanePair = (nameA, nodeA, nameB, nodeB) => {
+    if (!nodeA?.bounds || !nodeB?.bounds) return;
+    const inter = rectIntersection(nodeA.bounds, nodeB.bounds, tolerancePx);
+    if (inter) {
+      paneCollisions.push({ a: nameA, b: nameB, aBounds: nodeA.bounds, bBounds: nodeB.bounds, overlap: inter });
+    }
+  };
+  if (expectSidebar === 'docked') {
+    checkPanePair('sidebar', sidebarNode, 'toolbar', toolbarNode);
+    checkPanePair('sidebar', sidebarNode, 'sessionTabBar', tabBarNode);
+    checkPanePair('sidebar', sidebarNode, 'primaryPane', primaryPaneNode);
+    checkPanePair('sidebar', sidebarNode, 'dockedInspector', dockedInspectorNode);
+  }
+  checkPanePair('toolbar', toolbarNode, 'sessionTabBar', tabBarNode);
+  if (expectInspector === 'docked') {
+    checkPanePair('primaryPane', primaryPaneNode, 'dockedInspector', dockedInspectorNode);
+  }
+
+  // 3. Pairwise sibling overlap checks within toolbar, tab bar, and inspector tab strip
+  const checkSiblingGroup = (groupName, groupNodes) => {
+    for (let i = 0; i < groupNodes.length; i++) {
+      for (let j = i + 1; j < groupNodes.length; j++) {
+        const a = groupNodes[i];
+        const b = groupNodes[j];
+        const inter = rectIntersection(a.bounds, b.bounds, tolerancePx);
+        if (inter) {
+          controlCollisions.push({
+            group: groupName,
+            a: a.resourceId || a.contentDesc || a.text,
+            b: b.resourceId || b.contentDesc || b.text,
+            overlap: inter,
+          });
+        }
+      }
+    }
+  };
+
+  const toolbarControls = [
+    'tabletWide.toolbar.sidebarButton',
+    'tabletWide.toolbar.returnNativeButton',
+    'tabletWide.toolbar.title',
+    'tabletWide.toolbar.newMenu',
+    'tabletWide.toolbar.diffButton',
+    'tabletWide.toolbar.moreButton',
+    'tabletWide.toolbar.inspectorButton',
+  ]
+    .map(byTagExact)
+    .filter(Boolean)
+    .concat(allByTagPrefix('tabletWide.toolbar.attention.'));
+  checkSiblingGroup('toolbar', toolbarControls);
+  checkSiblingGroup('sessionTabBar', tabNodes);
+
+  const inspectorTabNodes = allByTagPrefix('workspaceSplit.tab.');
+  checkSiblingGroup('inspectorTabs', inspectorTabNodes);
+
+  // 4. Clipping & >= 48 dp touch-target verification across pinned wide chrome controls
+  const pinnedInteractiveControls = [
+    'tabletWide.toolbar.sidebarButton',
+    'tabletWide.toolbar.returnNativeButton',
+    'tabletWide.toolbar.newMenu',
+    'tabletWide.toolbar.diffButton',
+    'tabletWide.toolbar.moreButton',
+    'tabletWide.toolbar.inspectorButton',
+    'tabletWide.sidebar.toggleButton',
+    'tabletWide.sidebar.hostPicker',
+    'workspaceSplit.closeButton',
+    'workspaceSplit.worktreesButton',
+  ]
+    .map(byTagExact)
+    .filter(Boolean)
+    .concat(
+      allByTagPrefix('tabletWide.toolbar.attention.'),
+      tabNodes,
+      allByTagPrefix('tabletWide.sessionTabBar.close.'),
+      inspectorTabNodes
+    );
+
+  // Also check visible unclipped sidebar rows (skip rows clipped at scroll edges of sidebar list)
+  const scrollableSidebarRows = [
+    byTagExact('tabletWide.sidebar.inboxRow'),
+    byTagExact('tabletWide.sidebar.activityRow'),
+    ...allByTagPrefix('tabletWide.sidebar.section.'),
+    ...allByTagPrefix('tabletWide.sidebar.session.'),
+    ...allByTagPrefix('tabletWide.sidebar.planner.'),
+    ...allByTagPrefix('tabletWide.sidebar.terminal.'),
+    ...allByTagPrefix('tabletWide.sidebar.vault.'),
+  ].filter(Boolean);
+
+  for (const node of pinnedInteractiveControls) {
+    const b = node.bounds;
+    const isScrollableTabBarChild =
+      node.resourceId.includes('tabletWide.sessionTabBar.') || node.resourceId.includes('workspaceSplit.tab.');
+    if (screenWidth && screenHeight && !isScrollableTabBarChild) {
+      if (b.left < -tolerancePx || b.top < -tolerancePx || b.right > screenWidth + tolerancePx || b.bottom > screenHeight + tolerancePx) {
+        clippedControls.push({
+          resourceId: node.resourceId,
+          bounds: b,
+          screen: { width: screenWidth, height: screenHeight },
+        });
+      }
+    }
+    if (toolbarNode && node.resourceId.includes('tabletWide.toolbar.')) {
+      const tb = toolbarNode.bounds;
+      if (b.left < tb.left - 4 || b.right > tb.right + 4 || b.top < tb.top - 4 || b.bottom > tb.bottom + 4) {
+        clippedControls.push({
+          resourceId: node.resourceId,
+          bounds: b,
+          container: 'tabletWide.toolbar',
+          containerBounds: tb,
+        });
+      }
+    }
+    if (b.width < minTargetPx || b.height < minTargetPx) {
+      undersizedTargets.push({
+        resourceId: node.resourceId,
+        widthPx: b.width,
+        heightPx: b.height,
+        widthDp: Number((b.width / densityScale).toFixed(1)),
+        heightDp: Number((b.height / densityScale).toFixed(1)),
+        minRequiredDp: minTouchTargetDp,
+      });
+    }
+  }
+
+  for (const row of scrollableSidebarRows) {
+    const b = row.bounds;
+    // Skip rows partially clipped at top/bottom edge of LazyColumn viewport
+    if (sidebarListNode?.bounds) {
+      const lb = sidebarListNode.bounds;
+      if (b.top <= lb.top + 4 || b.bottom >= lb.bottom - 4) continue;
+    }
+    if (b.height < minTargetPx) {
+      undersizedTargets.push({
+        resourceId: row.resourceId,
+        widthPx: b.width,
+        heightPx: b.height,
+        widthDp: Number((b.width / densityScale).toFixed(1)),
+        heightDp: Number((b.height / densityScale).toFixed(1)),
+        minRequiredDp: minTouchTargetDp,
+      });
+    }
+  }
+
+  const passed =
+    missingRequired.length === 0 &&
+    unexpectedNodes.length === 0 &&
+    paneCollisions.length === 0 &&
+    controlCollisions.length === 0 &&
+    clippedControls.length === 0 &&
+    undersizedTargets.length === 0;
+
+  return {
+    passed,
+    device,
+    posture,
+    expectWide,
+    expectSidebar,
+    expectTabBar,
+    expectInspector,
+    densityDpi,
+    checkedControlCount: pinnedInteractiveControls.length + scrollableSidebarRows.length,
+    missingRequired,
+    unexpectedNodes,
+    paneCollisions,
+    controlCollisions,
+    clippedControls,
+    undersizedTargets,
+  };
+}
+
+function runTabletWideSelfTests() {
+  // densityDpi = 320 -> 1 dp = 2 px -> 48 dp = 96 px
+  const cleanLandscape = [
+    { resourceId: 'tabletWide.shell', bounds: '[0,0][2560,1600]' },
+    { resourceId: 'tabletWide.sidebar', bounds: '[20,12][596,1580]' },
+    { resourceId: 'tabletWide.sidebar.toggleButton', bounds: '[490,20][586,116]' },
+    { resourceId: 'tabletWide.sidebar.hostPicker', bounds: '[36,124][580,220]' },
+    { resourceId: 'tabletWide.sidebar.list', bounds: '[20,340][596,1500]' },
+    { resourceId: 'tabletWide.sidebar.inboxRow', bounds: '[36,380][580,476]' },
+    { resourceId: 'workspaceSplit.primaryPane', bounds: '[608,0][1800,1600]' },
+    { resourceId: 'tabletWide.toolbar', bounds: '[608,0][1800,112]' },
+    { resourceId: 'tabletWide.toolbar.title', bounds: '[624,20][1200,92]' },
+    { resourceId: 'tabletWide.toolbar.newMenu', bounds: '[1480,8][1576,104]' },
+    { resourceId: 'tabletWide.toolbar.diffButton', bounds: '[1584,8][1680,104]' },
+    { resourceId: 'tabletWide.toolbar.moreButton', bounds: '[1688,8][1784,104]' },
+    { resourceId: 'tabletWide.sessionTabBar', bounds: '[608,112][1800,208]' },
+    { resourceId: 'tabletWide.sessionTabBar.tab.s1', bounds: '[616,112][980,208]' },
+    { resourceId: 'tabletWide.sessionTabBar.close.s1', bounds: '[884,112][980,208]' },
+    { resourceId: 'tabletWide.sessionTabBar.tab.s2', bounds: '[988,112][1352,208]' },
+    { resourceId: 'tabletWide.sessionTabBar.close.s2', bounds: '[1256,112][1352,208]' },
+    { resourceId: 'workspaceSplit.divider', bounds: '[1752,0][1848,1600]' },
+    { resourceId: 'workspaceSplit.dockedInspector', bounds: '[1802,0][2560,1600]' },
+    { resourceId: 'workspaceSplit.closeButton', bounds: '[2450,8][2546,104]' },
+    { resourceId: 'workspaceSplit.tabPicker', bounds: '[1824,112][2536,214]' },
+    { resourceId: 'workspaceSplit.tab.info', bounds: '[1830,115][1960,211]' },
+    { resourceId: 'workspaceSplit.tab.diff', bounds: '[1966,115][2116,211]' },
+    { resourceId: 'workspaceSplit.tab.code', bounds: '[2122,115][2252,211]' },
+    { resourceId: 'workspaceSplit.tab.artifacts', bounds: '[2258,115][2408,211]' },
+    { resourceId: 'workspaceSplit.tab.terminal', bounds: '[2414,115][2530,211]' },
+  ];
+
+  const cleanPortraitOverlay = [
+    { resourceId: 'tabletWide.shell', bounds: '[0,0][1600,2560]' },
+    { resourceId: 'tabletWide.toolbar', bounds: '[0,0][1600,112]' },
+    { resourceId: 'tabletWide.toolbar.sidebarButton', bounds: '[12,8][108,104]' },
+    { resourceId: 'tabletWide.toolbar.moreButton', bounds: '[1390,8][1486,104]' },
+    { resourceId: 'tabletWide.toolbar.inspectorButton', bounds: '[1492,8][1588,104]' },
+    { resourceId: 'tabletWide.sidebar.scrim', bounds: '[0,0][1600,2560]' },
+    { resourceId: 'tabletWide.sidebar', bounds: '[20,12][596,2540]' },
+    { resourceId: 'tabletWide.sidebar.toggleButton', bounds: '[490,20][586,116]' },
+  ];
+
+  const cleanPortraitInspectorSheet = [
+    { resourceId: 'tabletWide.shell', bounds: '[0,0][1600,2560]' },
+    { resourceId: 'tabletWide.toolbar', bounds: '[0,0][1600,112]' },
+    { resourceId: 'tabletWide.toolbar.sidebarButton', bounds: '[12,8][108,104]' },
+    { resourceId: 'workspaceSplit.inspectorSheet', bounds: '[0,300][1600,2560]' },
+    { resourceId: 'workspaceSplit.closeButton', bounds: '[1440,312][1580,408]' },
+    { resourceId: 'workspaceSplit.tabPicker', bounds: '[24,420][1576,522]' },
+    { resourceId: 'workspaceSplit.tab.info', bounds: '[30,423][210,519]' },
+  ];
+
+  const overlappingToolbar = [
+    ...cleanLandscape.filter((n) => n.resourceId !== 'tabletWide.toolbar.diffButton'),
+    { resourceId: 'tabletWide.toolbar.diffButton', bounds: '[1540,8][1636,104]' },
+  ];
+  const clippedToolbarButton = [
+    ...cleanLandscape.filter((n) => n.resourceId !== 'tabletWide.toolbar.moreButton'),
+    { resourceId: 'tabletWide.toolbar.moreButton', bounds: '[1740,8][1836,104]' },
+  ];
+  const undersizedButton = [
+    ...cleanLandscape.filter((n) => n.resourceId !== 'tabletWide.toolbar.newMenu'),
+    { resourceId: 'tabletWide.toolbar.newMenu', bounds: '[1480,20][1552,92]' }, // 36dp
+  ];
+  const dockedSidebarCollision = [
+    ...cleanLandscape.filter((n) => n.resourceId !== 'tabletWide.sidebar'),
+    { resourceId: 'tabletWide.sidebar', bounds: '[20,12][700,1580]' },
+  ];
+  const compactPhoneClean = [{ resourceId: 'fastpath.home.singlePane', bounds: '[0,0][1080,2400]' }];
+  const compactPhoneLeakedWide = [{ resourceId: 'tabletWide.shell', bounds: '[0,0][1080,2400]' }];
+
+  const rCleanLandscape = checkTabletWideLayout(cleanLandscape, {
+    device: 'tablet',
+    posture: 'landscape-light',
+    expectWide: true,
+    expectSidebar: 'docked',
+    expectTabBar: true,
+    expectInspector: 'docked',
+    screenWidth: 2560,
+    screenHeight: 1600,
+    densityDpi: 320,
+  });
+  const rCleanOverlay = checkTabletWideLayout(cleanPortraitOverlay, {
+    device: 'tablet',
+    posture: 'portrait-overlay',
+    expectWide: true,
+    expectSidebar: 'overlay',
+    expectTabBar: false,
+    expectInspector: 'closed',
+    screenWidth: 1600,
+    screenHeight: 2560,
+    densityDpi: 320,
+  });
+  const rCleanSheet = checkTabletWideLayout(cleanPortraitInspectorSheet, {
+    device: 'tablet',
+    posture: 'portrait-sheet',
+    expectWide: true,
+    expectSidebar: 'hidden',
+    expectTabBar: false,
+    expectInspector: 'sheet',
+    screenWidth: 1600,
+    screenHeight: 2560,
+    densityDpi: 320,
+  });
+  const rOverlap = checkTabletWideLayout(overlappingToolbar, {
+    expectWide: true,
+    expectSidebar: 'docked',
+    expectTabBar: true,
+    expectInspector: 'docked',
+    screenWidth: 2560,
+    screenHeight: 1600,
+    densityDpi: 320,
+  });
+  const rClipped = checkTabletWideLayout(clippedToolbarButton, {
+    expectWide: true,
+    expectSidebar: 'docked',
+    expectTabBar: true,
+    expectInspector: 'docked',
+    screenWidth: 2560,
+    screenHeight: 1600,
+    densityDpi: 320,
+  });
+  const rUndersized = checkTabletWideLayout(undersizedButton, {
+    expectWide: true,
+    expectSidebar: 'docked',
+    expectTabBar: true,
+    expectInspector: 'docked',
+    screenWidth: 2560,
+    screenHeight: 1600,
+    densityDpi: 320,
+  });
+  const rSidebarCollision = checkTabletWideLayout(dockedSidebarCollision, {
+    expectWide: true,
+    expectSidebar: 'docked',
+    expectTabBar: true,
+    expectInspector: 'docked',
+    screenWidth: 2560,
+    screenHeight: 1600,
+    densityDpi: 320,
+  });
+  const rPhoneClean = checkTabletWideLayout(compactPhoneClean, {
+    device: 'pixel',
+    posture: 'compact',
+    expectWide: false,
+  });
+  const rPhoneLeak = checkTabletWideLayout(compactPhoneLeakedWide, {
+    device: 'pixel',
+    posture: 'compact',
+    expectWide: false,
+  });
+
+  const passed =
+    rCleanLandscape.passed === true &&
+    rCleanOverlay.passed === true &&
+    rCleanSheet.passed === true &&
+    rOverlap.passed === false &&
+    rOverlap.controlCollisions.length >= 1 &&
+    rClipped.passed === false &&
+    rClipped.clippedControls.length >= 1 &&
+    rUndersized.passed === false &&
+    rUndersized.undersizedTargets.length >= 1 &&
+    rSidebarCollision.passed === false &&
+    rSidebarCollision.paneCollisions.length >= 1 &&
+    rPhoneClean.passed === true &&
+    rPhoneLeak.passed === false;
+
+  return {
+    passed,
+    cases: {
+      cleanLandscape: rCleanLandscape.passed,
+      cleanPortraitOverlay: rCleanOverlay.passed,
+      cleanPortraitInspectorSheet: rCleanSheet.passed,
+      toolbarOverlapDetected: !rOverlap.passed,
+      clippedToolbarButtonDetected: !rClipped.passed,
+      undersizedTargetDetected: !rUndersized.passed,
+      dockedSidebarCollisionDetected: !rSidebarCollision.passed,
+      compactPhoneClean: rPhoneClean.passed,
+      compactPhoneWideLeakDetected: !rPhoneLeak.passed,
+    },
+  };
+}
+
 function dumpAndroidLayout(serial) {
   const raw = runCmd('android', ['layout', `--device=${serial}`, '--full', '--flat', '--no-idle'], {
     timeout: 30_000,
@@ -1659,13 +2179,30 @@ function hasTabletopSplitDeck(nodes, screenH) {
 
 async function onboardAndSignIn(serial, serverInfo) {
   runCmd('adb', ['-s', serial, 'shell', 'pm', 'clear', APP_PACKAGE]);
-  // Grant notification permission upfront so system dialogs never block automated UI checks.
+  // Grant notification and API 37 local-network permissions upfront so system dialogs never block automated UI checks.
   runCmd('adb', ['-s', serial, 'shell', 'pm', 'grant', APP_PACKAGE, 'android.permission.POST_NOTIFICATIONS'], {
+    allowFail: true,
+  });
+  runCmd('adb', ['-s', serial, 'shell', 'pm', 'grant', APP_PACKAGE, 'android.permission.ACCESS_LOCAL_NETWORK'], {
     allowFail: true,
   });
 
   const addUri = `pocketagent://add?url=${encodeURIComponent(serverInfo.baseUrl)}&name=${encodeURIComponent('QA Server')}`;
   openDeepLink(serial, addUri);
+
+  // Dismiss any runtime permission dialog (e.g. ACCESS_LOCAL_NETWORK on API 37) if it appears before onboarding settles.
+  await sleep(1200);
+  const initialDialogLayout = dumpAndroidLayout(serial);
+  const allowPermBtn = findNode(
+    initialDialogLayout.nodes,
+    (n) =>
+      n.resourceId.includes('permission_allow_button') ||
+      n.resourceId.includes('permission_allow_foreground_only_button')
+  );
+  if (allowPermBtn) {
+    tapNode(serial, allowPermBtn);
+    await sleep(800);
+  }
 
   // Wait for onboarding probe completion ("reachable"), then let layout settle before reading Save bounds.
   await waitForLayoutPredicate(
@@ -1715,21 +2252,26 @@ async function onboardAndSignIn(serial, serverInfo) {
     tapNode(serial, stillSaveBtn);
   }
 
+  const isAuthenticatedChrome = (nodes) =>
+    Boolean(
+      findNode(nodes, (n) => n.contentDesc === 'Quick capture to Notes') ||
+        findNode(nodes, (n) => n.resourceId.includes('tabletWide.shell')) ||
+        findNode(nodes, (n) => n.resourceId.includes('tabletWide.toolbar')) ||
+        findNode(nodes, (n) => n.resourceId.includes('fastpath.home.fullWebButton'))
+    );
+
   // Wait for Onboarding screen to dismiss and WebView token EditText (or authenticated Home chrome) to appear.
   const loginLayout = await waitForLayoutPredicate(
     serial,
     (nodes) => {
       const stillOnboarding = Boolean(findOnboardingSaveButton(nodes));
       if (stillOnboarding) return false;
-      return Boolean(
-        findNode(nodes, (n) => n.className.includes('EditText')) ||
-          findNode(nodes, (n) => n.contentDesc === 'Quick capture to Notes')
-      );
+      return Boolean(findNode(nodes, (n) => n.className.includes('EditText')) || isAuthenticatedChrome(nodes));
     },
     35_000
   );
 
-  const alreadyAuthed = findNode(loginLayout.nodes, (n) => n.contentDesc === 'Quick capture to Notes');
+  const alreadyAuthed = isAuthenticatedChrome(loginLayout.nodes);
   if (!alreadyAuthed) {
     const tokenInput =
       findNode(loginLayout.nodes, (n) => n.className.includes('EditText')) ||
@@ -1749,7 +2291,7 @@ async function onboardAndSignIn(serial, serverInfo) {
     // If still on login screen, dismiss IME and tap the exact "Sign in" submit button
     // (never substring-match "Sign in with another device").
     let postSubmit = dumpAndroidLayout(serial);
-    if (!findNode(postSubmit.nodes, (n) => n.contentDesc === 'Quick capture to Notes')) {
+    if (!isAuthenticatedChrome(postSubmit.nodes)) {
       runCmd('adb', ['-s', serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK'], { allowFail: true });
       await sleep(500);
       postSubmit = dumpAndroidLayout(serial);
@@ -1762,36 +2304,32 @@ async function onboardAndSignIn(serial, serverInfo) {
     }
   }
 
-  // Wait until authenticated top-level chrome (Bottom Pill or NavigationRail) appears.
+  // Wait until authenticated top-level chrome (WebView dock/rail OR Native/Wide Tablet Home) appears.
   let homeLayout = await waitForLayoutPredicate(
     serial,
-    (nodes) =>
-      Boolean(
-        findNode(nodes, (n) => n.contentDesc === 'Quick capture to Notes') ||
-          findNode(nodes, (n) => n.text === 'Agents' && n.bounds)
-      ),
+    (nodes) => Boolean(isAuthenticatedChrome(nodes) || findNode(nodes, (n) => n.text === 'Agents' && n.bounds)),
     20_000
   );
   // One explicit retry tap if the exact Sign in button is still visible (e.g. IME dismissal absorbed first tap).
-  if (!findNode(homeLayout.nodes, (n) => n.contentDesc === 'Quick capture to Notes')) {
+  if (!isAuthenticatedChrome(homeLayout.nodes)) {
     const retrySignInBtn =
       findNode(homeLayout.nodes, (n) => /^sign in$/i.test(n.text.trim())) ||
       findNode(homeLayout.nodes, (n) => /^sign in$/i.test(n.contentDesc.trim()));
     if (retrySignInBtn) {
       tapNode(serial, retrySignInBtn);
-      homeLayout = await waitForLayoutPredicate(
-        serial,
-        (nodes) => Boolean(findNode(nodes, (n) => n.contentDesc === 'Quick capture to Notes')),
-        15_000
-      );
+      homeLayout = await waitForLayoutPredicate(serial, (nodes) => isAuthenticatedChrome(nodes), 15_000);
     }
   }
-  if (!findNode(homeLayout.nodes, (n) => n.contentDesc === 'Quick capture to Notes')) {
+  if (!isAuthenticatedChrome(homeLayout.nodes)) {
     throw new Error(`PocketAgent did not reach authenticated Home chrome on ${serial}`);
   }
   // Hide IME cleanly if still open.
   runCmd('adb', ['-s', serial, 'shell', 'input', 'keyevent', 'KEYCODE_ESCAPE'], { allowFail: true });
   await sleep(600);
+  return {
+    landedInWideTabletNative: Boolean(findNode(homeLayout.nodes, (n) => n.resourceId.includes('tabletWide.shell'))),
+    landedInCompactNative: Boolean(findNode(homeLayout.nodes, (n) => n.resourceId.includes('fastpath.home.fullWebButton'))),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2564,6 +3102,597 @@ async function runTabletSuite(serial, serverInfo, reportDir, checks, screenshots
 }
 
 // ---------------------------------------------------------------------------
+// Wide-Tablet Redesign QA Runner (`check-tablet-wide`, PA-454)
+// ---------------------------------------------------------------------------
+
+async function setDeviceOrientation(serial, wantLandscape) {
+  runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0'], {
+    allowFail: true,
+  });
+  for (const rot of wantLandscape ? [0, 1, 3, 2] : [1, 3, 0, 2]) {
+    const dims = getCurrentViewportDimensions(serial);
+    if (wantLandscape ? dims.width > dims.height : dims.height > dims.width) {
+      return dims;
+    }
+    runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'user_rotation', String(rot)], {
+      allowFail: true,
+    });
+    await sleep(1800);
+    const updated = getCurrentViewportDimensions(serial);
+    if (wantLandscape ? updated.width > updated.height : updated.height > updated.width) {
+      return updated;
+    }
+  }
+  return getCurrentViewportDimensions(serial);
+}
+
+function setNightMode(serial, enabled) {
+  runCmd('adb', ['-s', serial, 'shell', 'cmd', 'uimode', 'night', enabled ? 'yes' : 'no'], {
+    allowFail: true,
+  });
+}
+
+async function runTabletWideTabletChecks(serial, serverInfo, reportDir, checks, screenshots, { expectDefaultOn = false } = {}) {
+  logStep(`Running wide-tablet checks on ${serial}...`);
+  runCmd('adb', ['-s', serial, 'install', '-r', DEFAULT_APK_PATH], { timeout: 120_000 });
+  setNightMode(serial, false);
+  await setDeviceOrientation(serial, true);
+  await sleep(800);
+
+  try {
+    const authRes = await onboardAndSignIn(serial, serverInfo);
+    if (expectDefaultOn) {
+      checks.push({
+        id: 'tablet.default_on_wide_native_shell',
+        device: 'tablet',
+        status: authRes.landedInWideTabletNative ? 'passed' : 'failed',
+        details: authRes,
+      });
+    }
+    if (!authRes.landedInWideTabletNative) {
+      await setFastPathToggleViaSwitcher(serial, true);
+    }
+
+    await waitForLayoutPredicate(
+      serial,
+      (nodes) => Boolean(findNode(nodes, (n) => n.resourceId.includes('tabletWide.shell'))),
+      15_000
+    );
+    await sleep(1000);
+
+    const densityDpi = getDisplayDensityDpi(serial);
+
+    // Open session 1 (preview tab) then open session 2 in a new tab via long-press context menu
+    // so the 2-tab bar (`tabletWide.sessionTabBar`) is active and verified.
+    const findSessionRow = (nodes, sid) =>
+      findNode(nodes, (n) => n.resourceId.includes(`tabletWide.sidebar.session.${sid}`));
+    let sidebarLayout = await waitForLayoutPredicate(
+      serial,
+      (nodes) => Boolean(findSessionRow(nodes, serverInfo.structuredSessionId)),
+      15_000
+    );
+    const row1 = findSessionRow(sidebarLayout.nodes, serverInfo.structuredSessionId);
+    if (row1) {
+      tapNode(serial, row1);
+      await sleep(1000);
+    }
+    sidebarLayout = dumpAndroidLayout(serial);
+    const row2 = findSessionRow(sidebarLayout.nodes, serverInfo.structuredSessionId2);
+    if (row2) {
+      // Long-press session 2 to open context menu and tap "Open in New Tab"
+      runCmd('adb', [
+        '-s',
+        serial,
+        'shell',
+        'input',
+        'swipe',
+        String(row2.bounds.centerX),
+        String(row2.bounds.centerY),
+        String(row2.bounds.centerX),
+        String(row2.bounds.centerY),
+        '700',
+      ]);
+      const menuLayout = await waitForLayoutPredicate(
+        serial,
+        (nodes) => Boolean(findNode(nodes, (n) => n.text.trim() === 'Open in New Tab')),
+        6_000,
+        400
+      );
+      const openNewTabItem = findNode(menuLayout.nodes, (n) => n.text.trim() === 'Open in New Tab');
+      if (openNewTabItem) {
+        tapNode(serial, openNewTabItem);
+        await waitForLayoutPredicate(
+          serial,
+          (nodes) => nodes.filter((n) => n.resourceId.includes('tabletWide.sessionTabBar.tab.')).length >= 2,
+          8_000,
+          400
+        );
+        await sleep(600);
+      }
+    }
+
+    // Open the 5-tab Inspector in landscape (docked side-by-side)
+    let landLayout = dumpAndroidLayout(serial);
+    const inspectorBtn = findNode(landLayout.nodes, (n) => n.resourceId.includes('tabletWide.toolbar.inspectorButton'));
+    if (inspectorBtn) {
+      tapNode(serial, inspectorBtn);
+      await waitForLayoutPredicate(
+        serial,
+        (nodes) => Boolean(findNode(nodes, (n) => n.resourceId.includes('workspaceSplit.dockedInspector'))),
+        10_000
+      );
+      await sleep(800);
+    }
+
+    // 1. Landscape Light: docked sidebar + 2-tab bar + docked 5-tab inspector
+    const landDims = getCurrentViewportDimensions(serial);
+    landLayout = dumpAndroidLayout(serial);
+    const landLightPng = path.join(reportDir, 'tablet-wide-landscape-light.png');
+    captureScreenPng(serial, landLightPng);
+    screenshots.push(path.relative(REPO_ROOT, landLightPng));
+    const landLightCheck = checkTabletWideLayout(landLayout.raw, {
+      device: 'tablet',
+      posture: 'landscape-light',
+      expectWide: true,
+      expectSidebar: 'docked',
+      expectTabBar: true,
+      expectInspector: 'docked',
+      screenWidth: landDims.width,
+      screenHeight: landDims.height,
+      densityDpi,
+    });
+    const landLightPixel = inspectPNG(landLightPng, 'light-tablet');
+    checks.push({
+      id: 'tablet.wide_landscape_light',
+      device: 'tablet',
+      status: landLightCheck.passed && landLightPixel.passed ? 'passed' : 'failed',
+      details: { layout: landLightCheck, pixel: landLightPixel },
+    });
+
+    // 2. Landscape Dark: adaptive dark mode across docked sidebar, tab bar & docked inspector
+    setNightMode(serial, true);
+    await sleep(1800);
+    const landDarkLayout = dumpAndroidLayout(serial);
+    const landDarkPng = path.join(reportDir, 'tablet-wide-landscape-dark.png');
+    captureScreenPng(serial, landDarkPng);
+    screenshots.push(path.relative(REPO_ROOT, landDarkPng));
+    const landDarkCheck = checkTabletWideLayout(landDarkLayout.raw, {
+      device: 'tablet',
+      posture: 'landscape-dark',
+      expectWide: true,
+      expectSidebar: 'docked',
+      expectTabBar: true,
+      expectInspector: 'docked',
+      screenWidth: landDims.width,
+      screenHeight: landDims.height,
+      densityDpi,
+    });
+    const landDarkPixel = inspectPNG(landDarkPng, 'dark-tablet');
+    checks.push({
+      id: 'tablet.wide_landscape_dark',
+      device: 'tablet',
+      status: landDarkCheck.passed && landDarkPixel.passed ? 'passed' : 'failed',
+      details: { layout: landDarkCheck, pixel: landDarkPixel },
+    });
+
+    // 3. Portrait Light: inspector transitions cleanly to sheet; Back dismisses sheet;
+    //    sidebar hides -> overlay sidebar + scrim on toggle -> Back dismisses scrim
+    setNightMode(serial, false);
+    const portDims = await setDeviceOrientation(serial, false);
+    await sleep(1800);
+
+    const portSheetLayout = await waitForLayoutPredicate(
+      serial,
+      (nodes) => Boolean(findNode(nodes, (n) => n.resourceId.includes('workspaceSplit.inspectorSheet'))),
+      10_000
+    );
+    const portSheetPng = path.join(reportDir, 'tablet-wide-portrait-inspector-sheet.png');
+    captureScreenPng(serial, portSheetPng);
+    screenshots.push(path.relative(REPO_ROOT, portSheetPng));
+    const portSheetCheck = checkTabletWideLayout(portSheetLayout.raw, {
+      device: 'tablet',
+      posture: 'portrait-light-inspector-sheet',
+      expectWide: true,
+      expectSidebar: 'hidden',
+      expectTabBar: false,
+      expectInspector: 'sheet',
+      screenWidth: portDims.width,
+      screenHeight: portDims.height,
+      densityDpi,
+    });
+    checks.push({
+      id: 'tablet.wide_portrait_inspector_sheet',
+      device: 'tablet',
+      status: portSheetCheck.passed ? 'passed' : 'failed',
+      details: { layout: portSheetCheck },
+    });
+
+    // Press Back -> dismiss inspector sheet cleanly
+    runCmd('adb', ['-s', serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK']);
+    const portLightLayout = await waitForLayoutPredicate(
+      serial,
+      (nodes) => !findNode(nodes, (n) => n.resourceId.includes('workspaceSplit.inspectorSheet')),
+      8_000
+    );
+    await sleep(700);
+    const portLightPng = path.join(reportDir, 'tablet-wide-portrait-light.png');
+    captureScreenPng(serial, portLightPng);
+    screenshots.push(path.relative(REPO_ROOT, portLightPng));
+    const portLightCheck = checkTabletWideLayout(portLightLayout.raw, {
+      device: 'tablet',
+      posture: 'portrait-light',
+      expectWide: true,
+      expectSidebar: 'hidden',
+      expectTabBar: true,
+      expectInspector: 'closed',
+      screenWidth: portDims.width,
+      screenHeight: portDims.height,
+      densityDpi,
+    });
+    const portLightPixel = inspectPNG(portLightPng, 'light-tablet');
+    checks.push({
+      id: 'tablet.wide_portrait_light',
+      device: 'tablet',
+      status: portLightCheck.passed && portLightPixel.passed ? 'passed' : 'failed',
+      details: { layout: portLightCheck, pixel: portLightPixel },
+    });
+
+    // Open overlay sidebar in portrait -> verify scrim & Back dismissal
+    const sidebarToggleBtn = findNode(portLightLayout.nodes, (n) =>
+      n.resourceId.includes('tabletWide.toolbar.sidebarButton')
+    );
+    if (sidebarToggleBtn) {
+      tapNode(serial, sidebarToggleBtn);
+      const overlayLayout = await waitForLayoutPredicate(
+        serial,
+        (nodes) =>
+          Boolean(
+            findNode(nodes, (n) => n.resourceId.includes('tabletWide.sidebar')) &&
+              findNode(nodes, (n) => n.resourceId.includes('tabletWide.sidebar.scrim'))
+          ),
+        8_000
+      );
+      await sleep(600);
+      const overlayPng = path.join(reportDir, 'tablet-wide-portrait-overlay-sidebar.png');
+      captureScreenPng(serial, overlayPng);
+      screenshots.push(path.relative(REPO_ROOT, overlayPng));
+      const overlayCheck = checkTabletWideLayout(overlayLayout.raw, {
+        device: 'tablet',
+        posture: 'portrait-overlay-sidebar',
+        expectWide: true,
+        expectSidebar: 'overlay',
+        expectTabBar: false,
+        expectInspector: 'closed',
+        screenWidth: portDims.width,
+        screenHeight: portDims.height,
+        densityDpi,
+      });
+      // Predictive Back dismisses overlay sidebar scrim FIRST
+      runCmd('adb', ['-s', serial, 'shell', 'input', 'keyevent', 'KEYCODE_BACK']);
+      const afterOverlayBack = await waitForLayoutPredicate(
+        serial,
+        (nodes) => !findNode(nodes, (n) => n.resourceId.includes('tabletWide.sidebar.scrim')),
+        8_000
+      );
+      const scrimDismissed = !findNode(afterOverlayBack.nodes, (n) => n.resourceId.includes('tabletWide.sidebar.scrim'));
+      checks.push({
+        id: 'tablet.wide_portrait_overlay_sidebar_and_back',
+        device: 'tablet',
+        status: overlayCheck.passed && scrimDismissed ? 'passed' : 'failed',
+        details: { layout: overlayCheck, scrimDismissedByBack: scrimDismissed },
+      });
+    }
+
+    // 4. Portrait Dark
+    setNightMode(serial, true);
+    await sleep(1800);
+    const portDarkLayout = dumpAndroidLayout(serial);
+    const portDarkPng = path.join(reportDir, 'tablet-wide-portrait-dark.png');
+    captureScreenPng(serial, portDarkPng);
+    screenshots.push(path.relative(REPO_ROOT, portDarkPng));
+    const portDarkCheck = checkTabletWideLayout(portDarkLayout.raw, {
+      device: 'tablet',
+      posture: 'portrait-dark',
+      expectWide: true,
+      expectSidebar: 'hidden',
+      expectTabBar: true,
+      expectInspector: 'closed',
+      screenWidth: portDims.width,
+      screenHeight: portDims.height,
+      densityDpi,
+    });
+    const portDarkPixel = inspectPNG(portDarkPng, 'dark-tablet');
+    checks.push({
+      id: 'tablet.wide_portrait_dark',
+      device: 'tablet',
+      status: portDarkCheck.passed && portDarkPixel.passed ? 'passed' : 'failed',
+      details: { layout: portDarkCheck, pixel: portDarkPixel },
+    });
+  } finally {
+    setNightMode(serial, false);
+    await setDeviceOrientation(serial, true);
+    runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'accelerometer_rotation', '1'], {
+      allowFail: true,
+    });
+  }
+}
+
+async function runTabletWideFoldChecks(serial, serverInfo, reportDir, checks, screenshots, { expectDefaultOff = false } = {}) {
+  logStep(`Running wide-tablet fold posture checks on ${serial}...`);
+  runCmd('android-emu', ['posture', 'open'], { timeout: 30_000 });
+  runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0'], { allowFail: true });
+  runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'user_rotation', '0'], { allowFail: true });
+  setNightMode(serial, false);
+  await sleep(1200);
+  runCmd('adb', ['-s', serial, 'install', '-r', DEFAULT_APK_PATH], { timeout: 120_000 });
+
+  try {
+    const authRes = await onboardAndSignIn(serial, serverInfo);
+    if (expectDefaultOff) {
+      checks.push({
+        id: 'fold.default_off_fast_path',
+        device: 'fold',
+        status: !authRes.landedInWideTabletNative && !authRes.landedInCompactNative ? 'passed' : 'failed',
+        details: authRes,
+      });
+    }
+    if (!authRes.landedInWideTabletNative) {
+      await setFastPathToggleViaSwitcher(serial, true);
+    }
+
+    // 1. Fold OPEN -> Wide shell active
+    const openLayout = await waitForLayoutPredicate(
+      serial,
+      (nodes) => Boolean(findNode(nodes, (n) => n.resourceId.includes('tabletWide.shell'))),
+      15_000
+    );
+    await sleep(900);
+    const openDims = getCurrentViewportDimensions(serial);
+    const densityDpi = getDisplayDensityDpi(serial);
+    const openPng = path.join(reportDir, 'fold-wide-open.png');
+    captureScreenPng(serial, openPng);
+    screenshots.push(path.relative(REPO_ROOT, openPng));
+    const openShellNode = findNode(openLayout.nodes, (n) => n.resourceId.includes('tabletWide.shell'));
+    const openShellW = openShellNode ? openShellNode.bounds.width : openDims.width;
+    const openShellH = openShellNode ? openShellNode.bounds.height : openDims.height;
+    const openCanDock = openShellW / (densityDpi / 160) >= 760 && openShellW > openShellH;
+    const openCheck = checkTabletWideLayout(openLayout.raw, {
+      device: 'fold',
+      posture: 'open',
+      expectWide: true,
+      expectSidebar: openCanDock ? 'docked' : 'hidden',
+      expectTabBar: false,
+      expectInspector: 'closed',
+      screenWidth: openDims.width,
+      screenHeight: openDims.height,
+      densityDpi,
+    });
+    checks.push({
+      id: 'fold.wide_open',
+      device: 'fold',
+      status: openCheck.passed ? 'passed' : 'failed',
+      details: { layout: openCheck },
+    });
+
+    // 2. Fold CLOSED -> Compact native home (zero wide shell, pooled stores intact)
+    runCmd('android-emu', ['posture', 'closed'], { timeout: 30_000 });
+    await sleep(2200);
+    const closedLayout = dumpAndroidLayout(serial);
+    const closedPng = path.join(reportDir, 'fold-wide-closed.png');
+    captureScreenPng(serial, closedPng);
+    screenshots.push(path.relative(REPO_ROOT, closedPng));
+    const closedCheck = checkTabletWideLayout(closedLayout.raw, {
+      device: 'fold',
+      posture: 'closed',
+      expectWide: false,
+    });
+    checks.push({
+      id: 'fold.wide_closed_compact',
+      device: 'fold',
+      status: closedCheck.passed ? 'passed' : 'failed',
+      details: { layout: closedCheck },
+    });
+
+    // 3. Fold HALF (Tabletop) -> Wide shell yields to Tabletop posture
+    runCmd('android-emu', ['posture', 'half'], { timeout: 30_000 });
+    await sleep(1800);
+    let halfLayout = dumpAndroidLayout(serial);
+    if (findNode(halfLayout.nodes, (n) => n.resourceId.includes('tabletWide.shell'))) {
+      // Rotate 90deg so vertical-hinge foldable enters horizontal tabletop posture
+      runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'user_rotation', '1'], { allowFail: true });
+      await sleep(2200);
+      halfLayout = dumpAndroidLayout(serial);
+    }
+    const halfPng = path.join(reportDir, 'fold-wide-half.png');
+    captureScreenPng(serial, halfPng);
+    screenshots.push(path.relative(REPO_ROOT, halfPng));
+    const halfCheck = checkTabletWideLayout(halfLayout.raw, {
+      device: 'fold',
+      posture: 'half-tabletop',
+      expectWide: false,
+    });
+    checks.push({
+      id: 'fold.wide_half_tabletop',
+      device: 'fold',
+      status: halfCheck.passed ? 'passed' : 'failed',
+      details: { layout: halfCheck },
+    });
+  } finally {
+    runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'user_rotation', '0'], { allowFail: true });
+    runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'accelerometer_rotation', '1'], {
+      allowFail: true,
+    });
+    runCmd('android-emu', ['posture', 'open'], { timeout: 30_000, allowFail: true });
+  }
+}
+
+async function runTabletWidePixelChecks(serial, serverInfo, reportDir, checks, screenshots, { expectDefaultOff = false } = {}) {
+  logStep(`Running wide-tablet compact phone checks on ${serial}...`);
+  runCmd('adb', ['-s', serial, 'install', '-r', DEFAULT_APK_PATH], { timeout: 120_000 });
+  const authRes = await onboardAndSignIn(serial, serverInfo);
+  if (expectDefaultOff) {
+    checks.push({
+      id: 'pixel.default_off_fast_path',
+      device: 'pixel',
+      status: !authRes.landedInWideTabletNative && !authRes.landedInCompactNative ? 'passed' : 'failed',
+      details: authRes,
+    });
+  }
+  await setFastPathToggleViaSwitcher(serial, true);
+  await waitForLayoutPredicate(
+    serial,
+    (nodes) => Boolean(findNode(nodes, (n) => n.resourceId.includes('fastpath.home.fullWebButton'))),
+    12_000
+  );
+  await sleep(800);
+  const compactLayout = dumpAndroidLayout(serial);
+  const pngPath = path.join(reportDir, 'pixel-compact-native.png');
+  captureScreenPng(serial, pngPath);
+  screenshots.push(path.relative(REPO_ROOT, pngPath));
+  const check = checkTabletWideLayout(compactLayout.raw, {
+    device: 'pixel',
+    posture: 'compact-phone',
+    expectWide: false,
+  });
+  checks.push({
+    id: 'pixel.compact_never_uses_wide_shell',
+    device: 'pixel',
+    status: check.passed ? 'passed' : 'failed',
+    details: { layout: check },
+  });
+}
+
+async function runTabletWideSuite(flags) {
+  const reportDir = path.resolve(flags['report-dir'] || DEFAULT_REPORT_DIR);
+  fs.mkdirSync(reportDir, { recursive: true });
+
+  const requestedDevices = String(flags.devices || 'tablet,fold,pixel')
+    .split(',')
+    .map((d) => d.trim().toLowerCase())
+    .filter((d) => d in DEVICE_SERIALS);
+  if (requestedDevices.length === 0) {
+    throw new Error('No valid devices selected. Use --devices=tablet,fold,pixel');
+  }
+
+  const initialStatuses = getEmulatorStatuses();
+  if (!flags['skip-build'] || !fs.existsSync(DEFAULT_APK_PATH)) {
+    logStep('Assembling :app:assembleDebug via android-gradle...');
+    runCmd('android-gradle', [':app:assembleDebug'], { cwd: ANDROID_ROOT, timeout: 300_000 });
+  }
+
+  const startedByUs = [];
+  const checks = [];
+  const screenshots = [];
+  const expectTabletDefaultOn = Boolean(flags['expect-tablet-default-on']);
+
+  const selfTest = runTabletWideSelfTests();
+  checks.push({
+    id: 'harness.tablet_wide_self_test',
+    device: 'host',
+    status: selfTest.passed ? 'passed' : 'failed',
+    details: selfTest,
+  });
+
+  logStep('Starting throwaway scratch server for check-tablet-wide...');
+  const server = await startThrowawayServer({
+    reportDir,
+    port: flags.port || 0,
+    serverRootOverride: flags['server-root'],
+  });
+  logStep(`Scratch server ready at ${server.info.baseUrl} (PID ${server.info.serverPid})`);
+
+  const cleanupAll = () => {
+    server.stop();
+    if (!flags['keep-emulators']) {
+      for (const dev of startedByUs) {
+        logStep(`Stopping emulator started by check-tablet-wide: ${dev}`);
+        runCmd('android-emu', ['stop', dev], { timeout: 30_000, allowFail: true });
+      }
+    }
+  };
+  process.on('SIGINT', () => {
+    cleanupAll();
+    process.exit(130);
+  });
+  process.on('SIGTERM', () => {
+    cleanupAll();
+    process.exit(143);
+  });
+
+  try {
+    for (const dev of requestedDevices) {
+      const serial = DEVICE_SERIALS[dev];
+      const currentStatuses = getEmulatorStatuses();
+      if (currentStatuses[dev]?.state !== 'on') {
+        logStep(`Starting emulator ${dev} (${serial})...`);
+        runCmd('android-emu', ['start', dev], { timeout: 180_000 });
+        if (initialStatuses[dev]?.state !== 'on') {
+          startedByUs.push(dev);
+        }
+      }
+      await waitForEmulatorBoot(serial);
+
+      try {
+        if (dev === 'tablet') {
+          await runTabletWideTabletChecks(serial, server.info, reportDir, checks, screenshots, {
+            expectDefaultOn: expectTabletDefaultOn,
+          });
+        } else if (dev === 'fold') {
+          await runTabletWideFoldChecks(serial, server.info, reportDir, checks, screenshots, {
+            expectDefaultOff: expectTabletDefaultOn,
+          });
+        } else if (dev === 'pixel') {
+          await runTabletWidePixelChecks(serial, server.info, reportDir, checks, screenshots, {
+            expectDefaultOff: expectTabletDefaultOn,
+          });
+        }
+      } catch (err) {
+        checks.push({
+          id: `${dev}.tablet_wide_execution`,
+          device: dev,
+          status: 'failed',
+          details: { error: err?.message || String(err) },
+        });
+      }
+
+      if (!flags['keep-emulators'] && startedByUs.includes(dev)) {
+        logStep(`Stopping ${dev} after check-tablet-wide...`);
+        runCmd('android-emu', ['stop', dev], { timeout: 30_000, allowFail: true });
+        const idx = startedByUs.indexOf(dev);
+        if (idx >= 0) startedByUs.splice(idx, 1);
+      }
+    }
+  } finally {
+    cleanupAll();
+  }
+
+  const { target, report } = buildAndWriteReport({
+    reportDir,
+    outputPath: flags.output || path.join(reportDir, 'tablet-wide-report.json'),
+    devices: requestedDevices,
+    checks,
+    screenshots,
+    notes: ['PA-454 check-tablet-wide automated emulator QA run.'],
+  });
+
+  console.log(
+    JSON.stringify(
+      {
+        written: target,
+        overall: report.overall,
+        counts: report.counts,
+        screenshots: report.screenshots,
+      },
+      null,
+      2
+    )
+  );
+  if (report.overall !== 'passed') {
+    process.exitCode = 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic Report Writer
 // ---------------------------------------------------------------------------
 
@@ -2826,6 +3955,34 @@ async function main() {
       break;
     }
 
+    case 'check-tablet-wide': {
+      if (flags['self-test']) {
+        const result = runTabletWideSelfTests();
+        console.log(JSON.stringify(result, null, 2));
+        if (!result.passed) process.exitCode = 1;
+        break;
+      }
+      if (flags.layout) {
+        const raw = JSON.parse(fs.readFileSync(path.resolve(flags.layout), 'utf8'));
+        const result = checkTabletWideLayout(raw, {
+          device: flags.device || 'tablet',
+          posture: flags.posture || 'landscape-light',
+          expectWide: flags['expect-wide'] !== 'false',
+          expectSidebar: flags['expect-sidebar'] || 'docked',
+          expectTabBar: flags['expect-tab-bar'] === 'true' || flags['expect-tab-bar'] === true,
+          expectInspector: flags['expect-inspector'] || 'closed',
+          screenWidth: flags['screen-width'] ? Number(flags['screen-width']) : null,
+          screenHeight: flags['screen-height'] ? Number(flags['screen-height']) : null,
+          densityDpi: flags['density-dpi'] ? Number(flags['density-dpi']) : 320,
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (!result.passed) process.exitCode = 1;
+        break;
+      }
+      await runTabletWideSuite(flags);
+      break;
+    }
+
     case 'write-report': {
       if (!flags.input) {
         throw new Error('write-report requires --input=<path-to-json>');
@@ -2849,7 +4006,9 @@ async function main() {
       break;
 
     default:
-      throw new Error(`Unknown command "${command}". Expected: run, start-server, inspect-png, check-leaks, check-overlaps, write-report`);
+      throw new Error(
+        `Unknown command "${command}". Expected: run, start-server, inspect-png, check-leaks, check-overlaps, check-tablet-wide, write-report`
+      );
   }
 }
 

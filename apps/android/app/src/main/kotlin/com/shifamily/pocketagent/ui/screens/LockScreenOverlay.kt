@@ -34,8 +34,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.shifamily.pocketagent.security.AppLockUiState
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.PocketAgentBrandMark
-import com.shifamily.pocketagent.ui.theme.PocketColors
 
 /**
  * Full-screen opaque shield shown while opt-in App Lock is active.
@@ -52,11 +52,12 @@ fun LockScreenOverlay(
 ) {
     // Prevent hardware/gesture Back from dismissing the lock screen.
     BackHandler(enabled = true) { }
+    val colors = LocalPocketColors.current
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(PocketColors.Background)
+            .background(colors.Background)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -84,13 +85,13 @@ fun LockScreenOverlay(
                     text = "PocketAgent is Locked",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = colors.Text,
                     textAlign = TextAlign.Center,
                 )
                 Text(
                     text = "Authenticate to view your servers and sessions.",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = PocketColors.TextDim,
+                    color = colors.TextDim,
                     textAlign = TextAlign.Center,
                 )
             }
@@ -99,7 +100,7 @@ fun LockScreenOverlay(
                 Text(
                     text = appLockState.lastErrorMessage,
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.Danger,
+                    color = colors.Danger,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
                         .padding(horizontal = 16.dp)
@@ -112,8 +113,8 @@ fun LockScreenOverlay(
                 enabled = !appLockState.isAuthenticating,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = PocketColors.Accent,
-                    contentColor = PocketColors.OnAccent,
+                    containerColor = colors.Accent,
+                    contentColor = colors.OnAccent,
                 ),
                 modifier = Modifier
                     .height(48.dp)
@@ -123,7 +124,7 @@ fun LockScreenOverlay(
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = PocketColors.OnAccent,
+                        color = colors.OnAccent,
                     )
                 } else {
                     Icon(

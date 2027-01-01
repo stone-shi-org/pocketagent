@@ -703,7 +703,26 @@ private fun BreakoutShellScreen(
                 }
             }
 
-            HardwareKeyAction.ToggleWorkspaceInspector -> false
+            HardwareKeyAction.ToggleWorkspaceInspector,
+            HardwareKeyAction.ToggleSidebar,
+            HardwareKeyAction.NewTab,
+            HardwareKeyAction.CloseTab,
+            HardwareKeyAction.PreviousTab,
+            HardwareKeyAction.NextTab,
+            HardwareKeyAction.KeepTabOpen,
+            HardwareKeyAction.CloseOtherTabs,
+            HardwareKeyAction.NewCodingSession,
+            HardwareKeyAction.NewPocketAgentChat,
+            HardwareKeyAction.OpenQuickCapture,
+            HardwareKeyAction.OpenVoiceMode,
+            HardwareKeyAction.OpenMeetingRecorder,
+            HardwareKeyAction.OpenDiff,
+            HardwareKeyAction.OpenFiles,
+            HardwareKeyAction.OpenAttentionInbox,
+            HardwareKeyAction.OpenActivity,
+            HardwareKeyAction.OpenOpsConsole,
+            HardwareKeyAction.ToggleFullWeb,
+            -> false
         }
     }
 
@@ -887,7 +906,7 @@ private fun BreakoutShellScreen(
                             app.commandPaletteStore.handleLogout(profile)
                             app.offlineNotesCoordinator.handleLogout(profile)
                             app.externalAutomationManager.handleLogout()
-                            app.wipeAllNativeStoresOnLogout()
+                            app.wipeAllNativeStoresOnLogout(loggedOutServerId = profile.id)
                             activeDiffViewerRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false
@@ -1047,6 +1066,12 @@ private fun BreakoutShellScreen(
                             runningAgents = message.payload.runningAgents,
                             pendingApprovals = message.payload.pendingApprovals,
                             isHub = message.payload.isHub,
+                        )
+                        app.serverStore.reconcileKindFromNavState(
+                            id = profile.id,
+                            payload = message.payload,
+                            isAuthenticated = shellState.isAuthenticated,
+                            sourceOrigin = webControllerRef?.currentOriginGuard?.allowedOrigin,
                         )
                     }
 

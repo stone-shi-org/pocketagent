@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -19,15 +21,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -51,6 +54,7 @@ import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -91,6 +95,7 @@ import com.shifamily.pocketagent.core.DesktopWindowLaunchTarget
 import com.shifamily.pocketagent.core.DesktopWindowRegistry
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
+import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.DisplayEnvironmentKind
 import com.shifamily.pocketagent.core.ExternalDisplayScalingMetrics
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
@@ -121,6 +126,7 @@ import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OriginCookieExpiryPlanner
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PiPStatusStateMachine
+import com.shifamily.pocketagent.core.PredictiveBackDecision
 import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.RemotePushUiState
 import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
@@ -133,12 +139,15 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStoreMergeDiff
 import com.shifamily.pocketagent.core.ServerStoreSnapshot
 import com.shifamily.pocketagent.core.SessionRouteExtractor
+import com.shifamily.pocketagent.core.SessionTabStore
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
+import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.TerminalTrackpadEligibilityPolicy
 import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.core.WindowTitleStateMachine
+import com.shifamily.pocketagent.core.WorkspaceInspectorWindowHandle
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.DownloadBannerState
 import com.shifamily.pocketagent.drop.DropZoneOverlay
@@ -196,6 +205,9 @@ internal class RootShellViewportDeps(
     val context: Context,
     val coroutineScope: CoroutineScope,
     val windowInstanceId: String,
+    val windowTabStore: SessionTabStore?,
+    val windowInspectorHandle: WorkspaceInspectorWindowHandle,
+    val windowInspectorDiffStore: DiffViewerStore,
     val services: RootShellOverlayServices,
     val shellState: WebShellState,
     val controller: PocketWebViewController,
@@ -243,6 +255,9 @@ internal class RootShellViewportSnapshots(
     val latestLayoutProfile: DeviceLayoutProfile,
     val externalDisplayMetrics: ExternalDisplayScalingMetrics,
     val desktopChromeMode: DesktopChromeMode,
+    val usesWideTabletLayout: Boolean,
+    val usesSessionTabPool: Boolean,
+    val webBackDecision: PredictiveBackDecision,
     val effectiveSurface: ThemeSurfacePayload,
     val backgroundColor: Color,
     val postureLabel: String,
@@ -433,7 +448,13 @@ internal fun RootShellViewport(
                         view = snapshots.webControllerRef?.webView,
                     )
                 },
-                onPairingCookiesInjected = { uiState.reloadToken += 1 },
+                onPairingCookiesInjected = {
+                    services.store.activeProfile?.origin?.let {
+                        services.sessionCookieMirror.syncFromCookieManager(it)
+                    }
+                    services.fastPathRouter.handleAuthenticatedChanged(true)
+                    uiState.reloadToken += 1
+                },
                 onComplete = { /* activeProfile automatically switches to the newly added server */ },
             )
         }
@@ -641,6 +662,16 @@ private fun RootShellActiveServerContent(
         }
     }
 
+    val usesWideTabletLayout = snapshots.usesWideTabletLayout
+    var wideDockedLeadingInsetDp by remember { mutableIntStateOf(0) }
+    var wideDockedTrailingInsetDp by remember { mutableIntStateOf(0) }
+    LaunchedEffect(usesWideTabletLayout) {
+        if (!usesWideTabletLayout) {
+            wideDockedLeadingInsetDp = 0
+            wideDockedTrailingInsetDp = 0
+        }
+    }
+
     val isTabletopSplitActive = layoutProfile.isTabletopPosture &&
         !uiState.tabletopExpandedFullScreen &&
         !appLockState.isLocked &&
@@ -649,7 +680,8 @@ private fun RootShellActiveServerContent(
     val isBottomDockEffectivelyVisible = chromeStore.dock.isBottomDockVisible &&
         !hasNativeModal &&
         !isTabletopSplitActive &&
-        !fastPathState.shouldShowNativeSurface
+        !fastPathState.shouldShowNativeSurface &&
+        !usesWideTabletLayout
     LaunchedEffect(isBottomDockEffectivelyVisible, controller) {
         controller.syncNativeDockVisibilityAttribute(isBottomDockEffectivelyVisible)
     }
@@ -797,9 +829,7 @@ private fun RootShellActiveServerContent(
     Row(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
             .then(
                 if (appLockState.isLocked) {
                     Modifier
@@ -811,11 +841,13 @@ private fun RootShellActiveServerContent(
             ),
     ) {
         // Expanded screens (tablet / unfolded fold / DeX / ChromeOS): persistent collapsible desktop sidebar
+        // Suppressed when PA-452 TabletWideShellScreen provides the unified Mac-style wide sidebar.
         AnimatedVisibility(
             visible = chromeStore.dock.isNavigationRailVisible &&
                 !hasNativeModal &&
                 !isTabletopSplitActive &&
-                !fastPathState.shouldShowNativeSurface,
+                !fastPathState.shouldShowNativeSurface &&
+                !usesWideTabletLayout,
             enter = if (services.reducedMotion) EnterTransition.None else expandHorizontally() + fadeIn(),
             exit = if (services.reducedMotion) ExitTransition.None else shrinkHorizontally() + fadeOut(),
         ) {
@@ -929,6 +961,10 @@ private fun RootShellActiveServerContent(
                     isTabletopSplitActive = isTabletopSplitActive,
                     isBottomDockEffectivelyVisible = isBottomDockEffectivelyVisible,
                     isTerminalControlsEligibleNow = isTerminalControlsEligibleNow,
+                    wideDockedLeadingInsetDp = wideDockedLeadingInsetDp,
+                    onWideDockedLeadingInsetChanged = { wideDockedLeadingInsetDp = it },
+                    wideDockedTrailingInsetDp = wideDockedTrailingInsetDp,
+                    onWideDockedTrailingInsetChanged = { wideDockedTrailingInsetDp = it },
                     sharedTabletopNav = sharedTabletopNav,
                     deps = deps,
                     snapshots = snapshots,
@@ -1022,6 +1058,12 @@ private fun RootShellTopHeaderBars(
     val barFg = if (isDarkChrome) PocketColors.ConsoleText else PocketColors.Text
     val barSubFg = if (isDarkChrome) PocketColors.ConsoleText.copy(alpha = 0.72f) else PocketColors.TextDim
     val barBorder = if (isDarkChrome) Color.White.copy(alpha = 0.12f) else PocketColors.Border
+
+    if (snapshots.usesWideTabletLayout) {
+        // Unified TabletWideToolbar replaces DesktopWindowHeaderBar, compact server bar,
+        // and NativeHomeReturnBar across Native Fast-Path and Full Web handoffs (PA-452).
+        return
+    }
 
     if (snapshots.desktopChromeMode != DesktopChromeMode.COMPACT &&
         !isTabletopSplitActive &&
@@ -1284,6 +1326,10 @@ private fun BoxScope.RootShellMainWorkspaceStage(
     isTabletopSplitActive: Boolean,
     isBottomDockEffectivelyVisible: Boolean,
     isTerminalControlsEligibleNow: Boolean,
+    wideDockedLeadingInsetDp: Int,
+    onWideDockedLeadingInsetChanged: (Int) -> Unit,
+    wideDockedTrailingInsetDp: Int,
+    onWideDockedTrailingInsetChanged: (Int) -> Unit,
     sharedTabletopNav: NativeTerminalTabletopNav,
     deps: RootShellViewportDeps,
     snapshots: RootShellViewportSnapshots,
@@ -1308,6 +1354,31 @@ private fun BoxScope.RootShellMainWorkspaceStage(
     val layoutProfile = snapshots.layoutProfile
     val hasNativeModal = snapshots.hasNativeModal
 
+    val usesWideTabletLayout = snapshots.usesWideTabletLayout
+    val animatedWideWebStartInset by animateDpAsState(
+        targetValue = if (usesWideTabletLayout && !fastPathState.shouldShowNativeSurface) {
+            wideDockedLeadingInsetDp.dp
+        } else {
+            0.dp
+        },
+        animationSpec = tween(durationMillis = if (services.reducedMotion) 0 else 220),
+        label = "wideWebStartInset",
+    )
+    val animatedWideWebEndInset by animateDpAsState(
+        targetValue = if (usesWideTabletLayout && !fastPathState.shouldShowNativeSurface) {
+            wideDockedTrailingInsetDp.dp
+        } else {
+            0.dp
+        },
+        animationSpec = tween(durationMillis = if (services.reducedMotion) 0 else 220),
+        label = "wideWebEndInset",
+    )
+    val wideWebTopInset = if (usesWideTabletLayout && !fastPathState.shouldShowNativeSurface) {
+        TabletWideLayoutPolicy.TOOLBAR_HEIGHT_DP.dp
+    } else {
+        0.dp
+    }
+
     if (fastPathState.shouldMountWebView) {
         PocketWebViewHost(
             controller = controller,
@@ -1317,6 +1388,7 @@ private fun BoxScope.RootShellMainWorkspaceStage(
             supportsNativeInk = services.supportsNativeInk,
             modifier = Modifier
                 .fillMaxSize()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset, end = animatedWideWebEndInset)
                 .then(
                     if (fastPathState.isPrewarmingOffscreen) {
                         Modifier
@@ -1329,10 +1401,210 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         )
     }
 
-    if (fastPathState.shouldShowNativeSurface) {
+    val loadError = shellState.loadError
+    if (!appLockState.isLocked && loadError == null && !fastPathState.shouldShowNativeSurface) {
+        LaunchSkeletonOverlay(
+            visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
+                hasActiveProfile = true,
+                isLocked = appLockState.isLocked,
+                hasLoadError = false,
+                hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
+            ),
+            isSplitLayout = layoutProfile.supportsMultiWindow,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset, end = animatedWideWebEndInset),
+        )
+    }
+
+    if (shellState.isLoading &&
+        shellState.hasFinishedInitialPaint &&
+        !appLockState.isLocked &&
+        !fastPathState.shouldShowNativeSurface
+    ) {
+        LinearProgressIndicator(
+            progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
+            color = PocketColors.Accent,
+            trackColor = Color.Transparent,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset, end = animatedWideWebEndInset)
+                .height(2.dp)
+                .align(Alignment.TopCenter),
+        )
+    }
+
+    if (loadError != null && !appLockState.isLocked && !fastPathState.shouldShowNativeSurface) {
+        val canRequestLocalNet = LocalNetworkPermission.isRequiredOnThisDevice() &&
+            !snapshots.hasLocalNetworkPermission &&
+            (loadError.kind == HealthProbeErrorKind.LocalNetworkPermission ||
+                loadError.kind == HealthProbeErrorKind.Unreachable ||
+                loadError.kind == HealthProbeErrorKind.Offline ||
+                loadError.kind == HealthProbeErrorKind.Timeout)
+        ConnectionBanner(
+            failure = loadError,
+            serverName = activeProfile.name,
+            serverUrl = if (shellState.hasLoadedOnce) {
+                shellState.currentUrl ?: activeProfile.urlString
+            } else {
+                activeProfile.urlString
+            },
+            onRetry = {
+                if (!appLockManager.isLocked) {
+                    uiState.reloadToken += 1
+                }
+            },
+            onSwitchServer = {
+                if (!appLockManager.isLocked) {
+                    uiState.showingSwitcher = true
+                }
+            },
+            onRequestLocalNetworkPermission = if (canRequestLocalNet) {
+                {
+                    if (!appLockManager.isLocked) {
+                        actions.requestLocalNetworkPermission()
+                    }
+                }
+            } else {
+                null
+            },
+            onOpenAppSettings = if (canRequestLocalNet) {
+                {
+                    if (!appLockManager.isLocked) {
+                        actions.openAppSettingsForLocalNetwork()
+                    }
+                }
+            } else {
+                null
+            },
+            onQuickCapture = {
+                if (!appLockManager.isLocked) {
+                    uiState.quickCaptureInitialHostId = null
+                    uiState.showingQuickCapture = true
+                }
+            },
+            onOpenOfflineReader = if (snapshots.offlineNotesState.isEnabled &&
+                snapshots.offlineNotesState.stats.noteCount > 0
+            ) {
+                {
+                    if (!appLockManager.isLocked) {
+                        uiState.showingOfflineReader = true
+                    }
+                }
+            } else {
+                null
+            },
+            offlineNotesCount = snapshots.offlineNotesState.stats.noteCount,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset, end = animatedWideWebEndInset),
+        )
+    }
+
+    if (usesWideTabletLayout && deps.windowTabStore != null) {
+        RootShellTabletWideSlot(
+            activity = deps.activity,
+            windowInstanceId = deps.windowInstanceId,
+            tabStore = deps.windowTabStore,
+            inspectorHandle = deps.windowInspectorHandle,
+            inspectorDiffStore = deps.windowInspectorDiffStore,
+            webBackDecision = snapshots.webBackDecision,
+            services = services,
+            activeProfile = activeProfile,
+            fastPathState = fastPathState,
+            layoutProfile = layoutProfile,
+            isDesktopOrFreeform = snapshots.externalDisplayMetrics.environment ==
+                DisplayEnvironmentKind.EXTERNAL_OR_DESKTOP_DISPLAY,
+            controller = controller,
+            offlineNotesState = snapshots.offlineNotesState,
+            meetingRecorderState = snapshots.meetingRecorderState,
+            onDeviceSummaryState = snapshots.onDeviceSummaryState,
+            webWindowTitle = uiState.windowTitleMachine.effective,
+            currentWebUrl = snapshots.webControllerRef?.currentLiveUrl ?: shellState.currentUrl,
+            isKeepAwakeActive = snapshots.keepAwakeState.isUserToggleEnabled,
+            canEnableKeepAwake = snapshots.keepAwakeState.canEnable,
+            isOnline = snapshots.connectivityState.isOnline,
+            isLocked = appLockState.isLocked,
+            hasModalOverlay = hasNativeModal,
+            isLockedLiveProvider = { appLockManager.isLocked },
+            originGuardProvider = { snapshots.webControllerRef?.currentOriginGuard },
+            onDockedLeadingInsetChanged = onWideDockedLeadingInsetChanged,
+            onDockedTrailingInsetChanged = onWideDockedTrailingInsetChanged,
+            onReloadWebView = {
+                if (!appLockManager.isLocked) {
+                    uiState.reloadToken += 1
+                }
+            },
+            onOpenServerSwitcher = {
+                if (!appLockManager.isLocked) uiState.showingSwitcher = true
+            },
+            onOpenInbox = { section ->
+                actions.openAttentionInboxIfUnlocked(section, activeProfile)
+            },
+            onOpenCommandPalette = {
+                if (!appLockManager.isLocked) {
+                    uiState.showingSwitcher = false
+                    uiState.showingShortcutHud = false
+                    uiState.showingCommandPalette = true
+                }
+            },
+            onOpenQuickCapture = { hostId ->
+                if (!appLockManager.isLocked) {
+                    uiState.quickCaptureInitialHostId = hostId
+                    uiState.showingQuickCapture = true
+                }
+            },
+            onOpenOfflineReader = {
+                if (!appLockManager.isLocked) {
+                    uiState.showingOfflineReader = true
+                }
+            },
+            onOpenFleetAdmin = actions.openFleetAdminIfUnlocked,
+            onOpenWebRoute = { hashRoute, prof ->
+                actions.dispatchResolvedRoute(hashRoute, null, false, null, prof)
+            },
+            onOpenDiffViewer = { uiState.activeDiffViewerRequest = it },
+            onOpenFileBrowser = actions.openFileBrowserIfUnlocked,
+            onOpenOpsConsole = actions.openOpsConsoleIfUnlocked,
+            onOpenVoiceMode = {
+                actions.openVoiceModeOverlay(
+                    activeProfile,
+                    null,
+                    null,
+                    null,
+                    !chromeStore.voice.voice.active,
+                )
+            },
+            onOpenMeetingRecorder = { hostId ->
+                if (!appLockManager.isLocked) {
+                    uiState.meetingRecorderInitialHostId = hostId
+                    uiState.meetingRecorderInitialVaultId = null
+                    uiState.showingMeetingRecorder = true
+                }
+            },
+            onStartLiveTextForComposer = { req ->
+                uiState.liveTextForFastPathComposer = true
+                uiState.activeLiveTextRequest = req
+            },
+            onStartFlashcardStudy = actions.openFlashcardStudyIfUnlocked,
+            onShareRouteQrResult = presentRouteHandoffResult,
+            onShowOnDeviceSummary = { uiState.showingOnDeviceSummary = true },
+            onOpenMacroEditor = { if (!appLockManager.isLocked) uiState.showingMacroEditor = true },
+            onToggleKeepAwake = {
+                if (!appLockManager.isLocked) {
+                    services.keepAwakeManager.setUserToggle(!snapshots.keepAwakeState.isUserToggleEnabled)
+                }
+            },
+            onHaptic = triggerChromeHaptic,
+        )
+    } else if (fastPathState.shouldShowNativeSurface) {
         RootShellNativeHomeSlot(
             activity = deps.activity,
             windowInstanceId = deps.windowInstanceId,
+            usesSessionTabPool = snapshots.usesSessionTabPool,
+            tabStore = deps.windowTabStore,
+            inspectorHandle = deps.windowInspectorHandle,
+            inspectorDiffStore = deps.windowInspectorDiffStore,
             services = services,
             activeProfile = activeProfile,
             fastPathState = fastPathState,
@@ -1412,106 +1684,18 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         modifier = Modifier.fillMaxSize(),
     )
 
-    if (!appLockState.isLocked && shellState.loadError == null && !fastPathState.shouldShowNativeSurface) {
-        LaunchSkeletonOverlay(
-            visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
-                hasActiveProfile = true,
-                isLocked = appLockState.isLocked,
-                hasLoadError = shellState.loadError != null,
-                hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
-            ),
-            isSplitLayout = layoutProfile.supportsMultiWindow,
-            modifier = Modifier.fillMaxSize(),
-        )
-    }
-
-    if (shellState.isLoading &&
-        shellState.hasFinishedInitialPaint &&
-        !appLockState.isLocked &&
-        !fastPathState.shouldShowNativeSurface
-    ) {
-        LinearProgressIndicator(
-            progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
-            color = PocketColors.Accent,
-            trackColor = Color.Transparent,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(2.dp)
-                .align(Alignment.TopCenter),
-        )
-    }
-
-    val loadError = shellState.loadError
-    if (loadError != null && !appLockState.isLocked && !fastPathState.shouldShowNativeSurface) {
-        val canRequestLocalNet = LocalNetworkPermission.isRequiredOnThisDevice() &&
-            !snapshots.hasLocalNetworkPermission &&
-            (loadError.kind == HealthProbeErrorKind.LocalNetworkPermission ||
-                loadError.kind == HealthProbeErrorKind.Unreachable ||
-                loadError.kind == HealthProbeErrorKind.Offline ||
-                loadError.kind == HealthProbeErrorKind.Timeout)
-        ConnectionBanner(
-            failure = loadError,
-            serverName = activeProfile.name,
-            serverUrl = if (shellState.hasLoadedOnce) {
-                shellState.currentUrl ?: activeProfile.urlString
-            } else {
-                activeProfile.urlString
-            },
-            onRetry = {
-                if (!appLockManager.isLocked) {
-                    uiState.reloadToken += 1
-                }
-            },
-            onSwitchServer = {
-                if (!appLockManager.isLocked) {
-                    uiState.showingSwitcher = true
-                }
-            },
-            onRequestLocalNetworkPermission = if (canRequestLocalNet) {
-                {
-                    if (!appLockManager.isLocked) {
-                        actions.requestLocalNetworkPermission()
-                    }
-                }
-            } else {
-                null
-            },
-            onOpenAppSettings = if (canRequestLocalNet) {
-                {
-                    if (!appLockManager.isLocked) {
-                        actions.openAppSettingsForLocalNetwork()
-                    }
-                }
-            } else {
-                null
-            },
-            onQuickCapture = {
-                if (!appLockManager.isLocked) {
-                    uiState.quickCaptureInitialHostId = null
-                    uiState.showingQuickCapture = true
-                }
-            },
-            onOpenOfflineReader = if (snapshots.offlineNotesState.isEnabled &&
-                snapshots.offlineNotesState.stats.noteCount > 0
-            ) {
-                {
-                    if (!appLockManager.isLocked) {
-                        uiState.showingOfflineReader = true
-                    }
-                }
-            } else {
-                null
-            },
-            offlineNotesCount = snapshots.offlineNotesState.stats.noteCount,
-        )
-    }
-
     // Top native chrome overlays: ApprovalBanner + VoiceHUD (hidden under lock/error)
     if (!appLockState.isLocked && loadError == null && !hasNativeModal) {
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 8.dp),
+                .padding(
+                    top = if (usesWideTabletLayout) {
+                        (TabletWideLayoutPolicy.TOOLBAR_HEIGHT_DP + 8).dp
+                    } else {
+                        8.dp
+                    },
+                ),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1585,8 +1769,8 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         }
     }
 
-    // Tablet / Foldable Breakout LiveStatusPill
-    if (chromeStore.livePill.isVisible && !hasNativeModal) {
+    // Tablet / Foldable Breakout LiveStatusPill (suppressed under unified wide tablet shell)
+    if (chromeStore.livePill.isVisible && !hasNativeModal && !usesWideTabletLayout) {
         LiveStatusPill(
             state = chromeStore.livePill,
             isDarkSurface = isDarkChrome,
@@ -1784,6 +1968,7 @@ private fun RootShellOnboardingOverlay(
                     services.codeOpsState.clearAll()
                     uiState.activeFlashcardStudyRequest = null
                     services.offlineNotesCoordinator.handleServerOriginChanged(activeOnboarding.profile, saved)
+                    services.nativeNotesTreePreferences.wipeServer(activeOnboarding.profile.id)
                     services.keepAwakeManager.handleServerDeleted(
                         profileId = activeOnboarding.profile.id,
                         wasActiveProfile = true,
@@ -1812,6 +1997,8 @@ private fun RootShellOnboardingOverlay(
                     }
                     services.lastRouteStore.clear(saved.id)
                     services.localNotificationManager.cancelAll()
+                } else if (activeOnboarding.profile.urlString != saved.urlString) {
+                    services.nativeNotesTreePreferences.wipeServer(activeOnboarding.profile.id)
                 }
             }
             uiState.onboardingMode = null
@@ -1838,6 +2025,7 @@ private fun runCleanupForMergeDiff(
         services.appSearchIndexManager.handleServerDeleted(removed)
         services.commandPaletteStore.handleServerDeleted(removed)
         services.offlineNotesCoordinator.handleServerDeleted(removed)
+        services.nativeNotesTreePreferences.wipeServer(removed.id)
         services.lastRouteStore.clear(removed.id)
         val origin = removed.origin
         if (origin != null && OriginCookieExpiryPlanner.shouldExpireOriginCookies(origin, services.store.profiles)) {
@@ -1866,6 +2054,7 @@ private fun runCleanupForMergeDiff(
         services.appSearchIndexManager.handleServerDeleted(previous)
         services.commandPaletteStore.handleServerDeleted(previous)
         services.offlineNotesCoordinator.handleServerOriginChanged(previous, updated)
+        services.nativeNotesTreePreferences.wipeServer(previous.id)
         services.lastRouteStore.clear(previous.id)
         val oldOrigin = previous.origin
         if (oldOrigin != null && OriginCookieExpiryPlanner.shouldExpireOriginCookies(oldOrigin, services.store.profiles)) {
@@ -1877,6 +2066,9 @@ private fun runCleanupForMergeDiff(
             remainingProfiles = services.store.profiles,
             clearWebViewCache = { deps.controller.clearWebCachePreservingCookies() },
         )
+    }
+    if (services.store.profiles.isEmpty()) {
+        services.nativeNotesTreePreferences.wipeAll()
     }
     if (diff.activeProfileWasRemoved) {
         wipeAllNativeStoresOnServerDeleted(services)
@@ -2172,6 +2364,7 @@ private fun RootShellServerSwitcherOverlay(
             uiState.showingMacroEditor = false
             uiState.isTrackpadEnabled = false
             services.offlineNotesCoordinator.handleServerDeleted(target)
+            services.nativeNotesTreePreferences.wipeServer(target.id)
             services.store.delete(target.id)
             appLockManager.clearExpectedExternalActivityLease()
             val deletedOrigin = target.origin
@@ -2210,6 +2403,7 @@ private fun RootShellServerSwitcherOverlay(
                 services.localNotificationManager.cancelAll()
             }
             if (services.store.profiles.isEmpty()) {
+                services.nativeNotesTreePreferences.wipeAll()
                 deps.externalAutomationManager.handleAllServersDeleted()
             }
             if (services.store.activeProfile == null) {
@@ -2451,7 +2645,11 @@ private fun RootShellMediaAndCaptureOverlays(
                     if (forComposer) {
                         val extracted = payload.text?.trim()
                         if (payload.status == "ok" && !extracted.isNullOrEmpty() && !appLockManager.isLocked) {
-                            services.nativeChatStore.appendCapturedText(extracted)
+                            val activeChat = services.sessionTabStoreRegistry
+                                .getStore(deps.windowInstanceId)
+                                ?.activeChatStore
+                                ?: services.nativeChatStore
+                            activeChat.appendCapturedText(extracted)
                         }
                     } else {
                         deps.controller.dispatchNativeLiveTextResult(payload)

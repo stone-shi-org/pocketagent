@@ -139,7 +139,7 @@ import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivit
 import com.shifamily.pocketagent.ui.chrome.HostColorTagPicker
 import com.shifamily.pocketagent.ui.onboarding.QRPairingScannerScreen
 import com.shifamily.pocketagent.ui.theme.PocketAgentBrandMark
-import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -698,7 +698,13 @@ fun ServerOnboardingScreen(
         }
         val probedSuccess = (probeState as? ProbeUiState.Succeeded)?.result
         val resolvedKind = probedSuccess?.kind ?: when (mode) {
-            is ServerOnboardingMode.Edit -> mode.profile.kind
+            is ServerOnboardingMode.Edit -> {
+                if (mode.profile.origin == Origin.fromUrlString(normalized)) {
+                    mode.profile.kind
+                } else {
+                    ServerKind.UNKNOWN
+                }
+            }
             else -> ServerKind.UNKNOWN
         }
         val resolvedVersion = probedSuccess?.version ?: (mode as? ServerOnboardingMode.Edit)?.profile?.lastVersion
@@ -766,7 +772,7 @@ fun ServerOnboardingScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(PocketColors.Elevated)
+            .background(LocalPocketColors.current.Elevated)
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding(),
@@ -795,7 +801,7 @@ fun ServerOnboardingScreen(
                         },
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                     IconButton(
                         onClick = {
@@ -809,7 +815,7 @@ fun ServerOnboardingScreen(
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Close",
-                            tint = PocketColors.Text,
+                            tint = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -826,12 +832,12 @@ fun ServerOnboardingScreen(
                         text = "PocketAgent",
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                     Text(
                         text = "Connect to your PocketAgent Hub or standalone server.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -839,8 +845,8 @@ fun ServerOnboardingScreen(
             if (!isEditing) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
-                    color = PocketColors.Background,
-                    border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.34f)),
+                    color = LocalPocketColors.current.Background,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.34f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable {
@@ -857,13 +863,13 @@ fun ServerOnboardingScreen(
                         Box(
                             modifier = Modifier
                                 .size(42.dp)
-                                .background(PocketColors.Accent.copy(alpha = 0.12f), RoundedCornerShape(10.dp)),
+                                .background(LocalPocketColors.current.Accent.copy(alpha = 0.12f), RoundedCornerShape(10.dp)),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.QrCodeScanner,
                                 contentDescription = null,
-                                tint = PocketColors.Accent,
+                                tint = LocalPocketColors.current.Accent,
                                 modifier = Modifier.size(22.dp),
                             )
                         }
@@ -875,18 +881,18 @@ fun ServerOnboardingScreen(
                                 text = "Scan QR from Desktop",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Zero secrets in QR · completes with one-time desktop approval code",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Icon(
                             imageVector = Icons.Rounded.ChevronRight,
                             contentDescription = null,
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -909,8 +915,8 @@ fun ServerOnboardingScreen(
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(18.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(
                     modifier = Modifier.padding(20.dp),
@@ -921,7 +927,7 @@ fun ServerOnboardingScreen(
                             text = "Server URL",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                         OutlinedTextField(
                             value = urlInput,
@@ -934,7 +940,7 @@ fun ServerOnboardingScreen(
                                 }
                             },
                             placeholder = {
-                                Text("https://hub.example.com", color = PocketColors.TextDim)
+                                Text("https://hub.example.com", color = LocalPocketColors.current.TextDim)
                             },
                             singleLine = true,
                             isError = validationError != null,
@@ -945,11 +951,11 @@ fun ServerOnboardingScreen(
                                 capitalization = KeyboardCapitalization.None,
                             ),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = PocketColors.Accent,
-                                unfocusedBorderColor = PocketColors.BorderStrong,
-                                errorBorderColor = PocketColors.Danger,
-                                focusedContainerColor = PocketColors.Background,
-                                unfocusedContainerColor = PocketColors.Background,
+                                focusedBorderColor = LocalPocketColors.current.Accent,
+                                unfocusedBorderColor = LocalPocketColors.current.BorderStrong,
+                                errorBorderColor = LocalPocketColors.current.Danger,
+                                focusedContainerColor = LocalPocketColors.current.Background,
+                                unfocusedContainerColor = LocalPocketColors.current.Background,
                             ),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
@@ -960,7 +966,7 @@ fun ServerOnboardingScreen(
                         Text(
                             text = "Include https:// or http://. Default ports are 8787 (standalone) and 8788 (Hub).",
                             style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
 
@@ -969,13 +975,13 @@ fun ServerOnboardingScreen(
                             text = "Display Name (optional)",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                         OutlinedTextField(
                             value = nameInput,
                             onValueChange = { nameInput = it },
                             placeholder = {
-                                Text("Home Hub", color = PocketColors.TextDim)
+                                Text("Home Hub", color = LocalPocketColors.current.TextDim)
                             },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(
@@ -984,10 +990,10 @@ fun ServerOnboardingScreen(
                             ),
                             keyboardActions = KeyboardActions(onDone = { saveServer() }),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = PocketColors.Accent,
-                                unfocusedBorderColor = PocketColors.BorderStrong,
-                                focusedContainerColor = PocketColors.Background,
-                                unfocusedContainerColor = PocketColors.Background,
+                                focusedBorderColor = LocalPocketColors.current.Accent,
+                                unfocusedBorderColor = LocalPocketColors.current.BorderStrong,
+                                focusedContainerColor = LocalPocketColors.current.Background,
+                                unfocusedContainerColor = LocalPocketColors.current.Background,
                             ),
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier
@@ -1011,13 +1017,13 @@ fun ServerOnboardingScreen(
                             Icon(
                                 imageVector = Icons.Rounded.ErrorOutline,
                                 contentDescription = null,
-                                tint = PocketColors.Danger,
+                                tint = LocalPocketColors.current.Danger,
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
                                 text = validationError!!,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.Danger,
+                                color = LocalPocketColors.current.Danger,
                             )
                         }
                     }
@@ -1062,18 +1068,18 @@ fun ServerOnboardingScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(PocketColors.Elevated, RoundedCornerShape(12.dp))
+                                    .background(LocalPocketColors.current.Elevated, RoundedCornerShape(12.dp))
                                     .padding(12.dp),
                             ) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(18.dp),
                                     strokeWidth = 2.dp,
-                                    color = PocketColors.Accent,
+                                    color = LocalPocketColors.current.Accent,
                                 )
                                 Text(
                                     text = "Probing GET /health…",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                             }
                         }
@@ -1106,7 +1112,7 @@ fun ServerOnboardingScreen(
                         onClick = { runProbe() },
                         enabled = probeState !is ProbeUiState.Probing && urlInput.isNotBlank(),
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                        border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
@@ -1115,13 +1121,13 @@ fun ServerOnboardingScreen(
                         Icon(
                             imageVector = Icons.Rounded.NetworkCheck,
                             contentDescription = null,
-                            tint = PocketColors.Text,
+                            tint = LocalPocketColors.current.Text,
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = if (probeState is ProbeUiState.Probing) "Checking /health…" else "Test Connection",
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             fontWeight = FontWeight.Medium,
                         )
                     }
@@ -1131,8 +1137,8 @@ fun ServerOnboardingScreen(
                         enabled = urlInput.isNotBlank(),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = PocketColors.Accent,
-                            contentColor = PocketColors.OnAccent,
+                            containerColor = LocalPocketColors.current.Accent,
+                            contentColor = LocalPocketColors.current.OnAccent,
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1184,7 +1190,7 @@ fun ServerOnboardingScreen(
                         Text(
                             text = "Enter the passphrase for this .p12 / .pfx certificate (leave blank if unprotected). The private key is imported directly into device-only Android Keystore and the passphrase buffer is zeroed immediately.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                         OutlinedTextField(
                             value = mtlsPassphraseInput,
@@ -1264,8 +1270,8 @@ private fun MTLSClientCertificateCard(
             .fillMaxWidth()
             .testTag("onboarding.mtlsCard"),
         shape = RoundedCornerShape(12.dp),
-        color = PocketColors.Elevated,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -1278,7 +1284,7 @@ private fun MTLSClientCertificateCard(
                 Icon(
                     imageVector = Icons.Rounded.Key,
                     contentDescription = null,
-                    tint = if (metadata != null) PocketColors.Ok else PocketColors.Accent,
+                    tint = if (metadata != null) LocalPocketColors.current.Ok else LocalPocketColors.current.Accent,
                     modifier = Modifier.size(18.dp),
                 )
                 Column(modifier = Modifier.weight(1f)) {
@@ -1286,12 +1292,12 @@ private fun MTLSClientCertificateCard(
                         text = "Client Certificate (mTLS · Optional)",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                     Text(
                         text = "Device-only Android Keystore · non-exportable · never backed up or synced",
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -1300,7 +1306,7 @@ private fun MTLSClientCertificateCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(PocketColors.Background, RoundedCornerShape(10.dp))
+                        .background(LocalPocketColors.current.Background, RoundedCornerShape(10.dp))
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
@@ -1308,7 +1314,7 @@ private fun MTLSClientCertificateCard(
                         text = metadata.commonName,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.testTag("onboarding.mtlsCommonName"),
@@ -1317,14 +1323,14 @@ private fun MTLSClientCertificateCard(
                         text = "SHA-256: ${metadata.sha256FingerprintPrefix}",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         modifier = Modifier.testTag("onboarding.mtlsFingerprint"),
                     )
                     Text(
                         text = "Bound strictly to ${metadata.originSerialized}",
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = PocketColors.Ok,
+                        color = LocalPocketColors.current.Ok,
                     )
                 }
             }
@@ -1333,7 +1339,7 @@ private fun MTLSClientCertificateCard(
                 Text(
                     text = errorMessage,
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.Danger,
+                    color = LocalPocketColors.current.Danger,
                     modifier = Modifier.testTag("onboarding.mtlsError"),
                 )
             }
@@ -1346,7 +1352,7 @@ private fun MTLSClientCertificateCard(
                     onClick = onImportClick,
                     enabled = enabled && isHttpsOrigin,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                    border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                     modifier = Modifier
                         .weight(1f)
                         .testTag("onboarding.mtlsImportButton"),
@@ -1354,13 +1360,13 @@ private fun MTLSClientCertificateCard(
                     Icon(
                         imageVector = Icons.Rounded.Lock,
                         contentDescription = null,
-                        tint = if (enabled && isHttpsOrigin) PocketColors.Text else PocketColors.TextDim,
+                        tint = if (enabled && isHttpsOrigin) LocalPocketColors.current.Text else LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(16.dp),
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = if (metadata != null) "Replace .p12 / .pfx" else "Import .p12 / .pfx",
-                        color = if (enabled && isHttpsOrigin) PocketColors.Text else PocketColors.TextDim,
+                        color = if (enabled && isHttpsOrigin) LocalPocketColors.current.Text else LocalPocketColors.current.TextDim,
                         maxLines = 1,
                     )
                 }
@@ -1370,10 +1376,10 @@ private fun MTLSClientCertificateCard(
                         onClick = onRevokeClick,
                         enabled = enabled,
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, PocketColors.Danger),
+                        border = BorderStroke(1.dp, LocalPocketColors.current.Danger),
                         modifier = Modifier.testTag("onboarding.mtlsRevokeButton"),
                     ) {
-                        Text("Revoke", color = PocketColors.Danger)
+                        Text("Revoke", color = LocalPocketColors.current.Danger)
                     }
                 }
             }
@@ -1382,7 +1388,7 @@ private fun MTLSClientCertificateCard(
                 Text(
                     text = "Enter an https:// URL above to import a client certificate.",
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
             }
         }
@@ -1406,8 +1412,8 @@ private fun QRPairingFlowCard(
         is DeviceAuthPairingState.Probing -> {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("onboarding.qrProbingCard"),
@@ -1423,25 +1429,25 @@ private fun QRPairingFlowCard(
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
                             strokeWidth = 2.dp,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Verifying scanned server…",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = state.payload.normalizedUrlString,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                     }
                     TextButton(onClick = onCancel) {
-                        Text("Cancel", color = PocketColors.TextDim)
+                        Text("Cancel", color = LocalPocketColors.current.TextDim)
                     }
                 }
             }
@@ -1450,8 +1456,8 @@ private fun QRPairingFlowCard(
         is DeviceAuthPairingState.AwaitingConfirmation -> {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Ok.copy(alpha = 0.42f)),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Ok.copy(alpha = 0.42f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("onboarding.qrConfirmCard"),
@@ -1468,14 +1474,14 @@ private fun QRPairingFlowCard(
                         Icon(
                             imageVector = Icons.Rounded.VerifiedUser,
                             contentDescription = null,
-                            tint = PocketColors.Ok,
+                            tint = LocalPocketColors.current.Ok,
                             modifier = Modifier.size(20.dp),
                         )
                         Text(
                             text = "Confirm Scanned Server",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             modifier = Modifier.weight(1f),
                         )
                         Text(
@@ -1483,9 +1489,9 @@ private fun QRPairingFlowCard(
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Ok,
+                            color = LocalPocketColors.current.Ok,
                             modifier = Modifier
-                                .background(PocketColors.Ok.copy(alpha = 0.14f), CircleShape)
+                                .background(LocalPocketColors.current.Ok.copy(alpha = 0.14f), CircleShape)
                                 .padding(horizontal = 8.dp, vertical = 2.dp),
                         )
                     }
@@ -1496,19 +1502,19 @@ private fun QRPairingFlowCard(
                                 text = label,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                         }
                         Text(
                             text = state.payload.normalizedUrlString,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                         Text(
                             text = "${state.probe.kind.displayName} · protocol v${state.probe.protocolRange.min}–${state.probe.protocolRange.max}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
 
@@ -1519,7 +1525,7 @@ private fun QRPairingFlowCard(
                     Text(
                         text = "Verify this matches your desktop PocketAgent URL. Confirming requests a one-time approval code; the server is saved once approved.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
 
                     Row(
@@ -1530,8 +1536,8 @@ private fun QRPairingFlowCard(
                             onClick = { onConfirmAndStart(state.payload, state.probe) },
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = PocketColors.Accent,
-                                contentColor = PocketColors.OnAccent,
+                                containerColor = LocalPocketColors.current.Accent,
+                                contentColor = LocalPocketColors.current.OnAccent,
                             ),
                             modifier = Modifier
                                 .weight(1f)
@@ -1542,10 +1548,10 @@ private fun QRPairingFlowCard(
                         OutlinedButton(
                             onClick = onCancel,
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                             modifier = Modifier.testTag("onboarding.qrCancelButton"),
                         ) {
-                            Text("Cancel", color = PocketColors.Text)
+                            Text("Cancel", color = LocalPocketColors.current.Text)
                         }
                     }
                 }
@@ -1555,8 +1561,8 @@ private fun QRPairingFlowCard(
         is DeviceAuthPairingState.ProbeFailed -> {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.35f)),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Danger.copy(alpha = 0.35f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("onboarding.qrProbeFailedCard"),
@@ -1572,7 +1578,7 @@ private fun QRPairingFlowCard(
                         Icon(
                             imageVector = Icons.Rounded.WarningAmber,
                             contentDescription = null,
-                            tint = PocketColors.Danger,
+                            tint = LocalPocketColors.current.Danger,
                             modifier = Modifier.size(20.dp),
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1580,18 +1586,18 @@ private fun QRPairingFlowCard(
                                 text = state.failure.title,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Danger,
+                                color = LocalPocketColors.current.Danger,
                             )
                             Text(
                                 text = state.payload.normalizedUrlString,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                             Text(
                                 text = state.failure.message,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                         }
                     }
@@ -1599,7 +1605,7 @@ private fun QRPairingFlowCard(
                         Text(
                             text = guidance,
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1607,10 +1613,10 @@ private fun QRPairingFlowCard(
                             onClick = { onRetryProbe(state.payload) },
                             shape = RoundedCornerShape(10.dp),
                         ) {
-                            Text("Retry Probe", color = PocketColors.Text)
+                            Text("Retry Probe", color = LocalPocketColors.current.Text)
                         }
                         TextButton(onClick = onCancel) {
-                            Text("Dismiss", color = PocketColors.TextDim)
+                            Text("Dismiss", color = LocalPocketColors.current.TextDim)
                         }
                     }
                 }
@@ -1620,8 +1626,8 @@ private fun QRPairingFlowCard(
         is DeviceAuthPairingState.StartingAuth -> {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -1632,20 +1638,20 @@ private fun QRPairingFlowCard(
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                     Column {
                         Text(
                             text = "Requesting verification code…",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                         Text(
                             text = state.payload.normalizedUrlString,
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                 }
@@ -1658,8 +1664,8 @@ private fun QRPairingFlowCard(
             val secs = remainingSec % 60L
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.42f)),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.42f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("onboarding.deviceAuthWaitingCard"),
@@ -1681,14 +1687,14 @@ private fun QRPairingFlowCard(
                             Icon(
                                 imageVector = Icons.Rounded.Devices,
                                 contentDescription = null,
-                                tint = PocketColors.Accent,
+                                tint = LocalPocketColors.current.Accent,
                                 modifier = Modifier.size(18.dp),
                             )
                             Text(
                                 text = "Approve on Desktop",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                         }
                         Text(
@@ -1696,9 +1702,9 @@ private fun QRPairingFlowCard(
                             style = MaterialTheme.typography.labelMedium,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                             modifier = Modifier
-                                .background(PocketColors.Accent.copy(alpha = 0.12f), CircleShape)
+                                .background(LocalPocketColors.current.Accent.copy(alpha = 0.12f), CircleShape)
                                 .padding(horizontal = 8.dp, vertical = 3.dp),
                         )
                     }
@@ -1707,7 +1713,7 @@ private fun QRPairingFlowCard(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(PocketColors.Elevated, RoundedCornerShape(12.dp))
+                                .background(LocalPocketColors.current.Elevated, RoundedCornerShape(12.dp))
                                 .padding(vertical = 14.dp),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -1717,7 +1723,7 @@ private fun QRPairingFlowCard(
                                 fontWeight = FontWeight.Bold,
                                 fontFamily = FontFamily.Monospace,
                                 letterSpacing = 4.sp,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 modifier = Modifier.testTag("onboarding.deviceAuthCode"),
                             )
                         }
@@ -1726,7 +1732,7 @@ private fun QRPairingFlowCard(
                     Text(
                         text = "Enter this code on your signed-in desktop browser under Settings → Approve a device. Waiting for approval on ${state.payload.origin.host}…",
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         textAlign = TextAlign.Center,
                     )
 
@@ -1738,12 +1744,12 @@ private fun QRPairingFlowCard(
                         CircularProgressIndicator(
                             modifier = Modifier.size(14.dp),
                             strokeWidth = 2.dp,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                         )
                         Text(
                             text = "Waiting for desktop approval…",
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
 
@@ -1754,16 +1760,16 @@ private fun QRPairingFlowCard(
                         OutlinedButton(
                             onClick = onSignInManually,
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                             modifier = Modifier.testTag("onboarding.deviceAuthManualSignInButton"),
                         ) {
-                            Text("Sign in manually", color = PocketColors.Text)
+                            Text("Sign in manually", color = LocalPocketColors.current.Text)
                         }
                         TextButton(
                             onClick = onCancel,
                             modifier = Modifier.testTag("onboarding.deviceAuthCancelButton"),
                         ) {
-                            Text("Cancel", color = PocketColors.TextDim)
+                            Text("Cancel", color = LocalPocketColors.current.TextDim)
                         }
                     }
                 }
@@ -1773,8 +1779,8 @@ private fun QRPairingFlowCard(
         is DeviceAuthPairingState.Approved -> {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = PocketColors.Ok.copy(alpha = 0.10f),
-                border = BorderStroke(1.dp, PocketColors.Ok.copy(alpha = 0.35f)),
+                color = LocalPocketColors.current.Ok.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, LocalPocketColors.current.Ok.copy(alpha = 0.35f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("onboarding.deviceAuthApprovedCard"),
@@ -1787,14 +1793,14 @@ private fun QRPairingFlowCard(
                     Icon(
                         imageVector = Icons.Rounded.CheckCircle,
                         contentDescription = null,
-                        tint = PocketColors.Ok,
+                        tint = LocalPocketColors.current.Ok,
                         modifier = Modifier.size(22.dp),
                     )
                     Text(
                         text = "Device approved! Signing in…",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -1803,8 +1809,8 @@ private fun QRPairingFlowCard(
         is DeviceAuthPairingState.Denied -> {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.35f)),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Danger.copy(alpha = 0.35f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("onboarding.deviceAuthDeniedCard"),
@@ -1820,37 +1826,37 @@ private fun QRPairingFlowCard(
                         Icon(
                             imageVector = Icons.Rounded.GppBad,
                             contentDescription = null,
-                            tint = PocketColors.Danger,
+                            tint = LocalPocketColors.current.Danger,
                             modifier = Modifier.size(20.dp),
                         )
                         Text(
                             text = "Sign-in request was denied on desktop",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Danger,
+                            color = LocalPocketColors.current.Danger,
                         )
                     }
                     Text(
                         text = "No session was granted for ${state.payload.normalizedUrlString}.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = onRetryAuth,
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = PocketColors.Accent,
-                                contentColor = PocketColors.OnAccent,
+                                containerColor = LocalPocketColors.current.Accent,
+                                contentColor = LocalPocketColors.current.OnAccent,
                             ),
                         ) {
                             Text("Request New Code")
                         }
                         OutlinedButton(onClick = onSignInManually, shape = RoundedCornerShape(10.dp)) {
-                            Text("Sign in manually", color = PocketColors.Text)
+                            Text("Sign in manually", color = LocalPocketColors.current.Text)
                         }
                         TextButton(onClick = onCancel) {
-                            Text("Cancel", color = PocketColors.TextDim)
+                            Text("Cancel", color = LocalPocketColors.current.TextDim)
                         }
                     }
                 }
@@ -1860,8 +1866,8 @@ private fun QRPairingFlowCard(
         is DeviceAuthPairingState.Expired -> {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Warn.copy(alpha = 0.40f)),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Warn.copy(alpha = 0.40f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("onboarding.deviceAuthExpiredCard"),
@@ -1877,37 +1883,37 @@ private fun QRPairingFlowCard(
                         Icon(
                             imageVector = Icons.Rounded.Schedule,
                             contentDescription = null,
-                            tint = PocketColors.Warn,
+                            tint = LocalPocketColors.current.Warn,
                             modifier = Modifier.size(20.dp),
                         )
                         Text(
                             text = "Verification code expired",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Warn,
+                            color = LocalPocketColors.current.Warn,
                         )
                     }
                     Text(
                         text = "Codes expire after 5 minutes and never auto-approve. Request a new code for ${state.payload.normalizedUrlString}.",
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = onRetryAuth,
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = PocketColors.Accent,
-                                contentColor = PocketColors.OnAccent,
+                                containerColor = LocalPocketColors.current.Accent,
+                                contentColor = LocalPocketColors.current.OnAccent,
                             ),
                         ) {
                             Text("Get New Code")
                         }
                         OutlinedButton(onClick = onSignInManually, shape = RoundedCornerShape(10.dp)) {
-                            Text("Sign in manually", color = PocketColors.Text)
+                            Text("Sign in manually", color = LocalPocketColors.current.Text)
                         }
                         TextButton(onClick = onCancel) {
-                            Text("Cancel", color = PocketColors.TextDim)
+                            Text("Cancel", color = LocalPocketColors.current.TextDim)
                         }
                     }
                 }
@@ -1917,8 +1923,8 @@ private fun QRPairingFlowCard(
         is DeviceAuthPairingState.Failed -> {
             Surface(
                 shape = RoundedCornerShape(16.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.35f)),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Danger.copy(alpha = 0.35f)),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("onboarding.deviceAuthFailedCard"),
@@ -1934,20 +1940,20 @@ private fun QRPairingFlowCard(
                         Icon(
                             imageVector = Icons.Rounded.WarningAmber,
                             contentDescription = null,
-                            tint = PocketColors.Danger,
+                            tint = LocalPocketColors.current.Danger,
                             modifier = Modifier.size(20.dp),
                         )
                         Text(
                             text = "Device sign-in could not complete",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Danger,
+                            color = LocalPocketColors.current.Danger,
                         )
                     }
                     Text(
                         text = state.message,
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (state.canRetry) {
@@ -1955,8 +1961,8 @@ private fun QRPairingFlowCard(
                                 onClick = onRetryAuth,
                                 shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = PocketColors.Accent,
-                                    contentColor = PocketColors.OnAccent,
+                                    containerColor = LocalPocketColors.current.Accent,
+                                    contentColor = LocalPocketColors.current.OnAccent,
                                 ),
                             ) {
                                 Text("Try Again")
@@ -1964,11 +1970,11 @@ private fun QRPairingFlowCard(
                         }
                         if (hasPendingTarget) {
                             OutlinedButton(onClick = onSignInManually, shape = RoundedCornerShape(10.dp)) {
-                                Text("Open Server Anyway", color = PocketColors.Text)
+                                Text("Open Server Anyway", color = LocalPocketColors.current.Text)
                             }
                         }
                         TextButton(onClick = onCancel) {
-                            Text("Dismiss", color = PocketColors.TextDim)
+                            Text("Dismiss", color = LocalPocketColors.current.TextDim)
                         }
                     }
                 }
@@ -2001,13 +2007,13 @@ private fun NearbyNsdSection(
                 text = "NEARBY ON THIS NETWORK",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
             if (state.status == NsdBrowserStatus.BROWSING) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(12.dp),
                     strokeWidth = 1.6.dp,
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                 )
             }
         }
@@ -2015,15 +2021,15 @@ private fun NearbyNsdSection(
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(16.dp),
-            color = PocketColors.Background,
-            border = BorderStroke(1.dp, PocketColors.Border),
+            color = LocalPocketColors.current.Background,
+            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         ) {
             if (state.servers.isNotEmpty()) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     state.servers.forEachIndexed { index, server ->
                         if (index > 0) {
                             HorizontalDivider(
-                                color = PocketColors.Border,
+                                color = LocalPocketColors.current.Border,
                                 modifier = Modifier.padding(start = 48.dp),
                             )
                         }
@@ -2043,7 +2049,7 @@ private fun NearbyNsdSection(
                                     Icons.Rounded.Computer
                                 },
                                 contentDescription = null,
-                                tint = PocketColors.Accent,
+                                tint = LocalPocketColors.current.Accent,
                                 modifier = Modifier.size(20.dp),
                             )
                             Column(
@@ -2058,7 +2064,7 @@ private fun NearbyNsdSection(
                                         text = server.displayName,
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = PocketColors.Text,
+                                        color = LocalPocketColors.current.Text,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -2072,7 +2078,7 @@ private fun NearbyNsdSection(
                                         Text(
                                             text = meta,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = PocketColors.TextDim,
+                                            color = LocalPocketColors.current.TextDim,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -2082,7 +2088,7 @@ private fun NearbyNsdSection(
                                     text = server.urlString,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontFamily = FontFamily.Monospace,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -2090,7 +2096,7 @@ private fun NearbyNsdSection(
                             Icon(
                                 imageVector = Icons.Rounded.NorthWest,
                                 contentDescription = "Pre-fill server",
-                                tint = PocketColors.TextDim,
+                                tint = LocalPocketColors.current.TextDim,
                                 modifier = Modifier.size(16.dp),
                             )
                         }
@@ -2110,26 +2116,26 @@ private fun NearbyNsdSection(
                         Icon(
                             imageVector = Icons.Rounded.Radar,
                             contentDescription = null,
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
                             text = "Allow local network access to discover PocketAgent servers advertising ${NsdDiscoveryConstants.SERVICE_TYPE}.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                     OutlinedButton(
                         onClick = onRequestLocalNetworkPermission,
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                        border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("onboarding.nsdAllowButton"),
                     ) {
                         Text(
                             text = "Scan Local Network",
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             fontWeight = FontWeight.Medium,
                         )
                     }
@@ -2145,14 +2151,14 @@ private fun NearbyNsdSection(
                     Icon(
                         imageVector = Icons.Rounded.Radar,
                         contentDescription = null,
-                        tint = PocketColors.TextDim,
+                        tint = LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
                         text = state.errorMessage
                             ?: "Searching for PocketAgent servers advertising ${NsdDiscoveryConstants.SERVICE_TYPE}…",
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -2162,7 +2168,7 @@ private fun NearbyNsdSection(
 
 @Composable
 private fun TransportNoticeCard(notice: TransportNotice) {
-    val tint = if (notice.severity == TransportNoticeSeverity.WARNING) PocketColors.Warn else PocketColors.Accent
+    val tint = if (notice.severity == TransportNoticeSeverity.WARNING) LocalPocketColors.current.Warn else LocalPocketColors.current.Accent
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
@@ -2189,12 +2195,12 @@ private fun TransportNoticeCard(notice: TransportNotice) {
                     text = notice.title,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
                 Text(
                     text = notice.message,
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
             }
         }
@@ -2208,8 +2214,8 @@ private fun ProbeSuccessCard(result: HealthProbeSuccess) {
             .fillMaxWidth()
             .testTag("onboarding.probeSuccess"),
         shape = RoundedCornerShape(12.dp),
-        color = PocketColors.Ok.copy(alpha = 0.08f),
-        border = BorderStroke(1.dp, PocketColors.Ok.copy(alpha = 0.30f)),
+        color = LocalPocketColors.current.Ok.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, LocalPocketColors.current.Ok.copy(alpha = 0.30f)),
     ) {
         Row(
             modifier = Modifier.padding(12.dp),
@@ -2219,7 +2225,7 @@ private fun ProbeSuccessCard(result: HealthProbeSuccess) {
             Icon(
                 imageVector = Icons.Rounded.CheckCircle,
                 contentDescription = null,
-                tint = PocketColors.Ok,
+                tint = LocalPocketColors.current.Ok,
                 modifier = Modifier.size(20.dp),
             )
             Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -2227,14 +2233,14 @@ private fun ProbeSuccessCard(result: HealthProbeSuccess) {
                     text = "${result.kind.displayName} reachable",
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
                 val latency = result.latencyMs?.let { " · ${it}ms" }.orEmpty()
                 Text(
                     text = "v${result.version} · protocol v${result.protocolRange.min}–${result.protocolRange.max}$latency",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
             }
         }
@@ -2252,8 +2258,8 @@ private fun ProbeFailureCard(
             .fillMaxWidth()
             .testTag("onboarding.probeFailure"),
         shape = RoundedCornerShape(12.dp),
-        color = PocketColors.Danger.copy(alpha = 0.08f),
-        border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.30f)),
+        color = LocalPocketColors.current.Danger.copy(alpha = 0.08f),
+        border = BorderStroke(1.dp, LocalPocketColors.current.Danger.copy(alpha = 0.30f)),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -2266,7 +2272,7 @@ private fun ProbeFailureCard(
                 Icon(
                     imageVector = Icons.Rounded.ErrorOutline,
                     contentDescription = null,
-                    tint = PocketColors.Danger,
+                    tint = LocalPocketColors.current.Danger,
                     modifier = Modifier.size(20.dp),
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -2274,19 +2280,19 @@ private fun ProbeFailureCard(
                         text = failure.title,
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Danger,
+                        color = LocalPocketColors.current.Danger,
                     )
                     Text(
                         text = failure.message,
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                     val guidance = failure.guidance
                     if (!guidance.isNullOrBlank()) {
                         Text(
                             text = guidance,
                             style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                 }
@@ -2300,8 +2306,8 @@ private fun ProbeFailureCard(
                         onClick = onRequestLocalNetworkPermission,
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = PocketColors.Accent,
-                            contentColor = PocketColors.OnAccent,
+                            containerColor = LocalPocketColors.current.Accent,
+                            contentColor = LocalPocketColors.current.OnAccent,
                         ),
                         modifier = Modifier
                             .weight(1f)
@@ -2313,10 +2319,10 @@ private fun ProbeFailureCard(
                         OutlinedButton(
                             onClick = onOpenAppSettings,
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                             modifier = Modifier.testTag("onboarding.probeOpenSettingsButton"),
                         ) {
-                            Text("Settings", color = PocketColors.Text)
+                            Text("Settings", color = LocalPocketColors.current.Text)
                         }
                     }
                 }

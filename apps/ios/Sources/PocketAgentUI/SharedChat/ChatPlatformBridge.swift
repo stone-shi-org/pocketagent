@@ -2,7 +2,20 @@ import Foundation
 import PocketAgentCore
 import SwiftUI
 
-// MARK: - Cross-Platform Shared Chat Bridge (PA-444)
+// MARK: - Cross-Platform Shared Chat Bridge (PA-444, PA-449)
+
+private struct ChatIsCompactWidthKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    /// `true` on compact iOS/iPadOS horizontal size classes (iPhone & narrow iPad Split View),
+    /// always `false` on regular-width iPad and macOS.
+    var chatIsCompactWidth: Bool {
+        get { self[ChatIsCompactWidthKey.self] }
+        set { self[ChatIsCompactWidthKey.self] = newValue }
+    }
+}
 
 /// Platform-neutral keyboard navigation actions for the shared chat composer's
 /// slash-command picker, `@` file-mention picker, and single-line prompt history.

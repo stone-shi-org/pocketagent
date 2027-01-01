@@ -1,9 +1,14 @@
 package com.shifamily.pocketagent.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -425,6 +430,34 @@ object NativeMarkdownEditorFormatter {
         val updated = text.replaceRange(loc, loc + len, replacement)
         return NativeMarkdownEditResult(updated, loc + replacement.length, 0)
     }
+
+    /**
+     * Inserts an uploaded vault attachment embed (e.g. `![[image.png]]`) cleanly at the
+     * current UTF-16 selection range in Quick Editor (`PA-456`).
+     */
+    fun insertAttachmentEmbed(
+        embedText: String,
+        text: String,
+        selectionLocationUtf16: Int,
+        selectionLengthUtf16: Int,
+    ): NativeMarkdownEditResult {
+        val trimmed = embedText.trim()
+        val total = text.length
+        val loc = selectionLocationUtf16.coerceIn(0, total)
+        val len = selectionLengthUtf16.coerceIn(0, total - loc)
+        if (trimmed.isEmpty()) {
+            return NativeMarkdownEditResult(text, loc + len, 0)
+        }
+        val needsLeadingNewline = loc > 0 && text[loc - 1] != '\n'
+        val needsTrailingNewline = (loc + len) < total && text[loc + len] != '\n'
+        val replacement = buildString {
+            if (needsLeadingNewline) append('\n')
+            append(trimmed)
+            if (needsTrailingNewline) append('\n')
+        }
+        val updated = text.replaceRange(loc, loc + len, replacement)
+        return NativeMarkdownEditResult(updated, loc + replacement.length, 0)
+    }
 }
 
 // ---- Authenticated Save-Note Request Builder (PUT /api/notes/vaults/:id/note) ----
@@ -675,6 +708,8 @@ data class NativeNoteEditorUiState(
     val draftText: String = "",
     val isSaving: Boolean = false,
     val isReloadingConflict: Boolean = false,
+    val isAutosaveEnabled: Boolean = false,
+    val isAutosavePending: Boolean = false,
     val parkedConflict: NativeNoteEditorConflict? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
@@ -758,6 +793,108 @@ class NativeNoteEditorStore(
     var onUnauthorized: (() -> Unit)? = null
 
     private var stateGeneration: Long = 0L
+    private var autosaveNonce: Long = 0L
+    private var autosaveJob: Job? = null
+
+    fun setAutosaveEnabled(enabled: Boolean) = synchronized(lock) {
+        if (!enabled) {
+            autosaveNonce += 1L
+            autosaveJob?.cancel()
+            autosaveJob = null
+        }
+        _state.value = _state.value.copy(
+            isAutosaveEnabled = enabled,
+            isAutosavePending = if (enabled) _state.value.isAutosavePending else false,
+        )
+    }
+
+    fun cancelPendingAutosave() = synchronized(lock) {
+        autosaveNonce += 1L
+        autosaveJob?.cancel()
+        autosaveJob = null
+        if (_state.value.isAutosavePending) {
+            _state.value = _state.value.copy(isAutosavePending = false)
+        }
+    }
+
+    /**
+     * Schedules an opt-in debounced autosave when `isAutosaveEnabled == true`.
+     * Strictly respects `baseVersion` conflict detection (stops cleanly on 409 conflict,
+     * manual save, App Lock, logout, server switch, or edit exit — never silently overwrites).
+     * Drops the debounce `autosaveJob` reference BEFORE invoking `save(profile)` so
+     * `performSave` only cancels *waiting* debounce timers and never cancels this running save.
+     */
+    fun scheduleAutosaveIfEnabled(
+        scope: CoroutineScope,
+        profile: ServerProfile?,
+        debounceMs: Long = 1_500L,
+        onSaved: ((NativeNoteSavedSnapshot) -> Unit)? = null,
+    ) {
+        val (startGen, capturedNonce) = synchronized(lock) {
+            autosaveNonce += 1L
+            autosaveJob?.cancel()
+            autosaveJob = null
+            val cur = _state.value
+            if (!cur.isAutosaveEnabled ||
+                cur.isLocked ||
+                !cur.isAuthenticated ||
+                !cur.isEditing ||
+                !cur.isDirty ||
+                cur.parkedConflict != null ||
+                cur.baseVersion.isEmpty() ||
+                profile == null
+            ) {
+                if (cur.isAutosavePending) {
+                    _state.value = cur.copy(isAutosavePending = false)
+                }
+                return
+            }
+            _state.value = cur.copy(isAutosavePending = true)
+            stateGeneration to autosaveNonce
+        }
+
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            if (debounceMs > 0L) delay(debounceMs)
+            val shouldRun = synchronized(lock) {
+                if (autosaveNonce != capturedNonce) return@synchronized false
+                // Drop the debounce job handle BEFORE entering `save(profile)` so
+                // `performSave` cannot cancel this running coroutine.
+                autosaveJob = null
+                val cur = _state.value
+                val ok = !cur.isLocked &&
+                    cur.isAuthenticated &&
+                    stateGeneration == startGen &&
+                    cur.isAutosaveEnabled &&
+                    cur.isEditing &&
+                    cur.isDirty &&
+                    cur.parkedConflict == null &&
+                    !cur.isSaving
+                _state.value = cur.copy(isAutosavePending = false)
+                ok
+            }
+            if (!shouldRun) return@launch
+            val outcome = save(profile)
+            val stillValid = synchronized(lock) {
+                !_state.value.isLocked && stateGeneration == startGen
+            }
+            if (stillValid && outcome is NativeNoteSaveOutcome.Saved) {
+                onSaved?.invoke(outcome.snapshot)
+            }
+        }
+        val shouldStart = synchronized(lock) {
+            if (stateGeneration == startGen && autosaveNonce == capturedNonce) {
+                autosaveJob = job
+                true
+            } else {
+                false
+            }
+        }
+        if (shouldStart) {
+            job.start()
+        } else {
+            job.cancel()
+        }
+    }
 
     fun clearAll() = synchronized(lock) {
         clearLocked()
@@ -765,6 +902,9 @@ class NativeNoteEditorStore(
 
     fun setLocked(locked: Boolean) = synchronized(lock) {
         if (locked) {
+            autosaveNonce += 1L
+            autosaveJob?.cancel()
+            autosaveJob = null
             stateGeneration += 1L
             _state.value = NativeNoteEditorUiState(
                 isLocked = true,
@@ -777,6 +917,9 @@ class NativeNoteEditorStore(
 
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
         if (!authenticated) {
+            autosaveNonce += 1L
+            autosaveJob?.cancel()
+            autosaveJob = null
             stateGeneration += 1L
             _state.value = NativeNoteEditorUiState(
                 isLocked = _state.value.isLocked,
@@ -799,6 +942,105 @@ class NativeNoteEditorStore(
         val cur = _state.value
         if (cur.isLocked || !cur.isEditing) return@synchronized
         _state.value = cur.copy(draftText = text)
+    }
+
+    /**
+     * Silently syncs a clean (undirtied, no parked conflict) quick-editor session with a
+     * freshly reloaded remote SSE update (`PA-456`). Never touches dirty drafts.
+     */
+    fun syncCleanExternalUpdate(document: NativeNoteDocument) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked ||
+            !cur.isAuthenticated ||
+            !cur.matches(document) ||
+            cur.isDirty ||
+            cur.parkedConflict != null ||
+            cur.isSaving
+        ) {
+            return@synchronized
+        }
+        _state.value = cur.copy(
+            baseVersion = document.version,
+            originalContent = document.content,
+            draftText = document.content,
+        )
+    }
+
+    /**
+     * Explicitly reloads the remote server copy after the user chooses **Reload** on
+     * SSE's non-destructive "Updated remotely — Reload / Compare" banner (`PA-456`).
+     */
+    fun applyRemoteReload(document: NativeNoteDocument) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !cur.isAuthenticated || !cur.matches(document)) return@synchronized
+        _state.value = cur.copy(
+            baseVersion = document.version,
+            originalContent = document.content,
+            draftText = document.content,
+            parkedConflict = null,
+            errorMessage = null,
+            statusMessage = "Reloaded latest version from server.",
+        )
+    }
+
+    /**
+     * Explicitly confirms overwriting a remote SSE update with the user's local draft,
+     * using the freshly fetched [serverVersion] as `baseVersion` (`PA-456`).
+     */
+    suspend fun overwriteRemoteUpdateWithMine(
+        profile: ServerProfile?,
+        serverVersion: String,
+        explicitConfirmation: Boolean,
+    ): NativeNoteSaveOutcome {
+        if (!explicitConfirmation) {
+            return NativeNoteSaveOutcome.Failed(
+                "Explicit confirmation is required before overwriting a remote update.",
+            )
+        }
+        val trimmedVersion = serverVersion.trim()
+        if (trimmedVersion.length < NativeNoteEditorRequestBuilder.MIN_BASE_VERSION_LENGTH) {
+            return NativeNoteSaveOutcome.Failed("Missing latest server version.")
+        }
+        val params = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNoteEditorMutation(isLocked = cur.isLocked) || !cur.isAuthenticated) {
+                clearLocked()
+                return NativeNoteSaveOutcome.Failed("Unlock PocketAgent before saving edits.")
+            }
+            val resolvedProfile = profile ?: return NativeNoteSaveOutcome.Failed("No note is open for editing.")
+            val vId = cur.vaultId ?: return NativeNoteSaveOutcome.Failed("No note is open for editing.")
+            val path = cur.notePath ?: return NativeNoteSaveOutcome.Failed("No note is open for editing.")
+            if (cur.isSaving) return NativeNoteSaveOutcome.Failed("Save already in progress.")
+            SaveParams(
+                profile = resolvedProfile,
+                vaultId = vId,
+                vaultName = cur.vaultName,
+                hostId = cur.hostId,
+                path = path,
+                content = cur.draftText,
+                expectedVersion = trimmedVersion,
+            )
+        }
+        return performSave(params)
+    }
+
+    /** Remaps the open editor's `notePath` when the open file or its ancestor folder is renamed (`PA-456`). */
+    fun remapOpenPathAfterRename(
+        fromPath: String,
+        toPath: String,
+        vaultId: String,
+        hostId: String?,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !cur.isEditing || cur.vaultId != vaultId || cur.hostId != hostId) {
+            return@synchronized
+        }
+        val currentPath = cur.notePath ?: return@synchronized
+        val remapped = NativeNotesTreePathHelper.remapPathOnRename(currentPath, fromPath, toPath)
+            ?: return@synchronized
+        if (remapped != currentPath) {
+            _state.value = cur.copy(notePath = remapped)
+        }
     }
 
     /**
@@ -1071,20 +1313,32 @@ class NativeNoteEditorStore(
 
     private suspend fun performSave(params: SaveParams): NativeNoteSaveOutcome {
         val startGen = synchronized(lock) {
+            autosaveNonce += 1L
+            autosaveJob?.cancel()
+            autosaveJob = null
             val cur = _state.value
             if (cur.isLocked) return NativeNoteSaveOutcome.Failed("Unlock PocketAgent before saving edits.")
-            _state.value = cur.copy(isSaving = true, errorMessage = null, statusMessage = null)
+            _state.value = cur.copy(isSaving = true, isAutosavePending = false, errorMessage = null, statusMessage = null)
             stateGeneration
         }
 
-        val outcome = service.saveNote(
-            profile = params.profile,
-            vaultId = params.vaultId,
-            path = params.path,
-            content = params.content,
-            baseVersion = params.expectedVersion,
-            hostId = params.hostId,
-        )
+        val outcome = try {
+            service.saveNote(
+                profile = params.profile,
+                vaultId = params.vaultId,
+                path = params.path,
+                content = params.content,
+                baseVersion = params.expectedVersion,
+                hostId = params.hostId,
+            )
+        } finally {
+            synchronized(lock) {
+                val cur = _state.value
+                if (stateGeneration == startGen && cur.isSaving) {
+                    _state.value = cur.copy(isSaving = false)
+                }
+            }
+        }
 
         val shouldFetchConflictCopy = synchronized(lock) {
             val cur = _state.value
@@ -1190,6 +1444,9 @@ class NativeNoteEditorStore(
     }
 
     private fun clearLocked(authenticated: Boolean = _state.value.isAuthenticated) {
+        autosaveNonce += 1L
+        autosaveJob?.cancel()
+        autosaveJob = null
         stateGeneration += 1L
         _state.value = NativeNoteEditorUiState(
             isLocked = _state.value.isLocked,

@@ -3,7 +3,9 @@ package com.shifamily.pocketagent.ui.theme
 import android.app.Activity
 import android.os.Build
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowInsetsControllerCompat
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
@@ -11,7 +13,12 @@ import com.shifamily.pocketagent.core.ThemeSurfacePayload
 /**
  * Synchronizes Android edge-to-edge system status bar & navigation bar icon polarity
  * (`WindowInsetsControllerCompat`) and window decor background with the active
- * [ThemeSurfacePayload] (`#ffffff` light Chat/Notes vs `#0b0e13` dark PTY terminal).
+ * [ThemeSurfacePayload] (`#ffffff` light Chat/Notes vs `#111318` dark wide shell vs
+ * `#0b0e13` dark PTY terminal).
+ *
+ * Reads `LocalConfiguration.current.uiMode` so runtime system Dark/Light theme flips
+ * immediately re-apply the intended icon polarity (including keeping dark icons on
+ * light-only compact phones when system Dark Mode is toggled).
  */
 @Composable
 fun SystemBarSurfaceSyncEffect(
@@ -19,11 +26,12 @@ fun SystemBarSurfaceSyncEffect(
     effectiveSurface: ThemeSurfacePayload,
 ) {
     val view = LocalView.current
+    val uiMode = LocalConfiguration.current.uiMode
     val useDarkIcons = effectiveSurface.prefersDarkSystemBarIcons
     val bgArgb = effectiveSurface.rgb.argbInt
 
-    SideEffect {
-        val window = activity.window ?: return@SideEffect
+    fun applyBarAppearance() {
+        val window = activity.window ?: return
         val insetsController = WindowInsetsControllerCompat(window, view)
         insetsController.isAppearanceLightStatusBars = useDarkIcons
         insetsController.isAppearanceLightNavigationBars = useDarkIcons
@@ -32,4 +40,7 @@ fun SystemBarSurfaceSyncEffect(
             window.isNavigationBarContrastEnforced = false
         }
     }
+
+    SideEffect { applyBarAppearance() }
+    LaunchedEffect(view, useDarkIcons, bgArgb, uiMode) { applyBarAppearance() }
 }

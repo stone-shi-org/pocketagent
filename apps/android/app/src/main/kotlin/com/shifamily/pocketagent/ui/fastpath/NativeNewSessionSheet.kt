@@ -77,7 +77,7 @@ import com.shifamily.pocketagent.core.NativeSessionLauncherValidator
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
-import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.launch
 
 /**
@@ -143,7 +143,7 @@ fun NativeNewSessionSheet(
             }
         },
         sheetState = sheetState,
-        containerColor = PocketColors.Elevated,
+        containerColor = LocalPocketColors.current.Elevated,
         dragHandle = null,
     ) {
         Column(
@@ -155,7 +155,7 @@ fun NativeNewSessionSheet(
                 .testTag("newSession.sheet"),
         ) {
             // Top bar
-            Surface(color = PocketColors.Background) {
+            Surface(color = LocalPocketColors.current.Background) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -171,7 +171,7 @@ fun NativeNewSessionSheet(
                         enabled = !state.isSubmitting,
                         modifier = Modifier.testTag("newSession.cancelButton"),
                     ) {
-                        Text("Cancel", color = PocketColors.TextDim)
+                        Text("Cancel", color = LocalPocketColors.current.TextDim)
                     }
                     Text(
                         text = if (state.launchKind == NativeSessionLaunchKind.CODING_SESSION) {
@@ -181,7 +181,7 @@ fun NativeNewSessionSheet(
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.weight(1f),
                     )
@@ -203,19 +203,19 @@ fun NativeNewSessionSheet(
                             CircularProgressIndicator(
                                 modifier = Modifier.size(16.dp),
                                 strokeWidth = 2.dp,
-                                color = PocketColors.Accent,
+                                color = LocalPocketColors.current.Accent,
                             )
                         } else {
                             Text(
                                 text = submitTitle,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (state.canSubmit) PocketColors.Accent else PocketColors.TextDim,
+                                color = if (state.canSubmit) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
                             )
                         }
                     }
                 }
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
 
             Column(
                 modifier = Modifier
@@ -225,12 +225,12 @@ fun NativeNewSessionSheet(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 val segmentedColors = SegmentedButtonDefaults.colors(
-                    activeContainerColor = PocketColors.Accent.copy(alpha = 0.14f),
-                    activeContentColor = PocketColors.Accent,
-                    activeBorderColor = PocketColors.Accent.copy(alpha = 0.45f),
-                    inactiveContainerColor = PocketColors.Background,
-                    inactiveContentColor = PocketColors.Text,
-                    inactiveBorderColor = PocketColors.BorderStrong,
+                    activeContainerColor = LocalPocketColors.current.Accent.copy(alpha = 0.14f),
+                    activeContentColor = LocalPocketColors.current.Accent,
+                    activeBorderColor = LocalPocketColors.current.Accent.copy(alpha = 0.45f),
+                    inactiveContainerColor = LocalPocketColors.current.Background,
+                    inactiveContentColor = LocalPocketColors.current.Text,
+                    inactiveBorderColor = LocalPocketColors.current.BorderStrong,
                 )
 
                 // Mode picker
@@ -262,8 +262,8 @@ fun NativeNewSessionSheet(
                 if (!state.errorMessage.isNullOrBlank()) {
                     Surface(
                         shape = RoundedCornerShape(12.dp),
-                        color = PocketColors.Danger.copy(alpha = 0.08f),
-                        border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.35f)),
+                        color = LocalPocketColors.current.Danger.copy(alpha = 0.08f),
+                        border = BorderStroke(1.dp, LocalPocketColors.current.Danger.copy(alpha = 0.35f)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("newSession.errorBanner"),
@@ -276,20 +276,20 @@ fun NativeNewSessionSheet(
                             Icon(
                                 imageVector = Icons.Rounded.WarningAmber,
                                 contentDescription = null,
-                                tint = PocketColors.Danger,
+                                tint = LocalPocketColors.current.Danger,
                                 modifier = Modifier.size(18.dp),
                             )
                             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
                                     text = state.errorMessage.orEmpty(),
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                                 Text(
                                     text = "Open Web Launcher Instead",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Accent,
+                                    color = LocalPocketColors.current.Accent,
                                     modifier = Modifier.clickable {
                                         val route = FastPathRouteBuilder.composeHash(
                                             cwd = state.selectedWorkspacePath.ifEmpty { null },
@@ -343,7 +343,7 @@ fun NativeNewSessionSheet(
                                         text = if (selectedHost.online) "Online" else "Offline",
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.Medium,
-                                        color = if (selectedHost.online) PocketColors.Ok else PocketColors.Danger,
+                                        color = if (selectedHost.online) LocalPocketColors.current.Ok else LocalPocketColors.current.Danger,
                                     )
                                 }
                             }
@@ -363,13 +363,13 @@ fun NativeNewSessionSheet(
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
-                                color = PocketColors.Accent,
+                                color = LocalPocketColors.current.Accent,
                             )
                             Spacer(Modifier.width(10.dp))
                             Text(
                                 text = "Loading workspaces & agents…",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                     }
@@ -382,7 +382,7 @@ fun NativeNewSessionSheet(
                                     Text(
                                         text = "No coding agents reported by this host.",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                     )
                                 } else {
                                     LauncherDropdownField(
@@ -409,13 +409,13 @@ fun NativeNewSessionSheet(
                                                 Icon(
                                                     imageVector = Icons.Rounded.Error,
                                                     contentDescription = null,
-                                                    tint = PocketColors.Danger,
+                                                    tint = LocalPocketColors.current.Danger,
                                                     modifier = Modifier.size(16.dp),
                                                 )
                                                 Text(
                                                     text = "${selected.displayName} is not installed on this host.",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = PocketColors.Danger,
+                                                    color = LocalPocketColors.current.Danger,
                                                 )
                                             }
                                         } else {
@@ -425,7 +425,7 @@ fun NativeNewSessionSheet(
                                                 Text(
                                                     text = desc,
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = PocketColors.TextDim,
+                                                    color = LocalPocketColors.current.TextDim,
                                                 )
                                             }
                                         }
@@ -439,7 +439,7 @@ fun NativeNewSessionSheet(
                                     Text(
                                         text = "No workspaces configured on this host.",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = PocketColors.Warn,
+                                        color = LocalPocketColors.current.Warn,
                                     )
                                 } else {
                                     LauncherDropdownField(
@@ -515,7 +515,7 @@ fun NativeNewSessionSheet(
                                             Text(
                                                 text = "Creates a fresh branch in .worktrees/ from the current branch tip.",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = PocketColors.TextDim,
+                                                color = LocalPocketColors.current.TextDim,
                                             )
                                         }
                                     }
@@ -531,11 +531,11 @@ fun NativeNewSessionSheet(
                                             Icon(
                                                 imageVector = Icons.Rounded.AccountTree,
                                                 contentDescription = null,
-                                                tint = PocketColors.Accent,
+                                                tint = LocalPocketColors.current.Accent,
                                                 modifier = Modifier.size(16.dp),
                                             )
                                             Spacer(Modifier.width(6.dp))
-                                            Text("Manage Worktrees…", color = PocketColors.Accent)
+                                            Text("Manage Worktrees…", color = LocalPocketColors.current.Accent)
                                         }
                                     }
                                 }
@@ -580,18 +580,18 @@ fun NativeNewSessionSheet(
                                                 "Opens a raw interactive PTY terminal (native 120 Hz Canvas or WebView)."
                                             },
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = PocketColors.TextDim,
+                                            color = LocalPocketColors.current.TextDim,
                                         )
                                     } else {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                         ) {
-                                            Text("Transport", style = MaterialTheme.typography.bodySmall, color = PocketColors.Text)
+                                            Text("Transport", style = MaterialTheme.typography.bodySmall, color = LocalPocketColors.current.Text)
                                             Text(
                                                 if (state.selectedTransport == FleetSessionTransport.STRUCTURED) "Structured Chat" else "PTY Terminal",
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = PocketColors.TextDim,
+                                                color = LocalPocketColors.current.TextDim,
                                             )
                                         }
                                     }
@@ -648,12 +648,12 @@ fun NativeNewSessionSheet(
                                                         text = "Skip approvals for this session",
                                                         style = MaterialTheme.typography.bodyMedium,
                                                         fontWeight = FontWeight.Medium,
-                                                        color = PocketColors.Text,
+                                                        color = LocalPocketColors.current.Text,
                                                     )
                                                     Text(
                                                         text = "Off by default — every tool call normally asks for your approval.",
                                                         style = MaterialTheme.typography.labelSmall,
-                                                        color = PocketColors.TextDim,
+                                                        color = LocalPocketColors.current.TextDim,
                                                     )
                                                 }
                                                 Switch(
@@ -664,7 +664,7 @@ fun NativeNewSessionSheet(
                                                     },
                                                     colors = SwitchDefaults.colors(
                                                         checkedThumbColor = Color.White,
-                                                        checkedTrackColor = PocketColors.Warn,
+                                                        checkedTrackColor = LocalPocketColors.current.Warn,
                                                     ),
                                                     modifier = Modifier.testTag("newSession.skipPermissionsToggle"),
                                                 )
@@ -687,13 +687,13 @@ fun NativeNewSessionSheet(
                                                 Icon(
                                                     imageVector = Icons.Rounded.VerifiedUser,
                                                     contentDescription = null,
-                                                    tint = PocketColors.Ok,
+                                                    tint = LocalPocketColors.current.Ok,
                                                     modifier = Modifier.size(16.dp),
                                                 )
                                                 Text(
                                                     text = "Standard approval gate active (every tool call requires explicit approval).",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = PocketColors.Ok,
+                                                    color = LocalPocketColors.current.Ok,
                                                 )
                                             }
                                         }
@@ -715,7 +715,7 @@ fun NativeNewSessionSheet(
                                     Text(
                                         text = "Default Pocket Agent workspace will be used.",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                     )
                                 } else {
                                     LauncherDropdownField(
@@ -756,13 +756,13 @@ fun NativeNewSessionSheet(
                                     Icon(
                                         imageVector = Icons.Rounded.VerifiedUser,
                                         contentDescription = null,
-                                        tint = PocketColors.Ok,
+                                        tint = LocalPocketColors.current.Ok,
                                         modifier = Modifier.size(16.dp),
                                     )
                                     Text(
                                         text = "Pocket Agent tool approvals stay enforced on every turn.",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = PocketColors.Ok,
+                                        color = LocalPocketColors.current.Ok,
                                     )
                                 }
                             }
@@ -795,8 +795,8 @@ fun NativeNewSessionSheet(
                             },
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = PocketColors.Accent,
-                                unfocusedBorderColor = PocketColors.Border,
+                                focusedBorderColor = LocalPocketColors.current.Accent,
+                                unfocusedBorderColor = LocalPocketColors.current.Border,
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -812,8 +812,8 @@ fun NativeNewSessionSheet(
                                 minLines = 3,
                                 maxLines = 6,
                                 colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = PocketColors.Accent,
-                                    unfocusedBorderColor = PocketColors.Border,
+                                    focusedBorderColor = LocalPocketColors.current.Accent,
+                                    unfocusedBorderColor = LocalPocketColors.current.Border,
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -824,7 +824,7 @@ fun NativeNewSessionSheet(
                             Text(
                                 text = "Interactive PTY terminal sessions accept input directly once opened.",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                     }
@@ -844,13 +844,13 @@ private fun LauncherSectionCard(
             text = title.uppercase(),
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,
-            color = PocketColors.TextDim,
+            color = LocalPocketColors.current.TextDim,
             modifier = Modifier.padding(horizontal = 4.dp),
         )
         Surface(
             shape = RoundedCornerShape(14.dp),
-            color = PocketColors.Background,
-            border = BorderStroke(1.dp, PocketColors.Border),
+            color = LocalPocketColors.current.Background,
+            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
@@ -878,8 +878,8 @@ private fun LauncherDropdownField(
         Surface(
             onClick = { expanded = true },
             shape = RoundedCornerShape(10.dp),
-            color = PocketColors.Elevated.copy(alpha = 0.6f),
-            border = BorderStroke(1.dp, PocketColors.Border),
+            color = LocalPocketColors.current.Elevated.copy(alpha = 0.6f),
+            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag(tag),
@@ -894,13 +894,13 @@ private fun LauncherDropdownField(
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                     Text(
                         text = selectedLabel,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -908,7 +908,7 @@ private fun LauncherDropdownField(
                 Icon(
                     imageVector = Icons.Rounded.ArrowDropDown,
                     contentDescription = "Choose $label",
-                    tint = PocketColors.TextDim,
+                    tint = LocalPocketColors.current.TextDim,
                 )
             }
         }
@@ -937,7 +937,7 @@ private fun DisclosureBox(
     isDanger: Boolean,
     tag: String? = null,
 ) {
-    val accent = if (isDanger) PocketColors.Danger else PocketColors.Warn
+    val accent = if (isDanger) LocalPocketColors.current.Danger else LocalPocketColors.current.Warn
     Surface(
         shape = RoundedCornerShape(10.dp),
         color = accent.copy(alpha = 0.10f),
@@ -969,7 +969,7 @@ private fun DisclosureBox(
                 Text(
                     text = body,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
             }
         }

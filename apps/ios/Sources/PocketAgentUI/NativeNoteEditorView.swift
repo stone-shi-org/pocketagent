@@ -1,8 +1,10 @@
 #if canImport(UIKit)
 import Foundation
+import PhotosUI
 import PocketAgentCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Syntax-Tinted Markdown UITextView (120 Hz Native Quick-Editor)
 
@@ -12,6 +14,9 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
     @Binding var selectionLengthUTF16: Int
     let isEditable: Bool
     var colorScheme: ColorScheme = .light
+    var findMatches: [NativeNoteFindMatch] = []
+    var activeFindMatchIndex: Int = -1
+    var findScrollNonce: UInt64 = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -34,8 +39,14 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
         tv.accessibilityIdentifier = "nativeNoteEditor.textView"
         tv.isEditable = isEditable
         context.coordinator.lastAppliedColorScheme = colorScheme
+        context.coordinator.lastFindSignature = findSignature
+        context.coordinator.lastFindScrollNonce = findScrollNonce
         context.coordinator.applySyntaxTinting(to: tv, rawText: text, preserveSelection: false)
         return tv
+    }
+
+    private var findSignature: String {
+        "\(findMatches.count):\(activeFindMatchIndex):\(findMatches.first?.utf16Location ?? -1):\(findMatches.first?.utf16Length ?? 0)"
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
@@ -43,8 +54,11 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
         uiView.backgroundColor = UIColor(PocketTheme.background)
         uiView.textColor = UIColor(PocketTheme.text)
         uiView.tintColor = UIColor(PocketTheme.accent)
-        if context.coordinator.lastAppliedColorScheme != colorScheme {
+        let currentFindSig = findSignature
+        if context.coordinator.lastAppliedColorScheme != colorScheme
+            || context.coordinator.lastFindSignature != currentFindSig {
             context.coordinator.lastAppliedColorScheme = colorScheme
+            context.coordinator.lastFindSignature = currentFindSig
             if uiView.markedTextRange == nil {
                 context.coordinator.isEditingInternally = true
                 context.coordinator.applySyntaxTinting(to: uiView, rawText: text, preserveSelection: true)
@@ -59,6 +73,22 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
             selectionLengthUTF16: selectionLengthUTF16,
             isEditable: isEditable
         )
+        if context.coordinator.lastFindScrollNonce != findScrollNonce {
+            context.coordinator.lastFindScrollNonce = findScrollNonce
+            if uiView.markedTextRange == nil,
+               activeFindMatchIndex >= 0,
+               activeFindMatchIndex < findMatches.count {
+                let match = findMatches[activeFindMatchIndex]
+                let total = (uiView.text as NSString).length
+                let loc = max(0, min(total, match.utf16Location))
+                let len = max(0, min(total - loc, match.utf16Length))
+                let targetRange = NSRange(location: loc, length: len)
+                context.coordinator.isEditingInternally = true
+                uiView.selectedRange = targetRange
+                uiView.scrollRangeToVisible(targetRange)
+                context.coordinator.isEditingInternally = false
+            }
+        }
     }
 
     @MainActor
@@ -111,6 +141,8 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
         var parent: SyntaxTintedMarkdownTextView
         var isEditingInternally = false
         var lastAppliedColorScheme: ColorScheme?
+        var lastFindSignature: String = ""
+        var lastFindScrollNonce: UInt64 = 0
 
         init(parent: SyntaxTintedMarkdownTextView) {
             self.parent = parent
@@ -226,6 +258,18 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
                 }
             }
 
+            // Overlay case-insensitive in-note Find highlights (PA-457).
+            if !parent.findMatches.isEmpty {
+                let inactiveBg = UIColor.systemYellow.withAlphaComponent(0.35)
+                let activeBg = UIColor.systemOrange.withAlphaComponent(0.65)
+                for match in parent.findMatches {
+                    guard match.utf16Location >= 0,
+                          match.utf16Location + match.utf16Length <= fullLength else { continue }
+                    let bg = (match.index == parent.activeFindMatchIndex) ? activeBg : inactiveBg
+                    attributed.addAttribute(.backgroundColor, value: bg, range: match.nsRange)
+                }
+            }
+
             textView.attributedText = attributed
             if preserveSelection {
                 let clampedLoc = max(0, min(fullLength, previousRange.location))
@@ -253,6 +297,8 @@ public struct NativeNoteEditorView: View {
     public let onSaved: (NativeNoteSavedSnapshot) -> Void
     public let onExitEditMode: () -> Void
     public let onOpenFullWebEditor: () -> Void
+    public let onRequestTranslate: ((String, NativeNoteTranslateContext?) -> Void)?
+    public let onRequestVersionHistory: (() -> Void)?
 
     @State private var selectionLocationUTF16: Int = 0
     @State private var selectionLengthUTF16: Int = 0
@@ -260,7 +306,21 @@ public struct NativeNoteEditorView: View {
     @State private var dictationInsertLocation: Int = 0
     @State private var showCloudSpeechAlert = false
     @State private var showingConflictCompareSheet = false
+    @State private var showingRemoteCompareSheet = false
     @State private var showingDiscardAlert = false
+    @State private var showingPhotoPicker = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var showingCameraPicker = false
+    @State private var showingFileImporter = false
+    @State private var isDropTargeted = false
+    @State private var attachmentErrorMessage: String?
+    @State private var showingFindBar = false
+    @State private var findQuery: String = ""
+    @State private var activeFindMatchIndex: Int = -1
+    @State private var findScrollNonce: UInt64 = 0
+    @State private var showSplitPreview = false
+
+    private let previewCookieProvider: SessionCookieProvider = ZeroLoadSessionCookieProvider()
 
     public init(
         editorStore: NativeNoteEditorStore,
@@ -269,7 +329,9 @@ public struct NativeNoteEditorView: View {
         profile: ServerProfile,
         onSaved: @escaping (NativeNoteSavedSnapshot) -> Void,
         onExitEditMode: @escaping () -> Void,
-        onOpenFullWebEditor: @escaping () -> Void
+        onOpenFullWebEditor: @escaping () -> Void,
+        onRequestTranslate: ((String, NativeNoteTranslateContext?) -> Void)? = nil,
+        onRequestVersionHistory: (() -> Void)? = nil
     ) {
         self.editorStore = editorStore
         self.notesStore = notesStore
@@ -278,6 +340,18 @@ public struct NativeNoteEditorView: View {
         self.onSaved = onSaved
         self.onExitEditMode = onExitEditMode
         self.onOpenFullWebEditor = onOpenFullWebEditor
+        self.onRequestTranslate = onRequestTranslate
+        self.onRequestVersionHistory = onRequestVersionHistory
+    }
+
+    private var selectedEditorSubstring: String {
+        guard selectionLengthUTF16 > 0 else { return "" }
+        let ns = editorStore.draftText as NSString
+        let loc = max(0, min(ns.length, selectionLocationUTF16))
+        let len = max(0, min(ns.length - loc, selectionLengthUTF16))
+        guard len > 0 else { return "" }
+        return ns.substring(with: NSRange(location: loc, length: len))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var activeWikilinkToken: NativeActiveWikilinkToken? {
@@ -304,7 +378,32 @@ public struct NativeNoteEditorView: View {
 
             if let conflict = editorStore.parkedConflict {
                 conflictBanner(conflict)
-            } else if let err = editorStore.errorMessage ?? speechRecognizer.errorMessage {
+            } else if let remoteNotice = matchingRemoteUpdateNotice {
+                SharedNotesRemoteUpdateBanner(
+                    notice: remoteNotice,
+                    isLoadingCompare: notesStore.isLoadingRemoteCompare,
+                    isLocked: appLock.isLocked,
+                    onReload: {
+                        Task {
+                            if let latest = await notesStore.reloadActiveNoteFromRemoteNotice(profile: profile) {
+                                editorStore.applyRemoteReload(document: latest)
+                                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                            }
+                        }
+                    },
+                    onCompare: {
+                        Task {
+                            _ = await notesStore.fetchServerContentForRemoteCompare(profile: profile)
+                            if !appLock.isLocked && matchingRemoteUpdateNotice != nil {
+                                showingRemoteCompareSheet = true
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        notesStore.dismissRemoteUpdateNotice()
+                    }
+                )
+            } else if let err = attachmentErrorMessage ?? editorStore.errorMessage ?? speechRecognizer.errorMessage {
                 statusStrip(icon: "exclamationmark.circle.fill", tint: PocketTheme.danger, text: err)
                     .accessibilityIdentifier("nativeNoteEditor.errorBanner")
             } else if let status = editorStore.statusMessage {
@@ -333,6 +432,43 @@ public struct NativeNoteEditorView: View {
                 .background(PocketTheme.accent.opacity(0.08))
             }
 
+            let editorFindMatches = showingFindBar
+                ? NativeNoteFindEngine.findMatches(in: editorStore.draftText, query: findQuery)
+                : []
+            let clampedFindIdx = (activeFindMatchIndex >= 0 && activeFindMatchIndex < editorFindMatches.count)
+                ? activeFindMatchIndex
+                : (editorFindMatches.isEmpty ? -1 : 0)
+
+            if showingFindBar {
+                SharedNotesFindBar(
+                    query: $findQuery,
+                    matchCount: editorFindMatches.count,
+                    activeMatchIndex: clampedFindIdx,
+                    isLocked: appLock.isLocked,
+                    onNext: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: editorFindMatches.count,
+                            delta: 1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onPrevious: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: editorFindMatches.count,
+                            delta: -1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onClose: {
+                        showingFindBar = false
+                        findQuery = ""
+                        activeFindMatchIndex = -1
+                    }
+                )
+            }
+
             formattingToolbar
 
             if let token = activeWikilinkToken, !wikilinkSuggestions.isEmpty {
@@ -341,15 +477,82 @@ public struct NativeNoteEditorView: View {
 
             Divider()
 
-            SyntaxTintedMarkdownTextView(
-                text: $editorStore.draftText,
-                selectionLocationUTF16: $selectionLocationUTF16,
-                selectionLengthUTF16: $selectionLengthUTF16,
-                isEditable: !appLock.isLocked && editorStore.parkedConflict == nil,
-                colorScheme: colorScheme
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(PocketTheme.background)
+            GeometryReader { geo in
+                let canSplit = geo.size.width >= 720
+                let editorPane = SyntaxTintedMarkdownTextView(
+                    text: $editorStore.draftText,
+                    selectionLocationUTF16: $selectionLocationUTF16,
+                    selectionLengthUTF16: $selectionLengthUTF16,
+                    isEditable: !appLock.isLocked && editorStore.parkedConflict == nil,
+                    colorScheme: colorScheme,
+                    findMatches: editorFindMatches,
+                    activeFindMatchIndex: clampedFindIdx,
+                    findScrollNonce: findScrollNonce
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(PocketTheme.background)
+
+                if canSplit && showSplitPreview {
+                    HStack(spacing: 0) {
+                        editorPane
+                        Divider()
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack {
+                                    Label("Live Preview", systemImage: "eye")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(PocketTheme.textDim)
+                                    Spacer()
+                                    Text("Read-only while editing")
+                                        .font(.caption2)
+                                        .foregroundStyle(PocketTheme.textDim)
+                                }
+                                Divider()
+                                SharedNoteMarkdownView(
+                                    markdown: editorStore.draftText,
+                                    isInteractiveCheckboxesEnabled: false,
+                                    isLocked: appLock.isLocked,
+                                    findQuery: showingFindBar ? findQuery : "",
+                                    richContext: notesStore.activeVault.map { vault in
+                                        SharedNoteRichContext(
+                                            profile: profile,
+                                            cookieProvider: previewCookieProvider,
+                                            vaultID: vault.vaultID,
+                                            hostID: vault.hostID,
+                                            sourcePath: editorStore.notePath,
+                                            entries: notesStore.entries,
+                                            aliasesByPath: notesStore.aliasesByPath,
+                                            embeddedNoteContents: notesStore.embeddedNoteContents,
+                                            failedEmbeddedNotePaths: notesStore.failedEmbeddedNotePaths,
+                                            isTreeTruncated: notesStore.isTreeTruncated,
+                                            isOnline: !notesStore.isOfflineMode
+                                        )
+                                    }
+                                )
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(PocketTheme.elevated)
+                        .accessibilityIdentifier("nativeNoteEditor.splitPreviewPane")
+                    }
+                } else {
+                    editorPane
+                }
+            }
+            .onChange(of: editorStore.draftText) { _, _ in
+                editorStore.scheduleAutosaveIfEnabled(profile: profile) { snapshot in
+                    onSaved(snapshot)
+                }
+            }
+            .onChange(of: findQuery) { _, _ in
+                let matches = NativeNoteFindEngine.findMatches(in: editorStore.draftText, query: findQuery)
+                activeFindMatchIndex = matches.isEmpty ? -1 : 0
+                if !matches.isEmpty {
+                    findScrollNonce &+= 1
+                }
+            }
         }
         .background(PocketTheme.background)
         .accessibilityIdentifier("nativeNoteEditor.container")
@@ -375,11 +578,135 @@ public struct NativeNoteEditorView: View {
             if locked {
                 speechRecognizer.handleAppLock()
                 showingConflictCompareSheet = false
+                showingRemoteCompareSheet = false
                 showingDiscardAlert = false
+                showingPhotoPicker = false
+                selectedPhotoItems = []
+                showingCameraPicker = false
+                showingFileImporter = false
+                isDropTargeted = false
+                attachmentErrorMessage = nil
+                showingFindBar = false
+                findQuery = ""
+                activeFindMatchIndex = -1
+                showSplitPreview = false
+                editorStore.cancelPendingAutosave()
+            }
+        }
+        .onDrop(of: SharedNotesAttachmentLoader.acceptedDropTypes, isTargeted: $isDropTargeted) { providers in
+            guard !appLock.isLocked, editorStore.parkedConflict == nil else { return false }
+            SharedNotesAttachmentLoader.loadDroppedProviders(providers) { items in
+                guard !appLock.isLocked else { return }
+                Task { @MainActor in
+                    await uploadPickedAttachments(items)
+                }
+            }
+            return true
+        }
+        .photosPicker(
+            isPresented: $showingPhotoPicker,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: 5,
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItems) { _, items in
+            guard !items.isEmpty, !appLock.isLocked else {
+                selectedPhotoItems = []
+                return
+            }
+            selectedPhotoItems = []
+            Task { @MainActor in
+                await importAndUploadPhotos(items)
+            }
+        }
+        .fileImporter(
+            isPresented: $showingFileImporter,
+            allowedContentTypes: [.image, .pdf, .item],
+            allowsMultipleSelection: true
+        ) { result in
+            guard !appLock.isLocked else { return }
+            switch result {
+            case .success(let urls):
+                var loaded: [SharedNotesPickedAttachment] = []
+                for url in urls.prefix(5) {
+                    do {
+                        loaded.append(try SharedNotesAttachmentLoader.readFileURLIntoRAM(url))
+                    } catch {
+                        attachmentErrorMessage = error.localizedDescription
+                    }
+                }
+                if !loaded.isEmpty {
+                    Task { @MainActor in
+                        await uploadPickedAttachments(loaded)
+                    }
+                }
+            case .failure(let error):
+                attachmentErrorMessage = error.localizedDescription
+            }
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { showingCameraPicker && !appLock.isLocked },
+            set: { showingCameraPicker = $0 }
+        )) {
+            SharedNotesIOSCameraPicker(
+                onCaptured: { attachment in
+                    showingCameraPicker = false
+                    Task { @MainActor in
+                        await uploadPickedAttachments([attachment])
+                    }
+                },
+                onCancel: {
+                    showingCameraPicker = false
+                }
+            )
+            .ignoresSafeArea()
+        }
+        .sheet(isPresented: Binding(
+            get: { showingRemoteCompareSheet && !appLock.isLocked && matchingRemoteUpdateNotice != nil },
+            set: { showingRemoteCompareSheet = $0 }
+        )) {
+            if let notice = matchingRemoteUpdateNotice {
+                SharedNoteConflictComparisonSheet(
+                    title: "Updated Remotely",
+                    subtitle: "This note was edited remotely by \(notice.actorLabel). Reload the remote copy or explicitly overwrite it with your draft.",
+                    localDraft: editorStore.draftText,
+                    serverContent: notice.serverContent,
+                    serverLabel: "Latest Server Version (\(notice.actorLabel))",
+                    isReloading: notesStore.isLoadingRemoteCompare || editorStore.isSaving,
+                    showOverwriteAction: notice.version.count >= 8,
+                    onClose: {
+                        showingRemoteCompareSheet = false
+                    },
+                    onReloadServer: {
+                        showingRemoteCompareSheet = false
+                        Task {
+                            if let latest = await notesStore.reloadActiveNoteFromRemoteNotice(profile: profile) {
+                                editorStore.applyRemoteReload(document: latest)
+                                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                            }
+                        }
+                    },
+                    onOverwriteWithMine: {
+                        showingRemoteCompareSheet = false
+                        Task {
+                            let outcome = await editorStore.overwriteRemoteUpdateWithMine(
+                                profile: profile,
+                                serverVersion: notice.version,
+                                explicitConfirmation: true
+                            )
+                            if case .saved(let snapshot) = outcome {
+                                notesStore.dismissRemoteUpdateNotice()
+                                onSaved(snapshot)
+                                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                            }
+                        }
+                    }
+                )
             }
         }
         .onDisappear {
             speechRecognizer.cancel()
+            editorStore.cancelPendingAutosave()
         }
         .alert("On-Device Dictation Unavailable", isPresented: $showCloudSpeechAlert) {
             Button("Use Cloud Dictation") {
@@ -442,12 +769,101 @@ public struct NativeNoteEditorView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(PocketTheme.text)
                     .lineLimit(1)
-                Text(editorStore.isDirty ? "Unsaved changes" : "Saved")
-                    .font(.caption2)
-                    .foregroundStyle(editorStore.isDirty ? PocketTheme.warn : PocketTheme.textDim)
+                Text(
+                    editorStore.isAutosavePending
+                        ? "Autosaving…"
+                        : (editorStore.isDirty ? "Unsaved changes" : "Saved")
+                )
+                .font(.caption2)
+                .foregroundStyle(editorStore.isDirty ? PocketTheme.warn : PocketTheme.textDim)
             }
 
             Spacer(minLength: 4)
+
+            if UIDevice.current.userInterfaceIdiom == .pad {
+                Button {
+                    guard !appLock.isLocked else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showSplitPreview.toggle()
+                    }
+                } label: {
+                    Image(systemName: showSplitPreview ? "rectangle" : "rectangle.split.2x1")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(showSplitPreview ? PocketTheme.accent : PocketTheme.textDim)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .accessibilityLabel(showSplitPreview ? "Hide Split Preview" : "Show Split Preview")
+                .accessibilityIdentifier("nativeNoteEditor.splitPreviewButton")
+            }
+
+            Button {
+                guard !appLock.isLocked else { return }
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                editorStore.isAutosaveEnabled.toggle()
+                if editorStore.isAutosaveEnabled {
+                    editorStore.scheduleAutosaveIfEnabled(profile: profile) { snapshot in
+                        onSaved(snapshot)
+                    }
+                } else {
+                    editorStore.cancelPendingAutosave()
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: editorStore.isAutosaveEnabled ? "arrow.triangle.2.circlepath.circle.fill" : "arrow.triangle.2.circlepath.circle")
+                        .font(.caption.weight(.semibold))
+                    Text("Auto")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(editorStore.isAutosaveEnabled ? PocketTheme.accent : PocketTheme.textDim)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(appLock.isLocked || editorStore.parkedConflict != nil)
+            .accessibilityLabel("Toggle debounced autosave")
+            .accessibilityIdentifier("nativeNoteEditor.autosaveToggle")
+
+            if let onRequestVersionHistory {
+                Button {
+                    guard !appLock.isLocked else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onRequestVersionHistory()
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(PocketTheme.textDim)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("File version history")
+                .accessibilityIdentifier("nativeNoteEditor.versionHistoryButton")
+            }
+
+            Button {
+                guard !appLock.isLocked else { return }
+                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                showingFindBar.toggle()
+                if !showingFindBar {
+                    findQuery = ""
+                    activeFindMatchIndex = -1
+                }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(showingFindBar ? PocketTheme.accent : PocketTheme.textDim)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("f", modifiers: [.command])
+            .accessibilityLabel("Find in note")
+            .accessibilityIdentifier("nativeNoteEditor.findButton")
 
             Button {
                 onOpenFullWebEditor()
@@ -455,7 +871,8 @@ public struct NativeNoteEditorView: View {
                 Image(systemName: "safari")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(PocketTheme.textDim)
-                    .padding(6)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open Full Web Editor")
@@ -507,6 +924,43 @@ public struct NativeNoteEditorView: View {
                 toolbarChip("B", id: "bold") { applyToolbar(.bold) }
                 toolbarChip("I", id: "italic") { applyToolbar(.italic) }
 
+                Menu {
+                    Button {
+                        showingPhotoPicker = true
+                    } label: {
+                        Label("Photos", systemImage: "photo.on.rectangle")
+                    }
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button {
+                            showingCameraPicker = true
+                        } label: {
+                            Label("Camera", systemImage: "camera")
+                        }
+                    }
+                    Button {
+                        showingFileImporter = true
+                    } label: {
+                        Label("Files", systemImage: "folder")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if notesStore.isUploadingAttachment {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "paperclip")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        Text("Attach")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(PocketTheme.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(PocketTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .disabled(appLock.isLocked || editorStore.parkedConflict != nil || notesStore.isUploadingAttachment)
+                .accessibilityIdentifier("nativeNoteEditor.toolbar.attach")
+
                 Button {
                     guard !appLock.isLocked else { return }
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -537,6 +991,35 @@ public struct NativeNoteEditorView: View {
                 .buttonStyle(.plain)
                 .disabled(appLock.isLocked || editorStore.parkedConflict != nil)
                 .accessibilityIdentifier("nativeNoteEditor.toolbar.dictate")
+
+                if let onRequestTranslate, !selectedEditorSubstring.isEmpty {
+                    Button {
+                        guard !appLock.isLocked else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        let sel = selectedEditorSubstring
+                        let title = editorStore.notePath.map(NativeNotesPathPolicy.displayTitle(for:))
+                        let ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                            markdown: editorStore.draftText,
+                            selectedText: sel,
+                            articleTitle: title
+                        )
+                        onRequestTranslate(sel, ctx)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "globe")
+                                .font(.caption.weight(.semibold))
+                            Text("Translate")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(PocketTheme.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(appLock.isLocked)
+                    .accessibilityIdentifier("nativeNoteEditor.toolbar.translate")
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -698,95 +1181,100 @@ public struct NativeNoteEditorView: View {
     }
 
     private func conflictComparisonSheet(_ conflict: NativeNoteEditorConflict) -> some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("This note was updated on the server while you were editing. Choose whether to reload the server's latest copy or explicitly overwrite it with your edits.")
-                        .font(.footnote)
-                        .foregroundStyle(PocketTheme.textDim)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Your Local Draft")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(PocketTheme.accent)
-                        Text(conflict.localDraft)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(PocketTheme.text)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(PocketTheme.border, lineWidth: 1))
+        SharedNoteConflictComparisonSheet(
+            conflict: conflict,
+            isReloading: editorStore.isReloadingConflict,
+            onClose: {
+                showingConflictCompareSheet = false
+            },
+            onReloadServer: {
+                showingConflictCompareSheet = false
+                Task {
+                    if let latest = await editorStore.resolveConflictReloadServer(profile: profile) {
+                        onSaved(NativeNoteSavedSnapshot(
+                            vaultID: latest.vaultID,
+                            hostID: latest.hostID,
+                            path: latest.path,
+                            content: latest.content,
+                            version: latest.version,
+                            size: latest.size,
+                            mtimeMs: latest.mtimeMs,
+                            unchanged: false
+                        ))
+                        HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
                     }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Latest Server Version\(conflict.actorLabel.map { " (\($0))" } ?? "")")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(PocketTheme.warn)
-                        Text(conflict.serverContent ?? "(Unable to preview server content — tap Reload Server to refresh)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(PocketTheme.text)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(PocketTheme.border, lineWidth: 1))
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            showingConflictCompareSheet = false
-                            Task {
-                                if let latest = await editorStore.resolveConflictReloadServer(profile: profile) {
-                                    onSaved(NativeNoteSavedSnapshot(
-                                        vaultID: latest.vaultID,
-                                        hostID: latest.hostID,
-                                        path: latest.path,
-                                        content: latest.content,
-                                        version: latest.version,
-                                        size: latest.size,
-                                        mtimeMs: latest.mtimeMs,
-                                        unchanged: false
-                                    ))
-                                    HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
-                                }
-                            }
-                        } label: {
-                            Label("Reload Server", systemImage: "arrow.clockwise")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button(role: .destructive) {
-                            showingConflictCompareSheet = false
-                            Task {
-                                let outcome = await editorStore.resolveConflictKeepMine(
-                                    profile: profile,
-                                    explicitConfirmation: true
-                                )
-                                if case .saved(let snapshot) = outcome {
-                                    onSaved(snapshot)
-                                    HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
-                                }
-                            }
-                        } label: {
-                            Label("Overwrite with Mine", systemImage: "exclamationmark.triangle")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(PocketTheme.warn)
-                    }
-                    .padding(.top, 4)
                 }
-                .padding(16)
+            },
+            onOverwriteWithMine: {
+                showingConflictCompareSheet = false
+                Task {
+                    let outcome = await editorStore.resolveConflictKeepMine(
+                        profile: profile,
+                        explicitConfirmation: true
+                    )
+                    if case .saved(let snapshot) = outcome {
+                        onSaved(snapshot)
+                        HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                    }
+                }
             }
-            .background(PocketTheme.elevated)
-            .navigationTitle("Resolve Version Conflict")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") {
-                        showingConflictCompareSheet = false
-                    }
-                }
+        )
+    }
+
+    private var matchingRemoteUpdateNotice: NativeRemoteNoteUpdateNotice? {
+        guard let notice = notesStore.remoteUpdateNotice,
+              editorStore.matches(vaultID: notice.vaultID, hostID: notice.hostID, path: notice.path) else {
+            return nil
+        }
+        return notice
+    }
+
+    private func importAndUploadPhotos(_ items: [PhotosPickerItem]) async {
+        var attachments: [SharedNotesPickedAttachment] = []
+        let stamp = Int(Date().timeIntervalSince1970)
+        for (idx, item) in items.enumerated() {
+            guard !appLock.isLocked else { return }
+            if let raw = try? await item.loadTransferable(type: Data.self),
+               !raw.isEmpty,
+               raw.count <= NativeNotesPathPolicy.maxAttachmentUploadBytes {
+                let isPNG = raw.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47])
+                let ext = isPNG ? "png" : "jpg"
+                let mime = isPNG ? "image/png" : "image/jpeg"
+                attachments.append(SharedNotesPickedAttachment(
+                    fileName: "photo-\(stamp)-\(idx + 1).\(ext)",
+                    mimeType: mime,
+                    data: raw
+                ))
+            }
+        }
+        await uploadPickedAttachments(attachments)
+    }
+
+    private func uploadPickedAttachments(_ items: [SharedNotesPickedAttachment]) async {
+        guard !appLock.isLocked, !items.isEmpty else { return }
+        attachmentErrorMessage = nil
+        for item in items {
+            guard !appLock.isLocked else { return }
+            if let uploaded = await notesStore.uploadAttachment(
+                profile: profile,
+                fileName: item.fileName,
+                mimeType: item.mimeType,
+                data: item.data,
+                notePath: editorStore.notePath
+            ) {
+                let res = NativeMarkdownEditorFormatter.insertAttachmentEmbed(
+                    uploaded.effectiveEmbedText,
+                    in: editorStore.draftText,
+                    selectionLocationUTF16: selectionLocationUTF16,
+                    selectionLengthUTF16: selectionLengthUTF16
+                )
+                editorStore.draftText = res.text
+                selectionLocationUTF16 = res.selectionLocationUTF16
+                selectionLengthUTF16 = res.selectionLengthUTF16
+                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+            } else {
+                attachmentErrorMessage = notesStore.errorMessage ?? "Could not upload attachment."
+                HapticsManager.shared.trigger(.error, isLocked: appLock.isLocked)
             }
         }
     }
@@ -800,6 +1288,7 @@ public struct NativeNoteEditorView: View {
                 .foregroundStyle(PocketTheme.text)
             Spacer()
             Button {
+                attachmentErrorMessage = nil
                 editorStore.dismissMessages()
             } label: {
                 Image(systemName: "xmark")

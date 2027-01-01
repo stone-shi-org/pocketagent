@@ -886,6 +886,18 @@ object AppLockPolicy {
      */
     fun allowsNativeNotesNetworkActivity(isLocked: Boolean): Boolean = !isLocked
 
+    /** Fast AI Selection Translate (`PA-459`) is denied while App Lock is active. */
+    fun allowsNativeNotesTranslate(isLocked: Boolean): Boolean = !isLocked
+
+    /** File Version History & Compare/Restore (`PA-459`) is denied while App Lock is active. */
+    fun allowsNativeNotesVersionHistory(isLocked: Boolean): Boolean = !isLocked
+
+    /** Vault Settings & Knowledge config (`PA-459`) is denied while App Lock is active. */
+    fun allowsNativeNotesVaultSettings(isLocked: Boolean): Boolean = !isLocked
+
+    /** Embedded Native Vault AI Chat drawer (`PA-459`) is denied while App Lock is active. */
+    fun allowsNativeNotesVaultChat(isLocked: Boolean): Boolean = !isLocked
+
     /**
      * 120 Hz Knowledge Studio Flashcard Study Mode (`PA-409`, mirroring iOS PA-396)
      * must stay hidden and strictly wiped from memory while App Lock is active.

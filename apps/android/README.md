@@ -126,8 +126,20 @@ node apps/android/scripts/android-emu-qa.mjs
 # Optional targeted device subset or subcommands
 node apps/android/scripts/android-emu-qa.mjs --devices=pixel,fold,tablet --skip-build
 node apps/android/scripts/android-emu-qa.mjs check-overlaps --self-test
+node apps/android/scripts/android-emu-qa.mjs check-tablet-wide --self-test
+node apps/android/scripts/android-emu-qa.mjs check-tablet-wide --devices=tablet,fold,pixel --skip-build
 node apps/android/scripts/android-emu-qa.mjs inspect-png apps/android/build/qa-report/pixel-structured-chat.png --expect=light-chat
 ```
+
+### Wide Tablet Redesign Polish & Real-Tablet Checks Pending Hardware (`PA-454`)
+
+- **Verified via headless emulators & JVM unit tests:** 19 wide-tablet hardware shortcuts (`Ctrl` primary + `Meta` alias, in-app `Ctrl+/` HUD & Android `Meta+/` `onProvideKeyboardShortcuts`, terminal/text focus guards, App Lock blocking), mouse/DeX polish (`PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW` split divider, `DesktopTooltipBox`, `pocketHoverAndFocusRing`, right-click/long-press parity, `>= 48 dp` unobstructed touch targets), foldable/split-screen pooled store survival across `< 600 dp` / `FOLD_CLOSED`, Android 14+ Predictive Back dismissal hierarchy (overlay sidebar scrim → inspector sheet → detail/tab navigation), `WindowInsets.safeDrawing`, high-contrast palettes & TalkBack occlusion/traversal semantics, `check-tablet-wide` across `tablet` (portrait + landscape, light + dark), `fold` (`open`/`closed`/`half`), and `pixel`, plus release APK `dex2oat --compiler-filter=verify`.
+- **Native Fast-Path default-ON for Android tablets only:** `FastPathRouter` + `SharedPreferencesFastPathPreferenceStore.loadEnabledOrNull()` distinguish an unset preference from an explicit `false` and default Native Fast-Path (and Native PTY Terminal) to **ON** strictly on Android tablets (`DeviceFormFactor == TABLET`) while preserving explicit tablet opt-outs and keeping phones, foldables, and non-tablet form factors default **OFF**. Full Web remains 1 tap away.
+- **Real-tablet checks not performed here (require physical hardware):**
+  - Physical stylus (S Pen / USI 2.0 / OnePlus Stylo latency, hover/barrel buttons, pressure/tilt, physical palm rejection).
+  - External Samsung DeX / HDMI monitor output & external-display DPI/font scaling.
+  - Physical hardware keyboard / trackpad typing & CJK IME composition (and OEM `Meta+/` system shortcut sheet rendering).
+  - Live TalkBack screen reader audio & touch-exploration walkthrough on a physical tablet.
 
 ### Headless Emulators (`pixel`, `fold`, `tablet`)
 

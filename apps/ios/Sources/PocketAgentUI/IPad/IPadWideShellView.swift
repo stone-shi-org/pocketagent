@@ -891,10 +891,26 @@ public struct IPadWideShellView: View {
             )
             await attentionInboxStore.refresh(for: profile, activeHostID: homeStore.selectedHostID)
         }
+        .onChange(of: profile.kind) { _, newKind in
+            guard !appLock.isLocked, newKind == .hub else { return }
+            Task {
+                if homeStore.hosts.isEmpty && !homeStore.isLoading {
+                    await homeStore.refresh(for: profile)
+                }
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+                await docWorkspacesStore.refreshWorkspaces(
+                    profile: profile,
+                    hostID: homeStore.selectedHostID,
+                    hostLabel: homeStore.selectedHostLabel
+                )
+                await attentionInboxStore.refresh(for: profile, activeHostID: homeStore.selectedHostID)
+            }
+        }
         .onChange(of: homeStore.selectedHostID) { _, newHostID in
             noteEditorStore.handleHostChanged(newHostID)
             guard !appLock.isLocked, profile.kind == .hub else { return }
             Task {
+                await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
                 await docWorkspacesStore.refreshWorkspaces(
                     profile: profile,
                     hostID: newHostID,
@@ -1165,18 +1181,28 @@ public struct IPadWideShellView: View {
             switch target {
             case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
                 let tabID = target.id
+                let savedScroll = tabStore.scrollState(for: tabID)
                 NativeNotesBrowserView(
                     notesStore: tabStore.notesStore(for: tabID),
                     editorStore: noteEditorStore,
                     annotationsStore: tabStore.annotationsStore(for: tabID),
+                    pendingPdfInkStore: tabStore.pendingPdfInkStore,
                     appLock: appLock,
                     profile: profile,
                     vaultID: vaultID,
                     vaultName: name,
                     hostID: hostID,
-                    initialNotePath: tabStore.scrollState(for: tabID).activeNotePath ?? initialNotePath,
+                    initialNotePath: initialNotePath,
                     isEmbeddedInWideFrame: true,
+                    isManagedByTabPool: true,
+                    initialScrollState: savedScroll,
                     toggleTreeToken: notesToggleTreeToken,
+                    onActiveNotePathChanged: { updatedPath in
+                        tabStore.updateActiveNotePath(updatedPath, for: tabID)
+                    },
+                    onShowsSidebarChanged: { shown in
+                        tabStore.updateNotesSidebarVisible(shown, for: tabID)
+                    },
                     onOpenFullWebView: { hashRoute in
                         onOpenWebRoute(hashRoute, .notes)
                     },
@@ -1275,15 +1301,17 @@ public struct IPadWideShellView: View {
 
             case .plannerChat, .codingSession, .conversation:
                 let tabID = target.id
-                IPadSharedChatHostView(
+                IOSSharedChatHostView(
                     chatStore: tabStore.chatStore(for: tabID),
                     usageStore: usageStore,
                     appLock: appLock,
                     scrollMemory: chatScrollMemory,
                     profile: profile,
                     target: target,
+                    projects: homeStore.projects,
                     isManagedByTabPool: true,
                     isTabBarVisible: tabStore.state.shouldShowTabBar && !appLock.isLocked,
+                    showsCompactNavigationChrome: false,
                     initialScrollState: tabStore.scrollState(for: tabID),
                     onScrollStateChanged: { nextScroll in
                         tabStore.updateScrollState(nextScroll, for: tabID)

@@ -171,6 +171,15 @@ struct PocketAgentMacApp: App {
                 let defaultVaultID = hints?.lastVaultID.flatMap { last in
                     hostVaults.contains(where: { $0.id == last }) ? last : nil
                 } ?? hostVaults.first?.id
+                if appState.fastPathRouter.isFastPathEnabled,
+                   AppLockPolicy.allowsNativeNotesPresentation(isLocked: appState.isLocked) {
+                    appState.openNotesInWindow(MacNotesOpenRequest(
+                        vaultID: defaultVaultID,
+                        hostID: profile?.kind == .hub ? resolvedHost : nil,
+                        openTodayDailyNote: true
+                    ))
+                    return
+                }
                 let ctx = DeepLinkContext(
                     serverKind: profile?.kind ?? .unknown,
                     defaultHostID: resolvedHost,
@@ -217,7 +226,8 @@ struct PocketAgentMacApp: App {
                     appState.openNotesInWindow(MacNotesOpenRequest(
                         vaultID: parsedNote.vaultID,
                         hostID: parsedNote.hostID,
-                        notePath: parsedNote.notePath
+                        notePath: parsedNote.notePath,
+                        openTodayDailyNote: parsedNote.isDailyNoteQuery
                     ))
                 } else if appState.fastPathRouter.isFastPathEnabled,
                           let parsedBrowser = MacBrowserPolicy.parseBrowserHashRoute(resolved.hashRoute) {
@@ -426,6 +436,13 @@ struct MacMenuCommands: Commands {
                 NotificationCenter.default.post(name: .pocketAgentMacGoBackActiveWindow, object: nil)
             }
             .keyboardShortcut("[", modifiers: [.command])
+            .disabled(appState.isLocked)
+
+            Button("Forward") {
+                guard !appState.isLocked else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacGoForwardActiveWindow, object: nil)
+            }
+            .keyboardShortcut("]", modifiers: [.command])
             .disabled(appState.isLocked)
 
             Button("Open Parent Chat") {

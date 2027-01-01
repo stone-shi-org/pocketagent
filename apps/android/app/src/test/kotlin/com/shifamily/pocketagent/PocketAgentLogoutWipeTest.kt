@@ -5,12 +5,14 @@ import com.shifamily.pocketagent.core.AttentionInboxClient
 import com.shifamily.pocketagent.core.AttentionInboxStore
 import com.shifamily.pocketagent.core.DiffViewerStoreRegistry
 import com.shifamily.pocketagent.core.FastPathRouter
+import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.FleetHostItem
 import com.shifamily.pocketagent.core.HeadlessHttpTransport
 import com.shifamily.pocketagent.core.HttpRequest
 import com.shifamily.pocketagent.core.HttpResponse
 import com.shifamily.pocketagent.core.HttpTransport
 import com.shifamily.pocketagent.core.InMemoryFastPathPreferenceStore
+import com.shifamily.pocketagent.core.InMemoryNativeNotesTreePreferenceStore
 import com.shifamily.pocketagent.core.MissionControlCard
 import com.shifamily.pocketagent.core.MissionControlCardKind
 import com.shifamily.pocketagent.core.MissionControlSnapshot
@@ -22,6 +24,7 @@ import com.shifamily.pocketagent.core.NativeBrowserClient
 import com.shifamily.pocketagent.core.NativeBrowserStore
 import com.shifamily.pocketagent.core.NativeBrowserWebSocketFactory
 import com.shifamily.pocketagent.core.NativeChatClient
+import com.shifamily.pocketagent.core.NativeChatComposerAttachment
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeCiLogStore
 import com.shifamily.pocketagent.core.NativeDeviceApprovalService
@@ -75,11 +78,15 @@ import com.shifamily.pocketagent.core.NativeNoteDocument
 import com.shifamily.pocketagent.core.NativeNoteSearchResult
 import com.shifamily.pocketagent.core.NativeNoteVault
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
+import com.shifamily.pocketagent.core.NativeNotesClient
 import com.shifamily.pocketagent.core.NativeNotesService
+import com.shifamily.pocketagent.core.NativeNotesTreePreferences
+import com.shifamily.pocketagent.core.NativeNotesVaultTreeState
 import com.shifamily.pocketagent.core.NativeOpsClient
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativePocketChatLaunchDraft
 import com.shifamily.pocketagent.core.NativeQuickAppendOutcome
+import com.shifamily.pocketagent.core.SessionTabStoreRegistry
 import com.shifamily.pocketagent.core.NativeSessionLaunchResult
 import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeSessionLauncherStore
@@ -112,6 +119,9 @@ import com.shifamily.pocketagent.core.StudyCardRating
 import com.shifamily.pocketagent.core.StudyFlashcard
 import com.shifamily.pocketagent.core.StudyLearningStatusSnapshot
 import com.shifamily.pocketagent.core.StudyMasterySyncOutcome
+import com.shifamily.pocketagent.core.TabletChatScrollMemory
+import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
+import com.shifamily.pocketagent.ui.fastpath.ChatSandboxedRichRenderer
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -514,6 +524,84 @@ class PocketAgentLogoutWipeTest {
         globalSearchStore.setAgentFilter(NativeGlobalSearchAgentFilter.CLAUDE)
         globalSearchStore.setDateWindow(NativeGlobalSearchDateWindow.DAYS_7)
 
+        val chatScrollMemory = TabletChatScrollMemory()
+        chatScrollMemory.save("coding:s-secret", firstVisibleItemIndex = 12, firstVisibleItemScrollOffset = 48)
+        assertEquals(1, chatScrollMemory.count)
+
+        val sessionTabStoreRegistry = SessionTabStoreRegistry(
+            chatStoreFactory = { initialLocked, sharedQueueStore ->
+                NativeChatStore(
+                    service = NativeChatClient(
+                        transport = noopHeadless,
+                        webSocketFactory = noopStructuredWs,
+                        cookieHeaderProvider = noCookies,
+                    ),
+                    initialLocked = initialLocked,
+                    promptQueueStore = sharedQueueStore,
+                )
+            },
+            terminalStoreFactory = { initialLocked ->
+                NativeTerminalStore(
+                    service = NativeTerminalClient(
+                        transport = noopHeadless,
+                        webSocketFactory = noopTerminalWs,
+                        cookieHeaderProvider = noCookies,
+                    ),
+                    initialLocked = initialLocked,
+                )
+            },
+            notesStoreFactory = { initialLocked ->
+                NativeNotesBrowserStore(
+                    service = NativeNotesClient(
+                        transport = noopHttp,
+                        cookieHeaderProvider = noCookies,
+                        sseTransport = noopHeadless,
+                    ),
+                    initialLocked = initialLocked,
+                )
+            },
+            annotationsStoreFactory = { initialLocked ->
+                NativeAnnotationsStore(
+                    service = NativeAnnotationsClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                    initialLocked = initialLocked,
+                )
+            },
+            docWorkspacesStoreFactory = { initialLocked ->
+                NativeDocWorkspacesStore(
+                    service = NativeDocWorkspacesClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                    initialLocked = initialLocked,
+                )
+            },
+            initialLocked = false,
+        )
+        val mainTabs = sessionTabStoreRegistry.acquireStore("main-window")
+        val breakoutTabs = sessionTabStoreRegistry.acquireStore("breakout-window")
+        val secretTabTarget = FastPathTargetSelection.CodingSession(
+            sessionId = "s-secret-tab",
+            hostId = null,
+            title = "Secret Tab",
+            agentDisplayName = "Claude",
+            cwd = "/repo",
+            isLive = true,
+        )
+        mainTabs.openPermanent(secretTabTarget)
+        mainTabs.prefillDraftInMemory("top secret draft", profile.id, secretTabTarget.id)
+        mainTabs.prefillStagedAttachmentsInMemory(
+            listOf(NativeChatComposerAttachment(id = "att-1", fileName = "secret.txt", mimeType = "text/plain", bytes = "x".toByteArray())),
+            profile.id,
+            secretTabTarget.id,
+        )
+        breakoutTabs.openPermanent(secretTabTarget)
+        assertEquals(1, mainTabs.currentState.tabs.size)
+        assertEquals(1, breakoutTabs.currentState.tabs.size)
+
+        val notesTreePrefs = NativeNotesTreePreferences(InMemoryNativeNotesTreePreferenceStore())
+        notesTreePrefs.setExpandedFolderPaths(setOf("secret-dir"), profile.id, null, "v1", isLocked = false)
+        notesTreePrefs.setLastOpenedNotePath("secret-dir/secret.md", profile.id, null, "v1", isLocked = false)
+        notesTreePrefs.setExpandedFolderPaths(setOf("other-dir"), "srv-other", null, "v1", isLocked = false)
+
+        val richGenBeforeLogout = ChatSandboxedRichRenderer.currentWipeGeneration
+        val imageGenBeforeLogout = ChatImageCache.currentWipeGeneration
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -550,6 +638,8 @@ class PocketAgentLogoutWipeTest {
             nativeBrowserStore = browserStore,
             nativeGlobalSearchStore = globalSearchStore,
             nativeNotesStore = notesStore,
+            nativeNotesTreePreferences = notesTreePrefs,
+            loggedOutServerId = profile.id,
             nativeStudyDeckStore = studyStore,
             nativeNoteEditorStore = noteEditorStore,
             nativeAnnotationsStore = annotationsStore,
@@ -568,14 +658,100 @@ class PocketAgentLogoutWipeTest {
             nativeMissionControlStore = missionControlStore,
             nativeUsageStore = usageStore,
             workspaceInspectorRegistry = workspaceInspectorRegistry,
+            sessionTabStoreRegistry = sessionTabStoreRegistry,
             nativeWorktreeManagerStore = worktreeStore,
+            tabletChatScrollMemory = chatScrollMemory,
             onDeviceSummaryManager = null,
         )
+
+        assertTrue(mainTabs.currentState.tabs.isEmpty())
+        assertTrue(breakoutTabs.currentState.tabs.isEmpty())
+        assertNull(mainTabs.draftText(profile.id, secretTabTarget.id))
+        assertTrue(mainTabs.stagedAttachments(profile.id, secretTabTarget.id).isEmpty())
+        assertEquals(0, chatScrollMemory.count)
+        assertNull(chatScrollMemory.position("coding:s-secret"))
+        assertEquals(richGenBeforeLogout + 1L, ChatSandboxedRichRenderer.currentWipeGeneration)
+        assertEquals(imageGenBeforeLogout + 1L, ChatImageCache.currentWipeGeneration)
+        assertEquals(0, ChatSandboxedRichRenderer.cachedEntryCount)
 
         assertFalse(notesStore.currentState.isAuthenticated)
         assertNull(notesStore.currentState.activeDocument)
         assertTrue(notesStore.currentState.entries.isEmpty())
+        assertTrue(notesStore.currentState.embeddedNoteContents.isEmpty())
+        assertTrue(notesStore.currentState.failedEmbeddedNotePaths.isEmpty())
+        assertTrue(notesStore.currentState.navHistory.entries.isEmpty())
+        assertFalse(notesStore.currentState.canNavigateBack)
+        assertFalse(notesStore.currentState.canNavigateForward)
         assertEquals("", notesStore.currentState.quickAppendDraft)
+        assertEquals(NativeNotesVaultTreeState.EMPTY, notesTreePrefs.load(profile.id, null, "v1", isLocked = false))
+        assertEquals(setOf("other-dir"), notesTreePrefs.load("srv-other", null, "v1", isLocked = false).expandedFolderPaths)
+
+        // Full sign-out (loggedOutServerId == null) wipes all remaining servers' persisted tree prefs.
+        val richGenBeforeFullLogout = ChatSandboxedRichRenderer.currentWipeGeneration
+        val imageGenBeforeFullLogout = ChatImageCache.currentWipeGeneration
+        PocketAgentApplication.wipeAllNativeStoresOnLogout(
+            attentionInboxStore = AttentionInboxStore(
+                service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                initialLocked = false,
+            ),
+            diffViewerStoreRegistry = DiffViewerStoreRegistry(
+                service = SessionDiffApiClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                initialLocked = false,
+            ),
+            fastPathRouter = FastPathRouter(
+                preferenceStore = InMemoryFastPathPreferenceStore(),
+                initialLocked = false,
+            ),
+            nativeHomeStore = NativeHomeStore(
+                service = NativeFleetClient(transport = noopHeadless, cookieHeaderProvider = noCookies),
+                initialLocked = false,
+            ),
+            nativeChatStore = NativeChatStore(
+                service = NativeChatClient(
+                    transport = noopHeadless,
+                    webSocketFactory = noopStructuredWs,
+                    cookieHeaderProvider = noCookies,
+                ),
+                initialLocked = false,
+            ),
+            nativeTerminalStore = NativeTerminalStore(
+                service = NativeTerminalClient(
+                    transport = noopHeadless,
+                    webSocketFactory = noopTerminalWs,
+                    cookieHeaderProvider = noCookies,
+                ),
+                initialLocked = false,
+            ),
+            nativeBrowserStore = browserStore,
+            nativeGlobalSearchStore = globalSearchStore,
+            nativeNotesStore = notesStore,
+            nativeNotesTreePreferences = notesTreePrefs,
+            loggedOutServerId = null,
+            nativeStudyDeckStore = studyStore,
+            nativeNoteEditorStore = noteEditorStore,
+            nativeAnnotationsStore = annotationsStore,
+            pdfAnnotationStoreRegistry = pdfAnnotationStoreRegistry,
+            nativeImportTriageStore = importTriageStore,
+            nativeDocWorkspacesStore = docWorkspacesStore,
+            nativeFileBrowserStore = NativeFileBrowserStore(
+                service = NativeFileBrowserClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                initialLocked = false,
+            ),
+            nativeCiLogStore = NativeCiLogStore(service = opsService, initialLocked = false),
+            nativeOpsConsoleStore = NativeOpsConsoleStore(service = opsService, initialLocked = false),
+            nativeDeviceApprovalStore = deviceApprovalStore,
+            nativeFleetAdminStore = fleetAdminStore,
+            nativeSessionLauncherStore = launcherStore,
+            nativeMissionControlStore = missionControlStore,
+            nativeUsageStore = usageStore,
+            workspaceInspectorRegistry = workspaceInspectorRegistry,
+            sessionTabStoreRegistry = sessionTabStoreRegistry,
+            nativeWorktreeManagerStore = worktreeStore,
+            onDeviceSummaryManager = null,
+        )
+        assertEquals(0, notesTreePrefs.persistedVaultCount)
+        assertEquals(richGenBeforeFullLogout + 1L, ChatSandboxedRichRenderer.currentWipeGeneration)
+        assertEquals(imageGenBeforeFullLogout + 1L, ChatImageCache.currentWipeGeneration)
 
         assertFalse(studyStore.currentState.isAuthenticated)
         assertTrue(studyStore.currentState.cards.isEmpty())
@@ -650,5 +826,22 @@ class PocketAgentLogoutWipeTest {
         assertTrue(globalSearchStore.currentState.discoveredVaultNames.isEmpty())
         assertTrue(globalSearchStore.currentState.transcriptHits.isEmpty())
         assertTrue(globalSearchStore.currentState.noteHits.isEmpty())
+    }
+
+    @Test
+    fun chatImageCacheWipeAllBumpsGenerationAndClearsEntries() {
+        val beforeGen = ChatImageCache.currentWipeGeneration
+        ChatImageCache.wipeAll()
+        assertEquals(beforeGen + 1L, ChatImageCache.currentWipeGeneration)
+        assertEquals(0, ChatImageCache.cachedEntryCount)
+    }
+
+    @Test
+    fun chatSandboxedRichRendererWipeAllBumpsGenerationAndClearsEntries() {
+        val beforeGen = ChatSandboxedRichRenderer.currentWipeGeneration
+        ChatSandboxedRichRenderer.wipeAll()
+        assertEquals(beforeGen + 1L, ChatSandboxedRichRenderer.currentWipeGeneration)
+        assertEquals(0, ChatSandboxedRichRenderer.cachedEntryCount)
+        assertEquals(0L, ChatSandboxedRichRenderer.totalCachedBytes)
     }
 }

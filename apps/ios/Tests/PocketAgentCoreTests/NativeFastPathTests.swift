@@ -58,6 +58,21 @@ private struct MockFastPathCookieProvider: SessionCookieProvider, Sendable {
     }
 }
 
+private final class DetectedServerKindRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [(UUID, ServerKind)] = []
+
+    func record(profileID: UUID, kind: ServerKind) {
+        lock.withLock {
+            entries.append((profileID, kind))
+        }
+    }
+
+    func snapshot() -> [(UUID, ServerKind)] {
+        lock.withLock { entries }
+    }
+}
+
 private final class MockStructuredSocket: NativeStructuredSessionSocket, @unchecked Sendable {
     private let lock = NSLock()
     var sentPrompts: [(text: String, attachments: [String])] = []
@@ -526,6 +541,193 @@ final class NativeFastPathTests: XCTestCase {
         XCTAssertTrue(store.requiresWebLogin)
         XCTAssertTrue(store.sessions.isEmpty)
         XCTAssertTrue(store.plannerChats.isEmpty)
+    }
+
+    @MainActor
+    func testNativeFleetClientSelfHealsUnknownToHubOn200AndLoadsHosts() async throws {
+        let serverStore = ServerStore(persistence: InMemoryServerStorePersistence())
+        let unknownHub = try serverStore.add(
+            name: "Home Hub",
+            urlString: "https://hub.example.com",
+            kind: .unknown
+        )
+        let transport = MockFastPathHTTPTransport()
+        transport.dataHandler = { request, _ in
+            let url = request.url!
+            let json: String
+            switch url.path {
+            case "/api/hub/hosts":
+                json = """
+                {
+                  "hosts": [
+                    { "id": "agent-01", "label": "Agent 01", "enabled": true, "isDefault": true, "status": { "online": true, "version": "1.9.0" } },
+                    { "id": "mbp", "label": "MacBook Pro", "enabled": true, "isDefault": false, "status": { "online": true, "version": "1.9.0" } }
+                  ]
+                }
+                """
+            case "/api/hub/agents/summary":
+                json = """
+                {
+                  "hosts": [
+                    { "hostId": "agent-01", "label": "Agent 01", "online": true, "summary": { "running": 2, "needYou": 0 } },
+                    { "hostId": "mbp", "label": "MacBook Pro", "online": true, "summary": { "running": 1, "needYou": 1 } }
+                  ]
+                }
+                """
+            case "/h/agent-01/api/projects":
+                json = #"{"projects":[]}"#
+            case "/h/agent-01/api/sessions":
+                json = #"{"sessions":[]}"#
+            case "/h/agent-01/api/planner/chats":
+                json = #"{"chats":[]}"#
+            case "/h/agent-01/api/notes/vaults":
+                json = #"{"vaults":[{"id":"v1","name":"Notes"}]}"#
+            case "/h/mbp/api/sessions":
+                json = #"{"sessions":[{"id":"mbp-s1","title":"Build IPA","agent":"claude","agentDisplayName":"Claude","status":"running","pendingApprovalsCount":1,"pendingApprovalId":"perm-mbp"}]}"#
+            case "/h/mbp/api/planner/chats":
+                json = #"{"chats":[]}"#
+            case "/h/mbp/api/sessions/mbp-s1/permissions":
+                json = #"{"permissions":[{"kind":"permission_request","id":"perm-mbp","toolName":"Bash","input":{"command":"xcodebuild"}}]}"#
+            default:
+                return (Data("{}".utf8), Self.makeHTTPResponse(url: url, status: 404))
+            }
+            return (Data(json.utf8), Self.makeHTTPResponse(url: url, status: 200))
+        }
+
+        let recorder = DetectedServerKindRecorder()
+        let client = NativeFleetClient(
+            transport: transport,
+            cookieProvider: MockFastPathCookieProvider(header: "pocketagent_hub_sid=ok"),
+            onDetectedServerKind: { profileID, kind in
+                recorder.record(profileID: profileID, kind: kind)
+            }
+        )
+
+        let snap = try await client.fetchHomeSnapshot(profile: unknownHub)
+        let recorded = recorder.snapshot()
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(recorded.first?.0, unknownHub.id)
+        XCTAssertEqual(recorded.first?.1, .hub)
+
+        serverStore.updateProbeMetadata(id: unknownHub.id, kind: recorded.first?.1)
+        XCTAssertEqual(serverStore.profile(id: unknownHub.id)?.kind, .hub)
+        XCTAssertEqual(snap.hosts.count, 2)
+        XCTAssertEqual(snap.selectedHostID, "agent-01")
+        XCTAssertEqual(snap.vaults.count, 1)
+        // Sibling host approval scan also ran during the upgraded UNKNOWN -> HUB fetch.
+        XCTAssertEqual(snap.pendingApprovals.count, 1)
+        XCTAssertEqual(snap.pendingApprovals.first?.hostID, "mbp")
+        // Only a single /api/hub/hosts request was issued.
+        let paths = transport.paths()
+        XCTAssertEqual(paths.filter { $0 == "/api/hub/hosts" }.count, 1)
+        XCTAssertTrue(paths.contains("/h/agent-01/api/sessions"))
+    }
+
+    @MainActor
+    func testNativeFleetClientSelfHealsUnknownToStandaloneOn404() async throws {
+        let unknownStandalone = try Self.makeProfile(url: "https://dev.example.com", kind: .unknown)
+        let transport = MockFastPathHTTPTransport()
+        transport.dataHandler = { request, _ in
+            let url = request.url!
+            switch url.path {
+            case "/api/hub/hosts":
+                return (Data(#"{"error":{"code":"not_found"}}"#.utf8), Self.makeHTTPResponse(url: url, status: 404))
+            case "/api/projects":
+                return (Data(#"{"projects":[]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case "/api/sessions":
+                return (Data(#"{"sessions":[{"id":"s1","title":"Local session","agent":"claude","agentDisplayName":"Claude","status":"running","transport":"structured"}]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case "/api/planner/chats":
+                return (Data(#"{"chats":[]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            case "/api/notes/vaults":
+                return (Data(#"{"vaults":[]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            default:
+                return (Data("{}".utf8), Self.makeHTTPResponse(url: url, status: 404))
+            }
+        }
+
+        let recorder = DetectedServerKindRecorder()
+        let client = NativeFleetClient(
+            transport: transport,
+            cookieProvider: MockFastPathCookieProvider(header: "pocketagent_sid=ok"),
+            onDetectedServerKind: { profileID, kind in
+                recorder.record(profileID: profileID, kind: kind)
+            }
+        )
+
+        let snap = try await client.fetchHomeSnapshot(profile: unknownStandalone)
+        let recorded = recorder.snapshot()
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(recorded.first?.0, unknownStandalone.id)
+        XCTAssertEqual(recorded.first?.1, .standalone)
+        XCTAssertTrue(snap.hosts.isEmpty)
+        XCTAssertNil(snap.selectedHostID)
+        XCTAssertEqual(snap.sessions.map(\.sessionID), ["s1"])
+    }
+
+    func testNativeFleetClientRefusesCrossOriginRedirectOnUnknownProbeWithoutPersistingKind() async throws {
+        let unknownProfile = try Self.makeProfile(url: "https://hub.example.com", kind: .unknown)
+        let recorder = DetectedServerKindRecorder()
+
+        let redirectTransport = MockFastPathHTTPTransport()
+        redirectTransport.dataHandler = { _, _ in
+            throw HeadlessClientError.crossOriginRedirectRefused
+        }
+        let redirectClient = NativeFleetClient(
+            transport: redirectTransport,
+            cookieProvider: MockFastPathCookieProvider(header: "pocketagent_sid=ok"),
+            onDetectedServerKind: { profileID, kind in
+                recorder.record(profileID: profileID, kind: kind)
+            }
+        )
+
+        do {
+            _ = try await redirectClient.fetchHomeSnapshot(profile: unknownProfile)
+            XCTFail("Expected crossOriginRedirectRefused")
+        } catch let error as NativeFleetError {
+            XCTAssertEqual(error, .crossOriginRedirectRefused)
+        }
+        XCTAssertEqual(recorder.snapshot().count, 0)
+
+        // 401 and malformed 200 (missing "hosts" array) also must not persist any kind.
+        let unauthTransport = MockFastPathHTTPTransport()
+        unauthTransport.dataHandler = { request, _ in
+            (Data(), Self.makeHTTPResponse(url: request.url!, status: 401))
+        }
+        let unauthClient = NativeFleetClient(
+            transport: unauthTransport,
+            cookieProvider: MockFastPathCookieProvider(header: "pocketagent_sid=expired"),
+            onDetectedServerKind: { profileID, kind in
+                recorder.record(profileID: profileID, kind: kind)
+            }
+        )
+        do {
+            _ = try await unauthClient.fetchHomeSnapshot(profile: unknownProfile)
+            XCTFail("Expected unauthorized")
+        } catch let error as NativeFleetError {
+            XCTAssertEqual(error, .unauthorized)
+        }
+        XCTAssertEqual(recorder.snapshot().count, 0)
+
+        let malformedTransport = MockFastPathHTTPTransport()
+        malformedTransport.dataHandler = { request, _ in
+            let url = request.url!
+            switch url.path {
+            case "/api/hub/hosts":
+                return (Data(#"{"ok":true}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            default:
+                return (Data(#"{"projects":[],"sessions":[],"chats":[],"vaults":[]}"#.utf8), Self.makeHTTPResponse(url: url, status: 200))
+            }
+        }
+        let malformedClient = NativeFleetClient(
+            transport: malformedTransport,
+            cookieProvider: MockFastPathCookieProvider(header: "pocketagent_sid=ok"),
+            onDetectedServerKind: { profileID, kind in
+                recorder.record(profileID: profileID, kind: kind)
+            }
+        )
+        let snap = try await malformedClient.fetchHomeSnapshot(profile: unknownProfile)
+        XCTAssertTrue(snap.hosts.isEmpty)
+        XCTAssertEqual(recorder.snapshot().count, 0)
     }
 
     @MainActor

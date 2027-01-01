@@ -609,15 +609,21 @@ public final class NativeChatStore: ObservableObject {
     /// (PA-441 Part 4). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) stay unchanged.
     public var capturesPageDeltaEvents: Bool = false
 
-    /// Configures the Mac / wide-iPad native chat opt-in capabilities on this store.
-    /// - macOS (`MacSessionTabStore` with `enablesMacNativeChatOptIns: true` and `MacNativeChatView`)
-    ///   and regular-width iPad (`MacNativeChatView`) opt in (`enabled == true`).
-    /// - iPhone and compact iPad (`NativeChatView`) MUST opt out (`enabled == false`), including
-    ///   when reusing a pooled store after transitioning wide → compact, so ended sessions stay
-    ///   read-only with Send disabled and "Finished — tap Full View to resume".
-    public func setMacNativeChatOptIns(_ enabled: Bool) {
+    /// Configures the shared native chat opt-in capabilities on this store.
+    /// - `enabled`: toggles in-place resume, queued slash-command validation, per-turn
+    ///   changed files, `@` file mentions, and Page Watch `page_delta` events.
+    /// - `preservesStagedAttachmentsInMemory`: when `nil`, defaults to `enabled`. Pass
+    ///   `false` on single-store surfaces (iPhone / Global Search sheet where
+    ///   `usesSessionTabPool == false`) so normal chat switching never leaks staged
+    ///   attachments across chats via `promptQueueStore`, while pooled iPad and macOS
+    ///   tabs keep `true`.
+    public func setMacNativeChatOptIns(
+        _ enabled: Bool,
+        preservesStagedAttachmentsInMemory preserveAttachments: Bool? = nil
+    ) {
+        let resolvedPreserveAttachments = preserveAttachments ?? enabled
         let changed = supportsInPlaceResume != enabled
-            || preservesStagedAttachmentsInMemory != enabled
+            || preservesStagedAttachmentsInMemory != resolvedPreserveAttachments
             || validatesSlashCommandsOnQueuedEdit != enabled
             || tracksTurnChangedFiles != enabled
             || supportsFileMentions != enabled
@@ -625,7 +631,7 @@ public final class NativeChatStore: ObservableObject {
         guard changed else { return }
         objectWillChange.send()
         supportsInPlaceResume = enabled
-        preservesStagedAttachmentsInMemory = enabled
+        preservesStagedAttachmentsInMemory = resolvedPreserveAttachments
         validatesSlashCommandsOnQueuedEdit = enabled
         tracksTurnChangedFiles = enabled
         supportsFileMentions = enabled
@@ -682,6 +688,13 @@ public final class NativeChatStore: ObservableObject {
     public let promptQueueStore: NativePromptQueueStore
 
     public var onUnauthorized: (@MainActor () -> Void)?
+    /// Strictly memory-only visible note/selection context attached by Embedded Vault Chat (`PA-459`).
+    /// Never hidden — only set while visible context chips are active above the composer, and wiped
+    /// immediately on `clearAll()` / App Lock / logout / server switch.
+    @Published public var activeNotePromptContext: NativeNotePromptContext?
+    /// Optional hook invoked right after a prompt carrying `activeNotePromptContext` is sent so
+    /// one-shot selection chips can clear while preserving the current-note chip.
+    public var onDidSendWithNoteContext: (@MainActor () -> Void)?
     public var onRequiresFullView: (@MainActor (String) -> Void)?
     public var onApprovalHaptic: (@MainActor (NativeHapticStyle) -> Void)?
     /// Called when continuing a finished coding session or `.conversation` creates a fresh live session (PA-439).
@@ -1507,6 +1520,7 @@ public final class NativeChatStore: ObservableObject {
         pendingLaunchInitialPrompt = nil
         pendingJumpTarget = nil
         highlightedTimelineItemID = nil
+        activeNotePromptContext = nil
         isViewAttached = false
         activeProfile = nil
         target = nil
@@ -2025,7 +2039,8 @@ public final class NativeChatStore: ObservableObject {
 
     private func clearComposerAfterSuccessfulSend(
         sessionKey: NativePromptSessionKey?,
-        sentText: String
+        sentText: String,
+        didApplyNoteContext: Bool = false
     ) {
         if let sessionKey {
             promptQueueStore.clearDraft(for: sessionKey)
@@ -2038,6 +2053,9 @@ public final class NativeChatStore: ObservableObject {
         draftRecoveredBanner = false
         stagedAttachments = []
         pendingUploadedAttachmentIDs = []
+        if didApplyNoteContext {
+            onDidSendWithNoteContext?()
+        }
     }
 
     /// Clears retained pre-uploaded attachment IDs (strictly memory-only).
@@ -2245,7 +2263,14 @@ public final class NativeChatStore: ObservableObject {
         if launchPrompt == nil && (isSending || isResumingSession) {
             return
         }
-        let text = launchPrompt?.text ?? draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawText = launchPrompt?.text ?? draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appliedNoteContext: NativeNotePromptContext? = (launchPrompt == nil && activeNotePromptContext?.hasAnyActiveChip == true)
+            ? activeNotePromptContext
+            : nil
+        let text = appliedNoteContext != nil
+            ? NativeNotePromptContextFormatter.appendNoteContext(to: rawText, context: appliedNoteContext)
+            : rawText
+        let didApplyNoteContext = (appliedNoteContext != nil && text != rawText)
         let attachmentsToSend = launchPrompt == nil ? stagedAttachments : []
         let preUploadedIDs: [String] = {
             if let launch = launchPrompt {
@@ -2253,7 +2278,7 @@ public final class NativeChatStore: ObservableObject {
             }
             return pendingUploadedAttachmentIDs
         }()
-        guard !text.isEmpty || !attachmentsToSend.isEmpty || !preUploadedIDs.isEmpty else { return }
+        guard !rawText.isEmpty || !attachmentsToSend.isEmpty || !preUploadedIDs.isEmpty else { return }
 
         // If this is an ended coding session or saved conversation, verify resume eligibility
         // BEFORE uploading attachments so boot-resuming or unresumable chats fail fast cleanly.
@@ -2358,9 +2383,9 @@ public final class NativeChatStore: ObservableObject {
                     resumeFlightGuard.finish()
                     return
                 }
-                recordSentPromptHistory(text)
+                recordSentPromptHistory(rawText)
                 clearPendingLaunchPromptIfMatching(launchPrompt)
-                clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
 
                 let resolvedTitle = created.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? (descriptor.title ?? descriptor.agentDisplayName)
@@ -2414,7 +2439,7 @@ public final class NativeChatStore: ObservableObject {
                 isResumingSession = false
                 isSending = false
                 restoreFailedDraftInMemory(
-                    text: text,
+                    text: rawText,
                     attachments: attachmentsToSend,
                     uploadedAttachmentIDs: preUploadedIDs,
                     sessionKey: sessionKey,
@@ -2439,9 +2464,9 @@ public final class NativeChatStore: ObservableObject {
                         attachmentIDs: uploadedIDs
                     )
                     guard !isLocked, stateGeneration == capturedGen else { return }
-                    recordSentPromptHistory(text)
+                    recordSentPromptHistory(rawText)
                     clearPendingLaunchPromptIfMatching(launchPrompt)
-                    clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                    clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                     if let sessionKey {
                         promptQueueStore.applyPlannerQueueSnapshot(snapshot, for: sessionKey)
                         syncPublishedQueueFromStore()
@@ -2490,9 +2515,9 @@ public final class NativeChatStore: ObservableObject {
                             guard let self, !self.isLocked, self.stateGeneration == capturedGen else { break }
                             if !receivedAny {
                                 receivedAny = true
-                                self.recordSentPromptHistory(text)
+                                self.recordSentPromptHistory(rawText)
                                 self.clearPendingLaunchPromptIfMatching(launchPrompt)
-                                self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                                self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                                 self.isSending = false
                             }
                             self.applyEvent(event, source: .activeTurn)
@@ -2520,9 +2545,9 @@ public final class NativeChatStore: ObservableObject {
                     guard !self.isLocked, self.stateGeneration == capturedGen else { return }
                     if !didConfirmDelivery {
                         didConfirmDelivery = true
-                        self.recordSentPromptHistory(text)
+                        self.recordSentPromptHistory(rawText)
                         self.clearPendingLaunchPromptIfMatching(launchPrompt)
-                        self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                        self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                     }
                     self.finishAnyOpenStreamingMessage()
                     if self.pendingApprovals.isEmpty {
@@ -2544,9 +2569,9 @@ public final class NativeChatStore: ObservableObject {
                         attachmentIDs: uploadedIDs
                     ) {
                         guard !self.isLocked, self.stateGeneration == capturedGen else { return }
-                        self.recordSentPromptHistory(text)
+                        self.recordSentPromptHistory(rawText)
                         self.clearPendingLaunchPromptIfMatching(launchPrompt)
-                        self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                        self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                         if let sessionKey = self.activeSessionKey {
                             self.promptQueueStore.applyPlannerQueueSnapshot(snapshot, for: sessionKey)
                             self.syncPublishedQueueFromStore()
@@ -2556,7 +2581,7 @@ public final class NativeChatStore: ObservableObject {
                     } else {
                         guard !self.isLocked, self.stateGeneration == capturedGen else { return }
                         self.restoreFailedDraftInMemory(
-                            text: text,
+                            text: rawText,
                             attachments: attachmentsToSend,
                             uploadedAttachmentIDs: preUploadedIDs,
                             sessionKey: sessionKey,
@@ -2569,7 +2594,7 @@ public final class NativeChatStore: ObservableObject {
                     guard !self.isLocked, self.stateGeneration == capturedGen else { return }
                     if !didConfirmDelivery {
                         self.restoreFailedDraftInMemory(
-                            text: text,
+                            text: rawText,
                             attachments: attachmentsToSend,
                             uploadedAttachmentIDs: preUploadedIDs,
                             sessionKey: sessionKey,
@@ -2587,7 +2612,7 @@ public final class NativeChatStore: ObservableObject {
             guard let socket = structuredSocket else {
                 isSending = false
                 restoreFailedDraftInMemory(
-                    text: text,
+                    text: rawText,
                     attachments: attachmentsToSend,
                     uploadedAttachmentIDs: preUploadedIDs,
                     sessionKey: sessionKey,
@@ -2606,9 +2631,9 @@ public final class NativeChatStore: ObservableObject {
                let sessionKey {
                 do {
                     _ = try promptQueueStore.enqueueSessionLocalFollowUp(text, for: sessionKey)
-                    recordSentPromptHistory(text)
+                    recordSentPromptHistory(rawText)
                     clearPendingLaunchPromptIfMatching(launchPrompt)
-                    clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                    clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                     syncPublishedQueueFromStore()
                     isSending = false
                     return
@@ -2620,9 +2645,9 @@ public final class NativeChatStore: ObservableObject {
                 lastSubmittedCodingPromptText = text
                 try await socket.sendPrompt(text: text, attachmentIDs: uploadedIDs)
                 guard !isLocked, stateGeneration == capturedGen else { return }
-                recordSentPromptHistory(text)
+                recordSentPromptHistory(rawText)
                 clearPendingLaunchPromptIfMatching(launchPrompt)
-                clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: text)
+                clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                 isStreaming = true
                 isSending = false
             } catch {
@@ -2630,7 +2655,7 @@ public final class NativeChatStore: ObservableObject {
                 lastSubmittedCodingPromptText = nil
                 isSending = false
                 restoreFailedDraftInMemory(
-                    text: text,
+                    text: rawText,
                     attachments: attachmentsToSend,
                     uploadedAttachmentIDs: preUploadedIDs,
                     sessionKey: sessionKey,

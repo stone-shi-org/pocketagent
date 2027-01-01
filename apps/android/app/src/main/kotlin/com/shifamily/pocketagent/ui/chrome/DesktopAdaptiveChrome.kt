@@ -137,21 +137,25 @@ fun DesktopTooltipBox(
     } else {
         tooltipText
     }
-    TooltipBox(
-        positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
-        tooltip = {
-            PlainTooltip {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                )
-            }
-        },
-        state = rememberTooltipState(),
-        modifier = modifier,
-        content = content,
-    )
+    // Wrap TooltipBox in a root Box carrying `modifier` so ParentDataModifiers from callers
+    // (such as RowScope.weight, BoxScope.align, zIndex, offset, and onGloballyPositioned)
+    // always attach to the direct child of the parent layout container (`PA-454`).
+    Box(modifier = modifier) {
+        TooltipBox(
+            positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+            tooltip = {
+                PlainTooltip {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                    )
+                }
+            },
+            state = rememberTooltipState(),
+            content = content,
+        )
+    }
 }
 
 /** Material 3 right-click / long-press context menu with optional monospace keyboard shortcut hints. */

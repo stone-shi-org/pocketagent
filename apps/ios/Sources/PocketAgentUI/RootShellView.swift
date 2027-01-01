@@ -30,14 +30,13 @@ public struct RootShellView: View {
         service: SessionDiffAPIClient(cookieProvider: ZeroLoadSessionCookieProvider())
     )
     @StateObject private var fastPathRouter: FastPathRouter
-    @StateObject private var nativeHomeStore = NativeHomeStore(
-        service: NativeFleetClient(cookieProvider: ZeroLoadSessionCookieProvider())
-    )
-    /// Per-window session tab coordinator shared with macOS (PA-445).
+    @StateObject private var nativeHomeStore: NativeHomeStore
+    /// Per-window session tab coordinator shared with macOS (PA-445, PA-449).
     /// Owns bounded LRU pools for chats, PTY terminals, Notes vaults, annotations,
-    /// and document workspaces, plus idle fallback stores used on iPhone / compact iPad.
-    /// `enablesMacNativeChatOptIns` is `false` so iPhone and compact iPad (`NativeChatView`)
-    /// never opt into in-place resume; regular-width iPad (`MacNativeChatView`) opts in explicitly.
+    /// and document workspaces, plus idle fallback stores used on iPhone.
+    /// `IOSSharedChatHostView` (`MacNativeChatView`) enables shared chat opt-ins when
+    /// mounted, scoping `preservesStagedAttachmentsInMemory` strictly to `isManagedByTabPool`
+    /// so single-store iPhone chat switching never leaks staged attachments.
     @StateObject private var sessionTabStore = MacSessionTabStore(
         cookieProvider: ZeroLoadSessionCookieProvider(),
         offlineNotesCache: OfflineNotesStore.shared.cache,
@@ -288,6 +287,24 @@ public struct RootShellView: View {
                 startInWebView: launchRequest != nil,
                 defaultEnabled: FastPathRouter.defaultFastPathEnabled(
                     isPad: UIDevice.current.userInterfaceIdiom == .pad
+                )
+            )
+        )
+        let storeRef = store
+        _nativeHomeStore = StateObject(
+            wrappedValue: NativeHomeStore(
+                service: NativeFleetClient(
+                    cookieProvider: ZeroLoadSessionCookieProvider(),
+                    onDetectedServerKind: { [weak storeRef] profileID, kind in
+                        Task { @MainActor in
+                            guard let storeRef else { return }
+                            storeRef.updateProbeMetadata(id: profileID, kind: kind)
+                            SharedContainerCoordinator.shared.syncServers(
+                                profiles: storeRef.profiles,
+                                activeProfileID: storeRef.activeProfileID
+                            )
+                        }
+                    }
                 )
             )
         )
@@ -868,6 +885,7 @@ public struct RootShellView: View {
                                         globalSearchStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
+                                            NativeNotesTreePreferences.shared.wipeServer(serverID: activeProfile.id)
                                             OnDeviceSummaryManager.shared.clearAll()
                                             showingAttentionInbox = false
                                             showingMeetingRecorder = false
@@ -914,14 +932,24 @@ public struct RootShellView: View {
                                             Task { @MainActor in
                                                 await SharedContainerCoordinator.shared.syncSessionCookie(for: activeProfile)
                                                 await nativeHomeStore.refresh(for: activeProfile)
-                                                await usageStore.refresh(for: activeProfile, knownHosts: nativeHomeStore.hosts, silent: true)
+                                                let latestProfile = store.profile(id: activeProfile.id) ?? activeProfile
+                                                await usageStore.refresh(for: latestProfile, knownHosts: nativeHomeStore.hosts, silent: true)
                                                 await docWorkspacesStore.refreshWorkspaces(
-                                                    profile: activeProfile,
-                                                    hostID: activeProfile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
+                                                    profile: latestProfile,
+                                                    hostID: latestProfile.kind == .hub ? nativeHomeStore.selectedHostID : nil,
                                                     hostLabel: nativeHomeStore.selectedHostLabel
                                                 )
                                             }
                                         }
+                                    },
+                                    onNavStateSynced: { profileID, sourceOrigin, payload, isAuthenticated in
+                                        handleWebNavStateSynced(
+                                            profileID: profileID,
+                                            sourceOrigin: sourceOrigin,
+                                            payload: payload,
+                                            isAuthenticated: isAuthenticated,
+                                            currentActiveProfileID: activeProfile.id
+                                        )
                                     },
                                     onOpenWindow: { request in
                                         guard AppLockPolicy.allows(.windowCreation, isLocked: appLock.isLocked) else { return }
@@ -1230,6 +1258,7 @@ public struct RootShellView: View {
                             notesStore: nativeNotesStore,
                             noteEditorStore: noteEditorStore,
                             annotationsStore: annotationsStore,
+                            pendingPdfInkStore: sessionTabStore.pendingPdfInkStore,
                             docWorkspacesStore: docWorkspacesStore,
                             terminalStore: nativeTerminalStore,
                             pairedTerminalStore: pairedTerminalStore,
@@ -1242,7 +1271,8 @@ public struct RootShellView: View {
                             profile: activeProfile,
                             launcherService: workspaceLauncherService,
                             isMultiWindowSupported: isMultiWindowSupported,
-                            scrollMemory: UIDevice.current.userInterfaceIdiom == .pad ? chatScrollMemory : nil,
+                            isManagedByTabPool: usesSessionTabPool,
+                            scrollMemory: chatScrollMemory,
                             shouldKeepChatStreamOnDisappear: { targetID in
                                 let stillSelected = fastPathRouter.selectedTarget?.id == targetID
                                 let stillConnectedTab = usesSessionTabPool && sessionTabStore.state.isConnected(targetID)
@@ -1257,6 +1287,27 @@ public struct RootShellView: View {
                                     && !appLock.isLocked
                                     && fastPathRouter.shouldShowNativeSurface
                             },
+                            onDraftDidBecomeNonEmpty: usesSessionTabPool ? { tabID in
+                                _ = sessionTabStore.pinPreviewTab(id: tabID)
+                            } : nil,
+                            onSessionResumed: usesSessionTabPool ? { oldTargetID, newTarget, prompt, attachmentIDs in
+                                guard !appLock.isLocked else { return }
+                                chatScrollMemory.clear(targetID: oldTargetID)
+                                _ = sessionTabStore.replaceTabWithResumedSession(
+                                    oldTabID: oldTargetID,
+                                    newTarget: newTarget,
+                                    initialPrompt: prompt,
+                                    initialAttachmentIDs: attachmentIDs,
+                                    profileID: activeProfile.id,
+                                    profile: activeProfile
+                                )
+                                if let activeTarget = sessionTabStore.activeTarget {
+                                    fastPathRouter.selectNativeTarget(activeTarget)
+                                }
+                                Task { @MainActor in
+                                    await nativeHomeStore.refresh(for: activeProfile)
+                                }
+                            } : nil,
                             onOpenWebRoute: { hashRoute, reason in
                                 handoffFromFastPathToWebView(
                                     hashRoute: hashRoute,
@@ -1335,6 +1386,9 @@ public struct RootShellView: View {
                             },
                             onOpenVoiceMode: {
                                 openVoiceModeOverlay(for: activeProfile, triggerWebStart: !chromeStore.voice.voice.active)
+                            },
+                            onOpenMeetingRecorder: { hostID in
+                                openMeetingRecorderIfUnlocked(hostID: hostID)
                             },
                             onStartFlashcardStudy: { vaultID, vaultName, hostID, focusPath in
                                 openFlashcardStudyIfUnlocked(
@@ -2233,11 +2287,18 @@ public struct RootShellView: View {
                 NavigationStack {
                     switch target {
                     case .plannerChat, .codingSession, .conversation:
-                        NativeChatView(
+                        IOSSharedChatHostView(
                             chatStore: sessionTabStore.fallbackChatStore,
+                            usageStore: usageStore,
                             appLock: appLock,
+                            scrollMemory: chatScrollMemory,
                             profile: profile,
                             target: target,
+                            projects: nativeHomeStore.projects,
+                            isManagedByTabPool: false,
+                            isTabBarVisible: false,
+                            showsCompactNavigationChrome: true,
+                            shouldKeepStreamOnDisappear: { false },
                             onOpenFullWebView: { hashRoute in
                                 activeGlobalSearchTarget = nil
                                 handoffFromFastPathToWebView(
@@ -2255,11 +2316,67 @@ public struct RootShellView: View {
                             onOpenBrowser: { browserReq in
                                 openNativeBrowserIfUnlocked(browserReq)
                             },
+                            onOpenParentChat: { parentChatID in
+                                activeGlobalSearchTarget = .plannerChat(
+                                    chatID: parentChatID,
+                                    hostID: target.hostID,
+                                    title: "Parent Chat",
+                                    workspaceName: sessionTabStore.fallbackChatStore.plannerMetadata?.workspaceName
+                                )
+                            },
+                            onSessionStopped: {
+                                Task { @MainActor in
+                                    await nativeHomeStore.refresh(for: profile)
+                                }
+                            },
+                            onRequestNewSession: { hostID, cwd in
+                                activeGlobalSearchTarget = nil
+                                openNewSessionLauncherIfUnlocked(
+                                    kind: .codingSession,
+                                    hostID: hostID ?? nativeHomeStore.selectedHostID,
+                                    prefillCwd: cwd
+                                )
+                            },
+                            onSessionResumed: { oldTargetID, newTarget, prompt, attachmentIDs in
+                                guard !appLock.isLocked else { return }
+                                chatScrollMemory.clear(targetID: oldTargetID)
+                                sessionTabStore.fallbackChatStore.queueInitialPromptForLaunch(
+                                    prompt,
+                                    profileID: profile.id,
+                                    targetID: newTarget.id,
+                                    attachmentIDs: attachmentIDs
+                                )
+                                activeGlobalSearchTarget = newTarget
+                                Task { @MainActor in
+                                    await nativeHomeStore.refresh(for: profile)
+                                }
+                            },
                             onOpenVoiceMode: {
                                 activeGlobalSearchTarget = nil
                                 openVoiceModeOverlay(for: profile, triggerWebStart: !chromeStore.voice.voice.active)
+                            },
+                            onOpenMeetingRecorder: { hostID in
+                                activeGlobalSearchTarget = nil
+                                openMeetingRecorderIfUnlocked(hostID: hostID)
+                            },
+                            onShareRouteQR: { payload, serverName, badge in
+                                activeGlobalSearchTarget = nil
+                                openRouteHandoffQRIfUnlocked(
+                                    payload: payload,
+                                    serverName: serverName,
+                                    colorBadge: badge
+                                )
+                            },
+                            onToast: { toast in
+                                toastPresenter.show(toast, isLocked: appLock.isLocked)
+                            },
+                            onApprovalResolved: { _ in
+                                Task { @MainActor in
+                                    await nativeHomeStore.refresh(for: profile)
+                                }
                             }
                         )
+                        .id(target.id)
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
                                 Button("Done") {
@@ -2272,6 +2389,7 @@ public struct RootShellView: View {
                             notesStore: sessionTabStore.fallbackNotesStore,
                             editorStore: noteEditorStore,
                             annotationsStore: sessionTabStore.fallbackAnnotationsStore,
+                            pendingPdfInkStore: sessionTabStore.pendingPdfInkStore,
                             appLock: appLock,
                             profile: profile,
                             vaultID: vaultID,
@@ -2624,14 +2742,91 @@ public struct RootShellView: View {
             }
             sessionTabStore.handleNetworkPathChanged(isOnline: isOnline, profile: activeProfile)
             if isOnline, let profile = activeProfile {
-                browserStore.handleNetworkPathRecovered()
-                Task { @MainActor in
-                    await nativeHomeStore.refresh(for: profile)
-                }
+                handleNetworkPathRecovered(for: profile)
             }
         }
         .task {
             await handleRootInitialTask()
+        }
+        .task(id: unknownKindProbeTaskID) {
+            await reconcileUnknownServerKindIfNeeded()
+        }
+    }
+
+    private func handleWebNavStateSynced(
+        profileID: UUID,
+        sourceOrigin: Origin?,
+        payload: NavStateSyncPayload,
+        isAuthenticated: Bool,
+        currentActiveProfileID: UUID
+    ) {
+        guard let updatedKind = store.reconcileKindFromNavState(
+            id: profileID,
+            payload: payload,
+            isAuthenticated: isAuthenticated,
+            sourceOrigin: sourceOrigin
+        ) else {
+            return
+        }
+        SharedContainerCoordinator.shared.syncServers(
+            profiles: store.profiles,
+            activeProfileID: store.activeProfileID
+        )
+        if updatedKind == .hub,
+           !appLock.isLocked,
+           let refreshedProfile = store.profile(id: profileID),
+           refreshedProfile.id == currentActiveProfileID,
+           nativeHomeStore.hosts.isEmpty,
+           !nativeHomeStore.isLoading {
+            Task { @MainActor in
+                await nativeHomeStore.refresh(for: refreshedProfile)
+                await usageStore.refresh(
+                    for: refreshedProfile,
+                    knownHosts: nativeHomeStore.hosts,
+                    silent: true
+                )
+            }
+        }
+    }
+
+    private func handleNetworkPathRecovered(for profile: ServerProfile) {
+        browserStore.handleNetworkPathRecovered()
+        Task { @MainActor in
+            if profile.kind == .unknown {
+                await reconcileUnknownServerKindIfNeeded()
+            }
+            let currentProfile = store.profile(id: profile.id) ?? profile
+            await nativeHomeStore.refresh(for: currentProfile)
+        }
+    }
+
+    private var unknownKindProbeTaskID: String {
+        "\(activeProfile?.id.uuidString ?? "none")|\(activeProfile?.urlString ?? "")|\(activeProfile?.kind.rawValue ?? "none")|\(appLock.isLocked)"
+    }
+
+    /// PA-448: Lightweight background `HealthProbe` reconciliation whenever the active
+    /// profile has `ServerKind.unknown` (e.g. saved without pressing "Test Connection"
+    /// or migrated from an older install). Never blocks onboarding offline and skips all
+    /// network activity while App Lock is active.
+    private func reconcileUnknownServerKindIfNeeded() async {
+        guard !appLock.isLocked,
+              let profile = activeProfile,
+              profile.kind == .unknown else {
+            return
+        }
+        let probeClient = HealthProbeClient()
+        let result = await probeClient.probe(rawURLString: profile.urlString)
+        guard !Task.isCancelled, !appLock.isLocked else { return }
+        if case .success(let info) = result, info.kind != .unknown {
+            guard let current = store.profile(id: profile.id),
+                  current.urlString == profile.urlString else {
+                return
+            }
+            store.updateProbeMetadata(id: profile.id, kind: info.kind, version: info.version)
+            SharedContainerCoordinator.shared.syncServers(
+                profiles: store.profiles,
+                activeProfileID: store.activeProfileID
+            )
         }
     }
 
@@ -2640,6 +2835,8 @@ public struct RootShellView: View {
         MacSandboxedRichRenderer.shared.wipeAll()
         ChatPlatformQuickLook.cancelAndDismissAll(reason: reason)
         ChatPlatformFilePanels.wipeAllTemporaryFiles()
+        NativePdfInkPresenter.removeAllStagedFiles()
+        NotificationCenter.default.post(name: .pocketAgentNativeNotesSecurityWipe, object: nil)
     }
 
     private func handleRootInitialTask() async {
@@ -3130,6 +3327,7 @@ public struct RootShellView: View {
         remainingEmpty: Bool
     ) {
         if remainingEmpty {
+            NativeNotesTreePreferences.shared.wipeAll()
             dismissAllNativeSheets(clearInboxStore: true)
             attentionInboxStore.handleServerDeleted()
             fastPathRouter.handleServerDeleted(remainingEmpty: true)
@@ -3188,6 +3386,10 @@ public struct RootShellView: View {
             LiveActivityManager.shared.endAll(forServerURL: previousServerURL)
         }
         if let previousProfileID {
+            if previousProfileID == activeProfile?.id,
+               previousServerURL != activeProfile?.urlString {
+                NativeNotesTreePreferences.shared.wipeServer(serverID: previousProfileID)
+            }
             SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
             commandPaletteStore.handleServerSwitched(from: previousProfileID)
             KeepAwakeManager.shared.handleServerSwitched(from: previousProfileID)
@@ -4385,6 +4587,16 @@ public struct RootShellView: View {
             guard let resolved = DeepLinkRouter.resolve(rawRoute: rawRoute, context: context, hostID: hostID) else {
                 return
             }
+            if fastPathRouter.isFastPathEnabled,
+               let parsedNote = MacNotesPolicy.parseNotesHashRoute(resolved.hashRoute),
+               parsedNote.isDailyNoteQuery,
+               tryOpenNativeDailyNoteInFastPath(
+                   profile: profile,
+                   requestedVaultID: parsedNote.vaultID,
+                   requestedHostID: parsedNote.hostID ?? hostID
+               ) {
+                return
+            }
             dispatchResolvedRoute(
                 resolved,
                 profile: profile,
@@ -4414,6 +4626,14 @@ public struct RootShellView: View {
                 openVoiceModeOverlay(for: profile, hostID: hostID, triggerWebStart: true)
                 return
             }
+            if action == .openDailyNote,
+               tryOpenNativeDailyNoteInFastPath(
+                   profile: profile,
+                   requestedVaultID: nil,
+                   requestedHostID: hostID
+               ) {
+                return
+            }
             if action == .openAgents,
                fastPathRouter.isFastPathEnabled,
                AppLockPolicy.allowsMissionControlPresentation(isLocked: appLock.isLocked) {
@@ -4429,6 +4649,32 @@ public struct RootShellView: View {
                 notificationTag: notificationTag
             )
         }
+    }
+
+    /// PA-458: Routes `pocketagent://daily-note` (and `#/notes/<id>?date=today`) directly
+    /// into Native Notes when Fast-Path is enabled and a vault is known, instead of forcing WebView.
+    private func tryOpenNativeDailyNoteInFastPath(
+        profile: ServerProfile,
+        requestedVaultID: String?,
+        requestedHostID: String?
+    ) -> Bool {
+        let hints = SharedContainerCoordinator.shared.hintsStore.load(forProfileID: profile.id)
+        guard NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
+            isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+            isLocked: appLock.isLocked,
+            requestedVaultID: requestedVaultID,
+            requestedHostID: requestedHostID,
+            useSessionTabPool: usesSessionTabPool,
+            sessionTabStore: sessionTabStore,
+            fastPathRouter: fastPathRouter,
+            availableVaults: nativeHomeStore.vaults,
+            hints: hints,
+            isHub: profile.kind == .hub
+        ) != nil else {
+            return false
+        }
+        dismissAllNativeSheets(dismissVoiceMode: true)
+        return true
     }
 
     private func deepLinkContext(for profile: ServerProfile) -> DeepLinkContext {

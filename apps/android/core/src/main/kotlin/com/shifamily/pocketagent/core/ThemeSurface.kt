@@ -33,6 +33,7 @@ data class ThemeSurfaceRgb(
 
     companion object {
         val WHITE = ThemeSurfaceRgb(red = 0xFF, green = 0xFF, blue = 0xFF)
+        val DARK_SHELL = ThemeSurfaceRgb(red = 0x11, green = 0x13, blue = 0x18)
         val TERMINAL_DARK = ThemeSurfaceRgb(red = 0x0B, green = 0x0E, blue = 0x13)
     }
 }
@@ -62,6 +63,12 @@ data class ThemeSurfacePayload(
             surface = NativeThemeSurfaceKind.LIGHT,
             backgroundHex = "#ffffff",
             rgb = ThemeSurfaceRgb.WHITE,
+        )
+
+        val DEFAULT_DARK = ThemeSurfacePayload(
+            surface = NativeThemeSurfaceKind.DARK,
+            backgroundHex = "#111318",
+            rgb = ThemeSurfaceRgb.DARK_SHELL,
         )
 
         val DEFAULT_TERMINAL = ThemeSurfacePayload(

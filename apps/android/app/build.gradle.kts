@@ -107,6 +107,26 @@ kotlin {
   jvmToolchain(17)
 }
 
+// PA-451: Optional offline Mermaid/KaTeX renderer staging task (gitignored under
+// src/main/assets/rich-renderers/). Builds remain self-contained and succeed with
+// graceful monospaced source fallback when assets are not staged.
+val stageRichRenderers by tasks.registering(Exec::class) {
+  group = "pocketagent"
+  description = "Stages gitignored offline Mermaid/KaTeX assets from apps/web/node_modules if available."
+  workingDir = rootProject.projectDir
+  commandLine("bash", "scripts/stage-android-renderers.sh", "--if-available")
+}
+
+val shouldAutoStageRichRenderers =
+  providers.gradleProperty("pocketagent.stageRenderers").orNull?.equals("true", ignoreCase = true) == true ||
+    providers.environmentVariable("POCKETAGENT_STAGE_RENDERERS").orNull == "1"
+
+if (shouldAutoStageRichRenderers) {
+  tasks.named("preBuild").configure {
+    dependsOn(stageRichRenderers)
+  }
+}
+
 dependencies {
   implementation(project(":core"))
 

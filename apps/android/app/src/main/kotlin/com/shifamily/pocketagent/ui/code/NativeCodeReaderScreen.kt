@@ -72,6 +72,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -109,6 +110,8 @@ import com.shifamily.pocketagent.core.WorkspaceFileEntryKind
 import com.shifamily.pocketagent.core.WorkspaceFilePreviewResponseDto
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 private val CodeKeywordColor = Color(0xFFFF7B72)
@@ -181,7 +184,7 @@ fun FileBrowserToolbarButton(
     isLocked: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    tint: Color = PocketColors.Text,
+    tint: Color = LocalPocketColors.current.Text,
     contentDescriptionText: String = "Browse workspace files",
 ) {
     IconButton(
@@ -225,6 +228,11 @@ fun NativeCodeReaderScreen(
     onRequestSignIn: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     isEmbeddedInInspector: Boolean = false,
+    externalSelectedFilePath: String? = null,
+    externalSelectionToken: Long = 0L,
+    initialScrollIndex: Int = 0,
+    initialScrollOffset: Int = 0,
+    onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
     onSearchFocusChanged: ((Boolean) -> Unit)? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -239,7 +247,17 @@ fun NativeCodeReaderScreen(
     var feedback by remember(request.id) { mutableStateOf<CodeReaderFeedback?>(null) }
     var didScrollToInitialLine by remember(request.id) { mutableStateOf(false) }
 
-    val codeListState = rememberLazyListState()
+    val codeListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialScrollIndex.coerceAtLeast(0),
+        initialFirstVisibleItemScrollOffset = initialScrollOffset.coerceAtLeast(0),
+    )
+
+    LaunchedEffect(codeListState, onScrollPositionChanged) {
+        if (onScrollPositionChanged == null) return@LaunchedEffect
+        snapshotFlow { codeListState.firstVisibleItemIndex to codeListState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (idx, off) -> onScrollPositionChanged(idx, off) }
+    }
     val isShowingCodePaneOnCompact = !supportsDualPane && uiState.activeFilePath != null
 
     fun cleanupAndDismiss() {
@@ -291,20 +309,49 @@ fun NativeCodeReaderScreen(
             cleanupAndDismiss()
             return@LaunchedEffect
         }
-        val initialPath = request.initialPath?.trim()?.ifEmpty { null }
-        val initialDir = initialPath?.substringBeforeLast('/', missingDelimiterValue = "") ?: ""
-        fileBrowserStore.loadDirectory(
-            profile = profile,
-            source = request.source,
-            dirPath = initialDir,
-            forceRefresh = true,
-        )
-        if (initialPath != null) {
+        val currentState = fileBrowserStore.currentState
+        val alreadyWarm = isEmbeddedInInspector &&
+            (currentState.entries.isNotEmpty() || currentState.activeFilePath != null)
+        if (!alreadyWarm) {
+            val initialPath = request.initialPath?.trim()?.ifEmpty { null }
+            val initialDir = initialPath?.substringBeforeLast('/', missingDelimiterValue = "") ?: ""
+            fileBrowserStore.loadDirectory(
+                profile = profile,
+                source = request.source,
+                dirPath = initialDir,
+                forceRefresh = true,
+            )
+            if (initialPath != null) {
+                fileBrowserStore.openFile(
+                    profile = profile,
+                    source = request.source,
+                    filePath = initialPath,
+                    forceRefresh = true,
+                )
+            }
+        }
+    }
+
+    // Open externally requested file (e.g. clicking a Changed File in Inspector Info tab).
+    LaunchedEffect(externalSelectedFilePath, externalSelectionToken, request.id, profile?.id, isLocked) {
+        val targetPath = externalSelectedFilePath?.trim()?.removePrefix("./")
+        if (externalSelectionToken > 0L &&
+            !targetPath.isNullOrEmpty() &&
+            !isLocked &&
+            AppLockPolicy.allowsFileBrowserPresentation(isLocked = isLocked)
+        ) {
+            val dir = targetPath.substringBeforeLast('/', missingDelimiterValue = "")
+            fileBrowserStore.loadDirectory(
+                profile = profile,
+                source = request.source,
+                dirPath = dir,
+                forceRefresh = false,
+            )
             fileBrowserStore.openFile(
                 profile = profile,
                 source = request.source,
-                filePath = initialPath,
-                forceRefresh = true,
+                filePath = targetPath,
+                forceRefresh = false,
             )
         }
     }
@@ -328,10 +375,12 @@ fun NativeCodeReaderScreen(
         }
     }
 
-    DisposableEffect(request.id) {
+    DisposableEffect(request.id, isEmbeddedInInspector) {
         onDispose {
             onSearchFocusChanged?.invoke(false)
-            fileBrowserStore.clearAll()
+            if (!isEmbeddedInInspector) {
+                fileBrowserStore.clearAll()
+            }
         }
     }
 
@@ -410,7 +459,7 @@ fun NativeCodeReaderScreen(
     }
 
     Surface(
-        color = PocketColors.Elevated,
+        color = LocalPocketColors.current.Elevated,
         modifier = modifier
             .fillMaxSize()
             .then(
@@ -429,7 +478,7 @@ fun NativeCodeReaderScreen(
         } else {
             Column(modifier = Modifier.fillMaxSize()) {
                 // Top bar
-                Surface(color = PocketColors.Background) {
+                Surface(color = LocalPocketColors.current.Background) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -453,7 +502,7 @@ fun NativeCodeReaderScreen(
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                         contentDescription = "Back to file tree",
-                                        tint = PocketColors.Text,
+                                        tint = LocalPocketColors.current.Text,
                                     )
                                 }
                             } else {
@@ -486,13 +535,13 @@ fun NativeCodeReaderScreen(
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(18.dp),
                                             strokeWidth = 2.dp,
-                                            color = PocketColors.Accent,
+                                            color = LocalPocketColors.current.Accent,
                                         )
                                     } else {
                                         Icon(
                                             imageVector = Icons.Rounded.Refresh,
                                             contentDescription = "Refresh files",
-                                            tint = PocketColors.Text,
+                                            tint = LocalPocketColors.current.Text,
                                         )
                                     }
                                 }
@@ -513,7 +562,7 @@ fun NativeCodeReaderScreen(
                                         },
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = PocketColors.Text,
+                                        color = LocalPocketColors.current.Text,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false),
@@ -539,7 +588,7 @@ fun NativeCodeReaderScreen(
                                         text = subtitle,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -560,7 +609,7 @@ fun NativeCodeReaderScreen(
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Rounded.WrapText,
                                         contentDescription = if (wrapLines) "Disable line wrap" else "Enable line wrap",
-                                        tint = if (wrapLines) PocketColors.Accent else PocketColors.TextDim,
+                                        tint = if (wrapLines) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
                                     )
                                 }
                                 IconButton(
@@ -576,7 +625,7 @@ fun NativeCodeReaderScreen(
                                     Icon(
                                         imageVector = Icons.Rounded.ContentCopy,
                                         contentDescription = "Copy file contents",
-                                        tint = PocketColors.Text,
+                                        tint = LocalPocketColors.current.Text,
                                     )
                                 }
                             }
@@ -588,14 +637,14 @@ fun NativeCodeReaderScreen(
                                     Text(
                                         text = "Done",
                                         fontWeight = FontWeight.SemiBold,
-                                        color = PocketColors.Accent,
+                                        color = LocalPocketColors.current.Accent,
                                     )
                                 }
                             }
                         }
                     }
                 }
-                HorizontalDivider(color = PocketColors.Border)
+                HorizontalDivider(color = LocalPocketColors.current.Border)
 
                 // Feedback banner
                 val activeFeedback = feedback
@@ -606,7 +655,7 @@ fun NativeCodeReaderScreen(
                         is CodeReaderFeedback.Warning -> activeFeedback.message
                     }
                     Surface(
-                        color = if (isWarn) PocketColors.Warn.copy(alpha = 0.14f) else PocketColors.Accent.copy(alpha = 0.12f),
+                        color = if (isWarn) LocalPocketColors.current.Warn.copy(alpha = 0.14f) else LocalPocketColors.current.Accent.copy(alpha = 0.12f),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("codeReader.feedbackBanner"),
@@ -621,7 +670,7 @@ fun NativeCodeReaderScreen(
                             Text(
                                 text = msg,
                                 style = MaterialTheme.typography.labelMedium,
-                                color = if (isWarn) PocketColors.Warn else PocketColors.Accent,
+                                color = if (isWarn) LocalPocketColors.current.Warn else LocalPocketColors.current.Accent,
                                 modifier = Modifier.weight(1f),
                             )
                             IconButton(
@@ -631,7 +680,7 @@ fun NativeCodeReaderScreen(
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Dismiss message",
-                                    tint = PocketColors.TextDim,
+                                    tint = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.size(16.dp),
                                 )
                             }
@@ -670,9 +719,9 @@ fun NativeCodeReaderScreen(
                             modifier = Modifier
                                 .widthIn(min = 260.dp, max = 340.dp)
                                 .fillMaxHeight()
-                                .background(PocketColors.Background),
+                                .background(LocalPocketColors.current.Background),
                         )
-                        VerticalDivider(color = PocketColors.Border)
+                        VerticalDivider(color = LocalPocketColors.current.Border)
                         CodeViewerPane(
                             uiState = uiState,
                             canAskAgent = request.source.askAgentSessionId != null,
@@ -798,7 +847,7 @@ fun NativeCodeReaderScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .background(PocketColors.Background),
+                            .background(LocalPocketColors.current.Background),
                     )
                 }
             }
@@ -832,14 +881,14 @@ private fun FileTreePane(
                 Text(
                     text = "Search files by name…",
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
             },
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Rounded.Search,
                     contentDescription = null,
-                    tint = PocketColors.TextDim,
+                    tint = LocalPocketColors.current.TextDim,
                     modifier = Modifier.size(18.dp),
                 )
             },
@@ -848,14 +897,14 @@ private fun FileTreePane(
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                 } else if (uiState.searchQuery.isNotEmpty()) {
                     IconButton(onClick = { onQueryChanged("") }) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = "Clear search",
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -863,10 +912,10 @@ private fun FileTreePane(
             },
             shape = RoundedCornerShape(12.dp),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = PocketColors.Elevated,
-                unfocusedContainerColor = PocketColors.Elevated,
-                focusedBorderColor = PocketColors.Accent,
-                unfocusedBorderColor = PocketColors.Border,
+                focusedContainerColor = LocalPocketColors.current.Elevated,
+                unfocusedContainerColor = LocalPocketColors.current.Elevated,
+                focusedBorderColor = LocalPocketColors.current.Accent,
+                unfocusedBorderColor = LocalPocketColors.current.Border,
             ),
             modifier = Modifier
                 .fillMaxWidth()
@@ -894,7 +943,7 @@ private fun FileTreePane(
                         text = crumb.label,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (isLast) PocketColors.Text else PocketColors.Accent,
+                        color = if (isLast) LocalPocketColors.current.Text else LocalPocketColors.current.Accent,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .clickable(enabled = !isLast) { onSelectBreadcrumb(crumb) }
@@ -904,7 +953,7 @@ private fun FileTreePane(
                         Icon(
                             imageVector = Icons.Rounded.ChevronRight,
                             contentDescription = null,
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(14.dp),
                         )
                     }
@@ -914,19 +963,19 @@ private fun FileTreePane(
                     Text(
                         text = "Truncated",
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.Warn,
+                        color = LocalPocketColors.current.Warn,
                         modifier = Modifier
-                            .background(PocketColors.Warn.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
+                            .background(LocalPocketColors.current.Warn.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         } else if (uiState.isRecursiveIndexTruncated) {
             Text(
                 text = "Search index capped at server limit; some deep files may be omitted.",
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.Warn,
+                color = LocalPocketColors.current.Warn,
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
             )
         }
@@ -945,7 +994,7 @@ private fun FileTreePane(
 
             uiState.isLoadingDirectory && uiState.entries.isEmpty() && !isSearching -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = PocketColors.Accent)
+                    CircularProgressIndicator(color = LocalPocketColors.current.Accent)
                 }
             }
 
@@ -965,7 +1014,7 @@ private fun FileTreePane(
                                 "No files match \"${uiState.searchQuery.trim()}\"."
                             },
                             style = MaterialTheme.typography.bodyMedium,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                 } else {
@@ -993,7 +1042,7 @@ private fun FileTreePane(
                     Text(
                         text = "This directory is empty.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -1028,7 +1077,7 @@ private fun FileEntryRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(if (isSelected) PocketColors.Accent.copy(alpha = 0.10f) else Color.Transparent)
+            .background(if (isSelected) LocalPocketColors.current.Accent.copy(alpha = 0.10f) else Color.Transparent)
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp)
             .testTag("codeReader.entry.${entry.path}"),
@@ -1038,7 +1087,7 @@ private fun FileEntryRow(
         Icon(
             imageVector = if (isDir) Icons.Rounded.Folder else Icons.AutoMirrored.Rounded.InsertDriveFile,
             contentDescription = null,
-            tint = if (isDir) PocketColors.Accent else PocketColors.TextDim,
+            tint = if (isDir) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
             modifier = Modifier.size(19.dp),
         )
         Column(modifier = Modifier.weight(1f)) {
@@ -1046,7 +1095,7 @@ private fun FileEntryRow(
                 text = entry.name,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = if (isDir || isSelected) FontWeight.Medium else FontWeight.Normal,
-                color = if (isSelected) PocketColors.Accent else PocketColors.Text,
+                color = if (isSelected) LocalPocketColors.current.Accent else LocalPocketColors.current.Text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1055,7 +1104,7 @@ private fun FileEntryRow(
                     text = entry.parentDirectory,
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1066,14 +1115,14 @@ private fun FileEntryRow(
                 text = sizeText,
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
         }
         if (isDir) {
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(16.dp),
             )
         }
@@ -1147,7 +1196,7 @@ private fun CodeViewerPane(
 
             uiState.isLoadingFile && preview == null -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = PocketColors.Accent)
+                    CircularProgressIndicator(color = LocalPocketColors.current.Accent)
                 }
             }
 
@@ -1316,7 +1365,7 @@ private fun CodeViewerPane(
                                 Button(
                                     onClick = { onAskAgent(preview) },
                                     shape = RoundedCornerShape(10.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                                    colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent),
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                     modifier = Modifier
                                         .height(34.dp)
@@ -1366,7 +1415,7 @@ private fun CodeViewerPane(
                                 shape = RoundedCornerShape(10.dp),
                                 border = BorderStroke(
                                     1.dp,
-                                    if (expandContextRange) PocketColors.Accent else Color.White.copy(alpha = 0.22f),
+                                    if (expandContextRange) LocalPocketColors.current.Accent else Color.White.copy(alpha = 0.22f),
                                 ),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 modifier = Modifier
@@ -1447,13 +1496,13 @@ private fun ErrorPane(
             Icon(
                 imageVector = Icons.Rounded.WarningAmber,
                 contentDescription = null,
-                tint = if (dark) Color(0xFFFFD166) else PocketColors.Warn,
+                tint = if (dark) Color(0xFFFFD166) else LocalPocketColors.current.Warn,
                 modifier = Modifier.size(28.dp),
             )
             Text(
                 text = message,
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (dark) PocketColors.ConsoleText else PocketColors.Text,
+                color = if (dark) PocketColors.ConsoleText else LocalPocketColors.current.Text,
                 textAlign = TextAlign.Center,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1465,7 +1514,7 @@ private fun ErrorPane(
                 OutlinedButton(onClick = onRetry) {
                     Text(
                         text = "Retry",
-                        color = if (dark) PocketColors.ConsoleText else PocketColors.Text,
+                        color = if (dark) PocketColors.ConsoleText else LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -1483,13 +1532,13 @@ private fun LockedPlaceholder(message: String) {
             Icon(
                 imageVector = Icons.Rounded.Lock,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(32.dp),
             )
             Text(
                 text = message,
                 style = MaterialTheme.typography.bodyMedium,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
         }
     }

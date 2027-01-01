@@ -47,7 +47,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.shifamily.pocketagent.core.HealthProbeErrorKind
 import com.shifamily.pocketagent.core.HealthProbeFailure
-import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 
 /** Friendly offline, unreachable, or TLS error overlay with Retry & Switch Server actions. */
 @Composable
@@ -64,6 +64,7 @@ fun ConnectionBanner(
     offlineNotesCount: Int = 0,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LocalPocketColors.current
     val icon = when (failure.kind) {
         HealthProbeErrorKind.Offline -> Icons.Rounded.WifiOff
         HealthProbeErrorKind.LocalNetworkPermission -> Icons.Rounded.Radar
@@ -78,16 +79,16 @@ fun ConnectionBanner(
         HealthProbeErrorKind.TlsError,
         HealthProbeErrorKind.CrossOriginRedirect,
         is HealthProbeErrorKind.HttpStatus,
-        -> PocketColors.Danger
+        -> colors.Danger
 
-        HealthProbeErrorKind.LocalNetworkPermission -> PocketColors.Accent
-        else -> PocketColors.Warn
+        HealthProbeErrorKind.LocalNetworkPermission -> colors.Accent
+        else -> colors.Warn
     }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(PocketColors.Elevated)
+            .background(colors.Elevated)
             .testTag("connection.banner"),
         contentAlignment = Alignment.Center,
     ) {
@@ -100,8 +101,8 @@ fun ConnectionBanner(
         ) {
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = colors.Background,
+                border = BorderStroke(1.dp, colors.Border),
                 shadowElevation = 4.dp,
             ) {
                 Column(
@@ -114,7 +115,7 @@ fun ConnectionBanner(
                     Box(
                         modifier = Modifier
                             .size(60.dp)
-                            .background(iconTint.copy(alpha = 0.12f), CircleShape),
+                            .background(iconTint.copy(alpha = 0.14f), CircleShape),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -133,14 +134,14 @@ fun ConnectionBanner(
                             text = failure.title,
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
+                            color = colors.Text,
                             textAlign = TextAlign.Center,
                             modifier = Modifier.testTag("connection.errorTitle"),
                         )
                         Text(
                             text = failure.message,
                             style = MaterialTheme.typography.bodyMedium,
-                            color = PocketColors.TextDim,
+                            color = colors.TextDim,
                             textAlign = TextAlign.Center,
                         )
                     }
@@ -148,8 +149,8 @@ fun ConnectionBanner(
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp),
-                        color = PocketColors.Elevated,
-                        border = BorderStroke(1.dp, PocketColors.Border),
+                        color = colors.Elevated,
+                        border = BorderStroke(1.dp, colors.Border),
                     ) {
                         Column(
                             modifier = Modifier.padding(12.dp),
@@ -159,13 +160,13 @@ fun ConnectionBanner(
                                 text = serverName,
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
+                                color = colors.Text,
                             )
                             Text(
                                 text = serverUrl,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.TextDim,
+                                color = colors.TextDim,
                             )
                         }
                     }
@@ -175,7 +176,7 @@ fun ConnectionBanner(
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
-                            color = PocketColors.Warn.copy(alpha = 0.08f),
+                            color = colors.Warn.copy(alpha = if (colors.isDark) 0.14f else 0.08f),
                         ) {
                             Row(
                                 modifier = Modifier.padding(12.dp),
@@ -185,13 +186,13 @@ fun ConnectionBanner(
                                 Icon(
                                     imageVector = Icons.Rounded.Info,
                                     contentDescription = null,
-                                    tint = PocketColors.Warn,
+                                    tint = colors.Warn,
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Text(
                                     text = guidance,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = PocketColors.Text,
+                                    color = colors.Text,
                                 )
                             }
                         }
@@ -206,8 +207,8 @@ fun ConnectionBanner(
                                 onClick = onRequestLocalNetworkPermission,
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = PocketColors.Accent,
-                                    contentColor = PocketColors.OnAccent,
+                                    containerColor = colors.Accent,
+                                    contentColor = colors.OnAccent,
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -230,7 +231,7 @@ fun ConnectionBanner(
                             OutlinedButton(
                                 onClick = onOpenAppSettings,
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                border = BorderStroke(1.dp, colors.BorderStrong),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
@@ -239,11 +240,11 @@ fun ConnectionBanner(
                                 Icon(
                                     imageVector = Icons.Rounded.Settings,
                                     contentDescription = null,
-                                    tint = PocketColors.Text,
+                                    tint = colors.Text,
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Open App Settings", color = PocketColors.Text, fontWeight = FontWeight.Medium)
+                                Text("Open App Settings", color = colors.Text, fontWeight = FontWeight.Medium)
                             }
                         }
 
@@ -252,14 +253,14 @@ fun ConnectionBanner(
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (onRequestLocalNetworkPermission == null) {
-                                    PocketColors.Accent
+                                    colors.Accent
                                 } else {
-                                    PocketColors.Elevated
+                                    colors.Elevated
                                 },
                                 contentColor = if (onRequestLocalNetworkPermission == null) {
-                                    PocketColors.OnAccent
+                                    colors.OnAccent
                                 } else {
-                                    PocketColors.Text
+                                    colors.Text
                                 },
                             ),
                             modifier = Modifier
@@ -280,7 +281,7 @@ fun ConnectionBanner(
                             OutlinedButton(
                                 onClick = onOpenOfflineReader,
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                border = BorderStroke(1.dp, colors.Accent.copy(alpha = 0.55f)),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
@@ -289,7 +290,7 @@ fun ConnectionBanner(
                                 Icon(
                                     imageVector = Icons.Rounded.Book,
                                     contentDescription = null,
-                                    tint = PocketColors.Accent,
+                                    tint = colors.Accent,
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -299,7 +300,7 @@ fun ConnectionBanner(
                                     } else {
                                         "Open Offline Reader"
                                     },
-                                    color = PocketColors.Accent,
+                                    color = colors.Accent,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                             }
@@ -309,7 +310,7 @@ fun ConnectionBanner(
                             OutlinedButton(
                                 onClick = onQuickCapture,
                                 shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                border = BorderStroke(1.dp, colors.Accent.copy(alpha = 0.55f)),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(48.dp)
@@ -318,13 +319,13 @@ fun ConnectionBanner(
                                 Icon(
                                     imageVector = Icons.Rounded.AddCircleOutline,
                                     contentDescription = null,
-                                    tint = PocketColors.Accent,
+                                    tint = colors.Accent,
                                     modifier = Modifier.size(18.dp),
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = "Quick Capture (Offline)",
-                                    color = PocketColors.Accent,
+                                    color = colors.Accent,
                                     fontWeight = FontWeight.SemiBold,
                                 )
                             }
@@ -333,7 +334,7 @@ fun ConnectionBanner(
                         OutlinedButton(
                             onClick = onSwitchServer,
                             shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            border = BorderStroke(1.dp, colors.BorderStrong),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(48.dp)
@@ -342,11 +343,11 @@ fun ConnectionBanner(
                             Icon(
                                 imageVector = Icons.Rounded.Dns,
                                 contentDescription = null,
-                                tint = PocketColors.Text,
+                                tint = colors.Text,
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Switch Server", color = PocketColors.Text, fontWeight = FontWeight.Medium)
+                            Text("Switch Server", color = colors.Text, fontWeight = FontWeight.Medium)
                         }
                     }
                 }

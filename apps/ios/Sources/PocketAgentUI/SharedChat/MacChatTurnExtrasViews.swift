@@ -235,6 +235,7 @@ struct MacFileMentionPickerView: View {
     let files: [String]
     let selectedIndex: Int
     let isLoading: Bool
+    var maxListHeight: CGFloat = 220
     let onSelectIndex: (Int) -> Void
     let onPickFile: (String) -> Void
 
@@ -271,7 +272,7 @@ struct MacFileMentionPickerView: View {
                         }
                         .padding(6)
                     }
-                    .frame(maxHeight: 220)
+                    .frame(maxHeight: maxListHeight)
                     .onChange(of: selectedIndex) { _, newIdx in
                         guard newIdx >= 0, newIdx < files.count else { return }
                         proxy.scrollTo(files[newIdx])

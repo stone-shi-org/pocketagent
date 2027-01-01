@@ -6,625 +6,86 @@ import SwiftUI
 
 // MARK: - Shared Native macOS Markdown Renderer
 
-/// Rich SwiftUI Markdown renderer shared by `MacNoteReaderView` and `MacNoteEditorView`'s
-/// optional side-by-side preview (`PA-422`, mirrors iOS `PA-396` `NativeNoteMarkdownView`).
-///
-/// Renders:
-/// - Headings with deterministic anchor slugs (`ScrollViewReader` wikilink jumps)
-/// - GFM pipe tables with column alignment and horizontal scrolling
-/// - Dark `#0b0e13` syntax-tinted code cards reusing `CodeReaderSyntaxHighlighter` + 1-click Copy
-/// - Foldable Obsidian callouts (`> [!note|tip|warning|danger|important|question|quote|...]`)
-/// - Clickable `[[wikilinks]]` / `![[embeds]]` and `#tag` chips
-/// - Live tappable `- [ ]` / `- [x]` checkboxes wired to `POST .../tasks/toggle`
+/// Thin macOS wrapper around `SharedNoteMarkdownView` (`PA-456`), preserving
+/// backward-compatible call sites in `MacNoteReaderView`, `MacNoteEditorView`,
+/// `MacFlashcardStudyView`, and `MacOfflineReaderView`.
 public struct MacNoteMarkdownView: View {
     public let markdown: String
     public let inFlightCheckboxLines: Set<Int>
     public let isInteractiveCheckboxesEnabled: Bool
     public let isLocked: Bool
+    public let highlightedLine: Int?
+    public let highlightedHeadingID: String?
+    public let findQuery: String
+    public let activeFindMatch: NativeNoteReadFindMatch?
+    public let richContext: SharedNoteRichContext?
+    public let annotations: [NativeNoteAnnotation]
     public let onToggleCheckbox: ((Int) -> Void)?
     public let onTapWikilink: ((String) -> Void)?
     public let onTapTag: ((String) -> Void)?
-
-    @State private var collapsedCalloutIndices: Set<Int> = []
-    @State private var initializedCalloutIndices: Set<Int> = []
-    @State private var copiedCodeBlockIndex: Int?
+    public let onCopyRichSource: ((String, String) -> Void)?
+    public let onTapAnnotation: ((NativeNoteAnnotation) -> Void)?
+    public let onTranslateText: ((String) -> Void)?
+    public let onAskVaultAIText: ((String) -> Void)?
 
     public init(
         markdown: String,
         inFlightCheckboxLines: Set<Int> = [],
         isInteractiveCheckboxesEnabled: Bool = true,
         isLocked: Bool = false,
+        highlightedLine: Int? = nil,
+        highlightedHeadingID: String? = nil,
+        findQuery: String = "",
+        activeFindMatch: NativeNoteReadFindMatch? = nil,
+        richContext: SharedNoteRichContext? = nil,
+        annotations: [NativeNoteAnnotation] = [],
         onToggleCheckbox: ((Int) -> Void)? = nil,
         onTapWikilink: ((String) -> Void)? = nil,
-        onTapTag: ((String) -> Void)? = nil
+        onTapTag: ((String) -> Void)? = nil,
+        onCopyRichSource: ((String, String) -> Void)? = nil,
+        onTapAnnotation: ((NativeNoteAnnotation) -> Void)? = nil,
+        onTranslateText: ((String) -> Void)? = nil,
+        onAskVaultAIText: ((String) -> Void)? = nil
     ) {
         self.markdown = markdown
         self.inFlightCheckboxLines = inFlightCheckboxLines
         self.isInteractiveCheckboxesEnabled = isInteractiveCheckboxesEnabled
         self.isLocked = isLocked
+        self.highlightedLine = highlightedLine
+        self.highlightedHeadingID = highlightedHeadingID
+        self.findQuery = findQuery
+        self.activeFindMatch = activeFindMatch
+        self.richContext = richContext
+        self.annotations = annotations
         self.onToggleCheckbox = onToggleCheckbox
         self.onTapWikilink = onTapWikilink
         self.onTapTag = onTapTag
+        self.onCopyRichSource = onCopyRichSource
+        self.onTapAnnotation = onTapAnnotation
+        self.onTranslateText = onTranslateText
+        self.onAskVaultAIText = onAskVaultAIText
     }
 
     public var body: some View {
-        let parsed = NativeNoteMarkdownParser.parse(markdown)
-        VStack(alignment: .leading, spacing: 11) {
-            ForEach(Array(parsed.blocks.enumerated()), id: \.offset) { idx, block in
-                renderBlock(block, blockIndex: idx)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .onChange(of: isLocked) { _, locked in
-            if locked {
-                collapsedCalloutIndices.removeAll()
-                initializedCalloutIndices.removeAll()
-                copiedCodeBlockIndex = nil
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func renderBlock(_ block: NativeNoteMarkdownBlock, blockIndex: Int) -> some View {
-        switch block {
-        case .heading(let level, let text, let anchorSlug):
-            inlineMarkdownText(text)
-                .font(headingFont(for: level))
-                .foregroundStyle(.primary)
-                .textSelection(.enabled)
-                .padding(.top, level <= 2 ? 8 : 3)
-                .id(anchorSlug)
-
-        case .paragraph(let segments):
-            renderInlineSegments(segments, font: .body, baseColor: .primary)
-
-        case .codeBlock(let language, let code):
-            codeCard(language: language, code: code, blockIndex: blockIndex)
-
-        case .table(let headers, let alignments, let rows):
-            tableView(headers: headers, alignments: alignments, rows: rows)
-
-        case .callout(let kind, let title, let foldable, let initiallyCollapsed, let bodyLines):
-            calloutView(
-                kind: kind,
-                title: title,
-                foldable: foldable,
-                initiallyCollapsed: initiallyCollapsed,
-                bodyLines: bodyLines,
-                blockIndex: blockIndex
-            )
-
-        case .blockquote(let segments):
-            HStack(alignment: .top, spacing: 10) {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.accentColor.opacity(0.65))
-                    .frame(width: 3)
-                renderInlineSegments(segments, font: .body, baseColor: .secondary, italic: true)
-            }
-            .padding(.vertical, 2)
-
-        case .checklistItem(let line, _, let checked, let segments, let indentLevel):
-            checklistRow(
-                line: line,
-                checked: checked,
-                segments: segments,
-                indentLevel: indentLevel
-            )
-
-        case .bulletItem(let segments, let indentLevel):
-            HStack(alignment: .top, spacing: 8) {
-                Text("•")
-                    .font(.body.weight(.bold))
-                    .foregroundStyle(Color.accentColor)
-                renderInlineSegments(segments, font: .body, baseColor: .primary)
-            }
-            .padding(.leading, CGFloat(indentLevel) * 16)
-
-        case .numberedItem(let number, let segments, let indentLevel):
-            HStack(alignment: .top, spacing: 8) {
-                Text("\(number).")
-                    .font(.body.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(Color.accentColor)
-                    .frame(minWidth: 22, alignment: .trailing)
-                renderInlineSegments(segments, font: .body, baseColor: .primary)
-            }
-            .padding(.leading, CGFloat(indentLevel) * 16)
-
-        case .divider:
-            Divider().padding(.vertical, 4)
-        }
-    }
-
-    // MARK: - Inline Segments, Wikilinks & Tags
-
-    @ViewBuilder
-    private func renderInlineSegments(
-        _ segments: [NativeMarkdownInlineSegment],
-        font: Font,
-        baseColor: Color,
-        strikethrough: Bool = false,
-        italic: Bool = false
-    ) -> some View {
-        let hasInteractiveTokens = segments.contains { seg in
-            switch seg {
-            case .wikilink, .tag: return true
-            case .text: return false
-            }
-        }
-
-        if !hasInteractiveTokens {
-            let joined = segments.compactMap { seg -> String? in
-                if case .text(let s) = seg { return s }
-                return nil
-            }.joined()
-            styledMarkdownText(joined, font: font, color: baseColor, strikethrough: strikethrough, italic: italic)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-        } else {
-            let inlineText = combinedAttributedText(
-                from: segments,
-                baseColor: baseColor,
-                strikethrough: strikethrough,
-                italic: italic
-            )
-            let wikilinks: [(rawInner: String, displayText: String, isEmbed: Bool)] = segments.compactMap { seg in
-                if case .wikilink(let inner, let display, _, _, let isEmbed) = seg {
-                    return (inner, display, isEmbed)
-                }
-                return nil
-            }
-            let tags: [String] = segments.compactMap { seg in
-                if case .tag(let tag) = seg { return tag }
-                return nil
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(inlineText)
-                    .font(font)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-
-                if (!wikilinks.isEmpty && onTapWikilink != nil) || (!tags.isEmpty && onTapTag != nil) {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            if let onTapWikilink {
-                                ForEach(Array(wikilinks.enumerated()), id: \.offset) { _, link in
-                                    Button {
-                                        guard !isLocked else { return }
-                                        onTapWikilink(link.rawInner)
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: link.isEmbed ? "doc.on.doc" : "link")
-                                                .font(.caption2.weight(.semibold))
-                                            Text(link.displayText)
-                                                .font(.caption.weight(.medium))
-                                                .lineLimit(1)
-                                        }
-                                        .foregroundStyle(Color.accentColor)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Open \(link.displayText)")
-                                    .accessibilityIdentifier("macNotes.wikilink.\(link.displayText)")
-                                }
-                            }
-
-                            if let onTapTag {
-                                ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
-                                    Button {
-                                        guard !isLocked else { return }
-                                        onTapTag(tag)
-                                    } label: {
-                                        Text("#\(tag)")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, 2)
-                                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Filter notes by #\(tag)")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func combinedAttributedText(
-        from segments: [NativeMarkdownInlineSegment],
-        baseColor: Color,
-        strikethrough: Bool,
-        italic: Bool
-    ) -> AttributedString {
-        var result = AttributedString()
-        for segment in segments {
-            switch segment {
-            case .text(let raw):
-                var part = (try? AttributedString(
-                    markdown: raw,
-                    options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-                )) ?? AttributedString(raw)
-                part.foregroundColor = baseColor
-                if strikethrough { part.strikethroughStyle = .single }
-                if italic { part.inlinePresentationIntent = .emphasized }
-                result.append(part)
-
-            case .wikilink(_, let display, _, _, _):
-                var part = AttributedString(display)
-                part.foregroundColor = .accentColor
-                part.underlineStyle = .single
-                result.append(part)
-
-            case .tag(let tag):
-                var part = AttributedString("#\(tag)")
-                part.foregroundColor = Color.accentColor.opacity(0.85)
-                result.append(part)
-            }
-        }
-        return result
-    }
-
-    private func styledMarkdownText(
-        _ raw: String,
-        font: Font,
-        color: Color,
-        strikethrough: Bool,
-        italic: Bool
-    ) -> Text {
-        let base = inlineMarkdownText(raw)
-            .font(font)
-            .foregroundStyle(color)
-        if strikethrough && italic {
-            return base.strikethrough(true, color: color).italic()
-        } else if strikethrough {
-            return base.strikethrough(true, color: color)
-        } else if italic {
-            return base.italic()
-        }
-        return base
-    }
-
-    private func inlineMarkdownText(_ raw: String) -> Text {
-        if let attributed = try? AttributedString(
-            markdown: raw,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attributed)
-        }
-        return Text(raw)
-    }
-
-    // MARK: - Live Tappable Checkbox
-
-    private func checklistRow(
-        line: Int,
-        checked: Bool,
-        segments: [NativeMarkdownInlineSegment],
-        indentLevel: Int
-    ) -> some View {
-        let isBusy = inFlightCheckboxLines.contains(line)
-        return HStack(alignment: .top, spacing: 8) {
-            Button {
-                guard isInteractiveCheckboxesEnabled, !isLocked, !isBusy else { return }
-                onToggleCheckbox?(line)
-            } label: {
-                Group {
-                    if isBusy {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .frame(width: 18, height: 18)
-                    } else {
-                        Image(systemName: checked ? "checkmark.square.fill" : "square")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(checked ? Color.green : Color.secondary)
-                            .frame(width: 18, height: 18)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!isInteractiveCheckboxesEnabled || isLocked || isBusy || onToggleCheckbox == nil)
-            .accessibilityLabel("Task line \(line)")
-            .accessibilityValue(checked ? "Checked" : "Unchecked")
-            .accessibilityIdentifier("macNotes.checkbox.\(line)")
-
-            renderInlineSegments(
-                segments,
-                font: .body,
-                baseColor: checked ? .secondary : .primary,
-                strikethrough: checked
-            )
-        }
-        .padding(.leading, CGFloat(indentLevel) * 16)
-    }
-
-    // MARK: - Dark Syntax-Tinted Code Card (Reuses CodeReaderSyntaxHighlighter)
-
-    private func codeCard(language: String?, code: String, blockIndex: Int) -> some View {
-        let consoleBg = Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0)
-        let isCopied = copiedCodeBlockIndex == blockIndex
-
-        return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text((language?.isEmpty == false) ? language! : "code")
-                    .font(.caption2.monospaced().weight(.semibold))
-                    .foregroundStyle(Color.white.opacity(0.68))
-                Spacer()
-                Button {
-                    guard !isLocked else { return }
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    copiedCodeBlockIndex = blockIndex
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(1400))
-                        if copiedCodeBlockIndex == blockIndex {
-                            copiedCodeBlockIndex = nil
-                        }
-                    }
-                } label: {
-                    Label(isCopied ? "Copied" : "Copy", systemImage: isCopied ? "checkmark" : "doc.on.doc")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isCopied ? Color.green : Color.white.opacity(0.85))
-                }
-                .buttonStyle(.plain)
-                .help("Copy code block")
-                .accessibilityIdentifier("macNotes.copyCode.\(blockIndex)")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color.white.opacity(0.06))
-
-            ScrollView(.horizontal, showsIndicators: true) {
-                Text(syntaxTintedCode(code, language: language))
-                    .font(.system(size: 12.5, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(12)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(consoleBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+        SharedNoteMarkdownView(
+            markdown: markdown,
+            inFlightCheckboxLines: inFlightCheckboxLines,
+            isInteractiveCheckboxesEnabled: isInteractiveCheckboxesEnabled,
+            isLocked: isLocked,
+            highlightedLine: highlightedLine,
+            highlightedHeadingID: highlightedHeadingID,
+            findQuery: findQuery,
+            activeFindMatch: activeFindMatch,
+            richContext: richContext,
+            annotations: annotations,
+            onToggleCheckbox: onToggleCheckbox,
+            onTapWikilink: onTapWikilink,
+            onTapTag: onTapTag,
+            onTapAnnotation: onTapAnnotation,
+            onTranslateText: onTranslateText,
+            onAskVaultAIText: onAskVaultAIText,
+            onCopyRichSource: onCopyRichSource
         )
-    }
-
-    private func syntaxTintedCode(_ code: String, language: String?) -> AttributedString {
-        let lines = code.components(separatedBy: "\n")
-        var result = AttributedString()
-        for (index, line) in lines.enumerated() {
-            let tokens = CodeReaderSyntaxHighlighter.tokenizeLine(line, language: language)
-            if tokens.isEmpty {
-                var attr = AttributedString(line)
-                attr.foregroundColor = tokenColor(.plain)
-                result.append(attr)
-            } else {
-                for token in tokens {
-                    var attr = AttributedString(token.text)
-                    attr.foregroundColor = tokenColor(token.kind)
-                    result.append(attr)
-                }
-            }
-            if index + 1 < lines.count {
-                result.append(AttributedString("\n"))
-            }
-        }
-        return result
-    }
-
-    private func tokenColor(_ kind: NativeCodeTokenKind) -> Color {
-        switch kind {
-        case .plain: return Color(red: 0xE6 / 255.0, green: 0xEC / 255.0, blue: 0xF5 / 255.0)
-        case .keyword: return Color(red: 0xFF / 255.0, green: 0x7B / 255.0, blue: 0xB0 / 255.0)
-        case .string: return Color(red: 0xA5 / 255.0, green: 0xD6 / 255.0, blue: 0xFF / 255.0)
-        case .comment: return Color(red: 0x8B / 255.0, green: 0x99 / 255.0, blue: 0xAF / 255.0)
-        case .number: return Color(red: 0x79 / 255.0, green: 0xC0 / 255.0, blue: 0xFF / 255.0)
-        case .typeName: return Color(red: 0xFF / 255.0, green: 0xA6 / 255.0, blue: 0x57 / 255.0)
-        }
-    }
-
-    // MARK: - GFM Pipe Table
-
-    private func tableView(
-        headers: [[NativeMarkdownInlineSegment]],
-        alignments: [NativeMarkdownTableAlignment],
-        rows: [[[NativeMarkdownInlineSegment]]]
-    ) -> some View {
-        let columnCount = max(headers.count, rows.map(\.count).max() ?? 0)
-        let columnWidths: [CGFloat] = (0..<columnCount).map { col in
-            var maxChars = col < headers.count ? plainTextLength(headers[col]) : 0
-            for row in rows where col < row.count {
-                maxChars = max(maxChars, plainTextLength(row[col]))
-            }
-            return min(260, max(100, CGFloat(maxChars) * 8.0 + 28))
-        }
-        let totalWidth = columnWidths.reduce(0, +)
-
-        return ScrollView(.horizontal, showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .top, spacing: 0) {
-                    ForEach(Array(headers.enumerated()), id: \.offset) { col, cellSegments in
-                        let colWidth = col < columnWidths.count ? columnWidths[col] : 120
-                        renderInlineSegments(cellSegments, font: .caption.weight(.bold), baseColor: .primary)
-                            .frame(
-                                width: max(48, colWidth - 20),
-                                alignment: frameAlignment(for: col < alignments.count ? alignments[col] : .leading)
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                    }
-                }
-                .frame(width: totalWidth, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor))
-
-                Divider()
-
-                ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
-                    HStack(alignment: .top, spacing: 0) {
-                        ForEach(Array(row.enumerated()), id: \.offset) { col, cellSegments in
-                            let colWidth = col < columnWidths.count ? columnWidths[col] : 120
-                            renderInlineSegments(cellSegments, font: .callout, baseColor: .primary)
-                                .frame(
-                                    width: max(48, colWidth - 20),
-                                    alignment: frameAlignment(for: col < alignments.count ? alignments[col] : .leading)
-                                )
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                        }
-                    }
-                    .frame(width: totalWidth, alignment: .leading)
-                    .background(
-                        rowIdx.isMultiple(of: 2)
-                            ? Color(nsColor: .textBackgroundColor)
-                            : Color(nsColor: .controlBackgroundColor).opacity(0.45)
-                    )
-
-                    if rowIdx + 1 < rows.count {
-                        Divider()
-                    }
-                }
-            }
-            .frame(width: totalWidth, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-            )
-            .padding(.bottom, 2)
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .accessibilityIdentifier("macNotes.table")
-    }
-
-    private func plainTextLength(_ segments: [NativeMarkdownInlineSegment]) -> Int {
-        segments.reduce(0) { acc, seg in
-            switch seg {
-            case .text(let raw): return acc + raw.count
-            case .wikilink(_, let display, _, _, _): return acc + display.count
-            case .tag(let tag): return acc + tag.count + 1
-            }
-        }
-    }
-
-    private func frameAlignment(for alignment: NativeMarkdownTableAlignment) -> Alignment {
-        switch alignment {
-        case .leading: return .leading
-        case .center: return .center
-        case .trailing: return .trailing
-        }
-    }
-
-    // MARK: - Foldable Obsidian Callout Card
-
-    private func calloutView(
-        kind: String,
-        title: String,
-        foldable: Bool,
-        initiallyCollapsed: Bool,
-        bodyLines: [String],
-        blockIndex: Int
-    ) -> some View {
-        let style = calloutStyle(for: kind)
-        let isCollapsed: Bool = {
-            if initializedCalloutIndices.contains(blockIndex) {
-                return collapsedCalloutIndices.contains(blockIndex)
-            }
-            return initiallyCollapsed
-        }()
-
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                guard foldable else { return }
-                if !initializedCalloutIndices.contains(blockIndex) {
-                    initializedCalloutIndices.insert(blockIndex)
-                    if !initiallyCollapsed {
-                        collapsedCalloutIndices.insert(blockIndex)
-                    } else {
-                        collapsedCalloutIndices.remove(blockIndex)
-                    }
-                } else if collapsedCalloutIndices.contains(blockIndex) {
-                    collapsedCalloutIndices.remove(blockIndex)
-                } else {
-                    collapsedCalloutIndices.insert(blockIndex)
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: style.icon)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(style.tint)
-                    Text(title)
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    if foldable {
-                        Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if !isCollapsed && !bodyLines.isEmpty {
-                let joined = bodyLines.joined(separator: "\n")
-                renderInlineSegments(
-                    NativeNoteMarkdownParser.parseInlineSegments(joined),
-                    font: .callout,
-                    baseColor: .primary
-                )
-            }
-        }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(style.tint.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(style.tint)
-                .frame(width: 3)
-                .padding(.vertical, 6)
-                .padding(.leading, 4)
-        }
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(style.tint.opacity(0.24), lineWidth: 1)
-        )
-    }
-
-    private func calloutStyle(for kind: String) -> (icon: String, tint: Color) {
-        switch kind.lowercased() {
-        case "tip", "hint", "success", "check", "done":
-            return ("lightbulb.fill", .green)
-        case "warning", "caution", "attention":
-            return ("exclamationmark.triangle.fill", .orange)
-        case "danger", "error", "fail", "bug":
-            return ("xmark.octagon.fill", .red)
-        case "important", "abstract", "summary", "tldr":
-            return ("sparkles", .purple)
-        case "question", "help", "faq":
-            return ("questionmark.circle.fill", .orange)
-        case "quote", "cite":
-            return ("quote.opening", .secondary)
-        default:
-            return ("info.circle.fill", .accentColor)
-        }
-    }
-
-    private func headingFont(for level: Int) -> Font {
-        switch level {
-        case 1: return .title.weight(.bold)
-        case 2: return .title2.weight(.bold)
-        case 3: return .title3.weight(.semibold)
-        case 4: return .headline.weight(.semibold)
-        default: return .subheadline.weight(.bold)
-        }
     }
 }
 
@@ -642,6 +103,8 @@ public struct MacNoteReaderView: View {
     @ObservedObject var notesStore: NativeNotesBrowserStore
     @ObservedObject var editorStore: NativeNoteEditorStore
     @ObservedObject var annotationsStore: NativeAnnotationsStore
+    @ObservedObject var tier2Store: NativeNotesTier2Store
+    @ObservedObject var translateStore: NativeNoteTranslateStore
     @ObservedObject var bridgeController: MacShellWindowBridgeController
     @ObservedObject private var summaryManager = MacOnDeviceSummaryManager.shared
     @StateObject private var dictation = MacSpeechDictationController()
@@ -657,18 +120,37 @@ public struct MacNoteReaderView: View {
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let onTapTag: ((String) -> Void)?
     public let onAskVaultAI: ((String, String, String?) -> Void)?
+    public let onAskVaultAIWithContext: ((String?, NativeNoteSelectionContext?) -> Void)?
     public let onStartFlashcardStudy: (() -> Void)?
+    public let onSelectBreadcrumbFolder: ((String) -> Void)?
 
     @State private var showAnnotationsPanel: Bool = false
+    @State private var showBacklinksPanel: Bool = false
+    @State private var showOutlinePanel: Bool = false
+    @State private var activeOutlineHeadingID: String?
+    @State private var highlightedOutlineHeadingID: String?
+    @State private var outlineJumpNonce: UInt64 = 0
+    @State private var showFindBar: Bool = false
+    @State private var findQuery: String = ""
+    @State private var activeFindMatchIndex: Int = -1
+    @State private var findScrollNonce: UInt64 = 0
+    @State private var richCopyToast: String?
     @State private var dictationBaseText: String = ""
     @State private var pendingQuickEditDocument: NativeNoteDocument?
     @State private var showOnDeviceSummary: Bool = false
+    @State private var inspectingAnnotation: NativeNoteAnnotation?
+    @State private var showTranslateSheet: Bool = false
+    @State private var translateInitialText: String = ""
+    @State private var translateInitialContext: NativeNoteTranslateContext?
+    @State private var showVersionHistorySheet: Bool = false
 
     public init(
         appState: MacAppState,
         notesStore: NativeNotesBrowserStore,
         editorStore: NativeNoteEditorStore,
         annotationsStore: NativeAnnotationsStore,
+        tier2Store: NativeNotesTier2Store,
+        translateStore: NativeNoteTranslateStore,
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
         isOnline: Bool,
@@ -680,12 +162,16 @@ public struct MacNoteReaderView: View {
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil,
         onAskVaultAI: ((String, String, String?) -> Void)? = nil,
-        onStartFlashcardStudy: (() -> Void)? = nil
+        onAskVaultAIWithContext: ((String?, NativeNoteSelectionContext?) -> Void)? = nil,
+        onStartFlashcardStudy: (() -> Void)? = nil,
+        onSelectBreadcrumbFolder: ((String) -> Void)? = nil
     ) {
         self.appState = appState
         self.notesStore = notesStore
         self.editorStore = editorStore
         self.annotationsStore = annotationsStore
+        self.tier2Store = tier2Store
+        self.translateStore = translateStore
         self.bridgeController = bridgeController
         self._voiceRecorder = StateObject(
             wrappedValue: MacVoiceMemoRecorder(stagingStore: appState.voiceMemoStagingStore)
@@ -700,7 +186,9 @@ public struct MacNoteReaderView: View {
         self.onShareRouteQR = onShareRouteQR
         self.onTapTag = onTapTag
         self.onAskVaultAI = onAskVaultAI
+        self.onAskVaultAIWithContext = onAskVaultAIWithContext
         self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onSelectBreadcrumbFolder = onSelectBreadcrumbFolder
     }
 
     private var resolvedColorBadge: HostColorBadgeInfo? {
@@ -738,6 +226,13 @@ public struct MacNoteReaderView: View {
                         },
                         onOpenWikilinkFromPreview: { rawInner in
                             followWikilink(rawInner, from: doc)
+                        },
+                        onRequestTranslate: { selectedText, ctx in
+                            openTranslateSheet(text: selectedText, context: ctx, for: doc)
+                        },
+                        onRequestVersionHistory: {
+                            guard !appState.isLocked, !doc.isOfflineFallback else { return }
+                            showVersionHistorySheet = true
                         }
                     )
                 } else {
@@ -757,19 +252,40 @@ public struct MacNoteReaderView: View {
             }
         }
         .accessibilityIdentifier("macNotes.readerView")
-        .task(id: "\(profile.id.uuidString):\(notesStore.activeDocument?.id ?? ""):\(notesStore.activeDocument?.version ?? "")") {
+        .task(id: "\(profile.id.uuidString):\(notesStore.activeDocument?.id ?? ""):\(notesStore.activeDocument?.version ?? ""):\(isOnline)") {
             guard !appState.isLocked,
-                  let doc = notesStore.activeDocument,
-                  !doc.isOfflineFallback else {
+                  let doc = notesStore.activeDocument else {
                 annotationsStore.clearAll()
                 return
             }
-            await annotationsStore.load(
+            if doc.isOfflineFallback {
+                annotationsStore.clearAll()
+                await notesStore.loadEmbeddedNotes(for: doc, profile: profile, isOnline: false)
+                return
+            }
+            async let annTask: Void = annotationsStore.load(
                 profile: profile,
                 vaultID: doc.vaultID,
                 path: doc.path,
                 hostID: doc.hostID
             )
+            async let blTask: Void = notesStore.loadBacklinksAndLinks(
+                profile: profile,
+                notePath: doc.path,
+                isOnline: isOnline
+            )
+            async let embedTask: Void = notesStore.loadEmbeddedNotes(
+                for: doc,
+                profile: profile,
+                isOnline: isOnline
+            )
+            async let lessonTask: Void = tier2Store.loadLessonContext(
+                profile: profile,
+                vaultID: doc.vaultID,
+                hostID: doc.hostID,
+                notePath: doc.path
+            )
+            _ = await (annTask, blTask, embedTask, lessonTask)
         }
         .onAppear {
             dictation.onTranscriptUpdate = { recognized in
@@ -811,6 +327,124 @@ public struct MacNoteReaderView: View {
                 summaryManager.clearAll()
             }
         }
+        .sheet(item: Binding(
+            get: { appState.isLocked ? nil : inspectingAnnotation },
+            set: { inspectingAnnotation = appState.isLocked ? nil : $0 }
+        )) { ann in
+            if let doc = notesStore.activeDocument {
+                SharedNotesAnnotationInspectSheet(
+                    annotationsStore: annotationsStore,
+                    annotation: ann,
+                    document: doc,
+                    profile: profile,
+                    isLocked: appState.isLocked,
+                    onAskVaultAI: { promptText in
+                        inspectingAnnotation = nil
+                        if let onAskVaultAIWithContext {
+                            let sel = NativeNoteSelectionContext(
+                                notePath: doc.path,
+                                text: ann.quote.exact
+                            )
+                            onAskVaultAIWithContext(promptText, sel)
+                        } else {
+                            onAskVaultAI?(doc.vaultID, promptText, doc.hostID)
+                        }
+                    },
+                    onTranslateQuote: { quote in
+                        inspectingAnnotation = nil
+                        let ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                            markdown: doc.content,
+                            selectedText: quote,
+                            articleTitle: doc.title
+                        )
+                        openTranslateSheet(text: quote, context: ctx, for: doc)
+                    },
+                    onDismiss: { inspectingAnnotation = nil }
+                )
+                .frame(minWidth: 440, minHeight: 360)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { showTranslateSheet && !appState.isLocked },
+            set: {
+                showTranslateSheet = appState.isLocked ? false : $0
+                if !$0 {
+                    translateStore.clearAll()
+                }
+            }
+        )) {
+            SharedNotesTranslateSheet(
+                translateStore: translateStore,
+                annotationsStore: annotationsStore,
+                profile: profile,
+                document: notesStore.activeDocument,
+                initialText: translateInitialText,
+                initialContext: translateInitialContext,
+                isLocked: appState.isLocked,
+                isOnline: isOnline,
+                onDismiss: {
+                    showTranslateSheet = false
+                    translateStore.clearAll()
+                }
+            )
+            .frame(minWidth: 500, minHeight: 420)
+        }
+        .sheet(isPresented: Binding(
+            get: { showVersionHistorySheet && !appState.isLocked },
+            set: {
+                showVersionHistorySheet = appState.isLocked ? false : $0
+                if !$0 {
+                    tier2Store.clearVersionHistoryState()
+                }
+            }
+        )) {
+            if let doc = notesStore.activeDocument {
+                SharedNotesVersionHistorySheet(
+                    tier2Store: tier2Store,
+                    profile: profile,
+                    vaultID: doc.vaultID,
+                    vaultName: doc.vaultName ?? notesStore.activeVault?.name ?? doc.vaultID,
+                    hostID: doc.hostID,
+                    notePath: doc.path,
+                    isLocked: appState.isLocked,
+                    hasUnsavedLocalDraft: editorStore.matches(document: doc) && editorStore.hasUnsavedChanges,
+                    nativeDiffViewerBuilder: { compare, onCloseDiff in
+                        AnyView(
+                            MacVersionDiffHostView(
+                                appState: appState,
+                                compare: compare,
+                                vaultID: doc.vaultID,
+                                vaultName: doc.vaultName ?? notesStore.activeVault?.name ?? doc.vaultID,
+                                hostID: doc.hostID,
+                                profile: profile,
+                                onDismiss: onCloseDiff
+                            )
+                        )
+                    },
+                    onVersionRestored: { confirmedDiscardDraft in
+                        Task { @MainActor in
+                            await notesStore.openNote(
+                                profile: profile,
+                                path: doc.path,
+                                pushHistory: false,
+                                isOnline: isOnline
+                            )
+                            if let refreshed = notesStore.activeDocument,
+                               editorStore.matches(document: refreshed) {
+                                if !editorStore.hasUnsavedChanges || confirmedDiscardDraft {
+                                    editorStore.applyRemoteReload(document: refreshed)
+                                }
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        showVersionHistorySheet = false
+                        tier2Store.clearVersionHistoryState()
+                    }
+                )
+                .frame(minWidth: 560, minHeight: 460)
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacGoBackActiveWindow)) { _ in
             guard bridgeController.isKeyWindow,
                   !appState.isLocked,
@@ -819,6 +453,16 @@ public struct MacNoteReaderView: View {
                   notesStore.canNavigateBack else { return }
             Task { @MainActor in
                 await notesStore.navigateBack(profile: profile, isOnline: isOnline)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacGoForwardActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow,
+                  !appState.isLocked,
+                  notesStore.activeDocument != nil,
+                  !editorStore.isEditing,
+                  notesStore.canNavigateForward else { return }
+            Task { @MainActor in
+                await notesStore.navigateForward(profile: profile, isOnline: isOnline)
             }
         }
         .onChange(of: appState.isLocked) { _, locked in
@@ -953,7 +597,20 @@ public struct MacNoteReaderView: View {
         dictationBaseText = ""
         pendingQuickEditDocument = nil
         showAnnotationsPanel = false
+        showBacklinksPanel = false
+        showOutlinePanel = false
+        activeOutlineHeadingID = nil
+        highlightedOutlineHeadingID = nil
+        showFindBar = false
+        findQuery = ""
+        activeFindMatchIndex = -1
+        richCopyToast = nil
         showOnDeviceSummary = false
+        inspectingAnnotation = nil
+        showTranslateSheet = false
+        translateInitialText = ""
+        translateInitialContext = nil
+        showVersionHistorySheet = false
         summaryManager.clearAll()
         if isEmbeddedInShell {
             bridgeController.clearNoteReaderSurfaceActions()
@@ -968,20 +625,97 @@ public struct MacNoteReaderView: View {
             isLocked: appState.isLocked,
             isAuthenticated: appState.isAuthenticated
         )
+        let parsedRich = NativeNoteRichDocumentParser.parse(doc.content)
+        let outlineHeadings = NativeNoteOutlineExtractor.extract(
+            from: doc.content,
+            richDocument: parsedRich
+        )
+        let readFindMatches = showFindBar
+            ? NativeNoteFindEngine.findReadModeMatches(in: parsedRich, query: findQuery)
+            : []
+        let clampedFindIdx = (activeFindMatchIndex >= 0 && activeFindMatchIndex < readFindMatches.count)
+            ? activeFindMatchIndex
+            : (readFindMatches.isEmpty ? -1 : 0)
+        let activeReadMatch = clampedFindIdx >= 0 ? readFindMatches[clampedFindIdx] : nil
+
         return VStack(spacing: 0) {
             if !isEmbeddedInShell {
-                documentHeaderBar(doc)
+                documentHeaderBar(doc, outlineCount: outlineHeadings.count)
                 Divider()
+            }
+
+            if showFindBar {
+                SharedNotesFindBar(
+                    query: $findQuery,
+                    matchCount: readFindMatches.count,
+                    activeMatchIndex: clampedFindIdx,
+                    isLocked: appState.isLocked,
+                    onNext: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: readFindMatches.count,
+                            delta: 1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onPrevious: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: readFindMatches.count,
+                            delta: -1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onClose: {
+                        showFindBar = false
+                        findQuery = ""
+                        activeFindMatchIndex = -1
+                    }
+                )
             }
 
             GeometryReader { proxy in
                 let dockAnnotationsSide = showAnnotationsPanel && proxy.size.width >= 760
+                let dockOutlineSide = showOutlinePanel && !dockAnnotationsSide && proxy.size.width >= 760
+                let dockBacklinksSide = showBacklinksPanel && !dockAnnotationsSide && !dockOutlineSide && proxy.size.width >= 760
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
                         ScrollViewReader { scrollProxy in
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 14) {
+                                    // Back / Forward history + clickable folder/note breadcrumbs (PA-457)
+                                    SharedNotesBreadcrumbBar(
+                                        vaultName: doc.vaultName ?? notesStore.activeVault?.name,
+                                        notePath: doc.path,
+                                        canGoBack: notesStore.canNavigateBack,
+                                        canGoForward: notesStore.canNavigateForward,
+                                        isLocked: appState.isLocked,
+                                        onBack: {
+                                            Task { @MainActor in
+                                                await notesStore.navigateBack(profile: profile, isOnline: isOnline)
+                                            }
+                                        },
+                                        onForward: {
+                                            Task { @MainActor in
+                                                await notesStore.navigateForward(profile: profile, isOnline: isOnline)
+                                            }
+                                        },
+                                        onSelectFolder: { folderPath in
+                                            onSelectBreadcrumbFolder?(folderPath)
+                                        }
+                                    )
+
                                     bannersSection(for: doc)
+
+                                    if let toast = richCopyToast {
+                                        SharedNotesBannerCard(
+                                            icon: "checkmark.circle.fill",
+                                            tint: .green,
+                                            message: toast,
+                                            identifier: "macNotes.copyToastBanner",
+                                            onDismiss: { richCopyToast = nil }
+                                        )
+                                    }
 
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(doc.title)
@@ -1018,19 +752,39 @@ public struct MacNoteReaderView: View {
                                             }
                                             if isEmbeddedInShell {
                                                 Spacer(minLength: 4)
-                                                if notesStore.canNavigateBack {
-                                                    Button("Back") {
-                                                        guard !appState.isLocked else { return }
-                                                        Task { @MainActor in
-                                                            await notesStore.navigateBack(profile: profile, isOnline: isOnline)
+                                                Button {
+                                                    guard !appState.isLocked else { return }
+                                                    showFindBar.toggle()
+                                                    if !showFindBar {
+                                                        findQuery = ""
+                                                        activeFindMatchIndex = -1
+                                                    }
+                                                } label: {
+                                                    Label("Find", systemImage: "magnifyingglass")
+                                                        .font(.caption.weight(.medium))
+                                                        .foregroundStyle(showFindBar ? Color.accentColor : .secondary)
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .keyboardShortcut("f", modifiers: [.command])
+                                                .help("Find in note (⌘F)")
+                                                .accessibilityIdentifier("macNotes.findButton")
+
+                                                SharedNotesOutlineTriggerButton(
+                                                    headingCount: outlineHeadings.count,
+                                                    isActive: showOutlinePanel,
+                                                    isLocked: appState.isLocked,
+                                                    action: {
+                                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                                            showOutlinePanel.toggle()
+                                                            if showOutlinePanel {
+                                                                showBacklinksPanel = false
+                                                                showAnnotationsPanel = false
+                                                            }
                                                         }
                                                     }
-                                                    .buttonStyle(.borderless)
-                                                    .font(.caption.weight(.medium))
-                                                    .foregroundStyle(.secondary)
-                                                    .help("Back to previous note (⌘[)")
-                                                    .accessibilityIdentifier("macNotes.backButton")
-                                                }
+                                                )
+                                                .keyboardShortcut("o", modifiers: [.command, .shift])
+
                                                 if canEdit {
                                                     Button("Quick Edit") {
                                                         guard !appState.isLocked else { return }
@@ -1049,6 +803,7 @@ public struct MacNoteReaderView: View {
                                                 }
                                                 Button {
                                                     showAnnotationsPanel.toggle()
+                                                    if showAnnotationsPanel { showOutlinePanel = false }
                                                 } label: {
                                                     Text(annotationsStore.annotations.isEmpty
                                                         ? "Annotations"
@@ -1060,6 +815,58 @@ public struct MacNoteReaderView: View {
                                                 .keyboardShortcut("a", modifiers: [.command, .shift])
                                                 .help("Toggle Annotations panel (⌘⇧A)")
                                                 .accessibilityIdentifier("macNotes.toggleAnnotationsButton")
+
+                                                if !doc.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(doc.path) {
+                                                    Button {
+                                                        let defaultPassage = String(
+                                                            doc.content
+                                                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                                                .prefix(500)
+                                                        )
+                                                        openTranslateSheet(
+                                                            text: defaultPassage,
+                                                            context: NativeNoteTranslateContext(articleTitle: doc.title),
+                                                            for: doc
+                                                        )
+                                                    } label: {
+                                                        Label("Translate", systemImage: "globe")
+                                                            .font(.caption.weight(.medium))
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                    .buttonStyle(.borderless)
+                                                    .disabled(appState.isLocked || !isOnline)
+                                                    .help("Fast AI Translate passage or note")
+                                                    .accessibilityIdentifier("macNotes.translateButton")
+
+                                                    Button {
+                                                        guard !appState.isLocked else { return }
+                                                        showVersionHistorySheet = true
+                                                    } label: {
+                                                        Label("History", systemImage: "clock.arrow.circlepath")
+                                                            .font(.caption.weight(.medium))
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                    .buttonStyle(.borderless)
+                                                    .disabled(appState.isLocked || !isOnline)
+                                                    .help("File Version History & Restore")
+                                                    .accessibilityIdentifier("macNotes.versionHistoryButton")
+
+                                                    SharedNotesBacklinksTriggerButton(
+                                                        linkedCount: notesStore.backlinksSnapshot?.linkedCount ?? 0,
+                                                        unlinkedCount: notesStore.backlinksSnapshot?.unlinkedCount ?? 0,
+                                                        outgoingCount: notesStore.localLinksSnapshot?.outgoingCount ?? 0,
+                                                        isLoading: notesStore.isLoadingBacklinks,
+                                                        isActive: showBacklinksPanel,
+                                                        isLocked: appState.isLocked,
+                                                        action: {
+                                                            withAnimation(.easeInOut(duration: 0.16)) {
+                                                                showBacklinksPanel.toggle()
+                                                                if showBacklinksPanel { showOutlinePanel = false }
+                                                            }
+                                                        }
+                                                    )
+                                                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                                                }
                                             }
                                         }
                                     }
@@ -1068,12 +875,89 @@ public struct MacNoteReaderView: View {
                                         frontmatterStrip(doc.frontmatter)
                                     }
 
+                                    if tier2Store.matchesLessonContext(vaultID: doc.vaultID, path: doc.path),
+                                       let lessonCtx = tier2Store.lessonContext,
+                                       lessonCtx.shouldShowLessonHeaderStrip {
+                                        SharedNotesLessonHeaderStrip(
+                                            context: lessonCtx,
+                                            isUpdatingMastery: tier2Store.isUpdatingMastery,
+                                            conflictMessage: tier2Store.masteryConflictMessage,
+                                            errorMessage: tier2Store.masteryErrorMessage,
+                                            isLocked: appState.isLocked,
+                                            isOnline: isOnline && !doc.isOfflineFallback,
+                                            onSelectMastery: { level in
+                                                Task { @MainActor in
+                                                    let outcome = await tier2Store.updateMastery(
+                                                        profile: profile,
+                                                        vaultID: doc.vaultID,
+                                                        hostID: doc.hostID,
+                                                        notePath: doc.path,
+                                                        mastery: level,
+                                                        baseVersion: doc.version
+                                                    )
+                                                    if case .updated(let res) = outcome {
+                                                        notesStore.applyMasteryUpdate(
+                                                            vaultID: doc.vaultID,
+                                                            hostID: doc.hostID,
+                                                            path: doc.path,
+                                                            version: res.version,
+                                                            mastery: res.mastery,
+                                                            lastReviewed: res.lastReviewed,
+                                                            nextReview: res.nextReview,
+                                                            profile: profile
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            onNavigateNote: { targetPath in
+                                                Task { @MainActor in
+                                                    await notesStore.openNote(
+                                                        profile: profile,
+                                                        path: targetPath,
+                                                        pushHistory: true,
+                                                        isOnline: isOnline
+                                                    )
+                                                }
+                                            },
+                                            onStartStudy: onStartFlashcardStudy
+                                        )
+                                    }
+
                                     MacNoteMarkdownView(
                                         markdown: doc.content,
                                         inFlightCheckboxLines: notesStore.inFlightCheckboxLines,
                                         isInteractiveCheckboxesEnabled: !appState.isLocked
                                             && !NativeNotesPathPolicy.isForbiddenSystemPath(doc.path),
                                         isLocked: appState.isLocked,
+                                        highlightedLine: notesStore.activeScrollTargetLine,
+                                        highlightedHeadingID: highlightedOutlineHeadingID,
+                                        findQuery: showFindBar ? findQuery : "",
+                                        activeFindMatch: activeReadMatch,
+                                        richContext: SharedNoteRichContext(
+                                            profile: profile,
+                                            cookieProvider: appState.cookieProvider,
+                                            vaultID: doc.vaultID,
+                                            hostID: doc.hostID,
+                                            sourcePath: doc.path,
+                                            entries: notesStore.entries,
+                                            aliasesByPath: notesStore.aliasesByPath,
+                                            embeddedNoteContents: notesStore.embeddedNoteContents,
+                                            failedEmbeddedNotePaths: notesStore.failedEmbeddedNotePaths,
+                                            isTreeTruncated: notesStore.isTreeTruncated,
+                                            isOnline: isOnline,
+                                            onNavigateEmbeddedNote: { targetPath, heading in
+                                                Task { @MainActor in
+                                                    await notesStore.openNote(
+                                                        profile: profile,
+                                                        path: targetPath,
+                                                        headingAnchor: heading,
+                                                        pushHistory: true,
+                                                        isOnline: isOnline
+                                                    )
+                                                }
+                                            }
+                                        ),
+                                        annotations: annotationsStore.annotations,
                                         onToggleCheckbox: { line in
                                             Task { @MainActor in
                                                 _ = await notesStore.toggleCheckbox(line: line, profile: profile)
@@ -1082,7 +966,32 @@ public struct MacNoteReaderView: View {
                                         onTapWikilink: { rawInner in
                                             followWikilink(rawInner, from: doc)
                                         },
-                                        onTapTag: onTapTag
+                                        onTapTag: onTapTag,
+                                        onCopyRichSource: { source, message in
+                                            NotesPlatform.copyToPasteboard(source, isLocked: appState.isLocked)
+                                            richCopyToast = message
+                                            Task { @MainActor in
+                                                try? await Task.sleep(for: .milliseconds(1600))
+                                                if richCopyToast == message {
+                                                    richCopyToast = nil
+                                                }
+                                            }
+                                        },
+                                        onTapAnnotation: { ann in
+                                            guard !appState.isLocked else { return }
+                                            inspectingAnnotation = ann
+                                        },
+                                        onTranslateText: { text in
+                                            let ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                                                markdown: doc.content,
+                                                selectedText: text,
+                                                articleTitle: doc.title
+                                            )
+                                            openTranslateSheet(text: text, context: ctx, for: doc)
+                                        },
+                                        onAskVaultAIText: { text in
+                                            handleAskVaultAIFromPassage(text, in: doc)
+                                        }
                                     )
                                     .padding(20)
                                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1090,6 +999,26 @@ public struct MacNoteReaderView: View {
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                                             .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
                                     )
+
+                                    if showOutlinePanel && !dockOutlineSide {
+                                        outlinePanelView(headings: outlineHeadings)
+                                            .frame(minHeight: 180, maxHeight: 320)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                                            )
+                                    }
+
+                                    if showBacklinksPanel && !dockBacklinksSide {
+                                        backlinksPanelView(for: doc)
+                                            .frame(minHeight: 220, maxHeight: 360)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                                            )
+                                    }
 
                                     if showAnnotationsPanel && !dockAnnotationsSide {
                                         annotationsPanelView(for: doc, isSidePanel: false)
@@ -1104,7 +1033,9 @@ public struct MacNoteReaderView: View {
                                             tabID: "note:\(doc.vaultID):\(doc.hostID ?? "local"):\(doc.path)",
                                             initialScrollState: initialScrollState,
                                             isContentReady: !notesStore.isLoadingNote,
-                                            hasActiveJumpTarget: notesStore.activeHeadingAnchor != nil,
+                                            hasActiveJumpTarget: notesStore.activeHeadingAnchor != nil
+                                                || notesStore.activeScrollTargetLine != nil
+                                                || activeOutlineHeadingID != nil,
                                             onScrollStateChanged: { next in
                                                 onScrollStateChanged?(next)
                                             }
@@ -1116,8 +1047,51 @@ public struct MacNoteReaderView: View {
                             .background(Color(nsColor: .windowBackgroundColor))
                             .onChange(of: notesStore.activeHeadingAnchor) { _, newAnchor in
                                 if let anchor = newAnchor {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        scrollProxy.scrollTo(anchor, anchor: .top)
+                                    if let idx = parsedRich.blockIndex(forAnchorSlug: anchor) {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            scrollProxy.scrollTo("note-block-\(idx)", anchor: .top)
+                                        }
+                                    } else {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            scrollProxy.scrollTo(anchor, anchor: .top)
+                                        }
+                                    }
+                                }
+                            }
+                            .onChange(of: notesStore.scrollTargetNonce) { _, _ in
+                                scrollToTargetLineIfNeeded(doc: doc, proxy: scrollProxy)
+                            }
+                            .onChange(of: doc.id) { _, _ in
+                                findQuery = ""
+                                activeFindMatchIndex = -1
+                                showFindBar = false
+                                activeOutlineHeadingID = nil
+                                highlightedOutlineHeadingID = nil
+                                scrollToTargetLineIfNeeded(doc: doc, proxy: scrollProxy)
+                            }
+                            .onChange(of: outlineJumpNonce) { _, _ in
+                                guard let targetID = activeOutlineHeadingID else { return }
+                                let targetBlock = parsedRich.blockIndex(forHeadingID: targetID)
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    if let targetBlock {
+                                        scrollProxy.scrollTo("note-block-\(targetBlock)", anchor: .top)
+                                    } else {
+                                        scrollProxy.scrollTo(targetID, anchor: .top)
+                                    }
+                                }
+                            }
+                            .onChange(of: findQuery) { _, _ in
+                                activeFindMatchIndex = readFindMatches.isEmpty ? -1 : 0
+                                if let first = readFindMatches.first {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        scrollProxy.scrollTo("note-block-\(first.blockIndex)", anchor: .center)
+                                    }
+                                }
+                            }
+                            .onChange(of: findScrollNonce) { _, _ in
+                                if let match = activeReadMatch {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        scrollProxy.scrollTo("note-block-\(match.blockIndex)", anchor: .center)
                                     }
                                 }
                             }
@@ -1127,6 +1101,18 @@ public struct MacNoteReaderView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+                    if dockOutlineSide {
+                        Divider()
+                        outlinePanelView(headings: outlineHeadings)
+                            .frame(width: 260)
+                    }
+
+                    if dockBacklinksSide {
+                        Divider()
+                        backlinksPanelView(for: doc)
+                            .frame(width: 288)
+                    }
+
                     if dockAnnotationsSide {
                         Divider()
                         annotationsPanelView(for: doc, isSidePanel: true)
@@ -1134,6 +1120,77 @@ public struct MacNoteReaderView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func backlinksPanelView(for doc: NativeNoteDocument) -> some View {
+        SharedNotesBacklinksPanel(
+            backlinks: notesStore.backlinksSnapshot,
+            localLinks: notesStore.localLinksSnapshot,
+            isLoading: notesStore.isLoadingBacklinks,
+            errorMessage: notesStore.backlinksErrorMessage,
+            isLocked: appState.isLocked,
+            isSheet: false,
+            onSelectMention: { sourcePath, line in
+                Task { @MainActor in
+                    await notesStore.openNoteAtLine(
+                        profile: profile,
+                        path: sourcePath,
+                        line: line,
+                        pushHistory: true,
+                        isOnline: isOnline
+                    )
+                }
+            },
+            onRefresh: {
+                Task { @MainActor in
+                    await notesStore.loadBacklinksAndLinks(
+                        profile: profile,
+                        notePath: doc.path,
+                        isOnline: isOnline
+                    )
+                }
+            },
+            onClose: {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showBacklinksPanel = false
+                }
+            }
+        )
+    }
+
+    private func outlinePanelView(headings: [NativeNoteOutlineHeading]) -> some View {
+        SharedNotesOutlinePanel(
+            headings: headings,
+            activeHeadingID: activeOutlineHeadingID,
+            isLocked: appState.isLocked,
+            isSheet: false,
+            onSelectHeading: { heading in
+                activeOutlineHeadingID = heading.id
+                highlightedOutlineHeadingID = heading.id
+                outlineJumpNonce &+= 1
+                let jumpedID = heading.id
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(2200))
+                    if highlightedOutlineHeadingID == jumpedID {
+                        highlightedOutlineHeadingID = nil
+                    }
+                }
+            },
+            onClose: {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showOutlinePanel = false
+                }
+            }
+        )
+    }
+
+    private func scrollToTargetLineIfNeeded(doc: NativeNoteDocument, proxy: ScrollViewProxy) {
+        guard let targetLine = notesStore.activeScrollTargetLine else { return }
+        let parsed = NativeNoteRichDocumentParser.parse(doc.content)
+        guard let blockIdx = parsed.blockIndex(forLine: targetLine) else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            proxy.scrollTo("note-block-\(blockIdx)", anchor: .center)
         }
     }
 
@@ -1164,7 +1221,7 @@ public struct MacNoteReaderView: View {
 
     // MARK: - Header & Banners
 
-    private func documentHeaderBar(_ doc: NativeNoteDocument) -> some View {
+    private func documentHeaderBar(_ doc: NativeNoteDocument, outlineCount: Int) -> some View {
         let canEdit = MacNotesPolicy.canOpenQuickEdit(
             document: doc,
             isLocked: appState.isLocked,
@@ -1177,22 +1234,6 @@ public struct MacNoteReaderView: View {
         let handoffTitle = MacNotesPolicy.handoffLabel(for: doc.path)
 
         return HStack(spacing: 8) {
-            if notesStore.canNavigateBack {
-                Button {
-                    guard !appState.isLocked else { return }
-                    Task { @MainActor in
-                        await notesStore.navigateBack(profile: profile, isOnline: isOnline)
-                    }
-                } label: {
-                    Label("Back", systemImage: "chevron.left")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Back to previous note (⌘[)")
-                .accessibilityIdentifier("macNotes.backButton")
-            }
-
             if let badge = resolvedColorBadge {
                 MacHostColorBadgePill(badge: badge, compact: true)
             }
@@ -1207,6 +1248,40 @@ public struct MacNoteReaderView: View {
             }
 
             Spacer(minLength: 4)
+
+            Button {
+                guard !appState.isLocked else { return }
+                showFindBar.toggle()
+                if !showFindBar {
+                    findQuery = ""
+                    activeFindMatchIndex = -1
+                }
+            } label: {
+                Label("Find", systemImage: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(showFindBar ? .accentColor : nil)
+            .controlSize(.small)
+            .keyboardShortcut("f", modifiers: [.command])
+            .help("Find in note (⌘F)")
+            .accessibilityIdentifier("macNotes.findButton")
+
+            SharedNotesOutlineTriggerButton(
+                headingCount: outlineCount,
+                isActive: showOutlinePanel,
+                isLocked: appState.isLocked,
+                action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showOutlinePanel.toggle()
+                        if showOutlinePanel {
+                            showBacklinksPanel = false
+                            showAnnotationsPanel = false
+                        }
+                    }
+                }
+            )
+            .keyboardShortcut("o", modifiers: [.command, .shift])
 
             if summaryManager.shouldShowAction(isLocked: appState.isLocked),
                doc.content.trimmingCharacters(in: .whitespacesAndNewlines).count >= OnDeviceSummaryConfig.minInputChars {
@@ -1261,6 +1336,57 @@ public struct MacNoteReaderView: View {
                 .keyboardShortcut("e", modifiers: [.command])
                 .help("Edit this Markdown note natively (⌘E)")
                 .accessibilityIdentifier("macNotes.quickEditButton")
+            }
+
+            if !doc.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(doc.path) {
+                Button {
+                    let defaultPassage = String(
+                        doc.content
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .prefix(500)
+                    )
+                    openTranslateSheet(
+                        text: defaultPassage,
+                        context: NativeNoteTranslateContext(articleTitle: doc.title),
+                        for: doc
+                    )
+                } label: {
+                    Label("Translate", systemImage: "globe")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked || !isOnline)
+                .help("Fast AI Translate passage or note")
+                .accessibilityIdentifier("macNotes.translateButton")
+
+                Button {
+                    guard !appState.isLocked else { return }
+                    showVersionHistorySheet = true
+                } label: {
+                    Label("History", systemImage: "clock.arrow.circlepath")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked || !isOnline)
+                .help("File Version History & Restore")
+                .accessibilityIdentifier("macNotes.versionHistoryButton")
+
+                SharedNotesBacklinksTriggerButton(
+                    linkedCount: notesStore.backlinksSnapshot?.linkedCount ?? 0,
+                    unlinkedCount: notesStore.backlinksSnapshot?.unlinkedCount ?? 0,
+                    outgoingCount: notesStore.localLinksSnapshot?.outgoingCount ?? 0,
+                    isLoading: notesStore.isLoadingBacklinks,
+                    isActive: showBacklinksPanel,
+                    isLocked: appState.isLocked,
+                    action: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showBacklinksPanel.toggle()
+                        }
+                    }
+                )
+                .keyboardShortcut("b", modifiers: [.command, .shift])
             }
 
             Button {
@@ -1390,38 +1516,7 @@ public struct MacNoteReaderView: View {
     }
 
     private func frontmatterStrip(_ fm: NativeNoteFrontmatter) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(fm.tags, id: \.self) { tag in
-                    Button {
-                        onTapTag?(tag)
-                    } label: {
-                        Text("#\(tag)")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.12), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                ForEach(fm.properties.prefix(8)) { prop in
-                    HStack(spacing: 4) {
-                        Text(prop.key)
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(prop.value)
-                            .font(.caption2)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color(nsColor: .controlBackgroundColor), in: Capsule())
-                    .overlay(Capsule().stroke(Color(nsColor: .separatorColor), lineWidth: 0.75))
-                }
-            }
-        }
+        SharedNotesFrontmatterStrip(frontmatter: fm, maxProperties: 8, onTapTag: onTapTag)
     }
 
     private func bannerCard(
@@ -1430,27 +1525,17 @@ public struct MacNoteReaderView: View {
         message: String,
         identifier: String
     ) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: icon)
-                .foregroundStyle(tint)
-            Text(message)
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            Button {
+        SharedNotesBannerCard(
+            icon: icon,
+            tint: tint,
+            message: message,
+            identifier: identifier,
+            onDismiss: {
                 notesStore.dismissBanners()
                 dictation.errorMessage = nil
                 voiceRecorder.errorMessage = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2.weight(.bold))
             }
-            .buttonStyle(.borderless)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-        .accessibilityIdentifier(identifier)
+        )
     }
 
     // MARK: - Quick Append Bar
@@ -1648,6 +1733,30 @@ public struct MacNoteReaderView: View {
         }
     }
 
+    private func openTranslateSheet(
+        text: String,
+        context: NativeNoteTranslateContext?,
+        for doc: NativeNoteDocument
+    ) {
+        guard !appState.isLocked,
+              AppLockPolicy.allowsNativeNotesTranslate(isLocked: appState.isLocked) else { return }
+        translateInitialText = text
+        translateInitialContext = context ?? NativeNoteTranslateContext(articleTitle: doc.title)
+        showTranslateSheet = true
+    }
+
+    private func handleAskVaultAIFromPassage(_ passage: String, in doc: NativeNoteDocument) {
+        guard !appState.isLocked else { return }
+        let clipped = String(passage.trimmingCharacters(in: .whitespacesAndNewlines).prefix(800))
+        if let onAskVaultAIWithContext {
+            let sel = NativeNoteSelectionContext(text: clipped)
+            onAskVaultAIWithContext(nil, sel)
+        } else {
+            let prompt = "Regarding this passage in \(doc.path):\n> \(clipped)\n\n"
+            onAskVaultAI?(doc.vaultID, prompt, doc.hostID)
+        }
+    }
+
     private var emptyReaderState: some View {
         VStack(spacing: 12) {
             Image(systemName: "doc.text.magnifyingglass")
@@ -1665,6 +1774,59 @@ public struct MacNoteReaderView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
         .accessibilityIdentifier("macNotes.emptyReaderState")
+    }
+}
+
+/// Hosts `MacNativeDiffViewerView` backed by `NativePreloadedVersionDiffService` for
+/// File Version History comparison on macOS (`PA-459`).
+private struct MacVersionDiffHostView: View {
+    @ObservedObject var appState: MacAppState
+    @StateObject private var diffStore: MacDiffViewerStore
+    let profile: ServerProfile
+    let request: DiffViewerOpenRequest
+    let onDismiss: () -> Void
+
+    init(
+        appState: MacAppState,
+        compare: NativeDocVersionCompareSnapshot,
+        vaultID: String,
+        vaultName: String,
+        hostID: String?,
+        profile: ServerProfile,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.appState = appState
+        _diffStore = StateObject(
+            wrappedValue: MacDiffViewerStore(
+                service: NativePreloadedVersionDiffService(compare: compare, vaultName: vaultName)
+            )
+        )
+        self.profile = profile
+        self.request = DiffViewerOpenRequest(
+            sessionId: vaultID,
+            hostId: hostID,
+            initialPath: compare.relPath,
+            kind: .session,
+            initialTab: .diff
+        )
+        self.onDismiss = onDismiss
+    }
+
+    var body: some View {
+        MacNativeDiffViewerView(
+            appState: appState,
+            diffStore: diffStore,
+            profile: profile,
+            request: request,
+            onAskAgent: { _ in .unavailable("Switch to Vault AI Chat to ask about this version.") },
+            onDismiss: {
+                diffStore.clearAll()
+                onDismiss()
+            }
+        )
+        .onDisappear {
+            diffStore.clearAll()
+        }
     }
 }
 #endif

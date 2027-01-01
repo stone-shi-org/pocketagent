@@ -45,6 +45,7 @@ public struct MacNativeChatView: View {
     public let authLogoutSequence: UInt64
     public let cookieProvider: SessionCookieProvider
     public let isManagedByTabPool: Bool
+    public let preservesStagedAttachmentsInMemory: Bool
     public let isTabBarVisible: Bool
     public let shouldKeepStreamOnDisappear: (() -> Bool)?
     public let initialScrollState: MacTabScrollState?
@@ -59,6 +60,7 @@ public struct MacNativeChatView: View {
     public let onOpenArtifacts: (() -> Void)?
     public let onRequestNewSession: ((String?, String?) -> Void)?
     public let onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)?
+    public let onSummarizeToolOutput: ((NativeChatToolCallItem, String) -> Void)?
     public let onToast: (NativeToastPayload) -> Void
     public let onApprovalResolved: ((String) -> Void)?
     public let onTurnCompleted: (() -> Void)?
@@ -67,6 +69,8 @@ public struct MacNativeChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.chatIsCompactWidth) private var isCompactWidth
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private static let transcriptCoordSpace = "macNativeChat.transcript"
     private static let readableColumnMaxWidth: CGFloat = 680
@@ -82,10 +86,12 @@ public struct MacNativeChatView: View {
     @State private var expandedPageDeltaIDs: Set<String> = []
     @State private var pendingUndoConfirmation: PendingTurnUndoConfirmation?
     @State private var rateLimitScheduledSuccess: Bool = false
+    @State private var windowWidth: Double = 0
     @State private var windowHeight: Double = 0
     @State private var transcriptViewportHeight: Double = 0
     @State private var bottomDockHeight: Double = 0
     @State private var measuredContentWidth: CGFloat = 0
+    @State private var composerAvailableWidth: Double = 0
     /// Non-observable cache for high-frequency 120 Hz scroll geometry and header height
     /// measurements so scrolling a long transcript never triggers SwiftUI `body` re-evaluations
     /// unless `stickyOverlay` actually changes (PA-446).
@@ -133,6 +139,7 @@ public struct MacNativeChatView: View {
         authLogoutSequence: UInt64 = 0,
         cookieProvider: SessionCookieProvider,
         isManagedByTabPool: Bool = false,
+        preservesStagedAttachmentsInMemory: Bool = true,
         isTabBarVisible: Bool = false,
         shouldKeepStreamOnDisappear: (() -> Bool)? = nil,
         initialScrollState: MacTabScrollState? = nil,
@@ -147,6 +154,7 @@ public struct MacNativeChatView: View {
         onOpenArtifacts: (() -> Void)? = nil,
         onRequestNewSession: ((String?, String?) -> Void)? = nil,
         onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)? = nil,
+        onSummarizeToolOutput: ((NativeChatToolCallItem, String) -> Void)? = nil,
         onToast: @escaping (NativeToastPayload) -> Void,
         onApprovalResolved: ((String) -> Void)? = nil,
         onTurnCompleted: (() -> Void)? = nil
@@ -161,6 +169,7 @@ public struct MacNativeChatView: View {
         self.authLogoutSequence = authLogoutSequence
         self.cookieProvider = cookieProvider
         self.isManagedByTabPool = isManagedByTabPool
+        self.preservesStagedAttachmentsInMemory = preservesStagedAttachmentsInMemory
         self.isTabBarVisible = isTabBarVisible
         self.shouldKeepStreamOnDisappear = shouldKeepStreamOnDisappear
         self.initialScrollState = initialScrollState
@@ -175,6 +184,7 @@ public struct MacNativeChatView: View {
         self.onOpenArtifacts = onOpenArtifacts
         self.onRequestNewSession = onRequestNewSession
         self.onSessionResumed = onSessionResumed
+        self.onSummarizeToolOutput = onSummarizeToolOutput
         self.onToast = onToast
         self.onApprovalResolved = onApprovalResolved
         self.onTurnCompleted = onTurnCompleted
@@ -185,8 +195,30 @@ public struct MacNativeChatView: View {
         colorSchemeContrast == .increased
     }
 
+    private var horizontalInset: CGFloat {
+        isCompactWidth ? 12 : Self.transcriptHorizontalInset
+    }
+
     private var columnContainerMaxWidth: CGFloat {
-        Self.readableColumnMaxWidth + Self.transcriptHorizontalInset * 2
+        Self.readableColumnMaxWidth + horizontalInset * 2
+    }
+
+    private var composerLayoutMode: NativeChatCompactComposerLayoutMode {
+        NativeChatCompactComposerPolicy.resolveLayout(
+            isCompactWidth: isCompactWidth,
+            availableWidth: composerAvailableWidth > 0 ? composerAvailableWidth : windowWidth,
+            hasApprovalMode: composerApprovalMode != nil,
+            isApprovalWarning: composerApprovalMode?.isWarning == true,
+            hasModelPicker: shouldShowModelPicker,
+            isAccessibilityDynamicType: dynamicTypeSize.isAccessibilitySize
+        )
+    }
+
+    private var maxPickerListHeight: CGFloat {
+        CGFloat(NativeChatCompactComposerPolicy.maxPickerHeight(
+            visibleTranscriptHeight: visibleTranscriptHeight,
+            isCompactWidth: isCompactWidth
+        ))
     }
 
     private var visibleTranscriptHeight: Double {
@@ -366,6 +398,7 @@ public struct MacNativeChatView: View {
 
     public var body: some View {
         chatBodyWithPresentations(chatBodyWithLifecycle)
+            .chatPlatformSyncCompactWidth()
     }
 
     private var chatBodyWithLifecycle: some View {
@@ -379,7 +412,10 @@ public struct MacNativeChatView: View {
         }
         .accessibilityIdentifier("macNativeChat.view")
         .onAppear {
-            chatStore.setMacNativeChatOptIns(true)
+            chatStore.setMacNativeChatOptIns(
+                true,
+                preservesStagedAttachmentsInMemory: preservesStagedAttachmentsInMemory
+            )
         }
         .task(id: "\(ObjectIdentifier(chatStore)):\(profile.id.uuidString):\(target.id)") {
             dictation.onTranscriptUpdate = { recognized in
@@ -389,7 +425,10 @@ public struct MacNativeChatView: View {
                     dictated: recognized
                 )
             }
-            chatStore.setMacNativeChatOptIns(true)
+            chatStore.setMacNativeChatOptIns(
+                true,
+                preservesStagedAttachmentsInMemory: preservesStagedAttachmentsInMemory
+            )
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }
@@ -656,7 +695,7 @@ public struct MacNativeChatView: View {
                             .frame(height: 16)
                             .id("macNativeChat.bottomAnchor")
                     }
-                    .padding(.horizontal, Self.transcriptHorizontalInset)
+                    .padding(.horizontal, horizontalInset)
                     .frame(maxWidth: columnContainerMaxWidth, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                     .background {
@@ -688,6 +727,7 @@ public struct MacNativeChatView: View {
                         }
                     }
                 }
+                .chatPlatformScrollDismissesKeyboardInteractively()
                 .coordinateSpace(name: Self.transcriptCoordSpace)
                 .overlay(alignment: .bottom) {
                     if NativeChatLatestScrollPolicy.shouldShowLatestButton(
@@ -749,6 +789,9 @@ public struct MacNativeChatView: View {
                 .onChange(of: windowHeight) { _, _ in
                     recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: stickyCache.lastScrollGeometry)
                 }
+                .onChange(of: windowWidth) { _, _ in
+                    recomputeStickyOverlay(promptTurnIDs: promptTurnIDs, geometry: stickyCache.lastScrollGeometry)
+                }
                 .onChange(of: promptTurnIDs) { _, updatedIDs in
                     let liveSet = Set(updatedIDs)
                     stickyCache.headerHeights = stickyCache.headerHeights.filter { liveSet.contains($0.key) }
@@ -798,9 +841,14 @@ public struct MacNativeChatView: View {
             }
         }
         .background {
-            ChatPlatformWindowHeightReader { newHeight in
-                if abs(newHeight - windowHeight) > 0.5 {
-                    windowHeight = newHeight
+            ChatPlatformWindowHeightReader { newSize in
+                let w = Double(newSize.width)
+                let h = Double(newSize.height)
+                if abs(w - windowWidth) > 0.5 {
+                    windowWidth = w
+                }
+                if abs(h - windowHeight) > 0.5 {
+                    windowHeight = h
                 }
             }
             .allowsHitTesting(false)
@@ -872,6 +920,7 @@ public struct MacNativeChatView: View {
                     staleNotice: slashCommandResolution.isStale ? slashCommandResolution.staleNotice : nil,
                     agentID: chatStore.effectiveAgentID,
                     isPlannerChat: target.isPlannerChat,
+                    maxListHeight: maxPickerListHeight,
                     onSelectIndex: { idx in
                         slashPickerSelectedIndex = idx
                     },
@@ -884,6 +933,7 @@ public struct MacNativeChatView: View {
                     files: filteredMentionFiles,
                     selectedIndex: mentionPickerSelectedIndex,
                     isLoading: chatStore.isLoadingMentionFiles,
+                    maxListHeight: min(220, maxPickerListHeight),
                     onSelectIndex: { idx in
                         mentionPickerSelectedIndex = idx
                     },
@@ -895,9 +945,9 @@ public struct MacNativeChatView: View {
 
             floatingComposerField
         }
-        .padding(.horizontal, Self.transcriptHorizontalInset)
+        .padding(.horizontal, horizontalInset)
         .padding(.top, 6)
-        .padding(.bottom, 12)
+        .padding(.bottom, isCompactWidth ? 8 : 12)
         .frame(maxWidth: columnContainerMaxWidth, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .center)
         .chatPlatformFloatingKeyboardLift(composerMaxWidth: columnContainerMaxWidth)
@@ -937,9 +987,9 @@ public struct MacNativeChatView: View {
             : (transcriptViewportHeight > 0 ? transcriptViewportHeight : nil)
         let effectiveWindow = NativeChatStickyPromptLayout.effectiveStickyWindow(
             viewportHeight: windowHeight > 0 ? windowHeight : nil,
-            viewportWidth: nil,
+            viewportWidth: windowWidth > 0 ? windowWidth : nil,
             containerHeight: effectiveContainerHeight,
-            isPhone: false
+            isPhone: ChatPlatformCapabilities.isPhone
         )
         let scrollTop = max(0, -(geometry.contentMinY ?? 0))
         let headerRelTops = geometry.headerFrames.mapValues(\.minY)
@@ -975,9 +1025,9 @@ public struct MacNativeChatView: View {
             : transcriptViewportHeight
         let effectiveWindow = NativeChatStickyPromptLayout.effectiveStickyWindow(
             viewportHeight: windowHeight > 0 ? windowHeight : nil,
-            viewportWidth: nil,
+            viewportWidth: windowWidth > 0 ? windowWidth : nil,
             containerHeight: effectiveContainerHeight > 0 ? effectiveContainerHeight : nil,
-            isPhone: false
+            isPhone: ChatPlatformCapabilities.isPhone
         )
         let dockHeight = NativeChatStickyPromptLayout.expectedDockHeight(
             for: groupID,
@@ -1076,7 +1126,7 @@ public struct MacNativeChatView: View {
             }
         }
         .padding(.top, NativeChatStickyPromptLayout.topInset)
-        .padding(.horizontal, Self.transcriptHorizontalInset)
+        .padding(.horizontal, horizontalInset)
         .frame(maxWidth: columnContainerMaxWidth, alignment: .leading)
 
         return ZStack(alignment: .topLeading) {
@@ -1429,6 +1479,7 @@ public struct MacNativeChatView: View {
                 onToggleTool: { toolID in
                     toggleTool(toolID)
                 },
+                onSummarizeToolOutput: onSummarizeToolOutput,
                 onToast: onToast
             )
 
@@ -1486,6 +1537,7 @@ public struct MacNativeChatView: View {
                 onToggle: {
                     toggleTool(tool.id)
                 },
+                onSummarizeToolOutput: onSummarizeToolOutput,
                 onToast: onToast
             )
 
@@ -2100,18 +2152,190 @@ public struct MacNativeChatView: View {
         }
         .padding(16)
         .frame(
-            minWidth: ChatPlatformCapabilities.isTouchPlatform ? 320 : 440,
-            idealWidth: 440,
-            maxWidth: ChatPlatformCapabilities.isTouchPlatform ? 560 : 440
+            minWidth: isCompactWidth ? nil : (ChatPlatformCapabilities.isTouchPlatform ? 320 : 440),
+            idealWidth: isCompactWidth ? nil : 440,
+            maxWidth: isCompactWidth ? .infinity : (ChatPlatformCapabilities.isTouchPlatform ? 560 : 440)
         )
         .frame(minHeight: 240)
+        .chatPlatformAdaptiveSheetDetents()
     }
 
-    // MARK: - One Rounded Floating Composer Field (PA-436)
+    // MARK: - One Rounded Floating Composer Field (PA-436, PA-449 Compact Adaptation)
+
+    @ViewBuilder
+    private var composerAttachControl: some View {
+        let remainingAttachmentSlots = max(0, SharePayloadExtractor.maxAttachments - chatStore.stagedAttachments.count)
+        let attachDisabled = !canAcceptComposerMedia || remainingAttachmentSlots <= 0
+        if let customAttachButton {
+            customAttachButton(attachDisabled, remainingAttachmentSlots)
+        } else {
+            Button {
+                presentAttachmentPanel()
+            } label: {
+                Image(systemName: "paperclip")
+                    .font(.body)
+                    .foregroundStyle(
+                        canAcceptComposerMedia
+                            ? Color.secondary
+                            : ChatPlatformColors.tertiaryLabel
+                    )
+                    .frame(
+                        width: ChatPlatformCapabilities.minControlSize,
+                        height: ChatPlatformCapabilities.minControlSize
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(attachDisabled)
+            .help("Attach files (up to \(SharePayloadExtractor.maxAttachments), max \(SharePayloadExtractor.maxAttachmentBytes / (1024 * 1024)) MB each)")
+            .accessibilityLabel("Attach files")
+            .accessibilityIdentifier("macNativeChat.attachButton")
+        }
+    }
+
+    @ViewBuilder
+    private var composerApprovalControl: some View {
+        if let approvalMode = composerApprovalMode {
+            MacComposerApprovalModeButton(
+                presentation: approvalMode,
+                availableModes: chatStore.availableModes,
+                isDisabled: isLocked,
+                externalOpenTrigger: approvalModePopoverOpenTrigger,
+                onPickAgentMode: approvalMode.supportsModeSelection ? { modeID in
+                    Task { @MainActor in
+                        await chatStore.setAgentMode(modeID, profile: profile)
+                    }
+                } : nil,
+                onOpenInspectorInfo: onOpenInspectorInfo
+            )
+            .layoutPriority(approvalMode.isWarning ? 2 : 1)
+        }
+    }
+
+    @ViewBuilder
+    private var composerModelControl: some View {
+        if shouldShowModelPicker {
+            MacComposerModelButton(
+                models: chatStore.effectiveModels,
+                currentModel: chatStore.currentModelInfo,
+                currentModelID: chatStore.effectiveModelID,
+                supportsEffort: chatStore.supportsEffortControl,
+                currentEffort: chatStore.effectiveEffort,
+                thinkingEnabled: chatStore.effectiveThinkingEnabled,
+                isPlannerChat: target.isPlannerChat,
+                isCodingSessionOrConversation: target.isCodingSession || target.isConversation,
+                isDisabled: isModelPickerDisabled,
+                externalOpenTrigger: modelPopoverOpenTrigger,
+                onSelectModel: { modelValue in
+                    Task { @MainActor in
+                        await chatStore.setModel(modelValue, profile: profile)
+                    }
+                },
+                onSelectEffort: { effort in
+                    Task { @MainActor in
+                        await chatStore.setEffort(effort, profile: profile)
+                    }
+                },
+                onToggleThinking: {
+                    Task { @MainActor in
+                        await chatStore.toggleThinking(profile: profile)
+                    }
+                }
+            )
+            .layoutPriority(0)
+        }
+    }
+
+    private var composerDictateControl: some View {
+        Button {
+            toggleDictation()
+        } label: {
+            Image(systemName: dictation.isListening ? "mic.fill" : "mic")
+                .font(.body)
+                .foregroundStyle(
+                    dictation.isListening
+                        ? ChatPlatformColors.systemRed
+                        : (canAcceptComposerMedia ? Color.secondary : ChatPlatformColors.tertiaryLabel)
+                )
+                .frame(
+                    width: ChatPlatformCapabilities.minControlSize,
+                    height: ChatPlatformCapabilities.minControlSize
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!canAcceptComposerMedia || !dictation.isSupported)
+        .help(dictation.isListening ? "Stop dictation" : "Dictate (prefers on-device speech recognition)")
+        .accessibilityLabel(dictation.isListening ? "Stop dictation" : "Dictate")
+        .accessibilityIdentifier("macNativeChat.dictateButton")
+    }
+
+    @ViewBuilder
+    private var composerSendOrStopControl: some View {
+        if chatStore.isResumingSession {
+            ProgressView()
+                .controlSize(.small)
+                .frame(
+                    width: ChatPlatformCapabilities.isTouchPlatform ? 44 : 24,
+                    height: ChatPlatformCapabilities.isTouchPlatform ? 44 : 24
+                )
+                .help("Resuming session…")
+                .accessibilityLabel("Resuming session")
+        } else if chatStore.isStreaming && !chatStore.canSendCurrentDraft {
+            Button {
+                Task { @MainActor in
+                    await chatStore.interrupt(profile: profile)
+                }
+            } label: {
+                Image(systemName: "stop.circle.fill")
+                    .font(ChatPlatformCapabilities.isTouchPlatform ? .title : .title2)
+                    .foregroundStyle(ChatPlatformColors.systemRed)
+                    .frame(
+                        minWidth: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil,
+                        minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Stop current turn")
+            .accessibilityLabel("Stop")
+            .accessibilityIdentifier("macNativeChat.interruptButton")
+        } else {
+            Button {
+                submitDraftIfPossible()
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(ChatPlatformCapabilities.isTouchPlatform ? .title : .title2)
+                    .foregroundStyle(
+                        chatStore.canSendCurrentDraft
+                            ? Color.accentColor
+                            : Color.secondary.opacity(0.35)
+                    )
+                    .frame(
+                        minWidth: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil,
+                        minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!chatStore.canSendCurrentDraft)
+            .help(
+                chatStore.canResumeInComposer
+                    ? "Continue chat"
+                    : (chatStore.isStreaming ? "Queue follow-up prompt" : "Send message")
+            )
+            .accessibilityLabel(
+                chatStore.canResumeInComposer
+                    ? "Continue chat"
+                    : (chatStore.isStreaming ? "Queue follow-up" : "Send message")
+            )
+            .accessibilityIdentifier("macNativeChat.sendButton")
+        }
+    }
 
     private var floatingComposerField: some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: isCompactWidth ? 4 : 8) {
             if !chatStore.stagedAttachments.isEmpty || !chatStore.pendingUploadedAttachmentIDs.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -2204,173 +2428,68 @@ public struct MacNativeChatView: View {
                 }
             )
 
-            HStack(alignment: .center, spacing: 8) {
-                // 1. Attach
-                let remainingAttachmentSlots = max(0, SharePayloadExtractor.maxAttachments - chatStore.stagedAttachments.count)
-                let attachDisabled = !canAcceptComposerMedia || remainingAttachmentSlots <= 0
-                if let customAttachButton {
-                    customAttachButton(attachDisabled, remainingAttachmentSlots)
-                } else {
-                    Button {
-                        presentAttachmentPanel()
-                    } label: {
-                        Image(systemName: "paperclip")
-                            .font(.body)
-                            .foregroundStyle(
-                                canAcceptComposerMedia
-                                    ? Color.secondary
-                                    : ChatPlatformColors.tertiaryLabel
-                            )
-                            .frame(
-                                width: ChatPlatformCapabilities.minControlSize,
-                                height: ChatPlatformCapabilities.minControlSize
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(attachDisabled)
-                    .help("Attach files (up to \(SharePayloadExtractor.maxAttachments), max \(SharePayloadExtractor.maxAttachmentBytes / (1024 * 1024)) MB each)")
-                    .accessibilityLabel("Attach files")
-                    .accessibilityIdentifier("macNativeChat.attachButton")
+            switch composerLayoutMode {
+            case .singleRow:
+                HStack(alignment: .center, spacing: 8) {
+                    composerAttachControl
+                    composerApprovalControl
+                    composerModelControl
+                    Spacer(minLength: 8)
+                    composerDictateControl
+                    composerSendOrStopControl
                 }
 
-                // 2. Approval mode (always visible for coding sessions, conversations, and Pocket Agent chats)
-                if let approvalMode = composerApprovalMode {
-                    MacComposerApprovalModeButton(
-                        presentation: approvalMode,
-                        availableModes: chatStore.availableModes,
-                        isDisabled: isLocked,
-                        externalOpenTrigger: approvalModePopoverOpenTrigger,
-                        onPickAgentMode: approvalMode.supportsModeSelection ? { modeID in
-                            Task { @MainActor in
-                                await chatStore.setAgentMode(modeID, profile: profile)
-                            }
-                        } : nil,
-                        onOpenInspectorInfo: onOpenInspectorInfo
-                    )
-                }
-
-                // 3. Model & effort picker (one quiet control, same composer row, PA-439 Part 2)
-                if shouldShowModelPicker {
-                    MacComposerModelButton(
-                        models: chatStore.effectiveModels,
-                        currentModel: chatStore.currentModelInfo,
-                        currentModelID: chatStore.effectiveModelID,
-                        supportsEffort: chatStore.supportsEffortControl,
-                        currentEffort: chatStore.effectiveEffort,
-                        thinkingEnabled: chatStore.effectiveThinkingEnabled,
-                        isPlannerChat: target.isPlannerChat,
-                        isCodingSessionOrConversation: target.isCodingSession || target.isConversation,
-                        isDisabled: isModelPickerDisabled,
-                        externalOpenTrigger: modelPopoverOpenTrigger,
-                        onSelectModel: { modelValue in
-                            Task { @MainActor in
-                                await chatStore.setModel(modelValue, profile: profile)
-                            }
-                        },
-                        onSelectEffort: { effort in
-                            Task { @MainActor in
-                                await chatStore.setEffort(effort, profile: profile)
-                            }
-                        },
-                        onToggleThinking: {
-                            Task { @MainActor in
-                                await chatStore.toggleThinking(profile: profile)
-                            }
+            case .twoRowInlineChips:
+                VStack(alignment: .leading, spacing: 2) {
+                    if composerApprovalMode != nil || shouldShowModelPicker {
+                        MacCompactChipWrapLayout(horizontalSpacing: 6, verticalSpacing: 2) {
+                            composerApprovalControl
+                            composerModelControl
                         }
-                    )
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    HStack(alignment: .center, spacing: 8) {
+                        composerAttachControl
+                        Spacer(minLength: 8)
+                        composerDictateControl
+                        composerSendOrStopControl
+                    }
                 }
 
-                Spacer(minLength: 8)
-
-                // 4. Dictate
-                Button {
-                    toggleDictation()
-                } label: {
-                    Image(systemName: dictation.isListening ? "mic.fill" : "mic")
-                        .font(.body)
-                        .foregroundStyle(
-                            dictation.isListening
-                                ? ChatPlatformColors.systemRed
-                                : (canAcceptComposerMedia ? Color.secondary : ChatPlatformColors.tertiaryLabel)
-                        )
-                        .frame(
-                            width: ChatPlatformCapabilities.minControlSize,
-                            height: ChatPlatformCapabilities.minControlSize
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!canAcceptComposerMedia || !dictation.isSupported)
-                .help(dictation.isListening ? "Stop dictation" : "Dictate (prefers on-device speech recognition)")
-                .accessibilityLabel(dictation.isListening ? "Stop dictation" : "Dictate")
-                .accessibilityIdentifier("macNativeChat.dictateButton")
-
-                // 5. Send / Stop / Resuming
-                if chatStore.isResumingSession {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(
-                            width: ChatPlatformCapabilities.isTouchPlatform ? 44 : 24,
-                            height: ChatPlatformCapabilities.isTouchPlatform ? 44 : 24
-                        )
-                        .help("Resuming session…")
-                        .accessibilityLabel("Resuming session")
-                } else if chatStore.isStreaming && !chatStore.canSendCurrentDraft {
-                    Button {
-                        Task { @MainActor in
-                            await chatStore.interrupt(profile: profile)
+            case .twoRowStackedChips:
+                VStack(alignment: .leading, spacing: 2) {
+                    if composerApprovalMode != nil || shouldShowModelPicker {
+                        VStack(alignment: .leading, spacing: 0) {
+                            composerApprovalControl
+                            composerModelControl
                         }
-                    } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .font(ChatPlatformCapabilities.isTouchPlatform ? .title : .title2)
-                            .foregroundStyle(ChatPlatformColors.systemRed)
-                            .frame(
-                                minWidth: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil,
-                                minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil
-                            )
-                            .contentShape(Circle())
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .buttonStyle(.plain)
-                    .help("Stop current turn")
-                    .accessibilityLabel("Stop")
-                    .accessibilityIdentifier("macNativeChat.interruptButton")
-                } else {
-                    Button {
-                        submitDraftIfPossible()
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(ChatPlatformCapabilities.isTouchPlatform ? .title : .title2)
-                            .foregroundStyle(
-                                chatStore.canSendCurrentDraft
-                                    ? Color.accentColor
-                                    : Color.secondary.opacity(0.35)
-                            )
-                            .frame(
-                                minWidth: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil,
-                                minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil
-                            )
-                            .contentShape(Circle())
+
+                    HStack(alignment: .center, spacing: 8) {
+                        composerAttachControl
+                        Spacer(minLength: 8)
+                        composerDictateControl
+                        composerSendOrStopControl
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!chatStore.canSendCurrentDraft)
-                    .help(
-                        chatStore.canResumeInComposer
-                            ? "Continue chat"
-                            : (chatStore.isStreaming ? "Queue follow-up prompt" : "Send message")
-                    )
-                    .accessibilityLabel(
-                        chatStore.canResumeInComposer
-                            ? "Continue chat"
-                            : (chatStore.isStreaming ? "Queue follow-up" : "Send message")
-                    )
-                    .accessibilityIdentifier("macNativeChat.sendButton")
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
+        .padding(.horizontal, isCompactWidth ? 10 : 14)
+        .padding(.top, isCompactWidth ? 8 : 12)
+        .padding(.bottom, isCompactWidth ? 6 : 10)
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onChange(of: Double(geo.size.width), initial: true) { _, newWidth in
+                        if newWidth.isFinite && newWidth > 1 && abs(newWidth - composerAvailableWidth) > 1 {
+                            composerAvailableWidth = newWidth
+                        }
+                    }
+            }
+            .allowsHitTesting(false)
+        }
         .background {
             ZStack {
                 floatingComposerSurface(shape: shape)
@@ -3068,6 +3187,7 @@ private struct MacToolGroupActivityRow: View {
     let isLocked: Bool
     let onToggleGroup: () -> Void
     let onToggleTool: (String) -> Void
+    var onSummarizeToolOutput: ((NativeChatToolCallItem, String) -> Void)? = nil
     let onToast: (NativeToastPayload) -> Void
 
     private var accessibilityText: String {
@@ -3110,6 +3230,7 @@ private struct MacToolGroupActivityRow: View {
                             isExpanded: expandedToolIDs.contains(tool.id),
                             isLocked: isLocked,
                             onToggle: { onToggleTool(tool.id) },
+                            onSummarizeToolOutput: onSummarizeToolOutput,
                             onToast: onToast
                         )
                         .padding(.horizontal, isHighlighted ? 6 : 0)
@@ -3141,6 +3262,7 @@ private struct MacSingleToolActivityRow: View {
     let isExpanded: Bool
     let isLocked: Bool
     let onToggle: () -> Void
+    var onSummarizeToolOutput: ((NativeChatToolCallItem, String) -> Void)? = nil
     let onToast: (NativeToastPayload) -> Void
 
     @State private var isHovered = false
@@ -3246,6 +3368,24 @@ private struct MacSingleToolActivityRow: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .frame(maxHeight: 220)
+
+                            if let onSummarizeToolOutput,
+                               !isLocked,
+                               OnDeviceSummaryPolicy.isToolOutputEligibleForSummary(
+                                   status: tool.status,
+                                   outputPreview: output
+                               ) {
+                                Button {
+                                    onSummarizeToolOutput(tool, output)
+                                } label: {
+                                    Label("Summarize Error Log On Device", systemImage: "sparkles")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .chatPlatformTouchTarget()
+                                .accessibilityIdentifier("macNativeChat.toolSummarize.\(tool.id)")
+                            }
                         }
                         if let resultImage = tool.resultImage {
                             MacChatInlineBase64ImageView(
@@ -3956,6 +4096,7 @@ private struct MacApprovalCardView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.chatIsCompactWidth) private var isCompactWidth
     @State private var isHovered = false
 
     private var isIncreaseContrast: Bool {
@@ -4104,66 +4245,14 @@ private struct MacApprovalCardView: View {
                     onSubmit: onSubmitQuestionAnswer,
                     onDecline: onDeclineQuestion
                 )
+            } else if isCompactWidth {
+                MacFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                    approvalActionButtons
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 HStack(spacing: 8) {
-                    if approval.hasQuestions {
-                        Button("Answer in Full Web", action: onOpenFullWeb)
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
-                            .chatPlatformTouchTarget(minHeight: 44)
-                            .disabled(isLocked)
-                            .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
-                    } else {
-                        Button("Allow") {
-                            onResolve(.allowOnce)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
-                        .disabled(!canAllow)
-                        .help(allowDisabledHelp)
-                        .accessibilityIdentifier("macNativeChat.approval.allow.\(approval.id)")
-
-                        Button("Deny") {
-                            onResolve(.deny)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
-                        .disabled(isBusy || isLocked)
-                        .accessibilityIdentifier("macNativeChat.approval.deny.\(approval.id)")
-
-                        if !approval.allowsInlineApproval {
-                            Button("Open Full Web", action: onOpenFullWeb)
-                                .buttonStyle(.bordered)
-                                .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
-                                .disabled(isLocked)
-                                .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
-                        } else if isPlannerChat && !approval.rememberScopes.isEmpty {
-                            Menu("More") {
-                                if approval.rememberScopes.contains("workspace") {
-                                    Button("Allow for this Agent") {
-                                        onResolve(.allowWorkspace)
-                                    }
-                                }
-                                if approval.rememberScopes.contains("global") {
-                                    Button("Allow Globally") {
-                                        onResolve(.allowGlobal)
-                                    }
-                                }
-                            }
-                            .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
-                            .disabled(isBusy || isLocked)
-                            .accessibilityIdentifier("macNativeChat.approval.moreScopes.\(approval.id)")
-                        } else if isCodingSession && approval.canAllowForSession {
-                            Button("Always (Session)") {
-                                onResolve(.allowSession)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
-                            .disabled(isBusy || isLocked)
-                            .accessibilityIdentifier("macNativeChat.approval.allowSession.\(approval.id)")
-                        }
-                    }
-
+                    approvalActionButtons
                     Spacer(minLength: 0)
                 }
             }
@@ -4181,6 +4270,67 @@ private struct MacApprovalCardView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("macNativeChat.approvalCard.\(approval.id)")
+    }
+
+    @ViewBuilder
+    private var approvalActionButtons: some View {
+        if approval.hasQuestions {
+            Button("Answer in Full Web", action: onOpenFullWeb)
+                .buttonStyle(.borderedProminent)
+                .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
+                .chatPlatformTouchTarget(minHeight: 44)
+                .disabled(isLocked)
+                .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
+        } else {
+            Button("Allow") {
+                onResolve(.allowOnce)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
+            .disabled(!canAllow)
+            .help(allowDisabledHelp)
+            .accessibilityIdentifier("macNativeChat.approval.allow.\(approval.id)")
+
+            Button("Deny") {
+                onResolve(.deny)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
+            .disabled(isBusy || isLocked)
+            .accessibilityIdentifier("macNativeChat.approval.deny.\(approval.id)")
+
+            if !approval.allowsInlineApproval {
+                Button("Open Full Web", action: onOpenFullWeb)
+                    .buttonStyle(.bordered)
+                    .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
+                    .disabled(isLocked)
+                    .accessibilityIdentifier("macNativeChat.approval.openFullWeb.\(approval.id)")
+            } else if isPlannerChat && !approval.rememberScopes.isEmpty {
+                Menu("More") {
+                    if approval.rememberScopes.contains("workspace") {
+                        Button("Allow for this Agent") {
+                            onResolve(.allowWorkspace)
+                        }
+                    }
+                    if approval.rememberScopes.contains("global") {
+                        Button("Allow Globally") {
+                            onResolve(.allowGlobal)
+                        }
+                    }
+                }
+                .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
+                .disabled(isBusy || isLocked)
+                .accessibilityIdentifier("macNativeChat.approval.moreScopes.\(approval.id)")
+            } else if isCodingSession && approval.canAllowForSession {
+                Button("Always (Session)") {
+                    onResolve(.allowSession)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(ChatPlatformCapabilities.isTouchPlatform ? .large : .regular)
+                .disabled(isBusy || isLocked)
+                .accessibilityIdentifier("macNativeChat.approval.allowSession.\(approval.id)")
+            }
+        }
     }
 }
 
@@ -4776,6 +4926,100 @@ private struct MacFlowLayout: Layout {
             )
             rowHeight = max(rowHeight, size.height)
             currentX += size.width + horizontalSpacing
+        }
+    }
+}
+
+/// Priority-preserving compact chip row layout for the iPhone/compact-iPad floating
+/// composer metadata bar (`Approval Mode` + `Model/Effort`, PA-449):
+/// - First chip (Approval Mode, carrying orange Auto-approve warnings) receives its full
+///   ideal width (clamped to container width) so warnings never truncate away.
+/// - Second chip (Model/Effort) sits beside it when at least `minSideBySideSecondWidth`
+///   remains (truncating its tail gracefully if needed), and wraps cleanly onto a second
+///   line underneath if remaining space is too tight (e.g. long warning + large Dynamic Type).
+private struct MacCompactChipWrapLayout: Layout {
+    let horizontalSpacing: CGFloat
+    let verticalSpacing: CGFloat
+    let minSideBySideSecondWidth: CGFloat = 104
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let maxWidth = proposal.width ?? .infinity
+        if subviews.count == 1 {
+            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            return CGSize(width: min(maxWidth, s0.width), height: s0.height)
+        }
+
+        let firstIdeal = subviews[0].sizeThatFits(.unspecified)
+        let firstWidth = min(maxWidth, firstIdeal.width)
+        let firstSize = subviews[0].sizeThatFits(ProposedViewSize(width: firstWidth, height: nil))
+        let remainingWidth = maxWidth - firstWidth - horizontalSpacing
+
+        if remainingWidth >= minSideBySideSecondWidth {
+            let secondSize = subviews[1].sizeThatFits(ProposedViewSize(width: remainingWidth, height: nil))
+            return CGSize(
+                width: min(maxWidth, firstSize.width + horizontalSpacing + secondSize.width),
+                height: max(firstSize.height, secondSize.height)
+            )
+        } else {
+            let secondSize = subviews[1].sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            return CGSize(
+                width: min(maxWidth, max(firstSize.width, secondSize.width)),
+                height: firstSize.height + verticalSpacing + secondSize.height
+            )
+        }
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard !subviews.isEmpty else { return }
+        let maxWidth = bounds.width
+        if subviews.count == 1 {
+            let s0 = subviews[0].sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                proposal: ProposedViewSize(width: min(maxWidth, s0.width), height: s0.height)
+            )
+            return
+        }
+
+        let firstIdeal = subviews[0].sizeThatFits(.unspecified)
+        let firstWidth = min(maxWidth, firstIdeal.width)
+        let firstSize = subviews[0].sizeThatFits(ProposedViewSize(width: firstWidth, height: nil))
+        let remainingWidth = maxWidth - firstWidth - horizontalSpacing
+
+        if remainingWidth >= minSideBySideSecondWidth {
+            let secondSize = subviews[1].sizeThatFits(ProposedViewSize(width: remainingWidth, height: nil))
+            let rowHeight = max(firstSize.height, secondSize.height)
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + (rowHeight - firstSize.height) / 2),
+                proposal: ProposedViewSize(width: firstSize.width, height: firstSize.height)
+            )
+            subviews[1].place(
+                at: CGPoint(
+                    x: bounds.minX + firstSize.width + horizontalSpacing,
+                    y: bounds.minY + (rowHeight - secondSize.height) / 2
+                ),
+                proposal: ProposedViewSize(width: min(remainingWidth, secondSize.width), height: secondSize.height)
+            )
+        } else {
+            let secondSize = subviews[1].sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            subviews[0].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY),
+                proposal: ProposedViewSize(width: firstSize.width, height: firstSize.height)
+            )
+            subviews[1].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + firstSize.height + verticalSpacing),
+                proposal: ProposedViewSize(width: min(maxWidth, secondSize.width), height: secondSize.height)
+            )
         }
     }
 }

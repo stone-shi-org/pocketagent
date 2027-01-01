@@ -99,6 +99,40 @@ data class DeviceLayoutProfile(
     }
 }
 
+/**
+ * Physical Android device form factor used for hardware-specific defaults
+ * such as enabling Native Fast-Path Home & Chat by default on Android tablets only (`PA-454`).
+ */
+enum class DeviceFormFactor(val wireValue: String) {
+    PHONE("phone"),
+    FOLDABLE("foldable"),
+    TABLET("tablet"),
+    OTHER("other"),
+}
+
+/**
+ * Pure-JVM form-factor classifier separating Android tablets from phones, foldables
+ * (including unfolded foldables whose `smallestScreenWidthDp >= 600`), and TV/Watch/Auto/PC.
+ */
+object DeviceFormFactorClassifier {
+    const val TABLET_SMALLEST_WIDTH_DP: Int = DeviceLayoutProfile.EXPANDED_WIDTH_DP
+
+    fun classify(
+        smallestScreenWidthDp: Int,
+        hasHingeAngleSensor: Boolean = false,
+        hasObservedFoldingFeature: Boolean = false,
+        isWatch: Boolean = false,
+        isTelevision: Boolean = false,
+        isAutomotive: Boolean = false,
+        isDesktopOrPc: Boolean = false,
+    ): DeviceFormFactor = when {
+        isWatch || isTelevision || isAutomotive || isDesktopOrPc -> DeviceFormFactor.OTHER
+        hasHingeAngleSensor || hasObservedFoldingFeature -> DeviceFormFactor.FOLDABLE
+        smallestScreenWidthDp >= TABLET_SMALLEST_WIDTH_DP -> DeviceFormFactor.TABLET
+        else -> DeviceFormFactor.PHONE
+    }
+}
+
 /** Pure JVM classifier mapping WindowManager bounds and `FoldingFeature` into [DeviceLayoutProfile]. */
 object DeviceLayoutClassifier {
     fun classify(

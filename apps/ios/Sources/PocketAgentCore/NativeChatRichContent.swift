@@ -453,22 +453,30 @@ public enum NativeChatRichMarkdownSplitter {
     ///   and ordinary turns stay identical to today.
     public static func parseBlocks(
         _ markdown: String,
-        isStreaming: Bool
+        isStreaming: Bool,
+        parseFrontmatter: Bool = false,
+        parseObsidianInline: Bool = false
     ) -> [NativeRichBlockSegment] {
         guard !markdown.isEmpty else { return [] }
 
         if isStreaming || !NativeChatMermaidDetector.hasRichContentHints(in: markdown) {
             return NativeNoteMarkdownParser.parse(
                 markdown,
-                parseFrontmatter: false,
-                parseObsidianInline: false
+                parseFrontmatter: parseFrontmatter,
+                parseObsidianInline: parseObsidianInline
             ).blocks.map { .markdown($0) }
         }
 
         let normalized = markdown
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized.components(separatedBy: "\n")
+        let allLines = normalized.components(separatedBy: "\n")
+        let startLineIdx = parseFrontmatter
+            ? NativeNoteMarkdownParser.parseFrontmatter(from: normalized).bodyStartLineIndex
+            : 0
+        let lines = (startLineIdx > 0 && startLineIdx <= allLines.count)
+            ? Array(allLines[startLineIdx...])
+            : allLines
 
         var segments: [NativeRichBlockSegment] = []
         var markdownBuffer: [String] = []
@@ -480,7 +488,7 @@ public enum NativeChatRichMarkdownSplitter {
             let blocks = NativeNoteMarkdownParser.parse(
                 chunk,
                 parseFrontmatter: false,
-                parseObsidianInline: false
+                parseObsidianInline: parseObsidianInline
             ).blocks
             for block in blocks {
                 segments.append(.markdown(block))

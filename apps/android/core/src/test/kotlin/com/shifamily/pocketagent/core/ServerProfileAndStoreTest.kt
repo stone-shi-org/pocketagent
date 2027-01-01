@@ -108,6 +108,77 @@ class ServerProfileAndStoreTest {
         assertTrue(reloaded.profiles.isEmpty())
     }
 
+    @Test
+    fun reconcileKindFromNavStateUpdatesAndPersistsSafely() {
+        val persistence = InMemoryServerStorePersistence()
+        val store = ServerStore(persistence = persistence)
+        val hubProfile = store.add(name = "Home Hub", urlString = "https://hub.example.com", kind = ServerKind.UNKNOWN)
+        val standaloneProfile = store.add(name = "Dev Box", urlString = "https://dev.example.com", kind = ServerKind.UNKNOWN, select = false)
+
+        val hubOrigin = Origin.fromUrlString("https://hub.example.com")!!
+        val devOrigin = Origin.fromUrlString("https://dev.example.com")!!
+        val evilOrigin = Origin.fromUrlString("https://evil.example.com")!!
+
+        val hubNav = NavStateSyncPayload(
+            routeKind = NativeNavRouteKind.HOME,
+            isHub = true,
+            activeTab = NativeDockTab.HOME,
+            pendingApprovals = 0,
+            runningAgents = 1,
+            showDock = true,
+        )
+        val standaloneNav = NavStateSyncPayload(
+            routeKind = NativeNavRouteKind.HOME,
+            isHub = false,
+            activeTab = NativeDockTab.HOME,
+            pendingApprovals = 0,
+            runningAgents = 0,
+            showDock = true,
+        )
+
+        // Unauthenticated syncNavState is ignored.
+        assertNull(store.reconcileKindFromNavState(hubProfile.id, hubNav, isAuthenticated = false, sourceOrigin = hubOrigin))
+        assertEquals(ServerKind.UNKNOWN, store.profile(hubProfile.id)?.kind)
+
+        // Mismatched origin is ignored.
+        assertNull(store.reconcileKindFromNavState(hubProfile.id, hubNav, isAuthenticated = true, sourceOrigin = evilOrigin))
+        assertEquals(ServerKind.UNKNOWN, store.profile(hubProfile.id)?.kind)
+
+        // Empty logout reset payload (sent before setAuthenticated(false)) must not stamp UNKNOWN as STANDALONE.
+        assertNull(store.reconcileKindFromNavState(hubProfile.id, NavStateSyncPayload.EMPTY, isAuthenticated = true, sourceOrigin = hubOrigin))
+        assertEquals(ServerKind.UNKNOWN, store.profile(hubProfile.id)?.kind)
+
+        // Authenticated matching-origin syncNavState(isHub = true) promotes UNKNOWN -> HUB and persists.
+        assertEquals(
+            ServerKind.HUB,
+            store.reconcileKindFromNavState(hubProfile.id, hubNav, isAuthenticated = true, sourceOrigin = hubOrigin),
+        )
+        assertEquals(ServerKind.HUB, store.profile(hubProfile.id)?.kind)
+
+        // Known HUB is never downgraded to STANDALONE when isHub = false.
+        assertNull(store.reconcileKindFromNavState(hubProfile.id, standaloneNav, isAuthenticated = true, sourceOrigin = hubOrigin))
+        assertEquals(ServerKind.HUB, store.profile(hubProfile.id)?.kind)
+
+        // Authenticated matching-origin syncNavState(isHub = false) promotes UNKNOWN -> STANDALONE.
+        assertEquals(
+            ServerKind.STANDALONE,
+            store.reconcileKindFromNavState(standaloneProfile.id, standaloneNav, isAuthenticated = true, sourceOrigin = devOrigin),
+        )
+        assertEquals(ServerKind.STANDALONE, store.profile(standaloneProfile.id)?.kind)
+
+        // Re-evaluating STANDALONE with isHub = true upgrades it to HUB.
+        assertEquals(
+            ServerKind.HUB,
+            store.reconcileKindFromNavState(standaloneProfile.id, hubNav, isAuthenticated = true, sourceOrigin = devOrigin),
+        )
+        assertEquals(ServerKind.HUB, store.profile(standaloneProfile.id)?.kind)
+
+        // Persisted across reload.
+        val reloaded = ServerStore(persistence = persistence)
+        assertEquals(ServerKind.HUB, reloaded.profile(hubProfile.id)?.kind)
+        assertEquals(ServerKind.HUB, reloaded.profile(standaloneProfile.id)?.kind)
+    }
+
     private inline fun <reified T : ServerURLValidationError> assertValidationError(raw: String) {
         try {
             ServerURLNormalizer.normalize(raw)

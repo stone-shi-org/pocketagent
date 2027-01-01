@@ -361,16 +361,39 @@ public struct MacNativeHomeView: View {
             guard bridgeController.isKeyWindow, !appState.isLocked else { return }
             refreshSidebar()
         }
+        .onChange(of: profile.kind) { _, newKind in
+            guard !appState.isLocked, newKind == .hub else { return }
+            Task { @MainActor in
+                if homeStore.hosts.isEmpty && !homeStore.isLoading {
+                    await homeStore.refresh(for: profile)
+                }
+                if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                    await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+                }
+                if AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked: appState.isLocked) {
+                    await docWorkspacesStore.refreshWorkspaces(
+                        profile: profile,
+                        hostID: homeStore.selectedHostID,
+                        hostLabel: homeStore.selectedHostLabel
+                    )
+                }
+            }
+        }
         .onChange(of: homeStore.selectedHostID) { _, newHostID in
             noteEditorStore.handleHostChanged(newHostID)
-            guard !appState.isLocked,
-                  AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked: appState.isLocked) else { return }
+            guard !appState.isLocked else { return }
             Task { @MainActor in
-                await docWorkspacesStore.refreshWorkspaces(
-                    profile: profile,
-                    hostID: newHostID,
-                    hostLabel: homeStore.selectedHostLabel
-                )
+                if profile.kind == .hub,
+                   AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
+                    await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+                }
+                if AppLockPolicy.allowsDocWorkspacesNetworkActivity(isLocked: appState.isLocked) {
+                    await docWorkspacesStore.refreshWorkspaces(
+                        profile: profile,
+                        hostID: newHostID,
+                        hostLabel: homeStore.selectedHostLabel
+                    )
+                }
             }
         }
         .alert(

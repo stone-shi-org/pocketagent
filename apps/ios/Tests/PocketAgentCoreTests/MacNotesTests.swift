@@ -274,7 +274,7 @@ final class MacNotesTests: XCTestCase {
 
         let daily = MacNotesPolicy.parseNotesHashRoute("#/notes/v-main?date=today")
         XCTAssertEqual(daily?.isDailyNoteQuery, true)
-        XCTAssertEqual(daily?.canOpenNatively, false)
+        XCTAssertEqual(daily?.canOpenNatively, true)
 
         let ink = MacNotesPolicy.parseNotesHashRoute("#/notes/v-main/sketch.ink")
         XCTAssertEqual(ink?.canOpenNatively, false)

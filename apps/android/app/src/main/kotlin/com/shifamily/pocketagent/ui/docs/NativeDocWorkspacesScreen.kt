@@ -106,6 +106,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.StagedQuickLookFile
 import com.shifamily.pocketagent.ui.notes.NotesStatusBanner
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -133,6 +134,8 @@ fun NativeDocWorkspacesScreen(
     quickLookTempStaging: QuickLookTempStaging,
     cookieHeaderProvider: (Origin) -> String?,
     onBack: (() -> Unit)? = null,
+    embeddedInWideShell: Boolean = false,
+    refreshToken: Int = 0,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -157,8 +160,19 @@ fun NativeDocWorkspacesScreen(
         }
     }
 
-    LaunchedEffect(profile.id, workspaceId, hostId, isLocked) {
+    LaunchedEffect(store, profile.id, workspaceId, hostId, isLocked) {
         if (!isLocked) {
+            store.openWorkspace(
+                profile = profile,
+                workspaceId = workspaceId,
+                workspaceName = workspaceName,
+                hostId = hostId,
+            )
+        }
+    }
+
+    LaunchedEffect(refreshToken) {
+        if (refreshToken > 0 && !isLocked) {
             store.openWorkspace(
                 profile = profile,
                 workspaceId = workspaceId,
@@ -176,7 +190,7 @@ fun NativeDocWorkspacesScreen(
         }
     }
 
-    DisposableEffect(profile.id, workspaceId, hostId) {
+    DisposableEffect(store, profile.id, workspaceId, hostId) {
         onDispose {
             clearStagedMarkupExport()
         }
@@ -225,62 +239,64 @@ fun NativeDocWorkspacesScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(PocketColors.Background)
+            .background(LocalPocketColors.current.Background)
             .testTag("docWorkspaces.screen"),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // ---- Top Bar ----
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .background(PocketColors.Background)
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (showBackButton || uiState.currentFolderPath.isNotEmpty()) {
+            // ---- Top Bar (hidden inside wide tablet shell unified toolbar) ----
+            if (!embeddedInWideShell) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .background(LocalPocketColors.current.Background)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (showBackButton || uiState.currentFolderPath.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                if (uiState.currentFolderPath.isNotEmpty()) store.navigateUp() else onBack?.invoke()
+                            },
+                            modifier = Modifier.testTag("docWorkspaces.backButton"),
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = LocalPocketColors.current.Text)
+                        }
+                    }
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = LocalPocketColors.current.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!hostId.isNullOrBlank()) {
+                            Text(
+                                text = hostId,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = LocalPocketColors.current.TextDim,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = {
-                            if (uiState.currentFolderPath.isNotEmpty()) store.navigateUp() else onBack?.invoke()
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            scope.launch { store.openWorkspace(profile, workspaceId, workspaceName, hostId) }
                         },
-                        modifier = Modifier.testTag("docWorkspaces.backButton"),
+                        enabled = !uiState.isLoadingFiles,
+                        modifier = Modifier.testTag("docWorkspaces.refreshButton"),
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = PocketColors.Text)
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh files", tint = LocalPocketColors.current.TextDim)
                     }
                 }
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(4.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (!hostId.isNullOrBlank()) {
-                        Text(
-                            text = hostId,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
-                            maxLines = 1,
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = {
-                        onHaptic(NativeHapticStyle.LIGHT)
-                        scope.launch { store.openWorkspace(profile, workspaceId, workspaceName, hostId) }
-                    },
-                    enabled = !uiState.isLoadingFiles,
-                    modifier = Modifier.testTag("docWorkspaces.refreshButton"),
-                ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh files", tint = PocketColors.TextDim)
-                }
+                HorizontalDivider(color = LocalPocketColors.current.Border)
             }
-            HorizontalDivider(color = PocketColors.Border)
 
             // ---- Search Bar ----
             OutlinedTextField(
@@ -307,8 +323,8 @@ fun NativeDocWorkspacesScreen(
                 textStyle = MaterialTheme.typography.bodySmall,
                 shape = RoundedCornerShape(10.dp),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = PocketColors.Accent,
-                    unfocusedBorderColor = PocketColors.Border,
+                    focusedBorderColor = LocalPocketColors.current.Accent,
+                    unfocusedBorderColor = LocalPocketColors.current.Border,
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -329,10 +345,10 @@ fun NativeDocWorkspacesScreen(
                         onClick = { store.navigateToFolder("") },
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
                     ) {
-                        Text(title, style = MaterialTheme.typography.labelSmall, color = PocketColors.Accent)
+                        Text(title, style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Accent)
                     }
                     uiState.breadcrumbSegments.forEachIndexed { idx, crumb ->
-                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(14.dp))
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(14.dp))
                         val isLast = idx == uiState.breadcrumbSegments.lastIndex
                         TextButton(
                             onClick = { if (!isLast) store.navigateToFolder(crumb.path) },
@@ -342,19 +358,19 @@ fun NativeDocWorkspacesScreen(
                                 text = crumb.label,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (isLast) PocketColors.Text else PocketColors.Accent,
+                                color = if (isLast) LocalPocketColors.current.Text else LocalPocketColors.current.Accent,
                             )
                         }
                     }
                 }
-                HorizontalDivider(color = PocketColors.Border)
+                HorizontalDivider(color = LocalPocketColors.current.Border)
             }
 
             if (uiState.errorMessage != null) {
                 NotesStatusBanner(
                     icon = Icons.Rounded.ErrorOutline,
-                    tint = PocketColors.Danger,
-                    background = PocketColors.Danger.copy(alpha = 0.10f),
+                    tint = LocalPocketColors.current.Danger,
+                    background = LocalPocketColors.current.Danger.copy(alpha = 0.10f),
                     text = uiState.errorMessage!!,
                     onDismiss = { store.dismissError() },
                 )
@@ -365,7 +381,7 @@ fun NativeDocWorkspacesScreen(
                 when {
                     uiState.isLoadingFiles && uiState.allEntries.isEmpty() -> {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator(color = PocketColors.Accent)
+                            CircularProgressIndicator(color = LocalPocketColors.current.Accent)
                         }
                     }
 
@@ -374,7 +390,7 @@ fun NativeDocWorkspacesScreen(
                         val remoteHits = uiState.searchHits
                         if (localMatches.isEmpty() && remoteHits.isEmpty() && !uiState.isSearching) {
                             Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                                Text("No matching documents.", style = MaterialTheme.typography.bodySmall, color = PocketColors.TextDim)
+                                Text("No matching documents.", style = MaterialTheme.typography.bodySmall, color = LocalPocketColors.current.TextDim)
                             }
                         } else {
                             LazyColumn(
@@ -408,7 +424,7 @@ fun NativeDocWorkspacesScreen(
                         val entries = uiState.currentFolderEntries
                         if (entries.isEmpty()) {
                             Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                                Text("This folder is empty.", style = MaterialTheme.typography.bodySmall, color = PocketColors.TextDim)
+                                Text("This folder is empty.", style = MaterialTheme.typography.bodySmall, color = LocalPocketColors.current.TextDim)
                             }
                         } else {
                             LazyColumn(
@@ -496,12 +512,12 @@ fun NativeDocWorkspacesScreen(
                             text = "${stagedFile.file.name} (${formatDocBytes(stagedFile.file.length().toInt())})",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                         Text(
                             text = "Share or open this temporary copy in another app. The original file in the Document Workspace is untouched, and this temporary copy is wiped when you tap Done or lock the app.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -516,7 +532,7 @@ fun NativeDocWorkspacesScreen(
                                 },
                                 shape = RoundedCornerShape(8.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = PocketColors.Accent,
+                                    containerColor = LocalPocketColors.current.Accent,
                                     contentColor = Color.White,
                                 ),
                                 modifier = Modifier.testTag("docWorkspaces.markupExport.shareButton"),
@@ -565,8 +581,8 @@ private fun DocFileRow(
     val (icon, tint) = docEntryIconAndTint(entry)
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
@@ -584,7 +600,7 @@ private fun DocFileRow(
                     text = entry.name,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = if (entry.isDir) FontWeight.SemiBold else FontWeight.Medium,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -601,18 +617,18 @@ private fun DocFileRow(
                 Text(
                     text = meta,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
             if (onQuickExtractPreview != null) {
                 IconButton(onClick = onQuickExtractPreview, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Rounded.Visibility, contentDescription = "Extracted preview", tint = PocketColors.Accent, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Visibility, contentDescription = "Extracted preview", tint = LocalPocketColors.current.Accent, modifier = Modifier.size(18.dp))
                 }
             }
             if (entry.isDir) {
-                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(18.dp))
             }
         }
     }
@@ -622,8 +638,8 @@ private fun DocFileRow(
 private fun DocSearchHitRow(hit: NativeDocSearchHit, onTap: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Elevated.copy(alpha = 0.6f),
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Elevated.copy(alpha = 0.6f),
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
@@ -636,20 +652,20 @@ private fun DocSearchHitRow(hit: NativeDocSearchHit, onTap: () -> Unit) {
                     text = hit.fileName,
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     modifier = Modifier.weight(1f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (hit.location.isNotBlank()) {
-                    Text(hit.location, style = MaterialTheme.typography.labelSmall, color = PocketColors.Accent)
+                    Text(hit.location, style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Accent)
                 }
             }
             if (hit.snippet.isNotBlank()) {
                 Text(
                     text = hit.snippet,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.Text.copy(alpha = 0.85f),
+                    color = LocalPocketColors.current.Text.copy(alpha = 0.85f),
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -672,7 +688,7 @@ private fun DocInlinePreviewSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = PocketColors.Background,
+        containerColor = LocalPocketColors.current.Background,
         modifier = Modifier.testTag("docWorkspaces.inlinePreview"),
     ) {
         Column(
@@ -687,7 +703,7 @@ private fun DocInlinePreviewSheet(
                     text = preview.name,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     modifier = Modifier.weight(1f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -696,7 +712,7 @@ private fun DocInlinePreviewSheet(
                     Button(
                         onClick = onOpenInViewer,
                         shape = RoundedCornerShape(8.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent, contentColor = Color.White),
+                        colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent, contentColor = Color.White),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
@@ -708,7 +724,7 @@ private fun DocInlinePreviewSheet(
 
             val extractError = preview.extractError
             if (extractError != null) {
-                Text(extractError, style = MaterialTheme.typography.bodySmall, color = PocketColors.Danger)
+                Text(extractError, style = MaterialTheme.typography.bodySmall, color = LocalPocketColors.current.Danger)
             } else if (preview.sheets.isNotEmpty()) {
                 val safeIdx = selectedSheetIndex.coerceIn(0, preview.sheets.lastIndex)
                 if (preview.sheets.size > 1) {
@@ -729,7 +745,7 @@ private fun DocInlinePreviewSheet(
                     sheet.rows.take(100).forEachIndexed { rIdx, row ->
                         Row(
                             modifier = Modifier
-                                .background(if (rIdx == 0) PocketColors.Elevated else PocketColors.Background)
+                                .background(if (rIdx == 0) LocalPocketColors.current.Elevated else LocalPocketColors.current.Background)
                                 .padding(vertical = 4.dp),
                         ) {
                             row.take(20).forEach { cell ->
@@ -738,14 +754,14 @@ private fun DocInlinePreviewSheet(
                                     style = MaterialTheme.typography.labelSmall.copy(
                                         fontWeight = if (rIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
                                     ),
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                     modifier = Modifier.width(120.dp).padding(horizontal = 6.dp),
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
-                        HorizontalDivider(color = PocketColors.Border)
+                        HorizontalDivider(color = LocalPocketColors.current.Border)
                     }
                 }
             } else {
@@ -753,7 +769,7 @@ private fun DocInlinePreviewSheet(
                     Text(
                         text = preview.text.orEmpty().ifBlank { "No text preview available." },
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
@@ -766,15 +782,17 @@ private fun DocInlinePreviewSheet(
     }
 }
 
+@Composable
 private fun docEntryIconAndTint(entry: NativeDocFileEntry): Pair<ImageVector, Color> {
-    if (entry.isDir) return Icons.Rounded.Folder to PocketColors.Warn
-    if (NativeNotesPathPolicy.isImagePath(entry.path)) return Icons.Rounded.Image to PocketColors.Ok
+    val colors = LocalPocketColors.current
+    if (entry.isDir) return Icons.Rounded.Folder to colors.Warn
+    if (NativeNotesPathPolicy.isImagePath(entry.path)) return Icons.Rounded.Image to colors.Ok
     return when (entry.kind) {
-        NativeDocFileKind.PDF -> Icons.Rounded.PictureAsPdf to PocketColors.Danger
-        NativeDocFileKind.XLSX -> Icons.Rounded.TableChart to PocketColors.Ok
-        NativeDocFileKind.PPTX -> Icons.Rounded.Slideshow to PocketColors.Warn
-        NativeDocFileKind.DOCX -> Icons.Rounded.Description to PocketColors.Accent
-        NativeDocFileKind.TEXT, NativeDocFileKind.OTHER -> Icons.Rounded.Description to PocketColors.TextDim
+        NativeDocFileKind.PDF -> Icons.Rounded.PictureAsPdf to colors.Danger
+        NativeDocFileKind.XLSX -> Icons.Rounded.TableChart to colors.Ok
+        NativeDocFileKind.PPTX -> Icons.Rounded.Slideshow to colors.Warn
+        NativeDocFileKind.DOCX -> Icons.Rounded.Description to colors.Accent
+        NativeDocFileKind.TEXT, NativeDocFileKind.OTHER -> Icons.Rounded.Description to colors.TextDim
     }
 }
 
