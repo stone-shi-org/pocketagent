@@ -2489,7 +2489,7 @@ private final class ParityAsyncGate {
     }
 }
 
-private final class ParityMockChatService: NativeChatService, @unchecked Sendable {
+final class ParityMockChatService: NativeChatService, @unchecked Sendable {
     var sessionDetail: NativeChatSessionMetadata?
     var resumePayloads: [NativeResumeSessionRequestPayload] = []
     var resumeError: Error?
@@ -2674,7 +2674,7 @@ private final class ParityMockChatService: NativeChatService, @unchecked Sendabl
     }
 }
 
-private final class ParityRecordingSocket: NativeStructuredSessionSocket, @unchecked Sendable {
+final class ParityRecordingSocket: NativeStructuredSessionSocket, @unchecked Sendable {
     var sentPrompts: [(text: String, attachmentIDs: [String])] = []
     var sendPromptError: Error?
     var sentModels: [String] = []

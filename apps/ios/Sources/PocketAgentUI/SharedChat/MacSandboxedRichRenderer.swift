@@ -1,5 +1,3 @@
-#if os(macOS)
-import AppKit
 import Foundation
 import ImageIO
 import os
@@ -35,7 +33,7 @@ import WebKit
 //    cancels pending jobs, tears down the WebView + off-screen window + non-persistent
 //    store, and purges all cached snapshots at all 10 lifecycle wipe sites.
 
-private struct RichRendererMainActorBox<T>: @unchecked Sendable {
+struct RichRendererMainActorBox<T>: @unchecked Sendable {
     let value: T
 }
 
@@ -81,7 +79,7 @@ public final class MacSandboxedRichRenderer {
     public static let shared = MacSandboxedRichRenderer()
 
     struct RenderedSnapshot {
-        let image: NSImage
+        let image: ChatPlatformImage
         let logicalSize: CGSize
         let pngData: Data?
         let estimatedBytes: Int
@@ -114,8 +112,7 @@ public final class MacSandboxedRichRenderer {
     private var cachedAssets: BundledAssets?
     private var contentRuleList: WKContentRuleList?
 
-    private var hostWindow: NSWindow?
-    private var webView: WKWebView?
+    private let webHost = ChatPlatformRichWebHost()
     private var navDelegate: SandboxedNavigationDelegate?
     private var loadedShellHasMermaid = false
     private var loadedShellHasKaTeX = false
@@ -333,7 +330,7 @@ public final class MacSandboxedRichRenderer {
         isLockedProvider: @escaping @MainActor () -> Bool
     ) async -> RenderedSnapshot? {
         guard await ensureSandboxedWebViewReady(capturedGen: capturedGen, isLockedProvider: isLockedProvider),
-              let webView,
+              let webView = webHost.webView,
               wipeGeneration == capturedGen,
               !isLockedProvider() else {
             return nil
@@ -341,9 +338,7 @@ public final class MacSandboxedRichRenderer {
 
         let viewportW = max(240, min(CGFloat(NativeRichContentLimits.maxRenderedDimensionPoints), maxWidth))
         let viewportH: CGFloat = (kind == .mathInline) ? 200 : 1200
-        webView.frame = CGRect(x: 0, y: 0, width: viewportW, height: viewportH)
-        hostWindow?.setContentSize(NSSize(width: viewportW, height: viewportH))
-        webView.layoutSubtreeIfNeeded()
+        webHost.resize(width: viewportW, height: viewportH)
 
         let renderOutcome = await evaluateWithTimeout(
             webView: webView,
@@ -370,9 +365,7 @@ public final class MacSandboxedRichRenderer {
         if clampedH > Double(viewportH) || clampedW > Double(viewportW) {
             let resizedW = max(Double(viewportW), clampedW + 16)
             let resizedH = max(Double(viewportH), clampedH + 16)
-            webView.frame = CGRect(x: 0, y: 0, width: resizedW, height: resizedH)
-            hostWindow?.setContentSize(NSSize(width: resizedW, height: resizedH))
-            webView.layoutSubtreeIfNeeded()
+            webHost.resize(width: CGFloat(resizedW), height: CGFloat(resizedH))
         }
 
         // Allow one layout/paint turn before taking the Retina snapshot.
@@ -381,16 +374,7 @@ public final class MacSandboxedRichRenderer {
             return nil
         }
 
-        let snapConfig = WKSnapshotConfiguration()
-        snapConfig.rect = CGRect(x: 0, y: 0, width: clampedW, height: clampedH)
-        snapConfig.snapshotWidth = NSNumber(value: clampedW * 2.0)
-
-        let imageBox: RichRendererMainActorBox<NSImage?> = await withCheckedContinuation { cont in
-            webView.takeSnapshot(with: snapConfig) { image, _ in
-                cont.resume(returning: RichRendererMainActorBox(value: image))
-            }
-        }
-        let rawImage = imageBox.value
+        let rawImage = await webHost.takeSnapshot(clampedW: clampedW, clampedH: clampedH)
 
         guard !Task.isCancelled,
               wipeGeneration == capturedGen,
@@ -400,11 +384,10 @@ public final class MacSandboxedRichRenderer {
         }
 
         let logicalSize = CGSize(width: clampedW, height: clampedH)
-        rawImage.size = logicalSize
 
         var pngData: Data?
         if kind == .mermaid,
-           let cgImage = rawImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+           let cgImage = ChatPlatformImageOps.cgImage(from: rawImage) {
             pngData = encodePNG(from: cgImage)
         }
         let estBytes = max(4096, Int(clampedW * clampedH * 4 * 4) + (pngData?.count ?? 0))
@@ -480,7 +463,7 @@ public final class MacSandboxedRichRenderer {
         capturedGen: UInt64,
         isLockedProvider: @escaping @MainActor () -> Bool
     ) async -> Bool {
-        if webView != nil, navDelegate?.hasLoadedInitialShell == true {
+        if webHost.webView != nil, navDelegate?.hasLoadedInitialShell == true {
             return true
         }
 
@@ -509,32 +492,13 @@ public final class MacSandboxedRichRenderer {
         config.userContentController = controller
 
         let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 680, height: 800), configuration: config)
-        view.setValue(false, forKey: "drawsBackground")
-        view.underPageBackgroundColor = .clear
-
         let delegate = SandboxedNavigationDelegate(onProcessTerminated: { [weak self] in
             self?.teardownWebView()
         })
         view.navigationDelegate = delegate
         view.uiDelegate = delegate
 
-        let window = NSWindow(
-            contentRect: NSRect(x: -10_000, y: -10_000, width: 680, height: 800),
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
-        )
-        window.isReleasedWhenClosed = false
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.alphaValue = 0.0
-        window.ignoresMouseEvents = true
-        window.sharingType = .none
-        window.contentView = view
-        window.orderOut(nil)
-
-        self.hostWindow = window
-        self.webView = view
+        webHost.attach(webView: view)
         self.navDelegate = delegate
         self.loadedShellHasMermaid = (assets.mermaidJS != nil)
         self.loadedShellHasKaTeX = (assets.katexJS != nil && assets.katexCSS != nil)
@@ -561,19 +525,7 @@ public final class MacSandboxedRichRenderer {
         navDelegate?.onInitialLoadComplete = nil
         navDelegate?.onProcessTerminated = nil
         pendingLoad?(false)
-        if let webView {
-            webView.stopLoading()
-            webView.navigationDelegate = nil
-            webView.uiDelegate = nil
-            webView.configuration.userContentController.removeAllContentRuleLists()
-            webView.configuration.userContentController.removeAllUserScripts()
-            webView.removeFromSuperview()
-        }
-        hostWindow?.contentView = nil
-        hostWindow?.orderOut(nil)
-        hostWindow?.close()
-        hostWindow = nil
-        webView = nil
+        webHost.teardown()
         navDelegate = nil
         loadedShellHasMermaid = false
         loadedShellHasKaTeX = false
@@ -628,17 +580,35 @@ public final class MacSandboxedRichRenderer {
     }
 
     private static func loadBundleText(name: String, ext: String) -> String? {
-        let candidateURL = Bundle.main.url(
+        var candidates: [URL] = []
+        #if SWIFT_PACKAGE
+        if let url = Bundle.module.url(
             forResource: name,
             withExtension: ext,
             subdirectory: richRenderersSubdirectory
-        ) ?? Bundle.main.url(forResource: name, withExtension: ext)
-        guard let url = candidateURL,
-              let text = try? String(contentsOf: url, encoding: .utf8),
-              !text.isEmpty else {
-            return nil
+        ) {
+            candidates.append(url)
         }
-        return text
+        if let url = Bundle.module.url(forResource: name, withExtension: ext) {
+            candidates.append(url)
+        }
+        #endif
+        if let url = Bundle.main.url(
+            forResource: name,
+            withExtension: ext,
+            subdirectory: richRenderersSubdirectory
+        ) {
+            candidates.append(url)
+        }
+        if let url = Bundle.main.url(forResource: name, withExtension: ext) {
+            candidates.append(url)
+        }
+        for url in candidates {
+            if let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty {
+                return text
+            }
+        }
+        return nil
     }
 
     private static func generateRandomHexNonce(byteCount: Int) -> String {
@@ -675,6 +645,7 @@ public final class MacSandboxedRichRenderer {
         <html>
         <head>
         <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
         <meta http-equiv="Content-Security-Policy" content="\(csp)">
         \(katexStyle)
         <style>
@@ -998,8 +969,11 @@ struct MacMermaidDiagramCardView: View {
                 Spacer(minLength: 8)
 
                 if rendered != nil {
-                    Button(showingSource ? "Diagram" : "Source") {
+                    Button {
                         showingSource.toggle()
+                    } label: {
+                        Text(showingSource ? "Diagram" : "Source")
+                            .chatPlatformTouchTarget()
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
@@ -1014,10 +988,15 @@ struct MacMermaidDiagramCardView: View {
                     Label("Copy source", systemImage: "doc.on.doc")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .chatPlatformTouchTarget()
                 }
                 .buttonStyle(.borderless)
                 .disabled(isLocked)
-                .opacity(isHovered || showingSource || rendered == nil ? 1 : 0.72)
+                .opacity(
+                    !ChatPlatformCapabilities.hoverHidesCopyButton || isHovered || showingSource || rendered == nil
+                        ? 1
+                        : 0.72
+                )
                 .accessibilityLabel("Copy source")
                 .accessibilityIdentifier("macNativeChat.mermaidCopy.\(blockID)")
             }
@@ -1028,14 +1007,14 @@ struct MacMermaidDiagramCardView: View {
             if let rendered, !showingSource {
                 Button {
                     guard !isLocked, let png = rendered.pngData else { return }
-                    MacQuickLookPresenter.shared.presentInlineData(
+                    ChatPlatformQuickLook.presentInlineData(
                         data: png,
                         filename: "diagram.png",
                         mimeType: "image/png",
                         isLockedProvider: { isLocked }
                     )
                 } label: {
-                    Image(nsImage: rendered.image)
+                    Image(chatPlatformImage: rendered.image)
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
@@ -1068,12 +1047,34 @@ struct MacMermaidDiagramCardView: View {
         .background(quietFill, in: shape)
         .overlay(
             shape.stroke(
-                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.40),
+                ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.85 : 0.40),
                 lineWidth: isIncreaseContrast ? 1.0 : 0.75
             )
         )
         .onHover { hovering in
             isHovered = hovering
+        }
+        .chatPlatformTouchContextMenu {
+            if !isLocked {
+                Button("Copy source") {
+                    onCopySource(source, "Copied diagram source")
+                }
+                if rendered != nil {
+                    Button(showingSource ? "Show Diagram" : "Show Source") {
+                        showingSource.toggle()
+                    }
+                }
+                if let png = rendered?.pngData {
+                    Button("Open in Quick Look") {
+                        ChatPlatformQuickLook.presentInlineData(
+                            data: png,
+                            filename: "diagram.png",
+                            mimeType: "image/png",
+                            isLockedProvider: { isLocked }
+                        )
+                    }
+                }
+            }
         }
         .task(id: "\(NativeRichRendererSecurityPolicy.cacheKey(kind: .mermaid, source: source, isDark: isDark, isIncreaseContrast: isIncreaseContrast, maxWidthBucket: 640)):\(shouldAttemptRender)") {
             guard shouldAttemptRender else {
@@ -1149,7 +1150,7 @@ struct MacMathBlockCardView: View {
         VStack(alignment: .leading, spacing: 0) {
             if let rendered {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    Image(nsImage: rendered.image)
+                    Image(chatPlatformImage: rendered.image)
                         .resizable()
                         .interpolation(.high)
                         .aspectRatio(contentMode: .fit)
@@ -1181,7 +1182,7 @@ struct MacMathBlockCardView: View {
         .background(quietFill, in: shape)
         .overlay(
             shape.stroke(
-                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.80 : 0.35),
+                ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.80 : 0.35),
                 lineWidth: isIncreaseContrast ? 1.0 : 0.75
             )
         )
@@ -1195,10 +1196,11 @@ struct MacMathBlockCardView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 3)
+                    .chatPlatformTouchTarget()
             }
             .buttonStyle(.borderless)
             .disabled(isLocked)
-            .opacity(isHovered || rendered == nil ? 1 : 0.0)
+            .opacity(!ChatPlatformCapabilities.hoverHidesCopyButton || isHovered || rendered == nil ? 1 : 0.0)
             .accessibilityLabel("Copy source")
             .accessibilityIdentifier("macNativeChat.mathBlockCopy.\(blockID)")
             .padding(4)
@@ -1341,7 +1343,7 @@ struct MacInlineMathProseView: View {
                 let key = "\(displayMode ? "b" : "i"):\(tex)"
                 if let snap = renderedByKey[key] {
                     // Drop the image by its measured descent so its baseline matches the prose.
-                    return partial + Text(Image(nsImage: snap.image)).baselineOffset(-snap.descent)
+                    return partial + Text(Image(chatPlatformImage: snap.image)).baselineOffset(-snap.descent)
                 }
                 var fallback = Text(verbatim: raw).font(codeFont).foregroundStyle(color)
                 if italic { fallback = fallback.italic() }
@@ -1351,4 +1353,3 @@ struct MacInlineMathProseView: View {
         }
     }
 }
-#endif

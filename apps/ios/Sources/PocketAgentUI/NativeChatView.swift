@@ -24,6 +24,9 @@ public struct NativeChatView: View {
 
     public let profile: ServerProfile
     public let target: FastPathTargetSelection
+    public let scrollMemory: NativeChatScrollMemory?
+    public let isEmbeddedInWideFrame: Bool
+    public let shouldKeepStreamOnDisappear: (() -> Bool)?
     public let onOpenFullWebView: (String) -> Void
     public let onOpenDiffViewer: (DiffViewerOpenRequest) -> Void
     public let onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)?
@@ -48,6 +51,10 @@ public struct NativeChatView: View {
     @State private var editingQueuedItem: NativeQueuedPromptItem?
     @State private var editingQueuedDraftText: String = ""
     @State private var showingLocalSummarySheet = false
+    @State private var visibleTimelineItemIDs: Set<String> = []
+    @State private var isBottomAnchorVisible = true
+    @State private var didRestoreScrollForTarget = false
+    @State private var restoredScrolledUpAnchor = false
     @FocusState private var isComposerFocused: Bool
 
     public init(
@@ -55,6 +62,9 @@ public struct NativeChatView: View {
         appLock: AppLockManager,
         profile: ServerProfile,
         target: FastPathTargetSelection,
+        scrollMemory: NativeChatScrollMemory? = nil,
+        isEmbeddedInWideFrame: Bool = false,
+        shouldKeepStreamOnDisappear: (() -> Bool)? = nil,
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenDiffViewer: @escaping (DiffViewerOpenRequest) -> Void,
         onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)? = nil,
@@ -69,6 +79,9 @@ public struct NativeChatView: View {
         self.appLock = appLock
         self.profile = profile
         self.target = target
+        self.scrollMemory = scrollMemory
+        self.isEmbeddedInWideFrame = isEmbeddedInWideFrame
+        self.shouldKeepStreamOnDisappear = shouldKeepStreamOnDisappear
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenDiffViewer = onOpenDiffViewer
         self.onOpenFileBrowser = onOpenFileBrowser
@@ -147,7 +160,7 @@ public struct NativeChatView: View {
                         .foregroundStyle(PocketTheme.danger)
                     Text(err)
                         .font(.caption)
-                        .foregroundStyle(PocketTheme.text)
+                        .foregroundStyle(isEmbeddedInWideFrame ? Color.primary : PocketTheme.text)
                         .lineLimit(3)
                     Spacer()
                     Button("Full View") {
@@ -179,7 +192,7 @@ public struct NativeChatView: View {
 
             floatingGlassComposer
         }
-        .background(PocketTheme.background)
+        .background(isEmbeddedInWideFrame ? Color(.systemBackground) : PocketTheme.background)
         .navigationTitle(target.displayTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -310,7 +323,14 @@ public struct NativeChatView: View {
             }
         }
         .accessibilityIdentifier("nativeChat.view")
-        .task(id: target.id) {
+        .onAppear {
+            // Compact iPhone / compact iPad `NativeChatView` must always opt out of
+            // Mac/wide-iPad in-place resume, even when reusing a pooled store after a
+            // wide -> compact transition on iPad (PA-445).
+            chatStore.setMacNativeChatOptIns(false)
+        }
+        .task(id: "\(ObjectIdentifier(chatStore)):\(profile.id.uuidString):\(target.id)") {
+            chatStore.setMacNativeChatOptIns(false)
             speechRecognizer.onTranscriptChanged = { recognized, _ in
                 guard !appLock.isLocked else { return }
                 chatStore.draftText = OnDeviceSpeechPolicy.mergeDictatedText(
@@ -324,7 +344,13 @@ public struct NativeChatView: View {
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }
-            await chatStore.open(target: target, profile: profile)
+            let alreadyLoadedSameTarget = chatStore.target?.id == target.id
+                && (!chatStore.timeline.isEmpty || chatStore.isConnectedStream || chatStore.isStreaming)
+            if alreadyLoadedSameTarget {
+                await chatStore.resumeOrOpen(target: target, profile: profile)
+            } else {
+                await chatStore.open(target: target, profile: profile)
+            }
         }
         .onChange(of: chatStore.isStreaming) { wasStreaming, isNowStreaming in
             if wasStreaming && !isNowStreaming && !appLock.isLocked {
@@ -355,7 +381,9 @@ public struct NativeChatView: View {
         .onDisappear {
             speechRecognizer.cancel()
             expandedApprovalIDs.removeAll()
-            chatStore.disconnectStreamsForDisappear(targetID: target.id)
+            if shouldKeepStreamOnDisappear?() != true {
+                chatStore.disconnectStreamsForDisappear(targetID: target.id)
+            }
         }
         .photosPicker(
             isPresented: $showingPhotoPicker,
@@ -513,14 +541,40 @@ public struct NativeChatView: View {
                                 Section {
                                     ForEach(group.bodyItems) { item in
                                         highlightedTimelineRow(item)
+                                            .id(item.id)
+                                            .onAppear {
+                                                visibleTimelineItemIDs.insert(item.id)
+                                                recordScrollAnchor()
+                                            }
+                                            .onDisappear {
+                                                visibleTimelineItemIDs.remove(item.id)
+                                                recordScrollAnchor()
+                                            }
                                     }
                                 } header: {
                                     pinnedPromptHeader(prompt)
                                         .id(prompt.id)
+                                        .onAppear {
+                                            visibleTimelineItemIDs.insert(prompt.id)
+                                            recordScrollAnchor()
+                                        }
+                                        .onDisappear {
+                                            visibleTimelineItemIDs.remove(prompt.id)
+                                            recordScrollAnchor()
+                                        }
                                 }
                             } else {
                                 ForEach(group.bodyItems) { item in
                                     highlightedTimelineRow(item)
+                                        .id(item.id)
+                                        .onAppear {
+                                            visibleTimelineItemIDs.insert(item.id)
+                                            recordScrollAnchor()
+                                        }
+                                        .onDisappear {
+                                            visibleTimelineItemIDs.remove(item.id)
+                                            recordScrollAnchor()
+                                        }
                                 }
                             }
                         }
@@ -539,7 +593,16 @@ public struct NativeChatView: View {
 
                     Color.clear
                         .frame(height: 8)
-                        .id("nativeChat.bottomAnchor")
+                        .id(NativeChatScrollMemory.bottomAnchorID)
+                        .onAppear {
+                            isBottomAnchorVisible = true
+                            restoredScrolledUpAnchor = false
+                            recordScrollAnchor()
+                        }
+                        .onDisappear {
+                            isBottomAnchorVisible = false
+                            recordScrollAnchor()
+                        }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
@@ -547,14 +610,26 @@ public struct NativeChatView: View {
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: chatStore.streamTick) { _, _ in
                 guard chatStore.highlightedTimelineItemID == nil else { return }
+                if scrollMemory != nil && restoredScrolledUpAnchor && !isBottomAnchorVisible {
+                    return
+                }
                 withAnimation(.easeOut(duration: 0.12)) {
-                    proxy.scrollTo("nativeChat.bottomAnchor", anchor: .bottom)
+                    proxy.scrollTo(NativeChatScrollMemory.bottomAnchorID, anchor: .bottom)
                 }
             }
             .onAppear {
+                didRestoreScrollForTarget = false
+                restoredScrolledUpAnchor = false
                 if let jumpID = chatStore.highlightedTimelineItemID {
                     proxy.scrollTo(jumpID, anchor: .center)
+                    didRestoreScrollForTarget = true
+                } else {
+                    restoreSavedScrollIfNeeded(using: proxy)
                 }
+            }
+            .onChange(of: chatStore.timeline.count) { _, newCount in
+                guard newCount > 0, !didRestoreScrollForTarget, chatStore.highlightedTimelineItemID == nil else { return }
+                restoreSavedScrollIfNeeded(using: proxy)
             }
             .onChange(of: chatStore.jumpScrollTick) { _, _ in
                 guard let jumpID = chatStore.highlightedTimelineItemID else { return }
@@ -579,17 +654,43 @@ public struct NativeChatView: View {
         return false
     }
 
+    private func recordScrollAnchor() {
+        guard let scrollMemory, !appLock.isLocked, !chatStore.timeline.isEmpty else { return }
+        if isBottomAnchorVisible {
+            scrollMemory.save(anchorID: NativeChatScrollMemory.bottomAnchorID, for: target.id)
+            return
+        }
+        if let firstVisible = chatStore.timeline.first(where: { visibleTimelineItemIDs.contains($0.id) }) {
+            scrollMemory.save(anchorID: firstVisible.id, for: target.id)
+        }
+    }
+
+    private func restoreSavedScrollIfNeeded(using proxy: ScrollViewProxy) {
+        guard !didRestoreScrollForTarget,
+              !appLock.isLocked,
+              !chatStore.timeline.isEmpty,
+              let savedAnchor = scrollMemory?.anchorID(for: target.id) else {
+            return
+        }
+        didRestoreScrollForTarget = true
+        restoredScrolledUpAnchor = savedAnchor != NativeChatScrollMemory.bottomAnchorID
+        let anchor: UnitPoint = (savedAnchor == NativeChatScrollMemory.bottomAnchorID) ? .bottom : .top
+        DispatchQueue.main.async {
+            proxy.scrollTo(savedAnchor, anchor: anchor)
+        }
+    }
+
     private var emptyChatPlaceholder: some View {
         VStack(spacing: 10) {
             Image(systemName: target.isPlannerChat ? "sparkles" : "chevron.left.forwardslash.chevron.right")
                 .font(.title2)
-                .foregroundStyle(PocketTheme.accent)
+                .foregroundStyle(isEmbeddedInWideFrame ? Color.accentColor : PocketTheme.accent)
             Text("Ready to chat")
                 .font(.headline)
-                .foregroundStyle(PocketTheme.text)
+                .foregroundStyle(isEmbeddedInWideFrame ? Color.primary : PocketTheme.text)
             Text("Send a message below for 120 Hz native streaming, or tap Full View anytime for full desktop tools.")
                 .font(.footnote)
-                .foregroundStyle(PocketTheme.textDim)
+                .foregroundStyle(isEmbeddedInWideFrame ? Color.secondary : PocketTheme.textDim)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 320)
         }
@@ -2012,7 +2113,7 @@ public struct NativeChatView: View {
                 .accessibilityLabel(speechRecognizer.isListening ? "Stop dictation" : "On-device dictation")
                 .accessibilityIdentifier("nativeChat.dictateButton")
 
-                if chatStore.isStreaming && !chatStore.canSendCurrentDraft {
+                if chatStore.isStreaming && !canSendFromCompactComposer {
                     Button {
                         HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
                         Task { await chatStore.interrupt(profile: profile) }
@@ -2026,16 +2127,18 @@ public struct NativeChatView: View {
                     .accessibilityIdentifier("nativeChat.interruptButton")
                 } else {
                     Button {
+                        guard canSendFromCompactComposer else { return }
                         speechRecognizer.stop()
+                        restoredScrolledUpAnchor = false
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                         Task { await chatStore.sendDraft(profile: profile) }
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.title2)
-                            .foregroundStyle(chatStore.canSendCurrentDraft ? PocketTheme.accent : PocketTheme.borderStrong)
+                            .foregroundStyle(canSendFromCompactComposer ? PocketTheme.accent : PocketTheme.borderStrong)
                     }
                     .buttonStyle(.plain)
-                    .disabled(!chatStore.canSendCurrentDraft)
+                    .disabled(!canSendFromCompactComposer)
                     .accessibilityLabel("Send message")
                     .accessibilityIdentifier("nativeChat.sendButton")
                 }
@@ -2047,6 +2150,10 @@ public struct NativeChatView: View {
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 10)
+    }
+
+    private var canSendFromCompactComposer: Bool {
+        chatStore.sessionIsLive && chatStore.canSendCurrentDraft
     }
 
     private var composerPlaceholder: String {

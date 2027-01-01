@@ -30,9 +30,10 @@
 		<dict/>
 	</dict>
 	<key>UILaunchScreen</key>
-	<dict/>
-	<key>UIUserInterfaceStyle</key>
-	<string>Light</string>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
@@ -150,6 +151,19 @@
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>pocketagent</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.shifamily.pocketagent.internal.session-tab-reorder</string>
+			<key>UTTypeDescription</key>
+			<string>PocketAgent Session Tab Reorder</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.item</string>
 			</array>
 		</dict>
 	</array>

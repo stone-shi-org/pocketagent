@@ -1,5 +1,3 @@
-#if os(macOS)
-import AppKit
 import Foundation
 import PocketAgentCore
 import SwiftUI
@@ -83,6 +81,7 @@ struct MacTurnChangedFilesRow: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
+                    .chatPlatformTouchTarget()
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -110,7 +109,8 @@ struct MacTurnChangedFilesRow: View {
                             Text(isThisTurnUndoing ? "Undoing…" : "Undo this turn")
                                 .font(.caption)
                         }
-                        .foregroundStyle(isUndoEnabled ? Color.secondary : Color(nsColor: .tertiaryLabelColor))
+                        .foregroundStyle(isUndoEnabled ? Color.secondary : ChatPlatformColors.tertiaryLabel)
+                        .chatPlatformTouchTarget()
                     }
                     .buttonStyle(.plain)
                     .disabled(!isUndoEnabled)
@@ -127,10 +127,10 @@ struct MacTurnChangedFilesRow: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.caption)
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(ChatPlatformColors.systemRed)
                     Text(undoErrorMessage)
                         .font(.caption)
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(ChatPlatformColors.systemRed)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.leading, 16)
@@ -140,7 +140,7 @@ struct MacTurnChangedFilesRow: View {
             if isExpanded {
                 HStack(alignment: .top, spacing: 10) {
                     Rectangle()
-                        .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.60))
+                        .fill(ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.90 : 0.60))
                         .frame(width: 1.5)
                         .padding(.leading, 4)
 
@@ -194,17 +194,18 @@ struct MacTurnChangedFilesRow: View {
                 if let added = file.addedLines, added > 0 {
                     Text("+\(added)")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(Color(nsColor: .systemGreen))
+                        .foregroundStyle(ChatPlatformColors.systemGreen)
                 }
                 if let removed = file.removedLines, removed > 0 {
                     Text("-\(removed)")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(ChatPlatformColors.systemRed)
                 }
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .chatPlatformTouchTarget()
             .background(
                 Color.primary.opacity(colorScheme == .dark ? 0.04 : 0.025),
                 in: RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -212,7 +213,7 @@ struct MacTurnChangedFilesRow: View {
             .overlay {
                 if isIncreaseContrast {
                     RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .stroke(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 0.75)
+                        .stroke(ChatPlatformColors.separator.opacity(0.65), lineWidth: 0.75)
                 }
             }
             .contentShape(Rectangle())
@@ -280,14 +281,14 @@ struct MacFileMentionPickerView: View {
         }
         .background {
             if reduceTransparency {
-                shape.fill(Color(nsColor: .controlBackgroundColor))
+                shape.fill(ChatPlatformColors.controlBackground)
             } else {
                 shape.fill(.regularMaterial)
             }
         }
         .overlay(
             shape.stroke(
-                Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.60),
+                ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.90 : 0.60),
                 lineWidth: isIncreaseContrast ? 1.25 : 0.75
             )
         )
@@ -324,6 +325,7 @@ struct MacFileMentionPickerView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .chatPlatformTouchTarget()
             .background(
                 isSelected
                     ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14)
@@ -408,6 +410,7 @@ struct MacPageDeltaRow: View {
                     Spacer(minLength: 4)
                 }
                 .padding(.vertical, 2)
+                .chatPlatformTouchTarget()
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -418,7 +421,7 @@ struct MacPageDeltaRow: View {
             if isExpanded && item.hasExpandableBody {
                 HStack(alignment: .top, spacing: 10) {
                     Rectangle()
-                        .fill(Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.90 : 0.65))
+                        .fill(ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.90 : 0.65))
                         .frame(width: 1.5)
                         .padding(.leading, 4)
 
@@ -472,4 +475,3 @@ struct MacPageDeltaRow: View {
         }
     }
 }
-#endif

@@ -1,5 +1,3 @@
-#if os(macOS)
-import AppKit
 import Foundation
 import PocketAgentCore
 import SwiftUI
@@ -26,8 +24,8 @@ struct MacToolbarAttentionButton: View {
 
     private var tint: Color {
         switch item.tone {
-        case .orange: return Color(nsColor: .systemOrange)
-        case .red: return Color(nsColor: .systemRed)
+        case .orange: return ChatPlatformColors.systemOrange
+        case .red: return ChatPlatformColors.systemRed
         }
     }
 
@@ -64,6 +62,7 @@ struct MacToolbarAttentionButton: View {
                     lineWidth: isIncreaseContrast ? 1.25 : 0.75
                 )
             )
+            .chatPlatformTouchTarget()
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
@@ -102,10 +101,13 @@ struct MacToolbarDisclosuresPopover: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button("Open Info") {
+                Button {
                     onOpenInspectorInfo()
+                } label: {
+                    Text("Open Info")
+                        .chatPlatformTouchTarget()
                 }
-                .buttonStyle(.link)
+                .chatPlatformLinkButtonStyle()
                 .font(.caption)
                 .accessibilityIdentifier("macShell.disclosuresPopover.openInfo")
             }
@@ -115,7 +117,7 @@ struct MacToolbarDisclosuresPopover: View {
                     icon: primaryItem.systemImage,
                     label: primaryItem.label,
                     detail: primaryItem.detail,
-                    tint: primaryItem.tone == .red ? Color(nsColor: .systemRed) : Color(nsColor: .systemOrange)
+                    tint: primaryItem.tone == .red ? ChatPlatformColors.systemRed : ChatPlatformColors.systemOrange
                 )
             } else {
                 VStack(alignment: .leading, spacing: 8) {
@@ -124,7 +126,7 @@ struct MacToolbarDisclosuresPopover: View {
                             icon: notice.icon.sfSymbolName,
                             label: notice.label,
                             detail: notice.detail,
-                            tint: notice.variant == .info ? .secondary : Color(nsColor: .systemOrange)
+                            tint: notice.variant == .info ? .secondary : ChatPlatformColors.systemOrange
                         )
                     }
                 }
@@ -203,15 +205,15 @@ struct MacComposerStatusLineView: View {
 
     private var iconTint: Color {
         switch status.tone {
-        case .orange: return Color(nsColor: .systemOrange)
-        case .red: return Color(nsColor: .systemRed)
+        case .orange: return ChatPlatformColors.systemOrange
+        case .red: return ChatPlatformColors.systemRed
         case .secondary: return .secondary
         }
     }
 
     private var textColor: Color {
         switch status.tone {
-        case .red: return Color(nsColor: .systemRed)
+        case .red: return ChatPlatformColors.systemRed
         case .orange: return .primary
         case .secondary: return .secondary
         }
@@ -243,10 +245,13 @@ struct MacComposerStatusLineView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Button(isSchedulingContinue ? "Scheduling…" : "Continue after reset") {
+                    Button {
                         onScheduleContinue()
+                    } label: {
+                        Text(isSchedulingContinue ? "Scheduling…" : "Continue after reset")
+                            .chatPlatformTouchTarget()
                     }
-                    .buttonStyle(.link)
+                    .chatPlatformLinkButtonStyle()
                     .font(.caption)
                     .disabled(isDisabled || isSchedulingContinue)
                     .accessibilityIdentifier("macNativeChat.rateLimit.scheduleButton")
@@ -254,29 +259,38 @@ struct MacComposerStatusLineView: View {
             }
 
             if status.showsStopAction, let onStop {
-                Button("Stop", role: .destructive, action: onStop)
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(Color(nsColor: .systemRed))
-                    .disabled(isDisabled)
-                    .accessibilityIdentifier("macNativeChat.statusLine.stopButton")
+                Button(role: .destructive, action: onStop) {
+                    Text("Stop")
+                        .chatPlatformTouchTarget()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(ChatPlatformColors.systemRed)
+                .disabled(isDisabled)
+                .accessibilityIdentifier("macNativeChat.statusLine.stopButton")
             }
 
             if status.showsOpenInspectorInfoAction, let onOpenInspectorInfo {
-                Button("Details", action: onOpenInspectorInfo)
-                    .buttonStyle(.link)
-                    .font(.caption)
-                    .disabled(isDisabled)
-                    .accessibilityIdentifier("macNativeChat.statusLine.infoButton")
+                Button(action: onOpenInspectorInfo) {
+                    Text("Details")
+                        .chatPlatformTouchTarget()
+                }
+                .chatPlatformLinkButtonStyle()
+                .font(.caption)
+                .disabled(isDisabled)
+                .accessibilityIdentifier("macNativeChat.statusLine.infoButton")
             }
 
             if status.showsClearRecoveredDraftAction, let onClearRecoveredDraft {
-                Button("Clear", action: onClearRecoveredDraft)
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(Color(nsColor: .systemRed))
-                    .disabled(isDisabled)
-                    .accessibilityIdentifier("macNativeChat.draftRecovered.clearButton")
+                Button(action: onClearRecoveredDraft) {
+                    Text("Clear")
+                        .chatPlatformTouchTarget()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(ChatPlatformColors.systemRed)
+                .disabled(isDisabled)
+                .accessibilityIdentifier("macNativeChat.draftRecovered.clearButton")
             }
 
             if status.showsDismissRecoveredDraftAction, let onDismissRecoveredDraft {
@@ -286,6 +300,7 @@ struct MacComposerStatusLineView: View {
                     Image(systemName: "xmark")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .chatPlatformTouchTarget()
                 }
                 .buttonStyle(.plain)
                 .disabled(isDisabled)
@@ -295,19 +310,25 @@ struct MacComposerStatusLineView: View {
             }
 
             if status.showsDismissDictationError {
-                Button("Dismiss", action: onDismissDictationError)
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("macNativeChat.statusLine.dismissButton")
+                Button(action: onDismissDictationError) {
+                    Text("Dismiss")
+                        .chatPlatformTouchTarget()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("macNativeChat.statusLine.dismissButton")
             }
 
             if status.showsOpenFullWebAction {
-                Button("Open Full Web", action: onOpenFullWeb)
-                    .buttonStyle(.link)
-                    .font(.caption)
-                    .disabled(isDisabled)
-                    .accessibilityIdentifier("macNativeChat.statusLine.fullWebButton")
+                Button(action: onOpenFullWeb) {
+                    Text("Open Full Web")
+                        .chatPlatformTouchTarget()
+                }
+                .chatPlatformLinkButtonStyle()
+                .font(.caption)
+                .disabled(isDisabled)
+                .accessibilityIdentifier("macNativeChat.statusLine.fullWebButton")
             }
         }
         .padding(.horizontal, 6)
@@ -344,7 +365,7 @@ struct MacComposerApprovalModeButton: View {
 
     private var foregroundColor: Color {
         if presentation.isWarning {
-            return Color(nsColor: .systemOrange)
+            return ChatPlatformColors.systemOrange
         }
         return isHovered ? .primary : .secondary
     }
@@ -352,9 +373,9 @@ struct MacComposerApprovalModeButton: View {
     private var hoverFill: Color {
         if presentation.isWarning {
             if isHovered {
-                return Color(nsColor: .systemOrange).opacity(isIncreaseContrast ? 0.22 : 0.14)
+                return ChatPlatformColors.systemOrange.opacity(isIncreaseContrast ? 0.22 : 0.14)
             }
-            return isIncreaseContrast ? Color(nsColor: .systemOrange).opacity(0.12) : .clear
+            return isIncreaseContrast ? ChatPlatformColors.systemOrange.opacity(0.12) : .clear
         }
         return isHovered ? Color.primary.opacity(0.07) : .clear
     }
@@ -372,8 +393,9 @@ struct MacComposerApprovalModeButton: View {
                     .lineLimit(1)
             }
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(.horizontal, ChatPlatformCapabilities.isTouchPlatform ? 10 : 6)
+            .padding(.vertical, ChatPlatformCapabilities.isTouchPlatform ? 8 : 3)
+            .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil)
             .background(
                 hoverFill,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -381,7 +403,7 @@ struct MacComposerApprovalModeButton: View {
             .overlay {
                 if presentation.isWarning && isIncreaseContrast {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Color(nsColor: .systemOrange).opacity(0.70), lineWidth: 1)
+                        .stroke(ChatPlatformColors.systemOrange.opacity(0.70), lineWidth: 1)
                 }
             }
             .contentShape(Rectangle())
@@ -430,7 +452,7 @@ struct MacComposerApprovalModePopover: View {
     let onOpenInspectorInfo: (() -> Void)?
 
     private var accentTint: Color {
-        presentation.isWarning ? Color(nsColor: .systemOrange) : .primary
+        presentation.isWarning ? ChatPlatformColors.systemOrange : .primary
     }
 
     var body: some View {
@@ -438,16 +460,19 @@ struct MacComposerApprovalModePopover: View {
             HStack(alignment: .center, spacing: 6) {
                 Image(systemName: presentation.systemImage)
                     .font(.callout.weight(.semibold))
-                    .foregroundStyle(presentation.isWarning ? Color(nsColor: .systemOrange) : Color.secondary)
+                    .foregroundStyle(presentation.isWarning ? ChatPlatformColors.systemOrange : Color.secondary)
                 Text(presentation.headline)
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(accentTint)
                 Spacer(minLength: 8)
                 if let onOpenInspectorInfo {
-                    Button("Open Info", action: onOpenInspectorInfo)
-                        .buttonStyle(.link)
-                        .font(.caption)
-                        .accessibilityIdentifier("macNativeChat.approvalPopover.openInfo")
+                    Button(action: onOpenInspectorInfo) {
+                        Text("Open Info")
+                            .chatPlatformTouchTarget()
+                    }
+                    .chatPlatformLinkButtonStyle()
+                    .font(.caption)
+                    .accessibilityIdentifier("macNativeChat.approvalPopover.openInfo")
                 }
             }
 
@@ -492,7 +517,7 @@ struct MacComposerApprovalModePopover: View {
                                     if mode.isAutoApproving {
                                         Text("Auto-approves")
                                             .font(.caption2.weight(.medium))
-                                            .foregroundStyle(Color(nsColor: .systemOrange))
+                                            .foregroundStyle(ChatPlatformColors.systemOrange)
                                     }
                                     Spacer(minLength: 8)
                                     if isCurrent {
@@ -512,6 +537,7 @@ struct MacComposerApprovalModePopover: View {
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .chatPlatformTouchTarget()
                             .background(
                                 isCurrent ? Color.primary.opacity(0.06) : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -549,7 +575,7 @@ struct MacAgentModePopover: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.shield.fill")
                         .font(.caption)
-                        .foregroundStyle(Color(nsColor: .systemOrange))
+                        .foregroundStyle(ChatPlatformColors.systemOrange)
                         .padding(.top, 1)
                     Text(NativeDisclosureBuilder.skipPermissionsModeNote)
                         .font(.caption)
@@ -558,12 +584,12 @@ struct MacAgentModePopover: View {
                 }
                 .padding(8)
                 .background(
-                    Color(nsColor: .systemOrange).opacity(0.10),
+                    ChatPlatformColors.systemOrange.opacity(0.10),
                     in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .stroke(Color(nsColor: .systemOrange).opacity(0.30), lineWidth: 1)
+                        .stroke(ChatPlatformColors.systemOrange.opacity(0.30), lineWidth: 1)
                 )
             }
 
@@ -581,10 +607,10 @@ struct MacAgentModePopover: View {
                                 if mode.isAutoApproving {
                                     Text("Auto-approves")
                                         .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(Color(nsColor: .systemOrange))
+                                        .foregroundStyle(ChatPlatformColors.systemOrange)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
-                                        .background(Color(nsColor: .systemOrange).opacity(0.14), in: Capsule())
+                                        .background(ChatPlatformColors.systemOrange.opacity(0.14), in: Capsule())
                                 }
                                 Spacer(minLength: 8)
                                 if isCurrent {
@@ -651,14 +677,14 @@ struct MacDocWorkspaceFolderPickerSheet: View {
             if let errorMessage {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(ChatPlatformColors.systemRed)
                     Text(errorMessage)
                         .font(.caption)
-                        .foregroundStyle(Color(nsColor: .systemRed))
+                        .foregroundStyle(ChatPlatformColors.systemRed)
                 }
                 .padding(8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .systemRed).opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
+                .background(ChatPlatformColors.systemRed.opacity(0.08), in: RoundedRectangle(cornerRadius: 7))
             }
 
             if isLoading && current == nil {
@@ -770,4 +796,3 @@ struct MacDocWorkspaceFolderPickerSheet: View {
         onPick(joined, true)
     }
 }
-#endif

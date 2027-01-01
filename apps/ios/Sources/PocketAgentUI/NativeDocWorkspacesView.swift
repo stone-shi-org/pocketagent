@@ -18,6 +18,7 @@ public struct NativeDocWorkspacesView: View {
     public let workspaceID: String
     public let workspaceName: String
     public let hostID: String?
+    public let isEmbeddedInWideFrame: Bool
     public let onOpenWebHome: (() -> Void)?
 
     @State private var activeQuickLookHandle: QuickLookPresentationHandle?
@@ -32,6 +33,7 @@ public struct NativeDocWorkspacesView: View {
         workspaceID: String,
         workspaceName: String,
         hostID: String? = nil,
+        isEmbeddedInWideFrame: Bool = false,
         onOpenWebHome: (() -> Void)? = nil
     ) {
         self.docsStore = docsStore
@@ -40,6 +42,7 @@ public struct NativeDocWorkspacesView: View {
         self.workspaceID = workspaceID
         self.workspaceName = workspaceName
         self.hostID = hostID
+        self.isEmbeddedInWideFrame = isEmbeddedInWideFrame
         self.onOpenWebHome = onOpenWebHome
     }
 
@@ -134,9 +137,9 @@ public struct NativeDocWorkspacesView: View {
                 }
             }
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme(isEmbeddedInWideFrame ? nil : .light)
         .accessibilityIdentifier("docWorkspaces.browserView")
-        .task(id: "\(profile.id.uuidString):\(hostID ?? "local"):\(workspaceID)") {
+        .task(id: "\(ObjectIdentifier(docsStore)):\(profile.id.uuidString):\(hostID ?? "local"):\(workspaceID)") {
             guard !appLock.isLocked else { return }
             await docsStore.openWorkspace(
                 profile: profile,
@@ -557,7 +560,7 @@ public struct NativeDocWorkspacesView: View {
                 }
             }
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme(isEmbeddedInWideFrame ? nil : .light)
     }
 
     // MARK: - Formatting Helpers

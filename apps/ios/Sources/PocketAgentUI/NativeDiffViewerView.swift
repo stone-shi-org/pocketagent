@@ -184,6 +184,7 @@ public struct NativeDiffViewerView: View {
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     @ObservedObject public var diffStore: NativeDiffViewerStore
     @ObservedObject public var appLock: AppLockManager
@@ -196,6 +197,8 @@ public struct NativeDiffViewerView: View {
     public let isEmbeddedInInspector: Bool
     public let lockedTab: DiffViewerTab?
     public let externalRefreshToken: Int
+    public let externalSelectedFilePath: String?
+    public let externalSelectionToken: UInt64
     public let onDismiss: () -> Void
 
     @State private var activeTab: DiffViewerTab
@@ -220,6 +223,8 @@ public struct NativeDiffViewerView: View {
         isEmbeddedInInspector: Bool = false,
         lockedTab: DiffViewerTab? = nil,
         externalRefreshToken: Int = 0,
+        externalSelectedFilePath: String? = nil,
+        externalSelectionToken: UInt64 = 0,
         onDismiss: @escaping () -> Void
     ) {
         self.diffStore = diffStore
@@ -232,8 +237,30 @@ public struct NativeDiffViewerView: View {
         self.isEmbeddedInInspector = isEmbeddedInInspector
         self.lockedTab = lockedTab
         self.externalRefreshToken = externalRefreshToken
+        self.externalSelectedFilePath = externalSelectedFilePath
+        self.externalSelectionToken = externalSelectionToken
         self.onDismiss = onDismiss
         _activeTab = State(initialValue: lockedTab ?? request.initialTab)
+    }
+
+    private var adaptiveSurfaceBg: Color {
+        isEmbeddedInInspector ? Color(.systemBackground) : PocketTheme.background
+    }
+
+    private var adaptiveElevatedBg: Color {
+        isEmbeddedInInspector ? Color(.secondarySystemBackground) : PocketTheme.elevated
+    }
+
+    private var adaptiveBorderColor: Color {
+        isEmbeddedInInspector ? Color(.separator) : PocketTheme.border
+    }
+
+    private var adaptiveTextColor: Color {
+        isEmbeddedInInspector ? .primary : PocketTheme.text
+    }
+
+    private var adaptiveDimColor: Color {
+        isEmbeddedInInspector ? .secondary : PocketTheme.textDim
     }
 
     private var effectiveActiveTab: DiffViewerTab {
@@ -320,7 +347,7 @@ public struct NativeDiffViewerView: View {
                 }
             }
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme(isEmbeddedInInspector ? nil : .light)
         .accessibilityIdentifier(isEmbeddedInInspector ? "diffViewer.embedded" : "diffViewer.sheet")
         .task(id: request.id) {
             guard AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else {
@@ -333,7 +360,10 @@ public struct NativeDiffViewerView: View {
                 isLocked: appLock.isLocked,
                 forceRefresh: true
             )
-            jumpToInitialPathIfPresent()
+            jumpToRequestedFileIfPresent(externalSelectedFilePath ?? request.initialPath)
+        }
+        .onChange(of: externalSelectionToken) { _, _ in
+            jumpToRequestedFileIfPresent(externalSelectedFilePath)
         }
         .onChange(of: externalRefreshToken) { _, newValue in
             guard newValue > 0, AppLockPolicy.allowsDiffViewerPresentation(isLocked: appLock.isLocked) else {
@@ -346,6 +376,7 @@ public struct NativeDiffViewerView: View {
                     isLocked: appLock.isLocked,
                     forceRefresh: true
                 )
+                jumpToRequestedFileIfPresent(externalSelectedFilePath)
             }
         }
         .onChange(of: appLock.isLocked) { _, locked in
@@ -386,24 +417,24 @@ public struct NativeDiffViewerView: View {
             HStack(spacing: 8) {
                 Text(effectiveActiveTab == .diff ? "Live Git Diff" : "Session Artifacts")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(PocketTheme.textDim)
+                    .foregroundStyle(adaptiveDimColor)
                 if effectiveActiveTab == .diff && !diffStore.document.files.isEmpty {
                     Text("· \(diffStore.document.files.count) file\(diffStore.document.files.count == 1 ? "" : "s")")
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(PocketTheme.textDim)
+                        .foregroundStyle(adaptiveDimColor)
                 } else if effectiveActiveTab == .artifacts && !diffStore.artifacts.isEmpty {
                     Text("· \(diffStore.artifacts.count)")
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(PocketTheme.textDim)
+                        .foregroundStyle(adaptiveDimColor)
                 }
                 Spacer(minLength: 4)
                 refreshButton
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(PocketTheme.background)
+            .background(adaptiveSurfaceBg)
             .overlay(alignment: .bottom) {
-                Rectangle().fill(PocketTheme.border).frame(height: 0.5)
+                Rectangle().fill(adaptiveBorderColor).frame(height: 0.5)
             }
 
             mainDiffContent
@@ -456,7 +487,7 @@ public struct NativeDiffViewerView: View {
                 }
             }
         }
-        .background(PocketTheme.elevated.ignoresSafeArea())
+        .background(adaptiveSurfaceBg.ignoresSafeArea())
         .background(
             DiffViewerPresenterBridge { controller in
                 presenterViewController = controller
@@ -669,9 +700,9 @@ public struct NativeDiffViewerView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(PocketTheme.background)
+        .background(adaptiveSurfaceBg)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(PocketTheme.border).frame(height: 0.5)
+            Rectangle().fill(adaptiveBorderColor).frame(height: 0.5)
         }
     }
 
@@ -679,7 +710,7 @@ public struct NativeDiffViewerView: View {
         HStack(spacing: 10) {
             Text("\(diffStore.document.files.count) file\(diffStore.document.files.count == 1 ? "" : "s")")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(PocketTheme.text)
+                .foregroundStyle(adaptiveTextColor)
             Text("+\(diffStore.document.totalAdditions)")
                 .font(.caption.monospacedDigit().weight(.bold))
                 .foregroundStyle(PocketTheme.ok)
@@ -689,7 +720,7 @@ public struct NativeDiffViewerView: View {
             Spacer()
             Text("Tap any line to ask agent")
                 .font(.caption2)
-                .foregroundStyle(PocketTheme.textDim)
+                .foregroundStyle(adaptiveDimColor)
         }
         .padding(.horizontal, 4)
         .accessibilityIdentifier("diffViewer.summaryBar")
@@ -707,7 +738,7 @@ public struct NativeDiffViewerView: View {
 
                 Text(file.displayPath)
                     .font(.caption.monospaced().weight(.semibold))
-                    .foregroundStyle(PocketTheme.text)
+                    .foregroundStyle(adaptiveTextColor)
                     .lineLimit(2)
                     .textSelection(.enabled)
 
@@ -803,11 +834,11 @@ public struct NativeDiffViewerView: View {
                     .padding(.vertical, 6)
             }
         }
-        .background(PocketTheme.background)
+        .background(adaptiveSurfaceBg)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(PocketTheme.border, lineWidth: 1)
+                .stroke(adaptiveBorderColor, lineWidth: 1)
         )
     }
 
@@ -863,7 +894,7 @@ public struct NativeDiffViewerView: View {
 
                 Text(line.text.isEmpty ? " " : line.text)
                     .font(.system(size: 12, design: .monospaced))
-                    .foregroundStyle(PocketTheme.text)
+                    .foregroundStyle(adaptiveTextColor)
                     .fixedSize(horizontal: true, vertical: false)
 
                 Spacer(minLength: 12)
@@ -1079,16 +1110,16 @@ public struct NativeDiffViewerView: View {
                 .foregroundStyle(PocketTheme.ok)
             Text("Working tree clean")
                 .font(.headline)
-                .foregroundStyle(PocketTheme.text)
+                .foregroundStyle(adaptiveTextColor)
             Text("No uncommitted changes against HEAD in this session directory.")
                 .font(.footnote)
-                .foregroundStyle(PocketTheme.textDim)
+                .foregroundStyle(adaptiveDimColor)
                 .multilineTextAlignment(.center)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 32)
         .padding(.horizontal, 16)
-        .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(adaptiveSurfaceBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .accessibilityIdentifier("diffViewer.emptyDiffState")
     }
 
@@ -1185,17 +1216,17 @@ public struct NativeDiffViewerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.name)
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(PocketTheme.text)
+                        .foregroundStyle(adaptiveTextColor)
                         .lineLimit(1)
                     if let summary = item.summary, !summary.isEmpty {
                         Text(summary)
                             .font(.caption)
-                            .foregroundStyle(PocketTheme.textDim)
+                            .foregroundStyle(adaptiveDimColor)
                             .lineLimit(2)
                     }
                     Text(formatBytes(item.size))
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(PocketTheme.textDim)
+                        .foregroundStyle(adaptiveDimColor)
                 }
 
                 Spacer(minLength: 4)
@@ -1232,7 +1263,7 @@ public struct NativeDiffViewerView: View {
                 .padding(.top, 1)
             Text(message)
                 .font(.footnote)
-                .foregroundStyle(PocketTheme.text)
+                .foregroundStyle(adaptiveTextColor)
             Spacer(minLength: 0)
         }
         .padding(10)
@@ -1247,10 +1278,18 @@ public struct NativeDiffViewerView: View {
         scrollTargetID = hunkAnchors[currentHunkIndex].hunkID
     }
 
-    private func jumpToInitialPathIfPresent() {
-        guard let initialPath = request.initialPath, !initialPath.isEmpty else { return }
-        if let match = diffStore.document.files.first(where: {
-            $0.newPath == initialPath || $0.oldPath == initialPath
+    private func jumpToRequestedFileIfPresent(_ requestedPath: String?) {
+        guard let requestedPath, !requestedPath.isEmpty else { return }
+        if let matchedPath = NativeTurnChangedFilesExtractor.matchDiffFilePath(
+            requestedRelPath: requestedPath,
+            in: diffStore.document.files
+        ),
+           let match = diffStore.document.files.first(where: {
+               $0.newPath == matchedPath || $0.oldPath == matchedPath
+           }) {
+            scrollTargetID = match.id
+        } else if let match = diffStore.document.files.first(where: {
+            $0.newPath == requestedPath || $0.oldPath == requestedPath
         }) {
             scrollTargetID = match.id
         }

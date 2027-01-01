@@ -1,5 +1,3 @@
-#if os(macOS)
-import AppKit
 import Foundation
 import ImageIO
 import PocketAgentCore
@@ -26,7 +24,7 @@ public final class MacChatImageCache {
     public static let shared = MacChatImageCache()
 
     struct CachedImage {
-        let nsImage: NSImage
+        let image: ChatPlatformImage
         let pixelSize: CGSize
         let quickLookData: Data
         let quickLookMimeType: String
@@ -219,11 +217,11 @@ public final class MacChatImageCache {
     }
 
     private static func buildCachedImage(from decoded: SendableDecodedImage) -> CachedImage {
-        let nsImage = NSImage(cgImage: decoded.cgImage, size: decoded.pixelSize)
+        let image = ChatPlatformImageOps.makeImage(cgImage: decoded.cgImage, pixelSize: decoded.pixelSize)
         let bitmapBytes = decoded.cgImage.bytesPerRow * decoded.cgImage.height
         let estimatedBytes = max(1024, bitmapBytes + decoded.quickLookData.count)
         return CachedImage(
-            nsImage: nsImage,
+            image: image,
             pixelSize: decoded.pixelSize,
             quickLookData: decoded.quickLookData,
             quickLookMimeType: decoded.quickLookMimeType,
@@ -271,11 +269,8 @@ public final class MacChatImageCache {
             }
         }
 
-        // Fallback for formats ImageIO doesn't directly thumbnail (e.g. vector/AppKit-supported reps).
-        if let bitmap = NSBitmapImageRep(data: rawData),
-           let cgImage = bitmap.cgImage,
-           cgImage.width > 0,
-           cgImage.height > 0 {
+        // Fallback for formats ImageIO doesn't directly thumbnail.
+        if let cgImage = ChatPlatformImageOps.fallbackDecodeCGImage(from: rawData) {
             let pixelSize = CGSize(width: cgImage.width, height: cgImage.height)
             if let normalizedMime = QuickLookMimeAllowlist.normalize(mimeType) {
                 return SendableDecodedImage(
@@ -560,6 +555,7 @@ struct MacChatServerImageView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
+                .chatPlatformTouchTarget()
                 .background(
                     Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.035),
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -567,7 +563,7 @@ struct MacChatServerImageView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke(
-                            Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.45),
+                            ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.85 : 0.45),
                             lineWidth: isIncreaseContrast ? 1.0 : 0.75
                         )
                 )
@@ -593,13 +589,13 @@ struct MacChatServerImageView: View {
     ) -> some View {
         if let loaded = loadedImage {
             MacChatRenderedImageCard(
-                nsImage: loaded.nsImage,
+                image: loaded.image,
                 filename: filename,
                 altText: altText,
                 maxHeight: 420,
                 isLocked: isLocked,
                 onOpenQuickLook: {
-                    MacQuickLookPresenter.shared.presentInlineData(
+                    ChatPlatformQuickLook.presentInlineData(
                         data: loaded.quickLookData,
                         filename: filename,
                         mimeType: loaded.quickLookMimeType,
@@ -625,7 +621,7 @@ struct MacChatServerImageView: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.75)
+                    .stroke(ChatPlatformColors.separator.opacity(0.45), lineWidth: 0.75)
             )
             .accessibilityLabel("Loading image \(altText)")
         } else {
@@ -654,7 +650,7 @@ struct MacChatServerImageView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(
-                    Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.45),
+                    ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.85 : 0.45),
                     lineWidth: isIncreaseContrast ? 1.0 : 0.75
                 )
         )
@@ -689,13 +685,13 @@ struct MacChatInlineBase64ImageView: View {
         Group {
             if let loaded = loadedImage {
                 MacChatRenderedImageCard(
-                    nsImage: loaded.nsImage,
+                    image: loaded.image,
                     filename: filename,
                     altText: altText,
                     maxHeight: maxHeight,
                     isLocked: isLocked,
                     onOpenQuickLook: {
-                        MacQuickLookPresenter.shared.presentInlineData(
+                        ChatPlatformQuickLook.presentInlineData(
                             data: loaded.quickLookData,
                             filename: filename,
                             mimeType: loaded.quickLookMimeType,
@@ -722,7 +718,7 @@ struct MacChatInlineBase64ImageView: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .stroke(
-                            Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.45),
+                            ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.85 : 0.45),
                             lineWidth: isIncreaseContrast ? 1.0 : 0.75
                         )
                 )
@@ -766,7 +762,7 @@ struct MacChatInlineBase64ImageView: View {
 // MARK: - Shared Click-to-Quick-Look Image Frame
 
 private struct MacChatRenderedImageCard: View {
-    let nsImage: NSImage
+    let image: ChatPlatformImage
     let filename: String
     let altText: String
     let maxHeight: CGFloat
@@ -787,7 +783,7 @@ private struct MacChatRenderedImageCard: View {
                 guard !isLocked else { return }
                 onOpenQuickLook()
             } label: {
-                Image(nsImage: nsImage)
+                Image(chatPlatformImage: image)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
@@ -797,7 +793,7 @@ private struct MacChatRenderedImageCard: View {
                         shape.stroke(
                             isHovered
                                 ? Color.accentColor.opacity(0.65)
-                                : Color(nsColor: .separatorColor).opacity(isIncreaseContrast ? 0.85 : 0.45),
+                                : ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.85 : 0.45),
                             lineWidth: isHovered || isIncreaseContrast ? 1.0 : 0.75
                         )
                     )
@@ -806,6 +802,13 @@ private struct MacChatRenderedImageCard: View {
             .buttonStyle(.plain)
             .disabled(isLocked)
             .onHover { hovering in isHovered = hovering }
+            .chatPlatformTouchContextMenu {
+                if !isLocked {
+                    Button("Open in Quick Look") {
+                        onOpenQuickLook()
+                    }
+                }
+            }
             .help("Click to open \(filename) in Quick Look")
             .accessibilityLabel(altText.isEmpty ? filename : altText)
             .accessibilityHint("Click to open in Quick Look")
@@ -819,4 +822,3 @@ private struct MacChatRenderedImageCard: View {
         }
     }
 }
-#endif

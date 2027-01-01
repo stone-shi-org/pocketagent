@@ -1332,3 +1332,299 @@ public enum MacSessionTabDragLayout {
     }
 }
 
+// MARK: - Private Own-Process Tab Reorder Drag Payload & State (PA-445)
+
+private final class IPadTabDragProviderLifetimeToken: @unchecked Sendable {
+    private let onDeinit: @Sendable () -> Void
+
+    init(onDeinit: @escaping @Sendable () -> Void) {
+        self.onDeinit = onDeinit
+    }
+
+    deinit {
+        onDeinit()
+    }
+}
+
+/// Private, process-local drag payload definition for iPad session-tab reordering (PA-445).
+///
+/// Uses a custom UTType identifier (`com.shifamily.pocketagent.internal.session-tab-reorder`)
+/// with `.ownProcess` visibility and empty opaque `Data()` so:
+/// - Zero session IDs, titles, or text are ever exposed to the drag system or external apps.
+/// - The chat composer (`ChatPlatformDropContainer`) and WebView (`DropTargetController`)
+///   never accept tab drags (they only accept images, PDFs, URLs, and plain text).
+/// - Plain-text drags from outside or inside the app never trigger tab reordering.
+public enum IPadSessionTabDragPayload {
+    public static let typeIdentifier = "com.shifamily.pocketagent.internal.session-tab-reorder"
+
+    public static func isTabReorderTypeIdentifier(_ identifier: String) -> Bool {
+        identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == typeIdentifier
+    }
+
+    /// Creates an `.ownProcess`-only `NSItemProvider` carrying zero session data and invokes
+    /// `onDeinit` as soon as UIKit tears down the drag session (whether dropped or cancelled).
+    public static func makeOwnProcessItemProvider(
+        onDeinit: @escaping @Sendable () -> Void
+    ) -> NSItemProvider {
+        let token = IPadTabDragProviderLifetimeToken(onDeinit: onDeinit)
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(
+            forTypeIdentifier: typeIdentifier,
+            visibility: .ownProcess
+        ) { completion in
+            withExtendedLifetime(token) {
+                completion(Data(), nil)
+            }
+            return nil
+        }
+        return provider
+    }
+}
+
+/// Pure, testable drag-state coordinator for the iPad session tab strip (PA-445).
+/// Ensures cancelled drags, tab removals, lock events, and view dismissal always restore
+/// the tab's visual state, and rejects drops that do not carry the private tab-reorder UTI.
+public struct IPadTabReorderDragState: Equatable, Sendable {
+    public private(set) var draggingTabID: String?
+    public private(set) var activeSessionToken: UUID?
+    public private(set) var dragTranslationX: Double = 0
+
+    public init() {}
+
+    @discardableResult
+    public mutating func beginDrag(tabID: String, isLocked: Bool) -> UUID? {
+        guard !isLocked else {
+            cancelAll()
+            return nil
+        }
+        let token = UUID()
+        draggingTabID = tabID
+        activeSessionToken = token
+        dragTranslationX = 0
+        return token
+    }
+
+    public mutating func updateTranslation(_ translationX: Double) {
+        guard draggingTabID != nil else { return }
+        dragTranslationX = translationX
+    }
+
+    public mutating func endDrag(token: UUID? = nil) {
+        if let token, activeSessionToken != token {
+            return
+        }
+        draggingTabID = nil
+        activeSessionToken = nil
+        dragTranslationX = 0
+    }
+
+    public mutating func cancelAll() {
+        draggingTabID = nil
+        activeSessionToken = nil
+        dragTranslationX = 0
+    }
+
+    public mutating func reconcileTabs(_ validTabIDs: Set<String>) {
+        if let draggingTabID, !validTabIDs.contains(draggingTabID) {
+            cancelAll()
+        }
+    }
+
+    public func canAcceptDrop(isLocked: Bool, hasTabReorderPayload: Bool) -> Bool {
+        !isLocked && hasTabReorderPayload && draggingTabID != nil
+    }
+
+    public func resolvedMoveSourceTabID(
+        targetTabID: String,
+        isLocked: Bool,
+        hasTabReorderPayload: Bool
+    ) -> String? {
+        guard canAcceptDrop(isLocked: isLocked, hasTabReorderPayload: hasTabReorderPayload),
+              let sourceID = draggingTabID,
+              sourceID != targetTabID else {
+            return nil
+        }
+        return sourceID
+    }
+}
+
+// MARK: - Active Server Context Identity (Server Switch & Active URL Edit Wipe)
+
+/// Identifies the active server endpoint for a window (`profileID` + `urlString`) so both
+/// switching between profiles AND editing the active profile's URL trigger the exact same
+/// fail-closed memory wipe across tabs, scroll memory, and inspector stores (PA-445).
+public struct ActiveServerContextKey: Equatable, Hashable, Sendable {
+    public let profileID: UUID?
+    public let urlString: String?
+
+    public init(profileID: UUID?, urlString: String?) {
+        self.profileID = profileID
+        self.urlString = urlString
+    }
+
+    public static func requiresServerSwitchWipe(
+        from previous: ActiveServerContextKey,
+        to next: ActiveServerContextKey
+    ) -> Bool {
+        guard previous != next else { return false }
+        // Transitioning from no configured server (fresh onboarding) to the first server
+        // has no prior server session state to wipe.
+        if previous.profileID == nil && previous.urlString == nil {
+            return false
+        }
+        return previous.profileID != next.profileID || previous.urlString != next.urlString
+    }
+
+    /// Returns `true` when transitioning from no active server (`previous.profileID == nil`)
+    /// to a newly configured server (`next.profileID != nil`), so `FastPathRouter.handleServerSwitched()`
+    /// restores `.native` (when `isFastPathEnabled == true`) after `handleServerDeleted(remainingEmpty: true)`
+    /// parked the surface in `.webView(.fastPathDisabled)`, without dismissing sheets or wiping.
+    public static func requiresInitialServerActivation(
+        from previous: ActiveServerContextKey,
+        to next: ActiveServerContextKey
+    ) -> Bool {
+        previous.profileID == nil && next.profileID != nil
+    }
+
+    /// Returns `true` strictly when the same profile stays active in this window and its
+    /// configured `urlString` changed.
+    public static func requiresURLEditWipe(
+        from previous: ActiveServerContextKey,
+        to next: ActiveServerContextKey
+    ) -> Bool {
+        guard let prevID = previous.profileID,
+              prevID == next.profileID else {
+            return false
+        }
+        return previous.urlString != next.urlString
+    }
+}
+
+/// Minimal Foundation-only server endpoint summary used by `ActiveServerContextTransition`
+/// to resolve a window's effective server context and reconcile stale window pins.
+public struct ActiveServerProfileSummary: Equatable, Hashable, Sendable {
+    public let id: UUID
+    public let urlString: String
+
+    public init(id: UUID, urlString: String) {
+        self.id = id
+        self.urlString = urlString
+    }
+}
+
+/// Action a window must execute when its effective server context changes.
+public enum ActiveServerContextTransitionAction: Equatable, Sendable {
+    /// Same effective server ID and URL (e.g. rename, non-active server edited/deleted, or
+    /// duplicate SwiftUI `onChange` after an already-handled synchronous wipe).
+    case none
+    /// Transitioned from no active server (`nil`) to a first configured server (`non-nil`):
+    /// restore `.native` via `fastPathRouter.handleServerSwitched()` when Fast-Path is enabled,
+    /// without dismissing sheets or wiping caches.
+    case activateFirstServer
+    /// Effective server ID or URL changed (or all servers were removed when `remainingEmpty == true`):
+    /// run the full fail-closed server-switch/delete wipe using `previous` for teardown
+    /// (e.g. `LiveActivityManager.endAll(forServerURL:)`, Spotlight, command palette, KeepAwake).
+    case wipeAndReset(previous: ActiveServerContextKey, remainingEmpty: Bool)
+}
+
+/// Result of evaluating a window's effective server-context transition.
+public struct ActiveServerContextDecision: Equatable, Sendable {
+    public let action: ActiveServerContextTransitionAction
+    /// Reconciled `pinnedProfileID` for this window (`nil` if the pinned profile was deleted).
+    public let reconciledPinnedProfileID: UUID?
+    /// Updated `lastHandledContext` to store so subsequent triggers for the same context are no-ops.
+    public let nextHandledContext: ActiveServerContextKey
+
+    public init(
+        action: ActiveServerContextTransitionAction,
+        reconciledPinnedProfileID: UUID?,
+        nextHandledContext: ActiveServerContextKey
+    ) {
+        self.action = action
+        self.reconciledPinnedProfileID = reconciledPinnedProfileID
+        self.nextHandledContext = nextHandledContext
+    }
+}
+
+/// Pure, Foundation-only decision engine shared by `RootShellView` and unit tests so every
+/// unpinned and pinned window applies identical wipe, pin-reconciliation, and first-server
+/// activation rules without double-wiping (PA-445).
+public enum ActiveServerContextTransition {
+    public static func resolveEffectiveContext(
+        pinnedProfileID: UUID?,
+        globalActiveProfileID: UUID?,
+        availableProfiles: [ActiveServerProfileSummary]
+    ) -> (context: ActiveServerContextKey, reconciledPinnedProfileID: UUID?) {
+        let reconciledPin: UUID? = pinnedProfileID.flatMap { pin in
+            availableProfiles.contains(where: { $0.id == pin }) ? pin : nil
+        }
+        let effectiveProfile: ActiveServerProfileSummary?
+        if let reconciledPin,
+           let pinned = availableProfiles.first(where: { $0.id == reconciledPin }) {
+            effectiveProfile = pinned
+        } else if let globalActiveProfileID,
+                  let global = availableProfiles.first(where: { $0.id == globalActiveProfileID }) {
+            effectiveProfile = global
+        } else {
+            effectiveProfile = nil
+        }
+        return (
+            ActiveServerContextKey(
+                profileID: effectiveProfile?.id,
+                urlString: effectiveProfile?.urlString
+            ),
+            reconciledPin
+        )
+    }
+
+    public static func evaluate(
+        previousHandledContext: ActiveServerContextKey,
+        pinnedProfileID: UUID?,
+        globalActiveProfileID: UUID?,
+        availableProfiles: [ActiveServerProfileSummary]
+    ) -> ActiveServerContextDecision {
+        let resolved = resolveEffectiveContext(
+            pinnedProfileID: pinnedProfileID,
+            globalActiveProfileID: globalActiveProfileID,
+            availableProfiles: availableProfiles
+        )
+        return evaluate(
+            previousHandledContext: previousHandledContext,
+            newEffectiveContext: resolved.context,
+            reconciledPinnedProfileID: resolved.reconciledPinnedProfileID
+        )
+    }
+
+    public static func evaluate(
+        previousHandledContext: ActiveServerContextKey,
+        newEffectiveContext: ActiveServerContextKey,
+        reconciledPinnedProfileID: UUID?
+    ) -> ActiveServerContextDecision {
+        if previousHandledContext == newEffectiveContext {
+            return ActiveServerContextDecision(
+                action: .none,
+                reconciledPinnedProfileID: reconciledPinnedProfileID,
+                nextHandledContext: newEffectiveContext
+            )
+        }
+        if ActiveServerContextKey.requiresInitialServerActivation(
+            from: previousHandledContext,
+            to: newEffectiveContext
+        ) {
+            return ActiveServerContextDecision(
+                action: .activateFirstServer,
+                reconciledPinnedProfileID: reconciledPinnedProfileID,
+                nextHandledContext: newEffectiveContext
+            )
+        }
+        return ActiveServerContextDecision(
+            action: .wipeAndReset(
+                previous: previousHandledContext,
+                remainingEmpty: newEffectiveContext.profileID == nil
+            ),
+            reconciledPinnedProfileID: reconciledPinnedProfileID,
+            nextHandledContext: newEffectiveContext
+        )
+    }
+}
+

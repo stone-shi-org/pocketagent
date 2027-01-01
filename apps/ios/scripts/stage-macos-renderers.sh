@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage offline Mermaid and KaTeX renderer bundles for PocketAgentMac / PocketAgentMacPaid
-# (PA-441 Part 3) from `apps/web/node_modules` into gitignored
-# `apps/ios/MacApp/Resources/RichRenderers/`.
+# Stage offline Mermaid and KaTeX renderer bundles for PocketAgentMac, PocketAgentMacPaid,
+# PocketAgent, and PocketAgentPaid (PA-441 Part 3 / PA-444) from `apps/web/node_modules`
+# into gitignored `apps/ios/Sources/PocketAgentUI/Resources/RichRenderers/`.
 #
 # Why a staging script instead of committing vendor blobs:
 # - `mermaid.min.js` is ~5.5 MB minified and already pinned in `apps/web/package.json`.
@@ -23,8 +23,29 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
-WEB_NM="${POCKETAGENT_WEB_NODE_MODULES:-${REPO_ROOT}/apps/web/node_modules}"
-OUT_DIR="${IOS_DIR}/MacApp/Resources/RichRenderers"
+if [[ -n "${POCKETAGENT_WEB_NODE_MODULES:-}" ]]; then
+  WEB_NM="${POCKETAGENT_WEB_NODE_MODULES}"
+elif [[ -d "${REPO_ROOT}/apps/web/node_modules" ]]; then
+  WEB_NM="${REPO_ROOT}/apps/web/node_modules"
+else
+  # Worktree fallback: reuse apps/web/node_modules from the main checkout when present.
+  GIT_COMMON_DIR="$(git -C "${REPO_ROOT}" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -n "${GIT_COMMON_DIR}" ]]; then
+    if [[ "${GIT_COMMON_DIR}" = /* ]]; then
+      COMMON_REPO_ROOT="$(cd "${GIT_COMMON_DIR}/.." 2>/dev/null && pwd || true)"
+    else
+      COMMON_REPO_ROOT="$(cd "${REPO_ROOT}/${GIT_COMMON_DIR}/.." 2>/dev/null && pwd || true)"
+    fi
+    if [[ -n "${COMMON_REPO_ROOT}" && -d "${COMMON_REPO_ROOT}/apps/web/node_modules" ]]; then
+      WEB_NM="${COMMON_REPO_ROOT}/apps/web/node_modules"
+    else
+      WEB_NM="${REPO_ROOT}/apps/web/node_modules"
+    fi
+  else
+    WEB_NM="${REPO_ROOT}/apps/web/node_modules"
+  fi
+fi
+OUT_DIR="${IOS_DIR}/Sources/PocketAgentUI/Resources/RichRenderers"
 
 # Always ensure the folder reference directory exists before XcodeGen / xcodebuild runs,
 # even when `--if-available` skips staging on a checkout without `node_modules`.
@@ -36,7 +57,7 @@ KATEX_CSS_SRC="${WEB_NM}/katex/dist/katex.min.css"
 KATEX_FONTS_DIR="${WEB_NM}/katex/dist/fonts"
 
 if [[ ! -f "$MERMAID_SRC" || ! -f "$KATEX_JS_SRC" || ! -f "$KATEX_CSS_SRC" || ! -d "$KATEX_FONTS_DIR" ]]; then
-  MSG="Mermaid/KaTeX assets not found under ${WEB_NM} (run 'pnpm install' at repo root to bundle offline macOS diagram & math renderers; macOS chat will fall back to showing source until staged)."
+  MSG="Mermaid/KaTeX assets not found under ${WEB_NM} (run 'pnpm install' at repo root to bundle offline macOS and iPad diagram & math renderers; native chat will fall back to showing source until staged)."
   if [[ "$IF_AVAILABLE" == "1" ]]; then
     echo "note: ${MSG}"
     exit 0

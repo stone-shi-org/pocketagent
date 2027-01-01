@@ -1781,6 +1781,7 @@ public struct MacShellWindowView: View {
             cookieProvider: appState.cookieProvider,
             offlineNotesCache: appState.offlineNotesCache,
             isLocked: appState.isLocked,
+            protectsActiveTurnDraftAndQueueFromEviction: false,
             networkOnlineProvider: { netObserver.isOnline }
         )
         let mission = NativeMissionControlStore(
@@ -2130,7 +2131,7 @@ public struct MacShellWindowView: View {
             return
         }
         switch action {
-        case .openWorktreeManager(let hostID):
+        case .openWorktreeManager(let hostID, _):
             guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appState.isLocked) else { return }
             worktreeManagerInitialHostID = hostID
             showWorktreeManager = true
@@ -2161,6 +2162,8 @@ public struct MacShellWindowView: View {
             ))
         case .openBrowser(let browserReq):
             presentSharedBrowser(browserReq)
+        case .openMacroEditor:
+            break
         }
     }
 

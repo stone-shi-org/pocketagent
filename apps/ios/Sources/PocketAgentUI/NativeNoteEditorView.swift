@@ -11,6 +11,7 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
     @Binding var selectionLocationUTF16: Int
     @Binding var selectionLengthUTF16: Int
     let isEditable: Bool
+    var colorScheme: ColorScheme = .light
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -19,7 +20,7 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
     func makeUIView(context: Context) -> UITextView {
         let tv = UITextView()
         tv.delegate = context.coordinator
-        tv.backgroundColor = UIColor.white
+        tv.backgroundColor = UIColor(PocketTheme.background)
         tv.textColor = UIColor(PocketTheme.text)
         tv.tintColor = UIColor(PocketTheme.accent)
         tv.font = UIFont.monospacedSystemFont(ofSize: 15, weight: .regular)
@@ -32,12 +33,24 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
         tv.textContainerInset = UIEdgeInsets(top: 14, left: 12, bottom: 24, right: 12)
         tv.accessibilityIdentifier = "nativeNoteEditor.textView"
         tv.isEditable = isEditable
+        context.coordinator.lastAppliedColorScheme = colorScheme
         context.coordinator.applySyntaxTinting(to: tv, rawText: text, preserveSelection: false)
         return tv
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
         context.coordinator.parent = self
+        uiView.backgroundColor = UIColor(PocketTheme.background)
+        uiView.textColor = UIColor(PocketTheme.text)
+        uiView.tintColor = UIColor(PocketTheme.accent)
+        if context.coordinator.lastAppliedColorScheme != colorScheme {
+            context.coordinator.lastAppliedColorScheme = colorScheme
+            if uiView.markedTextRange == nil {
+                context.coordinator.isEditingInternally = true
+                context.coordinator.applySyntaxTinting(to: uiView, rawText: text, preserveSelection: true)
+                context.coordinator.isEditingInternally = false
+            }
+        }
         Self.syncFromBinding(
             uiView: uiView,
             coordinator: context.coordinator,
@@ -97,6 +110,7 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: SyntaxTintedMarkdownTextView
         var isEditingInternally = false
+        var lastAppliedColorScheme: ColorScheme?
 
         init(parent: SyntaxTintedMarkdownTextView) {
             self.parent = parent
@@ -131,11 +145,15 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
             let baseFont = UIFont.monospacedSystemFont(ofSize: 15, weight: .regular)
             let boldFont = UIFont.monospacedSystemFont(ofSize: 15, weight: .bold)
             let headingFont = UIFont.systemFont(ofSize: 17, weight: .bold)
-            let baseColor = UIColor(red: 0x1A / 255.0, green: 0x1F / 255.0, blue: 0x29 / 255.0, alpha: 1.0)
+            let baseColor = UIColor(PocketTheme.text)
             let accentColor = UIColor(PocketTheme.accent)
             let okColor = UIColor(PocketTheme.ok)
             let mutedColor = UIColor(PocketTheme.textDim)
-            let codeBg = UIColor(red: 0xF1 / 255.0, green: 0xF5 / 255.0, blue: 0xF9 / 255.0, alpha: 1.0)
+            let codeBg = UIColor { traits in
+                traits.userInterfaceStyle == .dark
+                    ? UIColor(red: 0x2C / 255.0, green: 0x2C / 255.0, blue: 0x2E / 255.0, alpha: 1.0)
+                    : UIColor(red: 0xF1 / 255.0, green: 0xF5 / 255.0, blue: 0xF9 / 255.0, alpha: 1.0)
+            }
 
             let attributed = NSMutableAttributedString(
                 string: rawText,
@@ -225,6 +243,7 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
 /// autocomplete from the cached vault index, code fences, on-device voice dictation,
 /// and `baseVersion` optimistic concurrency with explicit HTTP 409 conflict resolution.
 public struct NativeNoteEditorView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject public var editorStore: NativeNoteEditorStore
     @ObservedObject public var notesStore: NativeNotesBrowserStore
     @ObservedObject public var appLock: AppLockManager
@@ -326,10 +345,11 @@ public struct NativeNoteEditorView: View {
                 text: $editorStore.draftText,
                 selectionLocationUTF16: $selectionLocationUTF16,
                 selectionLengthUTF16: $selectionLengthUTF16,
-                isEditable: !appLock.isLocked && editorStore.parkedConflict == nil
+                isEditable: !appLock.isLocked && editorStore.parkedConflict == nil,
+                colorScheme: colorScheme
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.white)
+            .background(PocketTheme.background)
         }
         .background(PocketTheme.background)
         .accessibilityIdentifier("nativeNoteEditor.container")
@@ -769,7 +789,6 @@ public struct NativeNoteEditorView: View {
                 }
             }
         }
-        .preferredColorScheme(.light)
     }
 
     private func statusStrip(icon: String, tint: Color, text: String) -> some View {
@@ -1186,7 +1205,6 @@ public struct NativeAnnotationsSectionView: View {
                 }
             }
         }
-        .preferredColorScheme(.light)
     }
 
     private func openCreateSheet() {

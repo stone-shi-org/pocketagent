@@ -23,6 +23,8 @@ public struct NativeFileBrowserView: View {
     public let request: FileBrowserOpenRequest
     public let onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome
     public let isEmbeddedInInspector: Bool
+    public let externalSelectedFilePath: String?
+    public let externalSelectionToken: UInt64
     public let onDismiss: () -> Void
 
     @State private var selectedFilePath: String?
@@ -34,6 +36,8 @@ public struct NativeFileBrowserView: View {
         request: FileBrowserOpenRequest,
         onAskAgent: @escaping (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
         isEmbeddedInInspector: Bool = false,
+        externalSelectedFilePath: String? = nil,
+        externalSelectionToken: UInt64 = 0,
         onDismiss: @escaping () -> Void
     ) {
         self.browserStore = browserStore
@@ -42,8 +46,30 @@ public struct NativeFileBrowserView: View {
         self.request = request
         self.onAskAgent = onAskAgent
         self.isEmbeddedInInspector = isEmbeddedInInspector
+        self.externalSelectedFilePath = externalSelectedFilePath
+        self.externalSelectionToken = externalSelectionToken
         self.onDismiss = onDismiss
-        _selectedFilePath = State(initialValue: request.initialPath)
+        _selectedFilePath = State(initialValue: externalSelectedFilePath ?? request.initialPath)
+    }
+
+    private var adaptiveBg: Color {
+        isEmbeddedInInspector ? Color(.systemBackground) : PocketTheme.background
+    }
+
+    private var adaptiveElevated: Color {
+        isEmbeddedInInspector ? Color(.secondarySystemBackground) : PocketTheme.elevated
+    }
+
+    private var adaptiveBorder: Color {
+        isEmbeddedInInspector ? Color(.separator) : PocketTheme.border
+    }
+
+    private var adaptiveText: Color {
+        isEmbeddedInInspector ? .primary : PocketTheme.text
+    }
+
+    private var adaptiveDim: Color {
+        isEmbeddedInInspector ? .secondary : PocketTheme.textDim
     }
 
     private var isRegularWidth: Bool {
@@ -98,8 +124,13 @@ public struct NativeFileBrowserView: View {
             }
         }
         .tint(PocketTheme.accent)
-        .preferredColorScheme(.light)
+        .preferredColorScheme(isEmbeddedInInspector ? nil : .light)
         .accessibilityIdentifier(isEmbeddedInInspector ? "fileBrowser.embedded" : "fileBrowser.sheet")
+        .onChange(of: externalSelectionToken) { _, _ in
+            if let path = externalSelectedFilePath, !path.isEmpty {
+                selectedFilePath = path
+            }
+        }
         .task(id: request.id) {
             guard AppLockPolicy.allowsFileBrowserPresentation(isLocked: appLock.isLocked) else {
                 cleanupAndDismiss()
@@ -169,16 +200,16 @@ public struct NativeFileBrowserView: View {
 
                     Text((path as NSString).lastPathComponent)
                         .font(.caption.monospaced().weight(.semibold))
-                        .foregroundStyle(PocketTheme.text)
+                        .foregroundStyle(adaptiveText)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 4)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(PocketTheme.background)
+                .background(adaptiveBg)
                 .overlay(alignment: .bottom) {
-                    Rectangle().fill(PocketTheme.border).frame(height: 0.5)
+                    Rectangle().fill(adaptiveBorder).frame(height: 0.5)
                 }
 
                 NativeCodeReaderView(
@@ -219,7 +250,7 @@ public struct NativeFileBrowserView: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(PocketTheme.elevated, in: RoundedRectangle(cornerRadius: 8))
+                    .background(adaptiveElevated, in: RoundedRectangle(cornerRadius: 8))
 
                     Button {
                         guard !appLock.isLocked else { return }
@@ -248,9 +279,9 @@ public struct NativeFileBrowserView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(PocketTheme.background)
+                .background(adaptiveBg)
                 .overlay(alignment: .bottom) {
-                    Rectangle().fill(PocketTheme.border).frame(height: 0.5)
+                    Rectangle().fill(adaptiveBorder).frame(height: 0.5)
                 }
 
                 if browserStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -279,7 +310,7 @@ public struct NativeFileBrowserView: View {
                 }
                 .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
-                .background(PocketTheme.elevated)
+                .background(adaptiveBg)
                 .accessibilityIdentifier("fileBrowser.list")
             }
         }
@@ -402,11 +433,11 @@ public struct NativeFileBrowserView: View {
                     } label: {
                         Text(seg.label)
                             .font(.caption.monospaced().weight(isLast ? .bold : .medium))
-                            .foregroundStyle(isLast ? PocketTheme.text : PocketTheme.accent)
+                            .foregroundStyle(isLast ? adaptiveText : PocketTheme.accent)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(
-                                isLast ? PocketTheme.elevated : PocketTheme.accent.opacity(0.1),
+                                isLast ? adaptiveElevated : PocketTheme.accent.opacity(0.1),
                                 in: Capsule()
                             )
                     }
@@ -418,9 +449,9 @@ public struct NativeFileBrowserView: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
         }
-        .background(PocketTheme.background)
+        .background(adaptiveBg)
         .overlay(alignment: .bottom) {
-            Rectangle().fill(PocketTheme.border).frame(height: 0.5)
+            Rectangle().fill(adaptiveBorder).frame(height: 0.5)
         }
     }
 
@@ -567,13 +598,13 @@ public struct NativeFileBrowserView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(entry.name)
                         .font(.subheadline.monospaced().weight(entry.kind == .dir ? .semibold : .regular))
-                        .foregroundStyle(PocketTheme.text)
+                        .foregroundStyle(adaptiveText)
                         .lineLimit(1)
 
                     if showParentPath && !entry.parentDirectory.isEmpty {
                         Text(entry.parentDirectory)
                             .font(.caption2.monospaced())
-                            .foregroundStyle(PocketTheme.textDim)
+                            .foregroundStyle(adaptiveDim)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
@@ -584,12 +615,12 @@ public struct NativeFileBrowserView: View {
                 if let sizeLabel = entry.formattedSize {
                     Text(sizeLabel)
                         .font(.caption2.monospacedDigit())
-                        .foregroundStyle(PocketTheme.textDim)
+                        .foregroundStyle(adaptiveDim)
                 }
 
                 Image(systemName: "chevron.right")
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(PocketTheme.textDim)
+                    .foregroundStyle(adaptiveDim)
             }
             .padding(.vertical, 2)
             .contentShape(Rectangle())
