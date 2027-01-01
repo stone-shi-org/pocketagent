@@ -126,6 +126,9 @@ public struct MacNativeChatView: View {
     @State private var mentionPickerSelectedIndex: Int = 0
     @State private var mentionPickerDismissedFragment: String?
     @State private var historyNavigator = NativeChatPromptHistoryNavigator()
+    @State private var isHistoryPickerOpen: Bool = false
+    @State private var composerCaret: NativeInlineCompletionCaret?
+    @State private var isComposerComposing: Bool = false
     @FocusState private var isComposerInputFocused: Bool
 
     public init(
@@ -416,6 +419,11 @@ public struct MacNativeChatView: View {
                 true,
                 preservesStagedAttachmentsInMemory: preservesStagedAttachmentsInMemory
             )
+            chatStore.configureAutocomplete(
+                device: resolvedAutocompleteDevice,
+                wordCompletionEnabled: NativeWordCompletionPreference.isEnabled()
+            )
+            syncAutocompleteComposerContext()
         }
         .task(id: "\(ObjectIdentifier(chatStore)):\(profile.id.uuidString):\(target.id)") {
             dictation.onTranscriptUpdate = { recognized in
@@ -429,6 +437,10 @@ public struct MacNativeChatView: View {
                 true,
                 preservesStagedAttachmentsInMemory: preservesStagedAttachmentsInMemory
             )
+            chatStore.configureAutocomplete(
+                device: resolvedAutocompleteDevice,
+                wordCompletionEnabled: NativeWordCompletionPreference.isEnabled()
+            )
             chatStore.onRequiresFullView = { route in
                 onOpenFullWebView(route)
             }
@@ -436,6 +448,7 @@ public struct MacNativeChatView: View {
                 onSessionResumed?(oldTargetID, newTarget, prompt, attachmentIDs)
             }
             resetTransientUIState()
+            syncAutocompleteComposerContext()
             if isManagedByTabPool || chatStore.target?.id == target.id {
                 await chatStore.resumeOrOpen(target: target, profile: profile)
             } else {
@@ -444,6 +457,26 @@ public struct MacNativeChatView: View {
         }
         .onChange(of: chatStore.draftText) { oldDraft, newDraft in
             handleDraftTextChange(oldDraft: oldDraft, newDraft: newDraft)
+        }
+        .onChange(of: isComposerInputFocused) { _, focused in
+            if focused && !isLocked {
+                chatStore.handleComposerFocusGained(profile: profile)
+            }
+        }
+        .onChange(of: isHistoryPickerOpen) { _, _ in
+            syncAutocompleteComposerContext()
+        }
+        .onChange(of: isSlashPickerVisible) { _, _ in
+            syncAutocompleteComposerContext()
+        }
+        .onChange(of: isMentionPickerVisible) { _, _ in
+            syncAutocompleteComposerContext()
+        }
+        .onChange(of: dictation.isListening) { _, _ in
+            syncAutocompleteComposerContext()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NativeWordCompletionPreference.didChangeNotification)) { _ in
+            chatStore.setWordCompletionEnabled(NativeWordCompletionPreference.isEnabled())
         }
         .onChange(of: chatStore.isStreaming) { wasStreaming, isNowStreaming in
             if wasStreaming && !isNowStreaming && !isLocked {
@@ -505,6 +538,46 @@ public struct MacNativeChatView: View {
            (previousMentionFragment == nil || previousFragment != nil) {
             chatStore.ensureMentionFilesLoaded(profile: profile)
         }
+        syncAutocompleteComposerContext()
+    }
+
+    private var resolvedAutocompleteDevice: NativeAutocompleteDevice {
+        #if os(macOS)
+        return .desktop
+        #else
+        return ChatPlatformCapabilities.isPhone ? .phone : .tablet
+        #endif
+    }
+
+    private func syncAutocompleteComposerContext() {
+        chatStore.updateAutocompleteComposerContext(
+            caret: composerCaret,
+            isComposing: isComposerComposing,
+            disabled: !canAcceptComposerMedia || !supportsComposerInput,
+            slashPickerOpen: isSlashPickerVisible,
+            mentionPickerOpen: isMentionPickerVisible && !filteredMentionFiles.isEmpty,
+            historyPickerOpen: isHistoryPickerOpen,
+            isVoiceRecording: dictation.isListening,
+            isTranscribing: false
+        )
+    }
+
+    private func handleInlineCompletionKey(_ action: NativeInlineCompletionKeyAction) -> Bool {
+        guard !isLocked else { return false }
+        let handled: Bool
+        switch action {
+        case .acceptAll:
+            handled = chatStore.acceptInlineCompletionFull()
+        case .acceptWord:
+            handled = chatStore.acceptInlineCompletionNextWord()
+        case .dismiss:
+            handled = chatStore.dismissInlineCompletion()
+        }
+        if handled {
+            composerCaret = NativeInlineCompletionCaret.collapsedAtEnd(of: chatStore.draftText)
+            syncAutocompleteComposerContext()
+        }
+        return handled
     }
 
     private func chatBodyWithPresentations<Content: View>(_ content: Content) -> some View {
@@ -617,6 +690,9 @@ public struct MacNativeChatView: View {
         mentionPickerSelectedIndex = 0
         mentionPickerDismissedFragment = nil
         historyNavigator.reset()
+        isHistoryPickerOpen = false
+        composerCaret = nil
+        isComposerComposing = false
         isComposerInputFocused = false
     }
 
@@ -2194,6 +2270,28 @@ public struct MacNativeChatView: View {
     }
 
     @ViewBuilder
+    private var composerRecentPromptsControl: some View {
+        if !chatStore.promptHistoryEntries.isEmpty,
+           AppLockPolicy.allowsPromptHistoryPickerPresentation(isLocked: isLocked) {
+            MacComposerRecentPromptsButton(
+                entries: chatStore.promptHistoryEntries,
+                isDisabled: !canAcceptComposerMedia || isLocked,
+                isPresented: $isHistoryPickerOpen,
+                onSelectEntry: { entry in
+                    historyNavigator.reset()
+                    composerCaret = NativeInlineCompletionCaret.collapsedAtEnd(of: entry.text)
+                    chatStore.draftText = entry.text
+                    isComposerInputFocused = true
+                    syncAutocompleteComposerContext()
+                },
+                onDeleteEntry: { entry in
+                    chatStore.deletePromptHistoryEntry(entry, profile: profile)
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
     private var composerApprovalControl: some View {
         if let approvalMode = composerApprovalMode {
             MacComposerApprovalModeButton(
@@ -2406,14 +2504,36 @@ public struct MacNativeChatView: View {
                 }
             }
 
+            if ChatPlatformCapabilities.isTouchPlatform,
+               let activeCompletion = chatStore.inlineCompletion,
+               !isLocked,
+               supportsComposerInput {
+                MacComposerInlineCompletionBar(
+                    completion: activeCompletion,
+                    currentTextIsEmpty: chatStore.draftText.isEmpty,
+                    onAcceptFull: {
+                        _ = handleInlineCompletionKey(.acceptAll)
+                    },
+                    onAcceptWord: {
+                        _ = handleInlineCompletionKey(.acceptWord)
+                    },
+                    onDismiss: {
+                        _ = handleInlineCompletionKey(.dismiss)
+                    }
+                )
+            }
+
             ChatPlatformComposerTextInput(
                 placeholder: composerPlaceholder,
                 text: $chatStore.draftText,
+                inlineCompletion: chatStore.inlineCompletion,
                 isDisabled: !canAcceptComposerMedia,
                 isLocked: isLocked || !supportsComposerInput,
                 isFocused: $isComposerInputFocused,
                 isSlashPickerOpen: isSlashPickerVisible,
                 isMentionPickerOpen: isMentionPickerVisible && !filteredMentionFiles.isEmpty,
+                isHistoryPickerOpen: isHistoryPickerOpen,
+                isInHistoryRecall: historyNavigator.index != nil,
                 onSubmit: {
                     submitDraftIfPossible()
                 },
@@ -2425,6 +2545,14 @@ public struct MacNativeChatView: View {
                 },
                 onHistoryKey: { action in
                     handlePromptHistoryKey(action)
+                },
+                onCompletionKey: { action in
+                    handleInlineCompletionKey(action)
+                },
+                onSelectionAndCompositionChanged: { caret, composing in
+                    composerCaret = caret
+                    isComposerComposing = composing
+                    syncAutocompleteComposerContext()
                 }
             )
 
@@ -2432,6 +2560,7 @@ public struct MacNativeChatView: View {
             case .singleRow:
                 HStack(alignment: .center, spacing: 8) {
                     composerAttachControl
+                    composerRecentPromptsControl
                     composerApprovalControl
                     composerModelControl
                     Spacer(minLength: 8)
@@ -2451,6 +2580,7 @@ public struct MacNativeChatView: View {
 
                     HStack(alignment: .center, spacing: 8) {
                         composerAttachControl
+                        composerRecentPromptsControl
                         Spacer(minLength: 8)
                         composerDictateControl
                         composerSendOrStopControl
@@ -2469,6 +2599,7 @@ public struct MacNativeChatView: View {
 
                     HStack(alignment: .center, spacing: 8) {
                         composerAttachControl
+                        composerRecentPromptsControl
                         Spacer(minLength: 8)
                         composerDictateControl
                         composerSendOrStopControl
@@ -2498,6 +2629,9 @@ public struct MacNativeChatView: View {
                     isComposerFocused: isComposerInputFocused,
                     isSlashPickerOpen: isSlashPickerVisible,
                     isMentionPickerOpen: isMentionPickerVisible && !filteredMentionFiles.isEmpty,
+                    isHistoryPickerOpen: isHistoryPickerOpen,
+                    isInHistoryRecall: historyNavigator.index != nil,
+                    inlineCompletion: chatStore.inlineCompletion,
                     onSlashKey: { action in
                         handleSlashPickerKey(action)
                     },
@@ -2506,6 +2640,9 @@ public struct MacNativeChatView: View {
                     },
                     onHistoryKey: { action in
                         handlePromptHistoryKey(action)
+                    },
+                    onCompletionKey: { action in
+                        handleInlineCompletionKey(action)
                     }
                 )
                 .allowsHitTesting(false)
@@ -2649,6 +2786,7 @@ public struct MacNativeChatView: View {
         isTranscriptPinnedToBottom = true
         scrollToBottomTrigger &+= 1
         historyNavigator.reset()
+        isHistoryPickerOpen = false
         Task { @MainActor in
             await chatStore.sendDraft(profile: profile)
         }

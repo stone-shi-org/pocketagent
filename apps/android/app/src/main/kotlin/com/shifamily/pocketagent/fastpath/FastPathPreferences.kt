@@ -20,6 +20,10 @@ import com.shifamily.pocketagent.core.NativeStructuredWSFrame
 import com.shifamily.pocketagent.core.NativeStructuredWebSocketFactory
 import com.shifamily.pocketagent.core.NativeNotesTreePreferenceStore
 import com.shifamily.pocketagent.core.NativeNotesTreePreferencesLimits
+import com.shifamily.pocketagent.core.NativeWordCompletionPreferenceStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import com.shifamily.pocketagent.core.NativeTerminalError
 import com.shifamily.pocketagent.core.NativeTerminalFontPreferenceConstants
 import com.shifamily.pocketagent.core.NativeTerminalProtocolConstants
@@ -193,6 +197,43 @@ class SharedPreferencesNativeNotesTreePreferenceStore(
             editor.putString(NativeNotesTreePreferencesLimits.PREF_KEY_TREE_STATE_V1, rawJson)
         }
         editor.apply()
+    }
+}
+
+/**
+ * Process-wide reactive bus notifying open composers immediately when the non-secret
+ * English Word Completion toggle changes in settings (`PA-460`).
+ */
+object WordCompletionPreferenceBus {
+    private val _enabled = MutableStateFlow<Boolean?>(null)
+    val enabledFlow: StateFlow<Boolean?> = _enabled.asStateFlow()
+
+    fun publish(enabled: Boolean) {
+        _enabled.value = enabled
+    }
+}
+
+/**
+ * Backup-excluded SharedPreferences store persisting ONLY the single non-secret boolean
+ * `word_completion_enabled_v1` (default ON) for optional bundled English dictionary
+ * completion (`PA-460`).
+ */
+class SharedPreferencesWordCompletionPreferenceStore(
+    context: Context,
+) : NativeWordCompletionPreferenceStore {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        FastPathRouter.PREFS_FILE_NAME,
+        Context.MODE_PRIVATE,
+    )
+
+    override fun loadEnabled(): Boolean =
+        prefs.getBoolean(NativeWordCompletionPreferenceStore.PREF_KEY_WORD_COMPLETION_ENABLED, true)
+
+    override fun saveEnabled(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean(NativeWordCompletionPreferenceStore.PREF_KEY_WORD_COMPLETION_ENABLED, enabled)
+            .apply()
+        WordCompletionPreferenceBus.publish(enabled)
     }
 }
 

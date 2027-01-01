@@ -689,6 +689,7 @@ public final class MacAppState: ObservableObject {
             redactAllWindowTitles()
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .locked)
             onDidLockDismissPanels?()
         } else {
@@ -890,6 +891,7 @@ public final class MacAppState: ObservableObject {
             stagedMovedTabPayloads.removeAll()
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             spokenCues.setAuthenticated(false)
             spokenCueEventDetector.reset()
@@ -1020,6 +1022,7 @@ public final class MacAppState: ObservableObject {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             if let profile {
                 notesTreePreferences.wipeServer(serverID: profile.id)
@@ -1111,6 +1114,7 @@ public final class MacAppState: ObservableObject {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             isAuthenticated = true
             spokenCues.handleServerSwitched()
@@ -1180,6 +1184,7 @@ public final class MacAppState: ObservableObject {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             let remaining = serverStore.profiles
             if plan.revokeMTLSIdentity {
@@ -1275,6 +1280,7 @@ public final class MacAppState: ObservableObject {
         keyWindowToolbarMenuCapabilities = .empty
         MacChatImageCache.shared.wipeAll()
         MacSandboxedRichRenderer.shared.wipeAll()
+        NativePromptAutocompleteSharedCache.shared.clearAll()
         MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         let fallbackCookie = oldOrigin.flatMap { keychain.load(for: $0)?.cookieHeader }
         remotePushManager.unregister(from: profile, fallbackCookieHeader: fallbackCookie)
@@ -1982,6 +1988,7 @@ public final class MacAppState: ObservableObject {
             handoffManager.invalidate()
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         }
         recomputeKeyWindowCapabilities()
@@ -2424,6 +2431,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerDeleted(remainingEmpty: remainingProfiles.isEmpty)
             hubHosts = []
@@ -2516,6 +2524,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerSwitched()
             hubHosts = []

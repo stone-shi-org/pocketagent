@@ -231,3 +231,35 @@ completion stay in sync across devices:
   shows `Using: Gemini generateContent.`, disables the `Request type` selector, renders a concise
   Google AI Studio free-tier limits/terms disclosure, and displays `wireMode: 'gemini'` as `Gemini`
   in the 7-day metrics table and JSONL event log.
+- **Native macOS, iOS/iPadOS & Android parity (`PA-460`):**
+  - **Protocol device dimension (`packages/protocol/src/prompt-history.ts`):** Extended
+    `AutocompleteDevice` from `'desktop' | 'phone'` to `'desktop' | 'tablet' | 'phone'` (SQLite
+    `autocomplete_metrics` / `autocomplete_events` store `device TEXT NOT NULL` with no check
+    constraint, requiring zero DB migration).
+  - **Shared 5-layer native core engines (`apps/ios/Sources/PocketAgentCore/NativePromptAutocomplete{Engine,Controller}.swift`, `NativeAutocompleteMetrics.swift`; `apps/android/core/.../NativePromptAutocomplete{Engine,Controller}.kt`, `NativeAutocompleteMetrics.kt`):**
+    Match web `inline-completion.ts` priority order and behavior across macOS, iPadOS, iOS, and
+    Android without introducing new server routes: (1) empty-box / prefix `promptSuggestion`,
+    (2) frecency-ranked cross-device scope history (`GET/POST/DELETE [/h/<hostId>]/api/prompt-history`,
+    `code:<main-repo-root>` with `/.worktrees/` rollup or `planner`, seeding `↑`/`↓` recall;
+    human-only writes via `launchPrompt == nil`), (3) project/session vocabulary
+    (`GET [/h/<hostId>]/api/prompt-history/vocabulary` + transcript files/symbols/branches/Jira
+    keys/slash commands, frozen while streaming so per-token updates never stall typing) and
+    confidence-gated 1–3 word n-gram prediction, (4) optional bundled frequency-ordered English
+    dictionary (`english-words.txt` + `NOTICE.md`, compiled once globally and lazy-loaded on first
+    3+ plain-letter word, respecting the device-local **English Word Completion** toggle), and
+    (5) debounced single-flight `POST [/h/<hostId>]/api/complete` + focus warm-up (`warmup: true`,
+    30 s cooldown) strictly when `autocompleteModelId` is configured in `GET /api/planner/settings`
+    and local layers return nothing, syncing authoritative server `contextLevel` (`basic` / `rich`).
+    Batched async `POST [/h/<hostId>]/api/autocomplete/metrics` runs zero network work per
+    keystroke.
+  - **Native composer UI & privacy invariants:** Apple `SharedChat/` renders pixel-aligned inline
+    ghost text via synchronized mirror `UITextView` (iOS/iPadOS) and `NSTextView` (macOS) while
+    Android `ChatComposerBar.kt` uses `InlineGhostVisualTransformation` (all strictly suppressing
+    ghost text and key interception while IME composition is active, caret is not collapsed at end,
+    a `/`/`@`/history picker is open, voice recording/transcribing is active, or App Lock is engaged).
+    Hardware keyboards support `Tab` (accept all), `Ctrl+→` / `Option|Alt+→` (accept next word),
+    empty-box `→` (accept `promptSuggestion`), and `Esc` (dismiss); touch devices also show a
+    compact inline completion bar/chip with tap-to-accept, swipe-right-to-accept, `+ Word`, and
+    dismiss plus a searchable recent-prompts popover/sheet with per-entry `DELETE`. All prompt
+    history, vocabulary, autocomplete settings, and metrics buffers live strictly in RAM and wipe
+    immediately on App Lock, logout, server switch, active URL edit, and server delete.

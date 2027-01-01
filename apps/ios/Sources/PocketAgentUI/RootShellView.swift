@@ -2833,6 +2833,7 @@ public struct RootShellView: View {
     private func wipeSharedChatCaches(reason: QuickLookCancelReason) {
         MacChatImageCache.shared.wipeAll()
         MacSandboxedRichRenderer.shared.wipeAll()
+        NativePromptAutocompleteSharedCache.shared.clearAll()
         ChatPlatformQuickLook.cancelAndDismissAll(reason: reason)
         ChatPlatformFilePanels.wipeAllTemporaryFiles()
         NativePdfInkPresenter.removeAllStagedFiles()

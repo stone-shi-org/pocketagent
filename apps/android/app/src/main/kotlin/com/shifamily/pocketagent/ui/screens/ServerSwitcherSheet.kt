@@ -94,6 +94,7 @@ import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.security.ExternalAutomationUiState
 import com.shifamily.pocketagent.sync.ProfileBackupUiState
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
+import com.shifamily.pocketagent.fastpath.SharedPreferencesWordCompletionPreferenceStore
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.delay
@@ -1091,6 +1092,56 @@ fun ServerSwitcherSheet(
                                     contentDescription =
                                         "Native PTY Terminal (${if (nativeTerminalEnabled) "On" else "Off"})"
                                     stateDescription = if (nativeTerminalEnabled) "On" else "Off"
+                                },
+                        )
+                    }
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
+                    val wordCompletionPrefs = remember(context) {
+                        SharedPreferencesWordCompletionPreferenceStore(context)
+                    }
+                    var wordCompletionEnabled by remember(wordCompletionPrefs) {
+                        mutableStateOf(wordCompletionPrefs.loadEnabled())
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "English Word Completion",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                                color = LocalPocketColors.current.Text,
+                            )
+                            Text(
+                                text = "Finishes plain English words locally from the bundled dictionary when no prompt history, project vocabulary, or n-gram match applies.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = LocalPocketColors.current.TextDim,
+                            )
+                        }
+                        Switch(
+                            checked = wordCompletionEnabled,
+                            onCheckedChange = { requested ->
+                                wordCompletionEnabled = requested
+                                wordCompletionPrefs.saveEnabled(requested)
+                            },
+                            enabled = !appLockState.isLocked,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
+                            ),
+                            modifier = Modifier
+                                .testTag("switcher.wordCompletionToggle")
+                                .semantics {
+                                    contentDescription =
+                                        "English Word Completion (${if (wordCompletionEnabled) "On" else "Off"})"
+                                    stateDescription = if (wordCompletionEnabled) "On" else "Off"
                                 },
                         )
                     }

@@ -1,10 +1,12 @@
 package com.shifamily.pocketagent.ui.fastpath
 
+import android.content.pm.PackageManager
 import android.view.KeyCharacterMap
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Add
@@ -35,13 +38,16 @@ import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TextFields
@@ -50,19 +56,23 @@ import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -71,37 +81,62 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.ComposerApprovalMode
 import com.shifamily.pocketagent.core.ComposerStatusLine
 import com.shifamily.pocketagent.core.ComposerStatusTone
 import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.NativeAgentModeInfo
+import com.shifamily.pocketagent.core.NativeAutocompleteDevice
+import com.shifamily.pocketagent.core.NativeAutocompleteSource
 import com.shifamily.pocketagent.core.NativeChatHeaderFormatter
 import com.shifamily.pocketagent.core.NativeChatModelInfo
 import com.shifamily.pocketagent.core.NativeChatPromptHistoryNavigator
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeChatUiState
 import com.shifamily.pocketagent.core.NativeFileMentionEngine
+import com.shifamily.pocketagent.core.NativeFrecencyScorer
+import com.shifamily.pocketagent.core.NativeInlineCompletion
+import com.shifamily.pocketagent.core.NativeInlineCompletionCaret
+import com.shifamily.pocketagent.core.NativeInlineCompletionKey
+import com.shifamily.pocketagent.core.NativeInlineCompletionKeyAction
+import com.shifamily.pocketagent.core.NativeInlineCompletionKeyEvent
+import com.shifamily.pocketagent.core.NativeInlineCompletionResolver
+import com.shifamily.pocketagent.core.NativePromptHistoryEntry
 import com.shifamily.pocketagent.core.NativePromptQueueMoveDirection
 import com.shifamily.pocketagent.core.NativeQueuedPromptItem
 import com.shifamily.pocketagent.core.NativeQueuedPromptOrigin
@@ -109,6 +144,8 @@ import com.shifamily.pocketagent.core.NativeSlashCommandEngine
 import com.shifamily.pocketagent.core.NativeSlashCommandInfo
 import com.shifamily.pocketagent.core.NativeUsageProviderSnapshot
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.fastpath.SharedPreferencesWordCompletionPreferenceStore
+import com.shifamily.pocketagent.fastpath.WordCompletionPreferenceBus
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 
@@ -184,9 +221,33 @@ fun ChatComposerBar(
     var showAttachMenu by remember { mutableStateOf(false) }
     var showApprovalMenu by remember { mutableStateOf(false) }
     var showModelPickerDialog by remember { mutableStateOf(false) }
+    var showHistoryPickerSheet by remember(target.id) { mutableStateOf(false) }
     var pickerDismissedForText by remember(target.id) { mutableStateOf<String?>(null) }
     var highlightedPickerIndex by remember(target.id) { mutableIntStateOf(0) }
     val historyNavigator = remember(target.id) { NativeChatPromptHistoryNavigator() }
+
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val wordCompletionPrefs = remember(context) { SharedPreferencesWordCompletionPreferenceStore(context) }
+    val busWordCompletion by WordCompletionPreferenceBus.enabledFlow.collectAsState()
+    val wordCompletionEnabled = busWordCompletion ?: remember(wordCompletionPrefs) {
+        wordCompletionPrefs.loadEnabled()
+    }
+    val autocompleteDevice = remember(context, configuration.smallestScreenWidthDp) {
+        val isPc = context.packageManager.hasSystemFeature(PackageManager.FEATURE_PC)
+        when {
+            isPc -> NativeAutocompleteDevice.DESKTOP
+            configuration.smallestScreenWidthDp >= 600 -> NativeAutocompleteDevice.TABLET
+            else -> NativeAutocompleteDevice.PHONE
+        }
+    }
+
+    LaunchedEffect(chatStore, autocompleteDevice, wordCompletionEnabled) {
+        chatStore.configureAutocomplete(
+            device = autocompleteDevice,
+            wordCompletionEnabled = wordCompletionEnabled,
+        )
+    }
 
     // TextFieldValue tracks IME composition cleanly so hardware keys never hijack active composition.
     var textFieldValue by remember(target.id) {
@@ -330,6 +391,41 @@ fun ChatComposerBar(
 
     LaunchedEffect(rawSlashFragment, rawMentionFragment, slashMatches.size, mentionMatches.size) {
         highlightedPickerIndex = 0
+    }
+
+    val composerInputEnabled = !uiState.isResumingSession && cannotResumeReason == null
+
+    LaunchedEffect(
+        textFieldValue.selection,
+        textFieldValue.composition,
+        composerInputEnabled,
+        showSlashPicker,
+        showMentionPicker,
+        showHistoryPickerSheet,
+        isDictationListening,
+    ) {
+        chatStore.updateAutocompleteComposerContext(
+            caret = NativeInlineCompletionCaret(
+                selectionStart = textFieldValue.selection.min,
+                selectionEnd = textFieldValue.selection.max,
+            ),
+            isComposing = textFieldValue.composition != null,
+            disabled = !composerInputEnabled,
+            slashPickerOpen = showSlashPicker,
+            mentionPickerOpen = showMentionPicker,
+            historyPickerOpen = showHistoryPickerSheet,
+            isVoiceRecording = isDictationListening,
+            isTranscribing = false,
+        )
+    }
+
+    fun handleInlineCompletionAction(action: NativeInlineCompletionKeyAction): Boolean {
+        if (isLocked) return false
+        return when (action) {
+            NativeInlineCompletionKeyAction.ACCEPT_ALL -> chatStore.acceptInlineCompletionFull()
+            NativeInlineCompletionKeyAction.ACCEPT_WORD -> chatStore.acceptInlineCompletionNextWord()
+            NativeInlineCompletionKeyAction.DISMISS -> chatStore.dismissInlineCompletion()
+        }
     }
 
     fun applySlashCommandPick(cmd: NativeSlashCommandInfo) {
@@ -514,7 +610,20 @@ fun ChatComposerBar(
                             }
                         }
 
-                        // Multi-line composer text input with IME composition guard & hardware key handling
+                        // Inline ghost-text touch accept chip (phone, foldable, and tablet touch typing, PA-460)
+                        val activeCompletion = uiState.inlineCompletion
+                        if (activeCompletion != null && composerInputEnabled && !isLocked && !showHistoryPickerSheet) {
+                            InlineCompletionTouchChipBar(
+                                completion = activeCompletion,
+                                currentTextIsEmpty = textFieldValue.text.isEmpty(),
+                                onAcceptFull = { handleInlineCompletionAction(NativeInlineCompletionKeyAction.ACCEPT_ALL) },
+                                onAcceptWord = { handleInlineCompletionAction(NativeInlineCompletionKeyAction.ACCEPT_WORD) },
+                                onDismiss = { handleInlineCompletionAction(NativeInlineCompletionKeyAction.DISMISS) },
+                            )
+                        }
+
+                        // Multi-line composer text input with inline ghost-text VisualTransformation,
+                        // IME composition guard & hardware key handling (PA-460)
                         val composerPlaceholder = when {
                             uiState.isResumingSession -> "Resuming session…"
                             uiState.canResumeInComposer && target is FastPathTargetSelection.Conversation ->
@@ -523,7 +632,32 @@ fun ChatComposerBar(
                             uiState.isStreaming -> "Queue follow-up prompt…"
                             else -> "Message ${target.displayTitle}…"
                         }
-                        val composerInputEnabled = !uiState.isResumingSession && cannotResumeReason == null
+                        val ghostColor = LocalPocketColors.current.TextDim.copy(alpha = 0.55f)
+                        val showInlineGhost = activeCompletion != null &&
+                            textFieldValue.composition == null &&
+                            textFieldValue.selection.collapsed &&
+                            textFieldValue.selection.end == textFieldValue.text.length &&
+                            composerInputEnabled &&
+                            !isLocked &&
+                            !showHistoryPickerSheet
+                        val ghostRemainder = if (showInlineGhost) {
+                            activeCompletion.displayRemainder
+                        } else {
+                            ""
+                        }
+                        val inlineGhostTransformation = remember(
+                            ghostRemainder,
+                            ghostColor,
+                        ) {
+                            if (ghostRemainder.isNotEmpty()) {
+                                InlineGhostVisualTransformation(
+                                    displayRemainder = ghostRemainder,
+                                    ghostColor = ghostColor,
+                                )
+                            } else {
+                                VisualTransformation.None
+                            }
+                        }
 
                         OutlinedTextField(
                             value = textFieldValue,
@@ -531,17 +665,23 @@ fun ChatComposerBar(
                                 textFieldValue = updated
                                 if (updated.text != uiState.draftText) {
                                     pickerDismissedForText = null
+                                    showHistoryPickerSheet = false
                                     callbacks.onUpdateDraft(updated.text)
                                     historyNavigator.handleDraftDidChange(updated.text, uiState.sentPromptHistory)
                                 }
                             },
                             enabled = composerInputEnabled,
-                            placeholder = {
-                                Text(
-                                    text = composerPlaceholder,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            visualTransformation = inlineGhostTransformation,
+                            placeholder = if (showInlineGhost && textFieldValue.text.isEmpty()) {
+                                null
+                            } else {
+                                {
+                                    Text(
+                                        text = composerPlaceholder,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             },
                             maxLines = 6,
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
@@ -554,6 +694,11 @@ fun ChatComposerBar(
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .onFocusChanged { focusState ->
+                                    if (focusState.isFocused && !isLocked) {
+                                        chatStore.handleComposerFocusGained(profile)
+                                    }
+                                }
                                 .onPreviewKeyEvent { keyEvent ->
                                     if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                                     // IME guard: NEVER intercept keys while an IME composition span is active!
@@ -599,7 +744,38 @@ fun ChatComposerBar(
                                         }
                                     }
 
-                                    // 2. Hardware Return sends; Shift+Return inserts newline; software IME Return inserts newline.
+                                    // 2. Inline ghost-text hardware keyboard bindings (`Tab`, `Ctrl/Alt+→`, empty-box `→`, `Esc`, PA-460)
+                                    val currentCompletion = uiState.inlineCompletion
+                                    if (isHardwareKey && currentCompletion != null && !showHistoryPickerSheet) {
+                                        val mappedKey = when (keyEvent.key) {
+                                            Key.Tab -> NativeInlineCompletionKey.TAB
+                                            Key.DirectionRight -> NativeInlineCompletionKey.ARROW_RIGHT
+                                            Key.Escape -> NativeInlineCompletionKey.ESCAPE
+                                            else -> NativeInlineCompletionKey.OTHER
+                                        }
+                                        if (mappedKey != NativeInlineCompletionKey.OTHER) {
+                                            val action = NativeInlineCompletionResolver.resolveKeyAction(
+                                                event = NativeInlineCompletionKeyEvent(
+                                                    key = mappedKey,
+                                                    shift = keyEvent.isShiftPressed,
+                                                    ctrl = keyEvent.isCtrlPressed,
+                                                    alt = keyEvent.isAltPressed,
+                                                    meta = keyEvent.isMetaPressed,
+                                                ),
+                                                text = uiState.draftText,
+                                                completion = currentCompletion,
+                                                pickerOpen = showSlashPicker,
+                                                mentionOpen = showMentionPicker,
+                                                historyPickerOpen = showHistoryPickerSheet,
+                                                inHistoryRecall = historyNavigator.index != null,
+                                            )
+                                            if (action != null && handleInlineCompletionAction(action)) {
+                                                return@onPreviewKeyEvent true
+                                            }
+                                        }
+                                    }
+
+                                    // 3. Hardware Return sends; Shift+Return inserts newline; software IME Return inserts newline.
                                     if ((keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter) && isHardwareKey) {
                                         if (keyEvent.isShiftPressed) {
                                             return@onPreviewKeyEvent false
@@ -611,7 +787,7 @@ fun ChatComposerBar(
                                         return@onPreviewKeyEvent false
                                     }
 
-                                    // 3. Hardware Up/Down prompt history navigation when pickers are closed.
+                                    // 4. Hardware Up/Down prompt history navigation when pickers are closed.
                                     if (isHardwareKey && !uiState.draftText.contains('\n')) {
                                         if (keyEvent.key == Key.DirectionUp) {
                                             val step = historyNavigator.stepPrevious(
@@ -737,6 +913,25 @@ fun ChatComposerBar(
                                                 )
                                             }
                                         }
+                                    }
+                                }
+
+                                // Recent prompts picker button (PA-460, synced cross-device `/api/prompt-history`)
+                                if (uiState.promptHistoryEntries.isNotEmpty() &&
+                                    AppLockPolicy.allowsPromptHistoryPickerPresentation(isLocked)
+                                ) {
+                                    IconButton(
+                                        onClick = { showHistoryPickerSheet = true },
+                                        enabled = composerInputEnabled,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("fastpath.chat.recentPromptsButton"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.History,
+                                            contentDescription = "Recent prompts",
+                                            tint = LocalPocketColors.current.TextDim,
+                                        )
                                     }
                                 }
 
@@ -894,6 +1089,21 @@ fun ChatComposerBar(
             onSelectEffort = { effort -> callbacks.onSelectEffort(effort) },
             onToggleThinking = callbacks.onToggleThinking,
             onDismiss = { showModelPickerDialog = false },
+        )
+    }
+
+    if (showHistoryPickerSheet && !isLocked && AppLockPolicy.allowsPromptHistoryPickerPresentation(isLocked)) {
+        RecentPromptsPickerSheet(
+            entries = uiState.promptHistoryEntries,
+            onSelectEntry = { entry ->
+                showHistoryPickerSheet = false
+                historyNavigator.reset()
+                callbacks.onUpdateDraft(entry.text)
+            },
+            onDeleteEntry = { entry ->
+                chatStore.deletePromptHistoryEntry(entry, profile)
+            },
+            onDismiss = { showHistoryPickerSheet = false },
         )
     }
 }
@@ -1796,6 +2006,294 @@ private fun ChatPromptQueueTray(
                                 tint = LocalPocketColors.current.Danger,
                                 modifier = Modifier.size(18.dp),
                             )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Inline Ghost Text VisualTransformation, Touch Accept Chip & Recent Prompts Sheet (PA-460) ----
+
+/**
+ * Appends muted inline ghost remainder inside Compose [OutlinedTextField] without mutating
+ * the underlying [TextFieldValue] text or disrupting IME composition.
+ */
+internal class InlineGhostVisualTransformation(
+    private val displayRemainder: String,
+    private val ghostColor: Color,
+) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val originalLength = text.length
+        val transformed = buildAnnotatedString {
+            append(text)
+            withStyle(SpanStyle(color = ghostColor)) {
+                append(displayRemainder)
+            }
+        }
+        val mapping = object : OffsetMapping {
+            override fun originalToTransformed(offset: Int): Int =
+                offset.coerceIn(0, originalLength)
+
+            override fun transformedToOriginal(offset: Int): Int =
+                offset.coerceIn(0, originalLength)
+        }
+        return TransformedText(transformed, mapping)
+    }
+}
+
+@Composable
+private fun InlineCompletionTouchChipBar(
+    completion: NativeInlineCompletion,
+    currentTextIsEmpty: Boolean,
+    onAcceptFull: () -> Unit,
+    onAcceptWord: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val nextWord = remember(completion.remainder) {
+        NativeInlineCompletionResolver.extractNextWord(completion.remainder)
+    }
+    val hasMultipleWords = nextWord.isNotEmpty() && nextWord != completion.remainder
+    val preview = completion.displayRemainder.trim()
+    val acceptLabel = if (currentTextIsEmpty && completion.source == NativeAutocompleteSource.SUGGESTION) {
+        if (preview.isEmpty()) "Use suggestion" else "Use: $preview"
+    } else {
+        if (preview.isEmpty()) "Accept" else "Use $preview"
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("fastpath.chat.inlineCompletionBar"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = LocalPocketColors.current.Accent.copy(alpha = 0.12f),
+            border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.35f)),
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .heightIn(min = 38.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .pointerInput(completion.fullText) {
+                    var dragTotalX = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { dragTotalX = 0f },
+                        onHorizontalDrag = { _, dragAmount -> dragTotalX += dragAmount },
+                        onDragEnd = {
+                            if (dragTotalX > 48f) onAcceptFull()
+                        },
+                    )
+                }
+                .clickable(role = Role.Button, onClick = onAcceptFull)
+                .testTag("fastpath.chat.inlineCompletion.acceptFull"),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                    contentDescription = null,
+                    tint = LocalPocketColors.current.Accent,
+                    modifier = Modifier.size(15.dp),
+                )
+                Text(
+                    text = acceptLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = LocalPocketColors.current.Text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+
+        if (hasMultipleWords) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
+                modifier = Modifier
+                    .heightIn(min = 38.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .clickable(role = Role.Button, onClick = onAcceptWord)
+                    .testTag("fastpath.chat.inlineCompletion.acceptWord"),
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "+ Word",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = LocalPocketColors.current.TextDim,
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.weight(1f, fill = true))
+
+        IconButton(
+            onClick = onDismiss,
+            modifier = Modifier
+                .size(40.dp)
+                .testTag("fastpath.chat.inlineCompletion.dismiss"),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Dismiss completion",
+                tint = LocalPocketColors.current.TextDim,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun RecentPromptsPickerSheet(
+    entries: List<NativePromptHistoryEntry>,
+    onSelectEntry: (NativePromptHistoryEntry) -> Unit,
+    onDeleteEntry: (NativePromptHistoryEntry) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(entries, query) {
+        NativeFrecencyScorer.filterRecentPrompts(entries, query)
+    }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = LocalPocketColors.current.Background,
+        modifier = Modifier.testTag("fastpath.chat.recentPromptsSheet"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "Recent prompts",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = LocalPocketColors.current.Text,
+                )
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Done")
+                }
+            }
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                placeholder = { Text("Filter recent prompts…") },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = LocalPocketColors.current.TextDim,
+                    )
+                },
+                trailingIcon = if (query.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear filter",
+                                tint = LocalPocketColors.current.TextDim,
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("fastpath.chat.recentPrompts.searchInput"),
+            )
+
+            if (filtered.isEmpty()) {
+                Text(
+                    text = if (entries.isEmpty()) "No recent prompts yet" else "No matching prompts",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = LocalPocketColors.current.TextDim,
+                    modifier = Modifier.padding(vertical = 20.dp),
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    filtered.forEach { entry ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = LocalPocketColors.current.Elevated.copy(alpha = 0.5f),
+                            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable(role = Role.Button) { onSelectEntry(entry) }
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = entry.text,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = LocalPocketColors.current.Text,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (entry.useCount > 1) {
+                                        Text(
+                                            text = "Used ${entry.useCount}×",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = LocalPocketColors.current.TextDim,
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onDeleteEntry(entry) },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("fastpath.chat.recentPrompts.delete.${entry.stableId}"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.DeleteOutline,
+                                        contentDescription = "Remove prompt from history",
+                                        tint = LocalPocketColors.current.TextDim,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
                         }
                     }
                 }

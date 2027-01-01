@@ -246,6 +246,19 @@ public enum AppLockPolicy {
         !isLocked
     }
 
+    /// Native prompt-box autocomplete network requests (prompt history sync, project
+    /// vocabulary, model continuation, focus warmup, and batched metrics) are strictly
+    /// refused while App Lock is active (PA-460).
+    public static func allowsPromptAutocompleteNetworkActivity(isLocked: Bool) -> Bool {
+        !isLocked
+    }
+
+    /// Native recent-prompts picker sheet/popover presentation is strictly denied
+    /// while App Lock is active (PA-460).
+    public static func allowsPromptHistoryPickerPresentation(isLocked: Bool) -> Bool {
+        allows(.modalPresentation, isLocked: isLocked)
+    }
+
     /// Native Fast-Path inline approval Allow/Deny decisions require explicit human
     /// confirmation and are strictly denied while App Lock is active (PA-361).
     public static func allowsFastPathApprovalDecision(isLocked: Bool) -> Bool {

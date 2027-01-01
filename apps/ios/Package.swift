@@ -21,7 +21,10 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "PocketAgentCore"
+            name: "PocketAgentCore",
+            resources: [
+                .copy("Resources/english-words.txt"),
+            ]
         ),
         .target(
             name: "PocketAgentUI",

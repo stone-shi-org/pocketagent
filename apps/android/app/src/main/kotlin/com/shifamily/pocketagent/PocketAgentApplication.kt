@@ -52,6 +52,7 @@ import com.shifamily.pocketagent.core.NativeNotesClient
 import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeOpsClient
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
+import com.shifamily.pocketagent.core.NativePromptAutocompleteSharedCache
 import com.shifamily.pocketagent.core.NativeSessionLauncherClient
 import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeSessionLauncherStore
@@ -1041,6 +1042,7 @@ class PocketAgentApplication : Application() {
                 if (switched || deleted || activeUrlChanged) {
                     ChatImageCache.wipeAll()
                     ChatSandboxedRichRenderer.wipeAll()
+                    NativePromptAutocompleteSharedCache.shared.clearAll()
                     appLockManager.clearExpectedExternalActivityLease()
                     if (switched || activeUrlChanged) {
                         entityCoordinator.onServerSwitched()
@@ -1148,6 +1150,7 @@ class PocketAgentApplication : Application() {
         super.onTrimMemory(level)
         ChatImageCache.wipeAll()
         ChatSandboxedRichRenderer.wipeAll()
+        NativePromptAutocompleteSharedCache.shared.clearAll()
         tabletChatScrollMemory.clearAll()
     }
 
@@ -1236,6 +1239,7 @@ class PocketAgentApplication : Application() {
             attentionInboxStore.setAuthenticated(false)
             ChatImageCache.wipeAll()
             ChatSandboxedRichRenderer.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             tabletChatScrollMemory?.clearAll()
             diffViewerStoreRegistry.handleLogout()
             fastPathRouter.handleAuthenticatedChanged(false)
@@ -1319,6 +1323,7 @@ class PocketAgentApplication : Application() {
                 if (effectivelyLocked) {
                     ChatImageCache.wipeAll()
                     ChatSandboxedRichRenderer.wipeAll()
+                    NativePromptAutocompleteSharedCache.shared.clearAll()
                     tabletChatScrollMemory?.clearAll()
                     liveUpdateManager?.clearAll()
                     diffViewerStoreRegistry?.setLocked(true)

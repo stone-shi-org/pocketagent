@@ -56,6 +56,9 @@ targets:
     platform: iOS
     sources:
       - path: Sources/PocketAgentCore
+        excludes:
+          - Resources
+          - Resources/**
     settings:
       base:
         DEFINES_MODULE: YES
@@ -91,6 +94,8 @@ targets:
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/BridgeScript.js
+        buildPhase: resources
+      - path: Sources/PocketAgentCore/Resources/english-words.txt
         buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/RichRenderers
         type: folder
@@ -314,6 +319,8 @@ targets:
         buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/BridgeScript.js
         buildPhase: resources
+      - path: Sources/PocketAgentCore/Resources/english-words.txt
+        buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/RichRenderers
         type: folder
         buildPhase: resources
@@ -357,6 +364,9 @@ targets:
     deploymentTarget: "14.0"
     sources:
       - path: Sources/PocketAgentCore
+        excludes:
+          - Resources
+          - Resources/**
     settings:
       base:
         PRODUCT_NAME: PocketAgentCoreMac
@@ -400,6 +410,8 @@ targets:
       - path: Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/BridgeScript.js
+        buildPhase: resources
+      - path: Sources/PocketAgentCore/Resources/english-words.txt
         buildPhase: resources
     dependencies:
       - target: PocketAgentCoreMac
@@ -579,6 +591,8 @@ targets:
         buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/BridgeScript.js
         buildPhase: resources
+      - path: Sources/PocketAgentCore/Resources/english-words.txt
+        buildPhase: resources
     dependencies:
       - target: PocketAgentCoreMac
       - target: PocketAgentMacWidgetsExtension
@@ -647,6 +661,8 @@ targets:
     deploymentTarget: "14.0"
     sources:
       - path: Tests/PocketAgentCoreTests
+      - path: Sources/PocketAgentCore/Resources/english-words.txt
+        buildPhase: resources
     dependencies:
       - target: PocketAgentCoreMac
     settings:
@@ -663,6 +679,8 @@ targets:
     platform: iOS
     sources:
       - path: Tests/PocketAgentCoreTests
+      - path: Sources/PocketAgentCore/Resources/english-words.txt
+        buildPhase: resources
     dependencies:
       - target: PocketAgentCore
       - target: PocketAgentUI

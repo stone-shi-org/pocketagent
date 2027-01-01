@@ -947,6 +947,7 @@ private struct ServerSwitcherFastPathSection: View {
     @ObservedObject var router: FastPathRouter
     let isLocked: Bool
     let onReturnToNativeHome: () -> Void
+    @State private var wordCompletionEnabled: Bool = NativeWordCompletionPreference.isEnabled()
 
     var body: some View {
         Section {
@@ -975,6 +976,20 @@ private struct ServerSwitcherFastPathSection: View {
             .tint(PocketTheme.accent)
             .disabled(isLocked)
             .accessibilityIdentifier("switcher.nativeTerminalToggle")
+
+            Toggle(isOn: Binding(
+                get: { wordCompletionEnabled },
+                set: { newValue in
+                    wordCompletionEnabled = newValue
+                    NativeWordCompletionPreference.setEnabled(newValue)
+                }
+            )) {
+                Label("English Word Completion", systemImage: "text.cursor")
+                    .foregroundStyle(PocketTheme.text)
+            }
+            .tint(PocketTheme.accent)
+            .disabled(isLocked)
+            .accessibilityIdentifier("switcher.wordCompletionToggle")
 
             if router.canReturnToNativeHome {
                 Button {
