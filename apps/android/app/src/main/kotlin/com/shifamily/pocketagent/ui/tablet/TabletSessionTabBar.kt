@@ -494,9 +494,13 @@ private fun TabletSessionTabPill(
         }
     }
 
-    DesktopTooltipBox(tooltipText = tooltipText) {
+    DesktopTooltipBox(
+        tooltipText = tooltipText,
+        modifier = modifier,
+    ) {
         Box(
-            modifier = modifier
+            modifier = Modifier
+                .fillMaxWidth()
                 .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                 .clip(pillShape)
                 .background(pillBg, pillShape)

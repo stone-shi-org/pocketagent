@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
@@ -120,11 +121,11 @@ internal fun WideTabletSplitDividerOverlay(
 
     val isInteractive = !hingeAligned && !isLocked
     val isActive = isDragging || isHovered
-    val seamColor = when {
-        hingeAligned -> colors.Border
+    val seamHighlightColor = when {
+        hingeAligned -> Color.Transparent
         isDragging -> colors.Accent.copy(alpha = 0.8f)
         isHovered -> colors.BorderStrong
-        else -> colors.Border
+        else -> Color.Transparent
     }
     val gripColor = when {
         hingeAligned -> colors.Accent.copy(alpha = 0.45f)
@@ -224,12 +225,14 @@ internal fun WideTabletSplitDividerOverlay(
                 }
                 .testTag("workspaceSplit.divider"),
         ) {
-            Box(
-                modifier = Modifier
-                    .width(TabletWideLayoutPolicy.INSPECTOR_DIVIDER_VISUAL_WIDTH_DP.dp)
-                    .fillMaxHeight()
-                    .background(seamColor),
-            )
+            if (seamHighlightColor != Color.Transparent) {
+                Box(
+                    modifier = Modifier
+                        .width(TabletWideLayoutPolicy.INSPECTOR_DIVIDER_VISUAL_WIDTH_DP.dp)
+                        .fillMaxHeight()
+                        .background(seamHighlightColor),
+                )
+            }
             Box(
                 modifier = Modifier
                     .width(if (isActive && !hingeAligned) 4.5.dp else 4.dp)
@@ -322,6 +325,7 @@ internal fun WideTabletInspectorHeaderBar(
                         },
                         enabled = worktreesAllowed,
                         modifier = Modifier
+                            .widthIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                             .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                             .pocketHoverAndFocusRing(
                                 shape = RoundedCornerShape(10.dp),
@@ -361,6 +365,7 @@ internal fun WideTabletInspectorHeaderBar(
                             onClose()
                         },
                         modifier = Modifier
+                            .widthIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                             .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                             .pocketHoverAndFocusRing(
                                 shape = RoundedCornerShape(10.dp),
@@ -440,6 +445,7 @@ internal fun WideTabletInspectorHeaderBar(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
+                                .widthIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                                 .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                                 .clip(pillShape)
                                 .background(

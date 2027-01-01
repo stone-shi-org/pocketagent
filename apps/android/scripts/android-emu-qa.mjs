@@ -1556,6 +1556,22 @@ function getDisplayDimensions(serial) {
   return { width: Number(last[1]), height: Number(last[2]) };
 }
 
+function getCurrentViewportDimensions(serial) {
+  const out = runCmd('adb', ['-s', serial, 'shell', 'dumpsys', 'window', 'displays'], {
+    timeout: 10_000,
+    allowFail: true,
+  });
+  const curMatch = out.match(/cur=(\d+)x(\d+)/);
+  if (curMatch) {
+    return { width: Number(curMatch[1]), height: Number(curMatch[2]) };
+  }
+  const appMatch = out.match(/app=(\d+)x(\d+)/);
+  if (appMatch) {
+    return { width: Number(appMatch[1]), height: Number(appMatch[2]) };
+  }
+  return getDisplayDimensions(serial);
+}
+
 function getDisplayDensityDpi(serial) {
   const out = runCmd('adb', ['-s', serial, 'shell', 'wm', 'density'], { timeout: 10_000, allowFail: true });
   const matches = [...out.matchAll(/(\d+)/g)];
@@ -1647,8 +1663,14 @@ function checkTabletWideLayout(
   }
 
   // 1. Required structural wide chrome nodes
-  if (!shellNode) missingRequired.push('tabletWide.shell');
-  if (!toolbarNode) missingRequired.push('tabletWide.toolbar');
+  // Note: ModalBottomSheet (`expectInspector === 'sheet'`) lives in its own dialog window,
+  // so Android UIAutomator dumps only the foreground dialog hierarchy while the sheet is open.
+  // Similarly, when the portrait overlay sidebar is open (`expectSidebar === 'overlay'`), the
+  // occluded detail toolbar behind the scrim intentionally calls `hideFromAccessibility()` for TalkBack.
+  if (expectInspector !== 'sheet') {
+    if (!shellNode) missingRequired.push('tabletWide.shell');
+    if (expectSidebar !== 'overlay' && !toolbarNode) missingRequired.push('tabletWide.toolbar');
+  }
 
   if (expectSidebar === 'docked') {
     if (!sidebarNode) missingRequired.push('tabletWide.sidebar (docked)');
@@ -2157,13 +2179,30 @@ function hasTabletopSplitDeck(nodes, screenH) {
 
 async function onboardAndSignIn(serial, serverInfo) {
   runCmd('adb', ['-s', serial, 'shell', 'pm', 'clear', APP_PACKAGE]);
-  // Grant notification permission upfront so system dialogs never block automated UI checks.
+  // Grant notification and API 37 local-network permissions upfront so system dialogs never block automated UI checks.
   runCmd('adb', ['-s', serial, 'shell', 'pm', 'grant', APP_PACKAGE, 'android.permission.POST_NOTIFICATIONS'], {
+    allowFail: true,
+  });
+  runCmd('adb', ['-s', serial, 'shell', 'pm', 'grant', APP_PACKAGE, 'android.permission.ACCESS_LOCAL_NETWORK'], {
     allowFail: true,
   });
 
   const addUri = `pocketagent://add?url=${encodeURIComponent(serverInfo.baseUrl)}&name=${encodeURIComponent('QA Server')}`;
   openDeepLink(serial, addUri);
+
+  // Dismiss any runtime permission dialog (e.g. ACCESS_LOCAL_NETWORK on API 37) if it appears before onboarding settles.
+  await sleep(1200);
+  const initialDialogLayout = dumpAndroidLayout(serial);
+  const allowPermBtn = findNode(
+    initialDialogLayout.nodes,
+    (n) =>
+      n.resourceId.includes('permission_allow_button') ||
+      n.resourceId.includes('permission_allow_foreground_only_button')
+  );
+  if (allowPermBtn) {
+    tapNode(serial, allowPermBtn);
+    await sleep(800);
+  }
 
   // Wait for onboarding probe completion ("reachable"), then let layout settle before reading Save bounds.
   await waitForLayoutPredicate(
@@ -3070,21 +3109,21 @@ async function setDeviceOrientation(serial, wantLandscape) {
   runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0'], {
     allowFail: true,
   });
-  for (const rot of wantLandscape ? [0, 1, 3, 2] : [1, 0, 3, 2]) {
-    const dims = getDisplayDimensions(serial);
+  for (const rot of wantLandscape ? [0, 1, 3, 2] : [1, 3, 0, 2]) {
+    const dims = getCurrentViewportDimensions(serial);
     if (wantLandscape ? dims.width > dims.height : dims.height > dims.width) {
       return dims;
     }
     runCmd('adb', ['-s', serial, 'shell', 'settings', 'put', 'system', 'user_rotation', String(rot)], {
       allowFail: true,
     });
-    await sleep(1600);
-    const updated = getDisplayDimensions(serial);
+    await sleep(1800);
+    const updated = getCurrentViewportDimensions(serial);
     if (wantLandscape ? updated.width > updated.height : updated.height > updated.width) {
       return updated;
     }
   }
-  return getDisplayDimensions(serial);
+  return getCurrentViewportDimensions(serial);
 }
 
 function setNightMode(serial, enabled) {
@@ -3162,7 +3201,13 @@ async function runTabletWideTabletChecks(serial, serverInfo, reportDir, checks, 
       const openNewTabItem = findNode(menuLayout.nodes, (n) => n.text.trim() === 'Open in New Tab');
       if (openNewTabItem) {
         tapNode(serial, openNewTabItem);
-        await sleep(1000);
+        await waitForLayoutPredicate(
+          serial,
+          (nodes) => nodes.filter((n) => n.resourceId.includes('tabletWide.sessionTabBar.tab.')).length >= 2,
+          8_000,
+          400
+        );
+        await sleep(600);
       }
     }
 
@@ -3180,7 +3225,7 @@ async function runTabletWideTabletChecks(serial, serverInfo, reportDir, checks, 
     }
 
     // 1. Landscape Light: docked sidebar + 2-tab bar + docked 5-tab inspector
-    const landDims = getDisplayDimensions(serial);
+    const landDims = getCurrentViewportDimensions(serial);
     landLayout = dumpAndroidLayout(serial);
     const landLightPng = path.join(reportDir, 'tablet-wide-landscape-light.png');
     captureScreenPng(serial, landLightPng);
@@ -3402,12 +3447,15 @@ async function runTabletWideFoldChecks(serial, serverInfo, reportDir, checks, sc
       15_000
     );
     await sleep(900);
-    const openDims = getDisplayDimensions(serial);
+    const openDims = getCurrentViewportDimensions(serial);
     const densityDpi = getDisplayDensityDpi(serial);
     const openPng = path.join(reportDir, 'fold-wide-open.png');
     captureScreenPng(serial, openPng);
     screenshots.push(path.relative(REPO_ROOT, openPng));
-    const openCanDock = openDims.width / (densityDpi / 160) >= 760 && openDims.width > openDims.height;
+    const openShellNode = findNode(openLayout.nodes, (n) => n.resourceId.includes('tabletWide.shell'));
+    const openShellW = openShellNode ? openShellNode.bounds.width : openDims.width;
+    const openShellH = openShellNode ? openShellNode.bounds.height : openDims.height;
+    const openCanDock = openShellW / (densityDpi / 160) >= 760 && openShellW > openShellH;
     const openCheck = checkTabletWideLayout(openLayout.raw, {
       device: 'fold',
       posture: 'open',

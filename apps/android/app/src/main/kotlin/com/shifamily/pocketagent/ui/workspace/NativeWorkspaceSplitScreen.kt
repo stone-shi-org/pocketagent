@@ -562,10 +562,17 @@ fun NativeWorkspaceSplitScreen(
 
                 if (isDockedVisible) {
                     if (isWideStyle) {
-                        Spacer(
+                        val wideColors = LocalPocketColors.current
+                        val wideSeamColor = when {
+                            widths.hingeAligned -> wideColors.Border
+                            isDraggingDivider -> wideColors.Accent.copy(alpha = 0.8f)
+                            else -> wideColors.Border
+                        }
+                        Box(
                             modifier = Modifier
                                 .width(widths.dividerWidthDp.dp)
-                                .fillMaxHeight(),
+                                .fillMaxHeight()
+                                .background(wideSeamColor),
                         )
                     } else {
                         SplitDividerHandle(
@@ -712,6 +719,19 @@ fun NativeWorkspaceSplitScreen(
                         widths.dividerWidthDp / 2.0 -
                         TabletWideLayoutPolicy.INSPECTOR_DIVIDER_HIT_WIDTH_DP / 2.0,
                 )
+                // Keep the 48 dp horizontal drag hit box strictly inside the scrollable content
+                // region so it never intercepts or shrinks adjacent 48 dp buttons in the top
+                // toolbar, session tab bar, inspector header, or bottom composer (`PA-454`).
+                val dividerTopInsetDp = if (containerHeightDp >= 280.0) {
+                    132.0
+                } else {
+                    ((containerHeightDp - 48.0).coerceAtLeast(0.0) / 2.0)
+                }
+                val dividerBottomInsetDp = if (containerHeightDp >= 280.0) {
+                    88.0
+                } else {
+                    dividerTopInsetDp
+                }
                 WideTabletSplitDividerOverlay(
                     totalWidthDp = containerWidthDp,
                     dividerLayoutWidthDp = widths.dividerWidthDp,
@@ -740,6 +760,7 @@ fun NativeWorkspaceSplitScreen(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .offset(x = overlayOffsetDp.dp)
+                        .padding(top = dividerTopInsetDp.dp, bottom = dividerBottomInsetDp.dp)
                         .zIndex(40f),
                 )
             }
