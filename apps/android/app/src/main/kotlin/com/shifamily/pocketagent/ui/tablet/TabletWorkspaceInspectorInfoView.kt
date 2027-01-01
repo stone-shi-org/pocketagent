@@ -99,8 +99,10 @@ import com.shifamily.pocketagent.core.WorkspaceInspectorInfoSnapshot
 import com.shifamily.pocketagent.core.WorkspaceInspectorMeterRow
 import com.shifamily.pocketagent.core.WorkspaceInspectorMeterTone
 import com.shifamily.pocketagent.core.WorkspaceInspectorValueTone
+import com.shifamily.pocketagent.ui.chrome.DesktopTooltipBox
 import com.shifamily.pocketagent.ui.chrome.pocketSecondaryClick
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 
@@ -421,6 +423,11 @@ private fun InspectorSessionSection(
                     enabled = !isLocked && callbacks.onOpenParentChat != null,
                     modifier = Modifier
                         .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(8.dp),
+                            isDarkSurface = colors.isDark,
+                            enabled = !isLocked && callbacks.onOpenParentChat != null,
+                        )
                         .testTag("tabletInspector.info.parentChatLink"),
                 ) {
                     Text("Open parent chat", color = colors.Accent)
@@ -450,6 +457,11 @@ private fun InspectorSessionSection(
                     enabled = !isLocked && callbacks.onOpenSharedBrowser != null,
                     modifier = Modifier
                         .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(8.dp),
+                            isDarkSurface = colors.isDark,
+                            enabled = !isLocked && callbacks.onOpenSharedBrowser != null,
+                        )
                         .testTag("tabletInspector.info.sharedBrowserLink"),
                 ) {
                     if (browser.isRunning) {
@@ -509,35 +521,42 @@ private fun InspectorAgentModeRow(
                 color = colors.TextDim,
             )
             Box {
-                Row(
-                    modifier = Modifier
-                        .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = enabled, role = Role.DropdownList) {
-                            menuExpanded = true
-                        }
-                        .padding(horizontal = 8.dp)
-                        .alpha(if (enabled) 1f else 0.55f)
-                        .testTag("tabletInspector.info.modePicker")
-                        .semantics(mergeDescendants = true) {
-                            contentDescription = "Agent mode: ${modeText ?: "Default"}"
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    Text(
-                        text = modeText ?: "Default",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = valueTint,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Icon(
-                        imageVector = Icons.Rounded.UnfoldMore,
-                        contentDescription = null,
-                        tint = colors.TextDim,
-                        modifier = Modifier.size(16.dp),
-                    )
+                DesktopTooltipBox(tooltipText = "Change Agent Mode") {
+                    Row(
+                        modifier = Modifier
+                            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(8.dp),
+                                isDarkSurface = colors.isDark,
+                                enabled = enabled,
+                            )
+                            .clickable(enabled = enabled, role = Role.DropdownList) {
+                                menuExpanded = true
+                            }
+                            .padding(horizontal = 8.dp)
+                            .alpha(if (enabled) 1f else 0.55f)
+                            .testTag("tabletInspector.info.modePicker")
+                            .semantics(mergeDescendants = true) {
+                                contentDescription = "Agent mode: ${modeText ?: "Default"}"
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = modeText ?: "Default",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = valueTint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.UnfoldMore,
+                            contentDescription = null,
+                            tint = colors.TextDim,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
 
                 DropdownMenu(
@@ -895,6 +914,11 @@ private fun InspectorRateLimitRow(
                 enabled = !isLocked && !isScheduling,
                 modifier = Modifier
                     .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                    .pocketHoverAndFocusRing(
+                        shape = RoundedCornerShape(999.dp),
+                        isDarkSurface = colors.isDark,
+                        enabled = !isLocked && !isScheduling,
+                    )
                     .testTag("tabletInspector.info.scheduleContinueButton"),
             ) {
                 Text(if (isScheduling) "Scheduling…" else "Continue after limit reset")
@@ -943,6 +967,11 @@ private fun InspectorDocWorkspaceSection(
                     enabled = !isLocked && callbacks.onOpenDocWorkspace != null,
                     modifier = Modifier
                         .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(8.dp),
+                            isDarkSurface = colors.isDark,
+                            enabled = !isLocked && callbacks.onOpenDocWorkspace != null,
+                        )
                         .testTag("tabletInspector.info.attachedDocWorkspaceLink"),
                 ) {
                     Text(
@@ -988,6 +1017,11 @@ private fun InspectorDocWorkspaceSection(
                         enabled = !isLocked && !isUpdatingDocWorkspace,
                         modifier = Modifier
                             .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(8.dp),
+                                isDarkSurface = colors.isDark,
+                                enabled = !isLocked && !isUpdatingDocWorkspace,
+                            )
                             .testTag("tabletInspector.info.docWorkspaceMenu"),
                     ) {
                         Text(
@@ -1108,6 +1142,11 @@ private fun InspectorArtifactsSection(
                 enabled = !isLocked,
                 modifier = Modifier
                     .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                    .pocketHoverAndFocusRing(
+                        shape = RoundedCornerShape(8.dp),
+                        isDarkSurface = colors.isDark,
+                        enabled = !isLocked,
+                    )
                     .testTag("tabletInspector.info.artifactsLink"),
             ) {
                 Text(
@@ -1157,6 +1196,11 @@ private fun InspectorGeminiLiveSection(
                     enabled = !isLocked && callbacks.onOpenVoiceMode != null,
                     modifier = Modifier
                         .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(8.dp),
+                            isDarkSurface = colors.isDark,
+                            enabled = !isLocked && callbacks.onOpenVoiceMode != null,
+                        )
                         .testTag("tabletInspector.info.geminiLiveStartButton"),
                 ) {
                     Text("Start Live", color = colors.Accent)
@@ -1246,6 +1290,11 @@ private fun InspectorBackgroundTasksSection(
                     enabled = !isLocked,
                     modifier = Modifier
                         .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(8.dp),
+                            isDarkSurface = colors.isDark,
+                            enabled = !isLocked,
+                        )
                         .testTag("tabletInspector.info.interruptTasksButton"),
                 ) {
                     Text(
@@ -1282,19 +1331,26 @@ private fun InspectorBackgroundTasksSection(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    IconButton(
-                        onClick = { onCopyCommand(item.command) },
-                        enabled = !isLocked,
-                        modifier = Modifier
-                            .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                            .semantics { contentDescription = "Copy background command" },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = null,
-                            tint = colors.TextDim,
-                            modifier = Modifier.size(18.dp),
-                        )
+                    DesktopTooltipBox(tooltipText = "Copy Command") {
+                        IconButton(
+                            onClick = { onCopyCommand(item.command) },
+                            enabled = !isLocked,
+                            modifier = Modifier
+                                .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                                .pocketHoverAndFocusRing(
+                                    shape = CircleShape,
+                                    isDarkSurface = colors.isDark,
+                                    enabled = !isLocked,
+                                )
+                                .semantics { contentDescription = "Copy background command" },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                tint = colors.TextDim,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
 
@@ -1329,6 +1385,11 @@ private fun InspectorBackgroundTasksSection(
                                 enabled = !isLocked && !isCancellingWakeTimer,
                                 modifier = Modifier
                                     .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                                    .pocketHoverAndFocusRing(
+                                        shape = RoundedCornerShape(8.dp),
+                                        isDarkSurface = colors.isDark,
+                                        enabled = !isLocked && !isCancellingWakeTimer,
+                                    )
                                     .testTag("tabletInspector.info.cancelWakeTimerButton"),
                             ) {
                                 Text(
@@ -1351,6 +1412,11 @@ private fun InspectorBackgroundTasksSection(
                             .fillMaxWidth()
                             .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                             .clip(RoundedCornerShape(8.dp))
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(8.dp),
+                                isDarkSurface = colors.isDark,
+                                enabled = !isLocked && target != null && callbacks.onSelectTarget != null,
+                            )
                             .clickable(
                                 enabled = !isLocked && target != null && callbacks.onSelectTarget != null,
                                 role = Role.Button,
@@ -1454,6 +1520,11 @@ private fun InspectorChangedFileRow(
                     .weight(1f)
                     .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                     .clip(RoundedCornerShape(8.dp))
+                    .pocketHoverAndFocusRing(
+                        shape = RoundedCornerShape(8.dp),
+                        isDarkSurface = colors.isDark,
+                        enabled = !isLocked,
+                    )
                     .pocketSecondaryClick(enabled = !isLocked) { menuExpanded = true }
                     .combinedClickable(
                         enabled = !isLocked,
@@ -1502,22 +1573,29 @@ private fun InspectorChangedFileRow(
                 }
             }
 
-            IconButton(
-                onClick = {
-                    callbacks.onHaptic(NativeHapticStyle.SELECTION)
-                    callbacks.onOpenFileInCodeReader(file.relativePath)
-                },
-                enabled = !isLocked,
-                modifier = Modifier
-                    .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                    .semantics { contentDescription = "Open ${file.displayName} in Files" },
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Description,
-                    contentDescription = null,
-                    tint = colors.TextDim,
-                    modifier = Modifier.size(18.dp),
-                )
+            DesktopTooltipBox(tooltipText = "Open in Files") {
+                IconButton(
+                    onClick = {
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                        callbacks.onOpenFileInCodeReader(file.relativePath)
+                    },
+                    enabled = !isLocked,
+                    modifier = Modifier
+                        .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .pocketHoverAndFocusRing(
+                            shape = CircleShape,
+                            isDarkSurface = colors.isDark,
+                            enabled = !isLocked,
+                        )
+                        .semantics { contentDescription = "Open ${file.displayName} in Files" },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Description,
+                        contentDescription = null,
+                        tint = colors.TextDim,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
 
@@ -1573,23 +1651,30 @@ private fun InspectorDetailRow(
             .fillMaxWidth()
             .testTag("tabletInspector.info.row.${row.id}"),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(6.dp))
-                .pocketSecondaryClick(enabled = !isLocked) { menuExpanded = true }
-                .combinedClickable(
-                    enabled = !isLocked,
-                    onClick = {},
-                    onLongClick = { menuExpanded = true },
-                )
-                .padding(vertical = 2.dp)
-                .semantics(mergeDescendants = true) {
-                    val detailSuffix = row.detail?.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty()
-                    contentDescription = "${row.label}: ${row.value}$detailSuffix"
-                },
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
+        DesktopTooltipBox(tooltipText = "Right-click or long-press to copy ${row.label}") {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .pocketHoverAndFocusRing(
+                        shape = RoundedCornerShape(6.dp),
+                        isDarkSurface = colors.isDark,
+                        enabled = !isLocked,
+                    )
+                    .pocketSecondaryClick(enabled = !isLocked) { menuExpanded = true }
+                    .combinedClickable(
+                        enabled = !isLocked,
+                        onClick = {},
+                        onLongClick = { menuExpanded = true },
+                    )
+                    .padding(horizontal = 4.dp, vertical = 4.dp)
+                    .semantics(mergeDescendants = true) {
+                        val detailSuffix = row.detail?.takeIf { it.isNotBlank() }?.let { ", $it" }.orEmpty()
+                        contentDescription = "${row.label}: ${row.value}$detailSuffix"
+                    },
+                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically),
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1624,6 +1709,7 @@ private fun InspectorDetailRow(
                     textAlign = TextAlign.End,
                     modifier = Modifier.fillMaxWidth(),
                 )
+            }
             }
         }
 

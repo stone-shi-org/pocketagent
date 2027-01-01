@@ -4,6 +4,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -11,15 +14,19 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,9 +79,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -752,7 +762,9 @@ fun NativeWorkspaceSplitScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .fillMaxHeight(0.88f)
-                        .navigationBarsPadding()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom),
+                        )
                         .semantics { testTagsAsResourceId = true }
                         .testTag("workspaceSplit.inspectorSheet"),
                 ) {
@@ -874,7 +886,18 @@ private fun SplitDividerHandle(
     currentRatioProvider: () -> Double,
     onRatioChanged: (ratio: Double, persist: Boolean) -> Unit,
 ) {
+    val context = LocalContext.current
     val density = LocalDensity.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val isHovered by interactionSource.collectIsHoveredAsState()
+    val horizontalResizeIcon = remember(context) {
+        PointerIcon(
+            android.view.PointerIcon.getSystemIcon(
+                context,
+                android.view.PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW,
+            ),
+        )
+    }
     var dragStartRatio by remember { mutableStateOf<Double?>(null) }
     var cumulativeDxPx by remember { mutableDoubleStateOf(0.0) }
 
@@ -888,44 +911,47 @@ private fun SplitDividerHandle(
                 if (hingeAligned) {
                     Modifier
                 } else {
-                    Modifier.pointerInput(totalWidthDp, dividerWidthDp) {
-                        detectHorizontalDragGestures(
-                            onDragStart = {
-                                dragStartRatio = currentRatioProvider()
-                                cumulativeDxPx = 0.0
-                            },
-                            onHorizontalDrag = { change, dragAmount ->
-                                change.consume()
-                                val start = dragStartRatio ?: currentRatioProvider().also { dragStartRatio = it }
-                                cumulativeDxPx += dragAmount
-                                val next = WorkspaceSplitLayoutCalculator.updatedRatio(
-                                    startingRatio = start,
-                                    dragTranslationXDp = cumulativeDxPx / density.density,
-                                    totalWidthDp = totalWidthDp,
-                                    dividerWidthDp = dividerWidthDp,
-                                )
-                                onRatioChanged(next, false)
-                            },
-                            onDragEnd = {
-                                val start = dragStartRatio
-                                if (start != null) {
-                                    val finalRatio = WorkspaceSplitLayoutCalculator.updatedRatio(
+                    Modifier
+                        .hoverable(interactionSource = interactionSource, enabled = true)
+                        .pointerHoverIcon(horizontalResizeIcon)
+                        .pointerInput(totalWidthDp, dividerWidthDp) {
+                            detectHorizontalDragGestures(
+                                onDragStart = {
+                                    dragStartRatio = currentRatioProvider()
+                                    cumulativeDxPx = 0.0
+                                },
+                                onHorizontalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val start = dragStartRatio ?: currentRatioProvider().also { dragStartRatio = it }
+                                    cumulativeDxPx += dragAmount
+                                    val next = WorkspaceSplitLayoutCalculator.updatedRatio(
                                         startingRatio = start,
                                         dragTranslationXDp = cumulativeDxPx / density.density,
                                         totalWidthDp = totalWidthDp,
                                         dividerWidthDp = dividerWidthDp,
                                     )
-                                    onRatioChanged(finalRatio, true)
-                                }
-                                dragStartRatio = null
-                                cumulativeDxPx = 0.0
-                            },
-                            onDragCancel = {
-                                dragStartRatio = null
-                                cumulativeDxPx = 0.0
-                            },
-                        )
-                    }
+                                    onRatioChanged(next, false)
+                                },
+                                onDragEnd = {
+                                    val start = dragStartRatio
+                                    if (start != null) {
+                                        val finalRatio = WorkspaceSplitLayoutCalculator.updatedRatio(
+                                            startingRatio = start,
+                                            dragTranslationXDp = cumulativeDxPx / density.density,
+                                            totalWidthDp = totalWidthDp,
+                                            dividerWidthDp = dividerWidthDp,
+                                        )
+                                        onRatioChanged(finalRatio, true)
+                                    }
+                                    dragStartRatio = null
+                                    cumulativeDxPx = 0.0
+                                },
+                                onDragCancel = {
+                                    dragStartRatio = null
+                                    cumulativeDxPx = 0.0
+                                },
+                            )
+                        }
                 },
             )
             .semantics {
@@ -946,9 +972,15 @@ private fun SplitDividerHandle(
         Box(
             modifier = Modifier
                 .width(4.dp)
-                .height(36.dp)
+                .height(if (isHovered && !hingeAligned) 44.dp else 36.dp)
                 .clip(CircleShape)
-                .background(if (hingeAligned) LocalPocketColors.current.Accent.copy(alpha = 0.45f) else LocalPocketColors.current.BorderStrong),
+                .background(
+                    when {
+                        hingeAligned -> LocalPocketColors.current.Accent.copy(alpha = 0.45f)
+                        isHovered -> LocalPocketColors.current.TextDim
+                        else -> LocalPocketColors.current.BorderStrong
+                    },
+                ),
         )
     }
 }

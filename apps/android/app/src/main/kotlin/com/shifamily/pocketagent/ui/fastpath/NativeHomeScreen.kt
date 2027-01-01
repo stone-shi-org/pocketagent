@@ -156,6 +156,7 @@ import com.shifamily.pocketagent.core.WorkspaceInspectorWindowHandle
 import com.shifamily.pocketagent.ui.workspace.NativeWorkspaceSplitScreen
 import com.shifamily.pocketagent.ui.workspace.WorkspaceSplitContext
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.display.KeepAwakeManager
@@ -245,6 +246,11 @@ fun NativeHomeScreen(
     onOpenBrowser: ((NativeBrowserOpenRequest) -> Unit)? = null,
     onOpenGlobalSearch: ((initialQuery: String?) -> Unit)? = null,
     onPrimaryTerminalFocusChanged: ((Boolean) -> Unit)? = null,
+    isManagedByTabPool: Boolean = false,
+    scrollMemory: TabletChatScrollMemory? = null,
+    shouldKeepChatStreamOnDisappear: ((String) -> Boolean)? = null,
+    shouldKeepTerminalConnectionOnDisappear: ((String) -> Boolean)? = null,
+    onChatDraftDidBecomeNonEmpty: ((String) -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -447,47 +453,53 @@ fun NativeHomeScreen(
     }
 
     if (isTerminalFullWidth) {
+        val termTabId = selectedTarget.id
         wrapWithInspectorIfSupported(
             target = selectedTarget,
             allowCollapseOuterSidebar = false,
             wrapModifier = modifier.fillMaxSize(),
         ) {
-            NativeTerminalScreen(
-                terminalStore = terminalStore,
-                macroStore = macroStore,
-                keepAwakeManager = keepAwakeManager,
-                profile = profile,
-                sessionId = selectedTarget.sessionId,
-                hostId = selectedTarget.hostId,
-                initialTitle = selectedTarget.title,
-                agentDisplayName = selectedTarget.agentDisplayName,
-                cwd = selectedTarget.cwd,
-                isLive = selectedTarget.isLive,
-                adopted = selectedTarget.adopted,
-                skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
-                layoutProfile = layoutProfile,
-                isLocked = isLocked,
-                showBackButton = true,
-                showSummarizeAction = showSummarizeAction,
-                tabletopNav = tabletopNav,
-                onBack = { onSelectTarget(null) },
-                onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
-                onOpenDiffViewer = onOpenDiffViewer,
-                onOpenFileBrowser = onOpenFileBrowser,
-                onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
-                onShareRouteQr = onShareHashRouteQr,
-                onSummarizeTerminalLog = onSummarizeTerminalLog,
-                onShowToast = { toast -> onShowToast?.invoke(toast) },
-                onSessionStopped = {
-                    onSelectTarget(null)
-                    scope.launch { homeStore.refresh(profile = profile) }
-                },
-                isInspectorOpen = isInspectorOpen,
-                onToggleInspector = toggleWorkspaceInspector,
-                onTerminalFocusChanged = onPrimaryTerminalFocusChanged,
-                onHaptic = onHaptic,
-                modifier = Modifier.fillMaxSize(),
-            )
+            androidx.compose.runtime.key(termTabId) {
+                NativeTerminalScreen(
+                    terminalStore = terminalStore,
+                    macroStore = macroStore,
+                    keepAwakeManager = keepAwakeManager,
+                    profile = profile,
+                    sessionId = selectedTarget.sessionId,
+                    hostId = selectedTarget.hostId,
+                    initialTitle = selectedTarget.title,
+                    agentDisplayName = selectedTarget.agentDisplayName,
+                    cwd = selectedTarget.cwd,
+                    isLive = selectedTarget.isLive,
+                    adopted = selectedTarget.adopted,
+                    skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
+                    layoutProfile = layoutProfile,
+                    isLocked = isLocked,
+                    showBackButton = true,
+                    showSummarizeAction = showSummarizeAction,
+                    tabletopNav = tabletopNav,
+                    onBack = { onSelectTarget(null) },
+                    onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
+                    onOpenDiffViewer = onOpenDiffViewer,
+                    onOpenFileBrowser = onOpenFileBrowser,
+                    onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
+                    onShareRouteQr = onShareHashRouteQr,
+                    onSummarizeTerminalLog = onSummarizeTerminalLog,
+                    onShowToast = { toast -> onShowToast?.invoke(toast) },
+                    onSessionStopped = {
+                        onSelectTarget(null)
+                        scope.launch { homeStore.refresh(profile = profile) }
+                    },
+                    isInspectorOpen = isInspectorOpen,
+                    onToggleInspector = toggleWorkspaceInspector,
+                    onTerminalFocusChanged = onPrimaryTerminalFocusChanged,
+                    shouldKeepConnectionOnDisappear = shouldKeepTerminalConnectionOnDisappear?.let { cb ->
+                        { cb(termTabId) }
+                    },
+                    onHaptic = onHaptic,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
         return
     }
@@ -497,99 +509,115 @@ fun NativeHomeScreen(
             notesStore != null &&
             captureQueueCoordinator != null
         ) {
-            NativeNotesBrowserScreen(
-                notesStore = notesStore,
-                captureQueueCoordinator = captureQueueCoordinator,
-                profile = profile,
-                vaultId = selectedTarget.vaultId,
-                vaultName = selectedTarget.name,
-                hostId = selectedTarget.hostId,
-                initialNotePath = selectedTarget.initialNotePath,
-                isOnline = isOnline,
-                isLocked = isLocked,
-                treePreferences = notesTreePreferences,
-                showBackButton = true,
-                audioFocusManager = audioFocusManager,
-                onBack = { onSelectTarget(null) },
-                onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.NOTES) },
-                onStartFlashcardStudy = { vId, vName, hId, fPath ->
-                    onStartFlashcardStudy?.invoke(vId, vName, hId, fPath)
-                },
-                onShareRouteQr = onShareHashRouteQr,
-                showSummarizeAction = showSummarizeAction,
-                onSummarizeNote = onSummarizeNote,
-                editorStore = noteEditorStore,
-                annotationsStore = annotationsStore,
-                onOpenImportTriage = onOpenImportTriage,
-                onOpenPdfAnnotator = onOpenPdfAnnotator,
-                onAskVaultAI = onAskVaultAI,
-                onResumeDraftTarget = { vId, vName, hId, nPath ->
-                    onSelectTarget(
-                        FastPathTargetSelection.NotesVault(
-                            vaultId = vId,
-                            hostId = hId,
-                            name = vName,
-                            initialNotePath = nPath,
-                        ),
-                    )
-                },
-                quickLookTempStaging = quickLookTempStaging,
-                cookieHeaderProvider = cookieHeaderProvider,
-                onHaptic = onHaptic,
-                modifier = modifier.fillMaxSize(),
-            )
+            androidx.compose.runtime.key(selectedTarget.id) {
+                NativeNotesBrowserScreen(
+                    notesStore = notesStore,
+                    captureQueueCoordinator = captureQueueCoordinator,
+                    profile = profile,
+                    vaultId = selectedTarget.vaultId,
+                    vaultName = selectedTarget.name,
+                    hostId = selectedTarget.hostId,
+                    initialNotePath = selectedTarget.initialNotePath,
+                    isOnline = isOnline,
+                    isLocked = isLocked,
+                    treePreferences = notesTreePreferences,
+                    showBackButton = true,
+                    isManagedByTabPool = isManagedByTabPool,
+                    audioFocusManager = audioFocusManager,
+                    onBack = { onSelectTarget(null) },
+                    onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.NOTES) },
+                    onStartFlashcardStudy = { vId, vName, hId, fPath ->
+                        onStartFlashcardStudy?.invoke(vId, vName, hId, fPath)
+                    },
+                    onShareRouteQr = onShareHashRouteQr,
+                    showSummarizeAction = showSummarizeAction,
+                    onSummarizeNote = onSummarizeNote,
+                    editorStore = noteEditorStore,
+                    annotationsStore = annotationsStore,
+                    onOpenImportTriage = onOpenImportTriage,
+                    onOpenPdfAnnotator = onOpenPdfAnnotator,
+                    onAskVaultAI = onAskVaultAI,
+                    onResumeDraftTarget = { vId, vName, hId, nPath ->
+                        onSelectTarget(
+                            FastPathTargetSelection.NotesVault(
+                                vaultId = vId,
+                                hostId = hId,
+                                name = vName,
+                                initialNotePath = nPath,
+                            ),
+                        )
+                    },
+                    quickLookTempStaging = quickLookTempStaging,
+                    cookieHeaderProvider = cookieHeaderProvider,
+                    onHaptic = onHaptic,
+                    modifier = modifier.fillMaxSize(),
+                )
+            }
         } else if (selectedTarget is FastPathTargetSelection.DocWorkspace &&
             docWorkspacesStore != null &&
             quickLookTempStaging != null &&
             cookieHeaderProvider != null
         ) {
-            NativeDocWorkspacesScreen(
-                store = docWorkspacesStore,
-                profile = profile,
-                workspaceId = selectedTarget.workspaceId,
-                workspaceName = selectedTarget.name,
-                hostId = selectedTarget.hostId,
-                showBackButton = true,
-                isLocked = isLocked,
-                quickLookTempStaging = quickLookTempStaging,
-                cookieHeaderProvider = cookieHeaderProvider,
-                onBack = { onSelectTarget(null) },
-                onHaptic = onHaptic,
-                modifier = modifier.fillMaxSize(),
-            )
+            androidx.compose.runtime.key(selectedTarget.id) {
+                NativeDocWorkspacesScreen(
+                    store = docWorkspacesStore,
+                    profile = profile,
+                    workspaceId = selectedTarget.workspaceId,
+                    workspaceName = selectedTarget.name,
+                    hostId = selectedTarget.hostId,
+                    showBackButton = true,
+                    isLocked = isLocked,
+                    quickLookTempStaging = quickLookTempStaging,
+                    cookieHeaderProvider = cookieHeaderProvider,
+                    onBack = { onSelectTarget(null) },
+                    onHaptic = onHaptic,
+                    modifier = modifier.fillMaxSize(),
+                )
+            }
         } else {
+            val chatTabId = selectedTarget.id
             wrapWithInspectorIfSupported(
                 target = selectedTarget,
                 allowCollapseOuterSidebar = false,
                 wrapModifier = modifier.fillMaxSize(),
             ) {
-                NativeChatScreen(
-                    activity = activity,
-                    chatStore = chatStore,
-                    target = selectedTarget,
-                    profile = profile,
-                    isLocked = isLocked,
-                    showBackButton = true,
-                    audioFocusManager = audioFocusManager,
-                    onBack = { onSelectTarget(null) },
-                    onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
-                    onOpenDiffViewer = onOpenDiffViewer,
-                    onOpenFileBrowser = onOpenFileBrowser,
-                    onOpenBrowser = onOpenBrowser,
-                    onOpenVoiceMode = onOpenVoiceMode,
-                    onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
-                    onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
-                    isInspectorOpen = isInspectorOpen,
-                    onToggleInspector = toggleWorkspaceInspector,
-                    onTurnCompleted = notifyInspectorTurnCompleted,
-                    onSessionResumed = { resumed -> onSelectTarget(resumed) },
-                    cookieHeaderProvider = cookieHeaderProvider,
-                    quickLookTempStaging = quickLookTempStaging,
-                    usageProviders = usageState?.providers.orEmpty(),
-                    isPhone = !isDualPane,
-                    onHaptic = onHaptic,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                androidx.compose.runtime.key(chatTabId) {
+                    NativeChatScreen(
+                        activity = activity,
+                        chatStore = chatStore,
+                        target = selectedTarget,
+                        profile = profile,
+                        isLocked = isLocked,
+                        showBackButton = true,
+                        isManagedByTabPool = isManagedByTabPool,
+                        shouldKeepStreamOnDisappear = shouldKeepChatStreamOnDisappear?.let { cb ->
+                            { cb(chatTabId) }
+                        },
+                        onDraftDidBecomeNonEmpty = onChatDraftDidBecomeNonEmpty?.let { cb ->
+                            { cb(chatTabId) }
+                        },
+                        scrollMemory = scrollMemory,
+                        audioFocusManager = audioFocusManager,
+                        onBack = { onSelectTarget(null) },
+                        onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
+                        onOpenDiffViewer = onOpenDiffViewer,
+                        onOpenFileBrowser = onOpenFileBrowser,
+                        onOpenBrowser = onOpenBrowser,
+                        onOpenVoiceMode = onOpenVoiceMode,
+                        onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
+                        onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
+                        isInspectorOpen = isInspectorOpen,
+                        onToggleInspector = toggleWorkspaceInspector,
+                        onTurnCompleted = notifyInspectorTurnCompleted,
+                        onSessionResumed = { resumed -> onSelectTarget(resumed) },
+                        cookieHeaderProvider = cookieHeaderProvider,
+                        quickLookTempStaging = quickLookTempStaging,
+                        usageProviders = usageState?.providers.orEmpty(),
+                        isPhone = !isDualPane,
+                        onHaptic = onHaptic,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
         }
         return
@@ -1862,159 +1890,181 @@ fun NativeHomeScreen(
                         macroStore != null &&
                         keepAwakeManager != null
                     ) {
+                        val termTabId = selectedTarget.id
                         wrapWithInspectorIfSupported(
                             target = selectedTarget,
                             allowCollapseOuterSidebar = !inspectorCollapsedSidebar,
                             wrapModifier = Modifier.fillMaxSize(),
                         ) {
-                            NativeTerminalScreen(
-                                terminalStore = terminalStore,
-                                macroStore = macroStore,
-                                keepAwakeManager = keepAwakeManager,
-                                profile = profile,
-                                sessionId = selectedTarget.sessionId,
-                                hostId = selectedTarget.hostId,
-                                initialTitle = selectedTarget.title,
-                                agentDisplayName = selectedTarget.agentDisplayName,
-                                cwd = selectedTarget.cwd,
-                                isLive = selectedTarget.isLive,
-                                adopted = selectedTarget.adopted,
-                                skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
-                                layoutProfile = layoutProfile,
-                                isLocked = isLocked,
-                                showBackButton = inspectorCollapsedSidebar,
-                                showSummarizeAction = showSummarizeAction,
-                                tabletopNav = tabletopNav,
-                                onBack = {
-                                    if (inspectorCollapsedSidebar) {
-                                        inspectorCollapsedSidebar = false
-                                        workspaceInspectorHandle?.inspectorStore?.closeInspector()
-                                    } else {
+                            androidx.compose.runtime.key(termTabId) {
+                                NativeTerminalScreen(
+                                    terminalStore = terminalStore,
+                                    macroStore = macroStore,
+                                    keepAwakeManager = keepAwakeManager,
+                                    profile = profile,
+                                    sessionId = selectedTarget.sessionId,
+                                    hostId = selectedTarget.hostId,
+                                    initialTitle = selectedTarget.title,
+                                    agentDisplayName = selectedTarget.agentDisplayName,
+                                    cwd = selectedTarget.cwd,
+                                    isLive = selectedTarget.isLive,
+                                    adopted = selectedTarget.adopted,
+                                    skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
+                                    layoutProfile = layoutProfile,
+                                    isLocked = isLocked,
+                                    showBackButton = inspectorCollapsedSidebar,
+                                    showSummarizeAction = showSummarizeAction,
+                                    tabletopNav = tabletopNav,
+                                    onBack = {
+                                        if (inspectorCollapsedSidebar) {
+                                            inspectorCollapsedSidebar = false
+                                            workspaceInspectorHandle?.inspectorStore?.closeInspector()
+                                        } else {
+                                            onSelectTarget(null)
+                                        }
+                                    },
+                                    onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
+                                    onOpenDiffViewer = onOpenDiffViewer,
+                                    onOpenFileBrowser = onOpenFileBrowser,
+                                    onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
+                                    onShareRouteQr = onShareHashRouteQr,
+                                    onSummarizeTerminalLog = onSummarizeTerminalLog,
+                                    onShowToast = { toast -> onShowToast?.invoke(toast) },
+                                    onSessionStopped = {
                                         onSelectTarget(null)
-                                    }
-                                },
-                                onOpenWebFallback = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.TERMINAL) },
-                                onOpenDiffViewer = onOpenDiffViewer,
-                                onOpenFileBrowser = onOpenFileBrowser,
-                                onOpenMacroEditor = { onOpenMacroEditor?.invoke() },
-                                onShareRouteQr = onShareHashRouteQr,
-                                onSummarizeTerminalLog = onSummarizeTerminalLog,
-                                onShowToast = { toast -> onShowToast?.invoke(toast) },
-                                onSessionStopped = {
-                                    onSelectTarget(null)
-                                    scope.launch { homeStore.refresh(profile = profile) }
-                                },
-                                isInspectorOpen = isInspectorOpen,
-                                onToggleInspector = toggleWorkspaceInspector,
-                                onTerminalFocusChanged = onPrimaryTerminalFocusChanged,
-                                onHaptic = onHaptic,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                                        scope.launch { homeStore.refresh(profile = profile) }
+                                    },
+                                    isInspectorOpen = isInspectorOpen,
+                                    onToggleInspector = toggleWorkspaceInspector,
+                                    onTerminalFocusChanged = onPrimaryTerminalFocusChanged,
+                                    shouldKeepConnectionOnDisappear = shouldKeepTerminalConnectionOnDisappear?.let { cb ->
+                                        { cb(termTabId) }
+                                    },
+                                    onHaptic = onHaptic,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                         }
                     } else if (selectedTarget is FastPathTargetSelection.NotesVault &&
                         notesStore != null &&
                         captureQueueCoordinator != null
                     ) {
-                        NativeNotesBrowserScreen(
-                            notesStore = notesStore,
-                            captureQueueCoordinator = captureQueueCoordinator,
-                            profile = profile,
-                            vaultId = selectedTarget.vaultId,
-                            vaultName = selectedTarget.name,
-                            hostId = selectedTarget.hostId,
-                            initialNotePath = selectedTarget.initialNotePath,
-                            isOnline = isOnline,
-                            isLocked = isLocked,
-                            treePreferences = notesTreePreferences,
-                            showBackButton = false,
-                            audioFocusManager = audioFocusManager,
-                            onBack = { onSelectTarget(null) },
-                            onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.NOTES) },
-                            onStartFlashcardStudy = { vId, vName, hId, fPath ->
-                                onStartFlashcardStudy?.invoke(vId, vName, hId, fPath)
-                            },
-                            onShareRouteQr = onShareHashRouteQr,
-                            showSummarizeAction = showSummarizeAction,
-                            onSummarizeNote = onSummarizeNote,
-                            editorStore = noteEditorStore,
-                            annotationsStore = annotationsStore,
-                            onOpenImportTriage = onOpenImportTriage,
-                            onOpenPdfAnnotator = onOpenPdfAnnotator,
-                            onAskVaultAI = onAskVaultAI,
-                            onResumeDraftTarget = { vId, vName, hId, nPath ->
-                                onSelectTarget(
-                                    FastPathTargetSelection.NotesVault(
-                                        vaultId = vId,
-                                        hostId = hId,
-                                        name = vName,
-                                        initialNotePath = nPath,
-                                    ),
-                                )
-                            },
-                            quickLookTempStaging = quickLookTempStaging,
-                            cookieHeaderProvider = cookieHeaderProvider,
-                            onHaptic = onHaptic,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        androidx.compose.runtime.key(selectedTarget.id) {
+                            NativeNotesBrowserScreen(
+                                notesStore = notesStore,
+                                captureQueueCoordinator = captureQueueCoordinator,
+                                profile = profile,
+                                vaultId = selectedTarget.vaultId,
+                                vaultName = selectedTarget.name,
+                                hostId = selectedTarget.hostId,
+                                initialNotePath = selectedTarget.initialNotePath,
+                                isOnline = isOnline,
+                                isLocked = isLocked,
+                                treePreferences = notesTreePreferences,
+                                showBackButton = false,
+                                isManagedByTabPool = isManagedByTabPool,
+                                audioFocusManager = audioFocusManager,
+                                onBack = { onSelectTarget(null) },
+                                onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.NOTES) },
+                                onStartFlashcardStudy = { vId, vName, hId, fPath ->
+                                    onStartFlashcardStudy?.invoke(vId, vName, hId, fPath)
+                                },
+                                onShareRouteQr = onShareHashRouteQr,
+                                showSummarizeAction = showSummarizeAction,
+                                onSummarizeNote = onSummarizeNote,
+                                editorStore = noteEditorStore,
+                                annotationsStore = annotationsStore,
+                                onOpenImportTriage = onOpenImportTriage,
+                                onOpenPdfAnnotator = onOpenPdfAnnotator,
+                                onAskVaultAI = onAskVaultAI,
+                                onResumeDraftTarget = { vId, vName, hId, nPath ->
+                                    onSelectTarget(
+                                        FastPathTargetSelection.NotesVault(
+                                            vaultId = vId,
+                                            hostId = hId,
+                                            name = vName,
+                                            initialNotePath = nPath,
+                                        ),
+                                    )
+                                },
+                                quickLookTempStaging = quickLookTempStaging,
+                                cookieHeaderProvider = cookieHeaderProvider,
+                                onHaptic = onHaptic,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     } else if (selectedTarget is FastPathTargetSelection.DocWorkspace &&
                         docWorkspacesStore != null &&
                         quickLookTempStaging != null &&
                         cookieHeaderProvider != null
                     ) {
-                        NativeDocWorkspacesScreen(
-                            store = docWorkspacesStore,
-                            profile = profile,
-                            workspaceId = selectedTarget.workspaceId,
-                            workspaceName = selectedTarget.name,
-                            hostId = selectedTarget.hostId,
-                            showBackButton = false,
-                            isLocked = isLocked,
-                            quickLookTempStaging = quickLookTempStaging,
-                            cookieHeaderProvider = cookieHeaderProvider,
-                            onBack = { onSelectTarget(null) },
-                            onHaptic = onHaptic,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        androidx.compose.runtime.key(selectedTarget.id) {
+                            NativeDocWorkspacesScreen(
+                                store = docWorkspacesStore,
+                                profile = profile,
+                                workspaceId = selectedTarget.workspaceId,
+                                workspaceName = selectedTarget.name,
+                                hostId = selectedTarget.hostId,
+                                showBackButton = false,
+                                isLocked = isLocked,
+                                quickLookTempStaging = quickLookTempStaging,
+                                cookieHeaderProvider = cookieHeaderProvider,
+                                onBack = { onSelectTarget(null) },
+                                onHaptic = onHaptic,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     } else {
+                        val chatTabId = selectedTarget.id
                         wrapWithInspectorIfSupported(
                             target = selectedTarget,
                             allowCollapseOuterSidebar = !inspectorCollapsedSidebar,
                             wrapModifier = Modifier.fillMaxSize(),
                         ) {
-                            NativeChatScreen(
-                                activity = activity,
-                                chatStore = chatStore,
-                                target = selectedTarget,
-                                profile = profile,
-                                isLocked = isLocked,
-                                showBackButton = inspectorCollapsedSidebar,
-                                audioFocusManager = audioFocusManager,
-                                onBack = {
-                                    if (inspectorCollapsedSidebar) {
-                                        inspectorCollapsedSidebar = false
-                                        workspaceInspectorHandle?.inspectorStore?.closeInspector()
-                                    } else {
-                                        onSelectTarget(null)
-                                    }
-                                },
-                                onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
-                                onOpenDiffViewer = onOpenDiffViewer,
-                                onOpenFileBrowser = onOpenFileBrowser,
-                                onOpenBrowser = onOpenBrowser,
-                                onOpenVoiceMode = onOpenVoiceMode,
-                                onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
-                                onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
-                                isInspectorOpen = isInspectorOpen,
-                                onToggleInspector = toggleWorkspaceInspector,
-                                onTurnCompleted = notifyInspectorTurnCompleted,
-                                onSessionResumed = { resumed -> onSelectTarget(resumed) },
-                                cookieHeaderProvider = cookieHeaderProvider,
-                                quickLookTempStaging = quickLookTempStaging,
-                                usageProviders = usageState?.providers.orEmpty(),
-                                isPhone = !isDualPane,
-                                onHaptic = onHaptic,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            androidx.compose.runtime.key(chatTabId) {
+                                NativeChatScreen(
+                                    activity = activity,
+                                    chatStore = chatStore,
+                                    target = selectedTarget,
+                                    profile = profile,
+                                    isLocked = isLocked,
+                                    showBackButton = inspectorCollapsedSidebar,
+                                    isManagedByTabPool = isManagedByTabPool,
+                                    shouldKeepStreamOnDisappear = shouldKeepChatStreamOnDisappear?.let { cb ->
+                                        { cb(chatTabId) }
+                                    },
+                                    onDraftDidBecomeNonEmpty = onChatDraftDidBecomeNonEmpty?.let { cb ->
+                                        { cb(chatTabId) }
+                                    },
+                                    scrollMemory = scrollMemory,
+                                    audioFocusManager = audioFocusManager,
+                                    onBack = {
+                                        if (inspectorCollapsedSidebar) {
+                                            inspectorCollapsedSidebar = false
+                                            workspaceInspectorHandle?.inspectorStore?.closeInspector()
+                                        } else {
+                                            onSelectTarget(null)
+                                        }
+                                    },
+                                    onOpenFullWebView = { hash -> onOpenWebViewRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
+                                    onOpenDiffViewer = onOpenDiffViewer,
+                                    onOpenFileBrowser = onOpenFileBrowser,
+                                    onOpenBrowser = onOpenBrowser,
+                                    onOpenVoiceMode = onOpenVoiceMode,
+                                    onRequestLiveTextOcr = onRequestLiveTextOcrForComposer,
+                                    onShareRouteQr = onShareRouteQr?.let { cb -> { cb(selectedTarget) } },
+                                    isInspectorOpen = isInspectorOpen,
+                                    onToggleInspector = toggleWorkspaceInspector,
+                                    onTurnCompleted = notifyInspectorTurnCompleted,
+                                    onSessionResumed = { resumed -> onSelectTarget(resumed) },
+                                    cookieHeaderProvider = cookieHeaderProvider,
+                                    quickLookTempStaging = quickLookTempStaging,
+                                    usageProviders = usageState?.providers.orEmpty(),
+                                    isPhone = !isDualPane,
+                                    onHaptic = onHaptic,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
                         }
                     }
                 } else {

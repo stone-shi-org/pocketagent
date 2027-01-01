@@ -1,9 +1,11 @@
 package com.shifamily.pocketagent.ui.tablet
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,7 +64,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +76,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -122,7 +127,9 @@ import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.core.partitionPlannerChats
 import com.shifamily.pocketagent.offline.OfflineNotesUiState
+import com.shifamily.pocketagent.ui.chrome.DesktopTooltipBox
 import com.shifamily.pocketagent.ui.chrome.HostColorTagPickerDialog
+import com.shifamily.pocketagent.ui.chrome.pocketSecondaryClick
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.launch
@@ -214,6 +221,7 @@ fun TabletWideSidebar(
     reducedMotion: Boolean,
     treeState: TabletWideSidebarTreeState,
     callbacks: TabletWideSidebarCallbacks,
+    onSearchFocusChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPocketColors.current
@@ -409,6 +417,7 @@ fun TabletWideSidebar(
                 isMultiWindowSupported = isMultiWindowSupported,
                 summary = topSummary,
                 onSearchQueryChange = { homeStore.updateSearchQuery(it) },
+                onSearchFocusChanged = onSearchFocusChanged,
                 onOpenHostColorDialog = { editingColorHost = it },
                 callbacks = callbacks,
             )
@@ -999,6 +1008,7 @@ fun TabletWideSidebar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun TabletSidebarTopChrome(
     profile: ServerProfile,
@@ -1013,11 +1023,19 @@ private fun TabletSidebarTopChrome(
     isMultiWindowSupported: Boolean,
     summary: TabletSidebarTopSummary,
     onSearchQueryChange: (String) -> Unit,
+    onSearchFocusChanged: (Boolean) -> Unit,
     onOpenHostColorDialog: (FleetHostItem) -> Unit,
     callbacks: TabletWideSidebarCallbacks,
 ) {
     val colors = LocalPocketColors.current
     var showHostMenu by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isLocked) {
+        if (isLocked) onSearchFocusChanged(false)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onSearchFocusChanged(false) }
+    }
 
     val activeHost = remember(hosts, selectedHostId) {
         hosts.firstOrNull { it.id == selectedHostId }
@@ -1046,114 +1064,136 @@ private fun TabletSidebarTopChrome(
                 .padding(horizontal = 6.dp),
             horizontalArrangement = Arrangement.End,
         ) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .pocketHoverAndFocusRing(
-                        shape = RoundedCornerShape(10.dp),
-                        isDarkSurface = colors.isDark,
-                        enabled = !isLocked,
-                    )
-                    .clickable(enabled = !isLocked, role = Role.Button) {
-                        callbacks.onHaptic(NativeHapticStyle.LIGHT)
-                        callbacks.onToggleSidebar()
-                    }
-                    .testTag("tabletWide.sidebar.toggleButton")
-                    .semantics { contentDescription = "Hide Sidebar" },
+            DesktopTooltipBox(
+                tooltipText = "Hide Sidebar",
+                shortcutHint = "Ctrl+Alt+S",
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
-                    contentDescription = null,
-                    tint = colors.TextDim,
-                    modifier = Modifier.size(20.dp),
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(10.dp),
+                            isDarkSurface = colors.isDark,
+                            enabled = !isLocked,
+                        )
+                        .clickable(enabled = !isLocked, role = Role.Button) {
+                            callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                            callbacks.onToggleSidebar()
+                        }
+                        .testTag("tabletWide.sidebar.toggleButton")
+                        .semantics { contentDescription = "Hide Sidebar" },
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
+                        contentDescription = null,
+                        tint = colors.TextDim,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
         }
 
         // Row 2: Host Picker Dropdown (>= 48 dp height)
         Box(modifier = Modifier.padding(horizontal = 8.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .pocketHoverAndFocusRing(
-                        shape = RoundedCornerShape(10.dp),
-                        isDarkSurface = colors.isDark,
-                        enabled = !isLocked,
-                    )
-                    .clickable(enabled = !isLocked, role = Role.Button) {
-                        callbacks.onHaptic(NativeHapticStyle.LIGHT)
-                        showHostMenu = true
-                    }
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                    .testTag("tabletWide.sidebar.hostPicker")
-                    .semantics(mergeDescendants = true) {
-                        contentDescription = if (otherApprovals > 0) {
-                            "$displayTitle, $otherApprovals waiting on another host"
-                        } else {
-                            displayTitle
-                        }
-                    },
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            DesktopTooltipBox(
+                tooltipText = "Switch Host or Server",
+                shortcutHint = "Ctrl+Shift+S",
             ) {
-                Icon(
-                    imageVector = if (profile.kind == ServerKind.HUB) Icons.Rounded.Dns else Icons.Rounded.Computer,
-                    contentDescription = null,
-                    tint = colors.TextDim,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(
-                    text = displayTitle,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.Text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (isOffline) {
-                    Text(
-                        text = "Offline",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.TextDim,
-                        maxLines = 1,
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                if (isLoading && !hasLoadedOnce) {
-                    CircularProgressIndicator(
-                        strokeWidth = 1.75.dp,
-                        color = colors.Accent,
-                        modifier = Modifier.size(14.dp),
-                    )
-                }
-                if (otherApprovals > 0) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = otherApprovals.toString(),
-                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                            color = colors.Warn,
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(10.dp),
+                            isDarkSurface = colors.isDark,
+                            enabled = !isLocked,
                         )
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .background(colors.Warn, CircleShape),
+                        .pocketSecondaryClick(enabled = !isLocked) {
+                            callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                            showHostMenu = true
+                        }
+                        .combinedClickable(
+                            enabled = !isLocked,
+                            role = Role.Button,
+                            onClick = {
+                                callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                                showHostMenu = true
+                            },
+                            onLongClick = {
+                                callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                                showHostMenu = true
+                            },
+                        )
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("tabletWide.sidebar.hostPicker")
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = if (otherApprovals > 0) {
+                                "$displayTitle, $otherApprovals waiting on another host"
+                            } else {
+                                displayTitle
+                            }
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (profile.kind == ServerKind.HUB) Icons.Rounded.Dns else Icons.Rounded.Computer,
+                        contentDescription = null,
+                        tint = colors.TextDim,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Text(
+                        text = displayTitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.Text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (isOffline) {
+                        Text(
+                            text = "Offline",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.TextDim,
+                            maxLines = 1,
                         )
                     }
+                    Spacer(Modifier.weight(1f))
+                    if (isLoading && !hasLoadedOnce) {
+                        CircularProgressIndicator(
+                            strokeWidth = 1.75.dp,
+                            color = colors.Accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    if (otherApprovals > 0) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = otherApprovals.toString(),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = colors.Warn,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(colors.Warn, CircleShape),
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = Icons.Rounded.UnfoldMore,
+                        contentDescription = null,
+                        tint = colors.TextDim,
+                        modifier = Modifier.size(16.dp),
+                    )
                 }
-                Icon(
-                    imageVector = Icons.Rounded.UnfoldMore,
-                    contentDescription = null,
-                    tint = colors.TextDim,
-                    modifier = Modifier.size(16.dp),
-                )
             }
 
             DropdownMenu(
@@ -1302,12 +1342,12 @@ private fun TabletSidebarTopChrome(
             }
         }
 
-        // Row 3: Capsule Search field
+        // Row 3: Capsule Search field (>= 48 dp touch target)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp)
-                .heightIn(min = 42.dp)
+                .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                 .clip(CircleShape)
                 .background(colors.Elevated, CircleShape)
                 .border(0.75.dp, colors.Border, CircleShape)
@@ -1339,26 +1379,34 @@ private fun TabletSidebarTopChrome(
                     cursorBrush = SolidColor(colors.Accent),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .onFocusChanged { onSearchFocusChanged(it.isFocused) }
                         .testTag("tabletWide.sidebar.searchField")
                         .semantics { contentDescription = "Filter sidebar" },
                 )
             }
             if (searchQuery.isNotEmpty() && !isLocked) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                        .clip(CircleShape)
-                        .clickable(role = Role.Button) { onSearchQueryChange("") }
-                        .testTag("tabletWide.sidebar.clearSearchButton")
-                        .semantics { contentDescription = "Clear search" },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = null,
-                        tint = colors.TextDim,
-                        modifier = Modifier.size(16.dp),
-                    )
+                DesktopTooltipBox(tooltipText = "Clear Search") {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .clip(CircleShape)
+                            .pocketHoverAndFocusRing(
+                                shape = CircleShape,
+                                isDarkSurface = colors.isDark,
+                                enabled = true,
+                            )
+                            .clickable(role = Role.Button) { onSearchQueryChange("") }
+                            .testTag("tabletWide.sidebar.clearSearchButton")
+                            .semantics { contentDescription = "Clear search" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = null,
+                            tint = colors.TextDim,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1372,34 +1420,39 @@ private fun TabletSidebarInboxRow(
     onClick: () -> Unit,
 ) {
     val colors = LocalPocketColors.current
-    TabletSidebarRowSurface(
-        isSelected = false,
-        accessibilityLabel = summary.inboxAccessibilityLabel,
-        testTag = "tabletWide.sidebar.inboxRow",
-        enabled = !isLocked,
-        onClick = onClick,
+    DesktopTooltipBox(
+        tooltipText = "Attention Inbox",
+        shortcutHint = "Ctrl+Shift+I",
     ) {
-        Icon(
-            imageVector = Icons.Rounded.Inbox,
-            contentDescription = null,
-            tint = colors.Accent,
-            modifier = Modifier.size(18.dp),
-        )
-        Text(
-            text = "Inbox",
-            style = MaterialTheme.typography.bodyMedium,
-            color = colors.Text,
-            maxLines = 1,
-            modifier = Modifier.weight(1f),
-        )
-        if (summary.inboxCount > 0) {
-            Text(
-                text = if (summary.inboxCount > 99) "99+" else summary.inboxCount.toString(),
-                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                color = if (summary.inboxNeedsYou) colors.Warn else colors.TextDim,
+        TabletSidebarRowSurface(
+            isSelected = false,
+            accessibilityLabel = summary.inboxAccessibilityLabel,
+            testTag = "tabletWide.sidebar.inboxRow",
+            enabled = !isLocked,
+            onClick = onClick,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Inbox,
+                contentDescription = null,
+                tint = colors.Accent,
+                modifier = Modifier.size(18.dp),
             )
+            Text(
+                text = "Inbox",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.Text,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            if (summary.inboxCount > 0) {
+                Text(
+                    text = if (summary.inboxCount > 99) "99+" else summary.inboxCount.toString(),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = if (summary.inboxNeedsYou) colors.Warn else colors.TextDim,
+                )
+            }
+            TabletSidebarTrailingDotView(summary.inboxDot)
         }
-        TabletSidebarTrailingDotView(summary.inboxDot)
     }
 }
 
@@ -1411,33 +1464,38 @@ private fun TabletSidebarActivityRow(
     onClick: () -> Unit,
 ) {
     val colors = LocalPocketColors.current
-    TabletSidebarRowSurface(
-        isSelected = isSelected,
-        accessibilityLabel = summary.activityAccessibilityLabel,
-        testTag = "tabletWide.sidebar.activityRow",
-        enabled = !isLocked,
-        onClick = onClick,
+    DesktopTooltipBox(
+        tooltipText = "Activity",
+        shortcutHint = "Ctrl+Shift+M",
     ) {
-        Icon(
-            imageVector = Icons.Rounded.MonitorHeart,
-            contentDescription = null,
-            tint = colors.Accent,
-            modifier = Modifier.size(18.dp),
-        )
-        Text(
-            text = "Activity",
-            style = MaterialTheme.typography.bodyMedium,
-            color = colors.Text,
-            maxLines = 1,
-            modifier = Modifier.weight(1f),
-        )
-        if (summary.activityRunningCount > 0) {
-            Text(
-                text = "${summary.activityRunningCount} running",
-                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                color = colors.TextDim,
-                maxLines = 1,
+        TabletSidebarRowSurface(
+            isSelected = isSelected,
+            accessibilityLabel = summary.activityAccessibilityLabel,
+            testTag = "tabletWide.sidebar.activityRow",
+            enabled = !isLocked,
+            onClick = onClick,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MonitorHeart,
+                contentDescription = null,
+                tint = colors.Accent,
+                modifier = Modifier.size(18.dp),
             )
+            Text(
+                text = "Activity",
+                style = MaterialTheme.typography.bodyMedium,
+                color = colors.Text,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            if (summary.activityRunningCount > 0) {
+                Text(
+                    text = "${summary.activityRunningCount} running",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = colors.TextDim,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -1548,13 +1606,25 @@ private fun TabletSidebarUnsavedDraftCard(
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 TextButton(
                     onClick = onResume,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(8.dp),
+                            isDarkSurface = colors.isDark,
+                        ),
                 ) {
                     Text("Resume", fontSize = 12.sp, color = colors.Accent)
                 }
                 TextButton(
                     onClick = onDiscard,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .pocketHoverAndFocusRing(
+                            shape = RoundedCornerShape(8.dp),
+                            isDarkSurface = colors.isDark,
+                        ),
                 ) {
                     Text("Discard", fontSize = 12.sp, color = colors.Danger)
                 }
@@ -1598,7 +1668,13 @@ private fun TabletSidebarErrorBanner(
             )
             TextButton(
                 onClick = onRetry,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier
+                    .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                    .pocketHoverAndFocusRing(
+                        shape = RoundedCornerShape(8.dp),
+                        isDarkSurface = colors.isDark,
+                    ),
             ) {
                 Text("Retry", fontSize = 12.sp, color = colors.Accent)
             }

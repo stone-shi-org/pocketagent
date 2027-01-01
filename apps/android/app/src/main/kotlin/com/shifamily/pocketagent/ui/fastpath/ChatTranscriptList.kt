@@ -439,6 +439,7 @@ fun ChatTranscriptList(
                     items(
                         items = flatModel.rows,
                         key = { it.key },
+                        contentType = { it::class.simpleName ?: "row" },
                     ) { flatRow ->
                         Box(
                             modifier = Modifier.fillMaxWidth(),

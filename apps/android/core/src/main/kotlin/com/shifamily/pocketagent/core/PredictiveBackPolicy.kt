@@ -39,6 +39,32 @@ enum class PredictiveBackDecision {
 }
 
 /**
+ * Pure-JVM Android 14+ Predictive Back precedence for the redesigned wide tablet /
+ * unfolded foldable / DeX shell (`PA-454`).
+ *
+ * Strict dismissal priority:
+ * 1. App Lock active -> [ABSORB_LOCKED]
+ * 2. Higher-priority native modal open -> [ALLOW_SYSTEM_BACK] (modal handles Back)
+ * 3. Portrait / narrow overlay sidebar scrim open -> [DISMISS_OVERLAY_SIDEBAR]
+ * 4. Workspace Inspector sheet open -> [DISMISS_INSPECTOR_SHEET]
+ * 5. Detail / tab / web navigation safely without clashing with edge gestures ->
+ *    [ABSORB_PROTECTED_WORKSPACE] / [DISPATCH_WEB_BACK] / [RETURN_TO_NATIVE_HOME] /
+ *    [CLOSE_MISSION_CONTROL] / [SELECT_PREVIOUS_TAB] / [CLEAR_DETAIL_TO_HOME] / [ALLOW_SYSTEM_BACK]
+ */
+enum class WideTabletPredictiveBackDecision {
+    ABSORB_LOCKED,
+    ALLOW_SYSTEM_BACK,
+    DISMISS_OVERLAY_SIDEBAR,
+    DISMISS_INSPECTOR_SHEET,
+    ABSORB_PROTECTED_WORKSPACE,
+    DISPATCH_WEB_BACK,
+    RETURN_TO_NATIVE_HOME,
+    CLOSE_MISSION_CONTROL,
+    SELECT_PREVIOUS_TAB,
+    CLEAR_DETAIL_TO_HOME,
+}
+
+/**
  * Pure-JVM Android 14 Predictive Back routing & edge-gesture safety policy (PA-374).
  *
  * Mirrors `apps/web/src/agent/ios-navigation.ts` (`getRouteSwipeBackPolicy` /
@@ -199,6 +225,75 @@ object PredictiveBackPolicy {
         alreadyTriggered: Boolean,
         isLocked: Boolean,
     ): Boolean = !isLocked && !alreadyTriggered && progress >= THRESHOLD_HAPTIC_PROGRESS
+
+    /**
+     * Evaluates Android 14+ Predictive Back priority inside `TabletWideShellScreen` (`PA-454`):
+     * 1. App Lock absorbs Back so the lock screen can never be bypassed.
+     * 2. Higher-priority native modals (Switcher, Command Palette, Global Search, Inbox, etc.)
+     *    yield to their own Back handler (`ALLOW_SYSTEM_BACK`).
+     * 3. Portrait / narrow overlay sidebar scrim dismisses FIRST.
+     * 4. Workspace Inspector presented as a sheet dismisses SECOND.
+     * 5. Full Web respects [evaluate] (protecting Notes/Ink/xterm/`/code/`, dispatching web back
+     *    on safe detail routes, and returning to Native Home at top-level web routes).
+     * 6. Native surfaces dismiss Mission Control, protect live terminals and active note editors
+     *    from accidental edge-back gestures, switch to the previous tab when 2+ tabs are open,
+     *    clear a single active detail to Home, and yield to Android Predictive Back-to-Home when
+     *    already on empty Home.
+     */
+    fun evaluateWideTablet(
+        isLocked: Boolean,
+        hasNativeModal: Boolean,
+        canDockSidebar: Boolean,
+        isSidebarOpen: Boolean,
+        isInspectorOpen: Boolean,
+        isInspectorSheet: Boolean,
+        isShowingFullWeb: Boolean,
+        canReturnToNativeHome: Boolean,
+        isShowingMissionControl: Boolean,
+        activeSurface: TabletToolbarSurfaceKind,
+        openTabCount: Int,
+        hasSelectedTarget: Boolean,
+        isNotesEditing: Boolean = false,
+        webBackDecision: PredictiveBackDecision = PredictiveBackDecision.ALLOW_SYSTEM_BACK,
+    ): WideTabletPredictiveBackDecision {
+        if (isLocked) return WideTabletPredictiveBackDecision.ABSORB_LOCKED
+        if (hasNativeModal) return WideTabletPredictiveBackDecision.ALLOW_SYSTEM_BACK
+        if (!canDockSidebar && isSidebarOpen) {
+            return WideTabletPredictiveBackDecision.DISMISS_OVERLAY_SIDEBAR
+        }
+        if (isInspectorOpen && isInspectorSheet) {
+            return WideTabletPredictiveBackDecision.DISMISS_INSPECTOR_SHEET
+        }
+        if (isShowingFullWeb) {
+            return when (webBackDecision) {
+                PredictiveBackDecision.ABSORB_LOCKED -> WideTabletPredictiveBackDecision.ABSORB_LOCKED
+                PredictiveBackDecision.ABSORB_PROTECTED_WORKSPACE ->
+                    WideTabletPredictiveBackDecision.ABSORB_PROTECTED_WORKSPACE
+                PredictiveBackDecision.DISPATCH_WEB_BACK ->
+                    WideTabletPredictiveBackDecision.DISPATCH_WEB_BACK
+                PredictiveBackDecision.ALLOW_SYSTEM_BACK -> if (canReturnToNativeHome) {
+                    WideTabletPredictiveBackDecision.RETURN_TO_NATIVE_HOME
+                } else {
+                    WideTabletPredictiveBackDecision.ALLOW_SYSTEM_BACK
+                }
+            }
+        }
+        if (isShowingMissionControl) {
+            return WideTabletPredictiveBackDecision.CLOSE_MISSION_CONTROL
+        }
+        if (activeSurface == TabletToolbarSurfaceKind.TERMINAL ||
+            (activeSurface == TabletToolbarSurfaceKind.NOTES && isNotesEditing)
+        ) {
+            return WideTabletPredictiveBackDecision.ABSORB_PROTECTED_WORKSPACE
+        }
+        if (openTabCount >= 2) {
+            return WideTabletPredictiveBackDecision.SELECT_PREVIOUS_TAB
+        }
+        if (hasSelectedTarget || openTabCount == 1) {
+            return WideTabletPredictiveBackDecision.CLEAR_DETAIL_TO_HOME
+        }
+        return WideTabletPredictiveBackDecision.ALLOW_SYSTEM_BACK
+    }
 
     private fun extractStrippedHashPath(urlString: String?): String? {
         if (urlString.isNullOrBlank()) return null

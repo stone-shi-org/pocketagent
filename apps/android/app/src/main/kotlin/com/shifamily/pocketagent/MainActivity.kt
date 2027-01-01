@@ -43,6 +43,7 @@ import com.shifamily.pocketagent.ui.screens.RootShellScreen
 import com.shifamily.pocketagent.ui.screens.ShellActivityHooks
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
 import com.shifamily.pocketagent.ui.theme.applyWindowTaskTitle
+import com.shifamily.pocketagent.ui.theme.rememberHighContrastEnabled
 import com.shifamily.pocketagent.webview.PocketWebViewController
 import kotlinx.coroutines.launch
 
@@ -133,7 +134,8 @@ class MainActivity : AppCompatActivity() {
                     desktopChromeMode = desktopChromeMode,
                     isDesktopOrFreeform = isDesktopOrFreeform,
                 )
-            PocketAgentTheme(darkTheme = useAdaptiveDarkTheme) {
+            val useHighContrast = rememberHighContrastEnabled()
+            PocketAgentTheme(darkTheme = useAdaptiveDarkTheme, highContrast = useHighContrast) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()

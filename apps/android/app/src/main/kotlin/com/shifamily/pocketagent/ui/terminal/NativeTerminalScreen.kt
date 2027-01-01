@@ -341,7 +341,7 @@ fun NativeTerminalScreen(
     }
 
     // Attach / detach & wire OSC 52 zero-logging clipboard callback.
-    LaunchedEffect(profile.id, sessionId, hostId, isLocked) {
+    LaunchedEffect(terminalStore, profile.id, sessionId, hostId, isLocked) {
         if (isLocked || !AppLockPolicy.allowsNativeTerminalPresentation(isLocked = isLocked)) {
             confirmingStop = false
             isTrackpadEnabled = false
@@ -416,7 +416,7 @@ fun NativeTerminalScreen(
     }
 
     // Strictly memory-only wipe on dismiss (guarded by session identity so switching A -> B keeps B alive).
-    DisposableEffect(profile.id, sessionId, hostId) {
+    DisposableEffect(terminalStore, profile.id, sessionId, hostId) {
         onDispose {
             latestOnTerminalFocusChanged?.invoke(false)
             keepAwakeManager.setNativeLease(false, wakeLeaseOwnerId)

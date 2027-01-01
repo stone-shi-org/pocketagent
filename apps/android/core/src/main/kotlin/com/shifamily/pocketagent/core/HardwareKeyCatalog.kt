@@ -54,14 +54,32 @@ sealed class HardwareKeyAction {
     data object ToggleShortcutHud : HardwareKeyAction()
     data object LockApp : HardwareKeyAction()
     data object ToggleWorkspaceInspector : HardwareKeyAction()
+    data object ToggleSidebar : HardwareKeyAction()
+    data object NewTab : HardwareKeyAction()
+    data object CloseTab : HardwareKeyAction()
+    data object PreviousTab : HardwareKeyAction()
+    data object NextTab : HardwareKeyAction()
+    data object KeepTabOpen : HardwareKeyAction()
+    data object CloseOtherTabs : HardwareKeyAction()
+    data object NewCodingSession : HardwareKeyAction()
+    data object NewPocketAgentChat : HardwareKeyAction()
+    data object OpenQuickCapture : HardwareKeyAction()
+    data object OpenVoiceMode : HardwareKeyAction()
+    data object OpenMeetingRecorder : HardwareKeyAction()
+    data object OpenDiff : HardwareKeyAction()
+    data object OpenFiles : HardwareKeyAction()
+    data object OpenAttentionInbox : HardwareKeyAction()
+    data object OpenActivity : HardwareKeyAction()
+    data object OpenOpsConsole : HardwareKeyAction()
+    data object ToggleFullWeb : HardwareKeyAction()
 }
 
 /**
  * Identifies which input surface currently holds keyboard focus when evaluating
- * closed-catalog hardware keyboard shortcuts (`PA-413`).
+ * closed-catalog hardware keyboard shortcuts (`PA-413`, extended `PA-454`).
  */
 enum class HardwareKeyFocusTarget {
-    /** Default shell / WebView (not inside a focused terminal or inspector text field). */
+    /** Default shell / WebView (not inside a focused terminal or text field). */
     SHELL_OR_WEB,
 
     /** WebView xterm.js terminal is focused (`setTerminalFocused(true)`). */
@@ -75,6 +93,9 @@ enum class HardwareKeyFocusTarget {
 
     /** A text input inside the Workspace Inspector (e.g., Code Reader search field) holds focus. */
     INSPECTOR_TEXT_INPUT,
+
+    /** A text input in the primary native shell (e.g., sidebar filter or chat composer) holds focus. */
+    PRIMARY_TEXT_INPUT,
 }
 
 /**
@@ -125,9 +146,24 @@ object HardwareKeyRouterPolicy {
         isPairedTerminalViewFocused: Boolean,
         isInspectorTextInputFocused: Boolean,
         isWebTerminalFocused: Boolean,
+        isPrimaryTextInputFocused: Boolean = false,
     ): HardwareKeyFocusTarget {
         if (isLocked) return HardwareKeyFocusTarget.SHELL_OR_WEB
         if (!isFastPathNativeSurface) {
+            if (isInspectorOpen && isInspectorTextInputFocused) {
+                return HardwareKeyFocusTarget.INSPECTOR_TEXT_INPUT
+            }
+            if (isInspectorOpen &&
+                isInspectorTerminalTabActive &&
+                hasBoundPairedTerminal &&
+                !isPairedTerminalSelectionMode &&
+                isPairedTerminalViewFocused
+            ) {
+                return HardwareKeyFocusTarget.INSPECTOR_PAIRED_TERMINAL
+            }
+            if (isPrimaryTextInputFocused) {
+                return HardwareKeyFocusTarget.PRIMARY_TEXT_INPUT
+            }
             return if (isWebTerminalFocused) {
                 HardwareKeyFocusTarget.WEB_TERMINAL
             } else {
@@ -150,6 +186,9 @@ object HardwareKeyRouterPolicy {
                 return HardwareKeyFocusTarget.PRIMARY_NATIVE_TERMINAL
             }
         }
+        if (isPrimaryTextInputFocused) {
+            return HardwareKeyFocusTarget.PRIMARY_TEXT_INPUT
+        }
         return HardwareKeyFocusTarget.SHELL_OR_WEB
     }
 
@@ -162,6 +201,7 @@ object HardwareKeyRouterPolicy {
 
         HardwareKeyFocusTarget.SHELL_OR_WEB,
         HardwareKeyFocusTarget.INSPECTOR_TEXT_INPUT,
+        HardwareKeyFocusTarget.PRIMARY_TEXT_INPUT,
         -> false
     }
 
@@ -194,6 +234,19 @@ object HardwareKeyRouterPolicy {
             HardwareKeyAction.OpenGlobalSearch,
             HardwareKeyAction.Reload,
             HardwareKeyAction.NavigateBack,
+            HardwareKeyAction.NewTab,
+            HardwareKeyAction.CloseTab,
+            -> HardwareKeyDispatchTarget.PASS_THROUGH_TO_FOCUSED_VIEW
+
+            else -> HardwareKeyDispatchTarget.SHELL
+        }
+
+        HardwareKeyFocusTarget.PRIMARY_TEXT_INPUT -> when (action) {
+            is HardwareKeyAction.ForwardToWeb,
+            HardwareKeyAction.Reload,
+            HardwareKeyAction.NavigateBack,
+            HardwareKeyAction.NewTab,
+            HardwareKeyAction.CloseTab,
             -> HardwareKeyDispatchTarget.PASS_THROUGH_TO_FOCUSED_VIEW
 
             else -> HardwareKeyDispatchTarget.SHELL
@@ -411,8 +464,78 @@ object HardwareKeyCatalog {
             menuGroup = HardwareKeyMenuGroup.NAVIGATION,
             action = HardwareKeyAction.SelectTab(NativeDockTab.HUB),
         ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-alt-s",
+            input = HardwareKeyInput.Character("s"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.ALT),
+            discoverabilityTitle = "Toggle Sidebar",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.ToggleSidebar,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Alt+S",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-d",
+            input = HardwareKeyInput.Character("d"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "View Git Diff",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.OpenDiff,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Shift+D",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-o",
+            input = HardwareKeyInput.Character("o"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Browse Workspace Files",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.OpenFiles,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Shift+O",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-i",
+            input = HardwareKeyInput.Character("i"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Attention Inbox",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.OpenAttentionInbox,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Shift+I",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-m",
+            input = HardwareKeyInput.Character("m"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Activity",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.OpenActivity,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Shift+M",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-alt-o",
+            input = HardwareKeyInput.Character("o"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.ALT),
+            discoverabilityTitle = "Ops Console",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.OpenOpsConsole,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Alt+O",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-alt-w",
+            input = HardwareKeyInput.Character("w"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.ALT),
+            discoverabilityTitle = "Toggle Full Web View",
+            menuGroup = HardwareKeyMenuGroup.NAVIGATION,
+            action = HardwareKeyAction.ToggleFullWeb,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Alt+W",
+        ),
 
-        // Window (tablets, unfolded foldables, and DeX)
+        // Window & Tabs (tablets, unfolded foldables, and DeX)
         HardwareKeyCommandSpec(
             id = "ctrl-n",
             input = HardwareKeyInput.Character("n"),
@@ -421,6 +544,66 @@ object HardwareKeyCatalog {
             menuGroup = HardwareKeyMenuGroup.WINDOW,
             action = HardwareKeyAction.NewWindow,
             multiWindowOnly = true,
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-t",
+            input = HardwareKeyInput.Character("t"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "New Tab",
+            menuGroup = HardwareKeyMenuGroup.WINDOW,
+            action = HardwareKeyAction.NewTab,
+            multiWindowOnly = true,
+            contextNote = "Outside terminal (or Meta+T)",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-w",
+            input = HardwareKeyInput.Character("w"),
+            modifiers = setOf(HardwareKeyModifier.CTRL),
+            discoverabilityTitle = "Close Tab",
+            menuGroup = HardwareKeyMenuGroup.WINDOW,
+            action = HardwareKeyAction.CloseTab,
+            multiWindowOnly = true,
+            contextNote = "Outside terminal (or Meta+W)",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-left-bracket",
+            input = HardwareKeyInput.Character("["),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Previous Tab",
+            menuGroup = HardwareKeyMenuGroup.WINDOW,
+            action = HardwareKeyAction.PreviousTab,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Shift+[",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-right-bracket",
+            input = HardwareKeyInput.Character("]"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Next Tab",
+            menuGroup = HardwareKeyMenuGroup.WINDOW,
+            action = HardwareKeyAction.NextTab,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Shift+]",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-p",
+            input = HardwareKeyInput.Character("p"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Keep Tab Open",
+            menuGroup = HardwareKeyMenuGroup.WINDOW,
+            action = HardwareKeyAction.KeepTabOpen,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Shift+P",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-w",
+            input = HardwareKeyInput.Character("w"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "Close Other Tabs",
+            menuGroup = HardwareKeyMenuGroup.WINDOW,
+            action = HardwareKeyAction.CloseOtherTabs,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Shift+W",
         ),
         HardwareKeyCommandSpec(
             id = "ctrl-alt-i",
@@ -532,6 +715,56 @@ object HardwareKeyCatalog {
             ),
             terminalFocusedOnly = true,
             contextNote = "Terminal focused",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-shift-n",
+            input = HardwareKeyInput.Character("n"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.SHIFT),
+            discoverabilityTitle = "New Coding Session",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.NewCodingSession,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Shift+N",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-alt-n",
+            input = HardwareKeyInput.Character("n"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.ALT),
+            discoverabilityTitle = "New Pocket Agent Chat",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.NewPocketAgentChat,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Alt+N",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-alt-k",
+            input = HardwareKeyInput.Character("k"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.ALT),
+            discoverabilityTitle = "Quick Capture",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.OpenQuickCapture,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Alt+K",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-alt-v",
+            input = HardwareKeyInput.Character("v"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.ALT),
+            discoverabilityTitle = "Voice Mode",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.OpenVoiceMode,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Alt+V",
+        ),
+        HardwareKeyCommandSpec(
+            id = "ctrl-alt-r",
+            input = HardwareKeyInput.Character("r"),
+            modifiers = setOf(HardwareKeyModifier.CTRL, HardwareKeyModifier.ALT),
+            discoverabilityTitle = "Meeting Recorder",
+            menuGroup = HardwareKeyMenuGroup.SESSION,
+            action = HardwareKeyAction.OpenMeetingRecorder,
+            multiWindowOnly = true,
+            contextNote = "Also Meta+Alt+R",
         ),
     )
 
@@ -648,11 +881,18 @@ object HardwareKeyCatalog {
 
         val primaryAlt = (event.ctrlPressed xor event.metaPressed) && event.altPressed && !event.shiftPressed
         if (event.altPressed) {
+            if (!primaryAlt || !supportsMultiWindow) return null
             val ch = (event.input as? HardwareKeyInput.Character)?.value?.lowercase()
-            return if (primaryAlt && ch == "i" && supportsMultiWindow) {
-                specsById["ctrl-alt-i"]
-            } else {
-                null
+            return when (ch) {
+                "i" -> specsById["ctrl-alt-i"]
+                "s" -> specsById["ctrl-alt-s"]
+                "o" -> specsById["ctrl-alt-o"]
+                "w" -> specsById["ctrl-alt-w"]
+                "n" -> specsById["ctrl-alt-n"]
+                "k" -> specsById["ctrl-alt-k"]
+                "v" -> specsById["ctrl-alt-v"]
+                "r" -> specsById["ctrl-alt-r"]
+                else -> null
             }
         }
 
@@ -668,7 +908,11 @@ object HardwareKeyCatalog {
             is HardwareKeyInput.Character -> when (input.value.lowercase()) {
                 "/" -> if (primaryOnly || primaryShift) specsById["ctrl-slash"] else null
                 "c" -> if (ctrlOnly && isTerminalFocused) specsById["ctrl-c"] else null
-                "d" -> if (ctrlOnly && isTerminalFocused) specsById["ctrl-d"] else null
+                "d" -> when {
+                    primaryShift && supportsMultiWindow -> specsById["ctrl-shift-d"]
+                    ctrlOnly && isTerminalFocused -> specsById["ctrl-d"]
+                    else -> null
+                }
                 "z" -> if (ctrlOnly && isTerminalFocused) specsById["ctrl-z"] else null
                 "l" -> when {
                     primaryShift && isAppLockEnabled -> specsById["ctrl-shift-l"]
@@ -684,12 +928,31 @@ object HardwareKeyCatalog {
                 "k" -> if (primaryOnly) specsById["ctrl-k"] else null
                 "f" -> if (primaryShift) specsById["ctrl-shift-f"] else null
                 "s" -> if (primaryShift) specsById["ctrl-shift-s"] else null
-                "[" -> if (primaryOnly) specsById["ctrl-left-bracket"] else null
+                "o" -> if (primaryShift && supportsMultiWindow) specsById["ctrl-shift-o"] else null
+                "i" -> if (primaryShift && supportsMultiWindow) specsById["ctrl-shift-i"] else null
+                "m" -> if (primaryShift && supportsMultiWindow) specsById["ctrl-shift-m"] else null
+                "p" -> if (primaryShift && supportsMultiWindow) specsById["ctrl-shift-p"] else null
+                "[" -> when {
+                    primaryShift && supportsMultiWindow -> specsById["ctrl-shift-left-bracket"]
+                    primaryOnly -> specsById["ctrl-left-bracket"]
+                    else -> null
+                }
+                "]" -> if (primaryShift && supportsMultiWindow) specsById["ctrl-shift-right-bracket"] else null
+                "t" -> if (supportsMultiWindow && (metaOnly || (ctrlOnly && !isTerminalFocused))) specsById["ctrl-t"] else null
+                "w" -> when {
+                    primaryShift && supportsMultiWindow -> specsById["ctrl-shift-w"]
+                    supportsMultiWindow && (metaOnly || (ctrlOnly && !isTerminalFocused)) -> specsById["ctrl-w"]
+                    else -> null
+                }
                 "1" -> if (primaryOnly) specsById["ctrl-1"] else null
                 "2" -> if (primaryOnly) specsById["ctrl-2"] else null
                 "3" -> if (primaryOnly) specsById["ctrl-3"] else null
                 "4" -> if (primaryOnly) specsById["ctrl-4"] else null
-                "n" -> if (primaryOnly && supportsMultiWindow) specsById["ctrl-n"] else null
+                "n" -> when {
+                    primaryShift && supportsMultiWindow -> specsById["ctrl-shift-n"]
+                    primaryOnly && supportsMultiWindow -> specsById["ctrl-n"]
+                    else -> null
+                }
                 else -> null
             }
         }

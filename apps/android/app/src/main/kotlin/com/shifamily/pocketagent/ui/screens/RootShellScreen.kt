@@ -163,6 +163,7 @@ import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
 import com.shifamily.pocketagent.core.NativeNotesTreePreferences
+import com.shifamily.pocketagent.core.NativeSessionLaunchKind
 import com.shifamily.pocketagent.core.NativeSessionLauncherClient
 import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeSessionLauncherStore
@@ -333,6 +334,7 @@ import com.shifamily.pocketagent.ui.notes.NativeFlashcardStudyScreen
 import com.shifamily.pocketagent.ui.layout.ExternalDisplayScaleWrapper
 import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
 import com.shifamily.pocketagent.ui.layout.rememberExternalDisplayMetrics
+import com.shifamily.pocketagent.ui.tablet.TabletWideShellKeyCommand
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalTabletopNav
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroBar
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroEditorSheet
@@ -920,6 +922,70 @@ fun RootShellScreen(
     val desktopChromeMode = remember(layoutProfile, externalDisplayMetrics) {
         DesktopChromePolicy.resolveChromeMode(layoutProfile, externalDisplayMetrics)
     }
+    val isDesktopOrFreeform = externalDisplayMetrics.environment ==
+        com.shifamily.pocketagent.core.DisplayEnvironmentKind.EXTERNAL_OR_DESKTOP_DISPLAY
+    val usesSessionTabPool = remember(layoutProfile, desktopChromeMode, isDesktopOrFreeform) {
+        TabletWideLayoutPolicy.usesSessionTabPool(
+            layoutProfile = layoutProfile,
+            desktopChromeMode = desktopChromeMode,
+            isDesktopOrFreeform = isDesktopOrFreeform,
+        )
+    }
+    val usesWideTabletLayout = remember(
+        layoutProfile,
+        desktopChromeMode,
+        isDesktopOrFreeform,
+        fastPathState.isFastPathEnabled,
+        activeProfile,
+        appLockState.isLocked,
+        fastPathState.activeSurface,
+    ) {
+        TabletWideLayoutPolicy.usesWideTabletLayout(
+            layoutProfile = layoutProfile,
+            desktopChromeMode = desktopChromeMode,
+            isDesktopOrFreeform = isDesktopOrFreeform,
+            isFastPathEnabled = fastPathState.isFastPathEnabled,
+            hasActiveProfile = activeProfile != null,
+            isLocked = appLockState.isLocked,
+            activeSurface = fastPathState.activeSurface,
+        )
+    }
+    // Own the window's SessionTabStore and WorkspaceInspector handles at RootShellScreen lifetime
+    // so fold <-> unfold and split-screen width transitions NEVER wipe pooled tabs, drafts,
+    // scrollback, or inspector state (`PA-454`).
+    var hasAcquiredWindowTabPool by remember(windowInstanceId) { mutableStateOf(false) }
+    if (usesSessionTabPool || usesWideTabletLayout) {
+        hasAcquiredWindowTabPool = true
+    }
+    val windowTabStore = if (hasAcquiredWindowTabPool) {
+        remember(sessionTabStoreRegistry, windowInstanceId) {
+            sessionTabStoreRegistry.acquireStore(windowInstanceId)
+        }
+    } else {
+        null
+    }
+    val windowInspectorHandle = remember(workspaceInspectorRegistry, windowInstanceId) {
+        workspaceInspectorRegistry.acquireHandle(windowInstanceId)
+    }
+    val windowInspectorDiffOwnerId = remember(windowInstanceId) { "window-inspector-diff-$windowInstanceId" }
+    val windowInspectorDiffStore = remember(diffViewerStoreRegistry, windowInspectorDiffOwnerId) {
+        diffViewerStoreRegistry.acquireStore(windowInspectorDiffOwnerId)
+    }
+    DisposableEffect(
+        sessionTabStoreRegistry,
+        workspaceInspectorRegistry,
+        diffViewerStoreRegistry,
+        windowInstanceId,
+        windowInspectorDiffOwnerId,
+    ) {
+        onDispose {
+            sessionTabStoreRegistry.releaseStore(windowInstanceId)
+            workspaceInspectorRegistry.releaseHandle(windowInstanceId)
+            diffViewerStoreRegistry.releaseStore(windowInspectorDiffOwnerId)
+        }
+    }
+    val latestUsesWideTabletLayout by rememberUpdatedState(usesWideTabletLayout)
+    val latestDesktopChromeMode by rememberUpdatedState(desktopChromeMode)
     val desktopSidebarCollapsedState = remember {
         mutableStateOf(DesktopChromePolicy.defaultSidebarCollapsed(layoutProfile, externalDisplayMetrics))
     }
@@ -1944,6 +2010,8 @@ fun RootShellScreen(
             isPrimaryTerminalViewFocused = codeOpsState.primaryNativeTerminalFocused,
             inspectorHandle = workspaceInspectorRegistry.getHandle(windowInstanceId),
             isWebTerminalFocused = shellState.isTerminalFocused,
+            isWideTabletShellActive = latestUsesWideTabletLayout,
+            isPrimaryTextInputFocused = codeOpsState.primaryTextInputFocused,
         )
     }
 
@@ -2042,7 +2110,7 @@ fun RootShellScreen(
             HardwareKeyAction.ToggleWorkspaceInspector -> {
                 val fp = fastPathRouter.currentState
                 val target = fp.selectedTarget
-                val hasWideTabWindow = sessionTabStoreRegistry.getStore(windowInstanceId) != null
+                val hasWideTabWindow = latestUsesWideTabletLayout || sessionTabStoreRegistry.getStore(windowInstanceId) != null
                 val supportsInspector = when {
                     fp.shouldShowNativeSurface && !fp.isShowingMissionControl ->
                         target != null && !target.isNotesVault && !target.isDocWorkspace
@@ -2051,6 +2119,234 @@ fun RootShellScreen(
                 }
                 if (supportsInspector && AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = false)) {
                     workspaceInspectorRegistry.getHandle(windowInstanceId)?.inspectorStore?.toggleInspector()
+                    true
+                } else {
+                    false
+                }
+            }
+
+            HardwareKeyAction.ToggleSidebar -> {
+                if (latestUsesWideTabletLayout) {
+                    codeOpsState.wideShellKeyCommand = TabletWideShellKeyCommand(action = action)
+                    true
+                } else if (latestDesktopChromeMode != DesktopChromeMode.COMPACT) {
+                    didUserToggleSidebar = true
+                    desktopSidebarCollapsed = !desktopSidebarCollapsed
+                    desktopWindowRegistry?.setSidebarCollapsed(windowInstanceId, desktopSidebarCollapsed)
+                    true
+                } else {
+                    false
+                }
+            }
+
+            HardwareKeyAction.NewTab,
+            HardwareKeyAction.NewCodingSession,
+            -> {
+                if (latestActiveProfile == null ||
+                    !AppLockPolicy.allowsSessionLauncherPresentation(isLocked = false)
+                ) {
+                    false
+                } else {
+                    showingSwitcher = false
+                    showingShortcutHud = false
+                    showingCommandPalette = false
+                    codeOpsState.activeNewSessionRequest = NewSessionSheetRequest(
+                        kind = NativeSessionLaunchKind.CODING_SESSION,
+                        hostId = nativeHomeStore.currentState.selectedHostId,
+                    )
+                    true
+                }
+            }
+
+            HardwareKeyAction.NewPocketAgentChat -> {
+                if (latestActiveProfile == null ||
+                    !AppLockPolicy.allowsSessionLauncherPresentation(isLocked = false)
+                ) {
+                    false
+                } else {
+                    showingSwitcher = false
+                    showingShortcutHud = false
+                    showingCommandPalette = false
+                    codeOpsState.activeNewSessionRequest = NewSessionSheetRequest(
+                        kind = NativeSessionLaunchKind.POCKET_AGENT,
+                        hostId = nativeHomeStore.currentState.selectedHostId,
+                    )
+                    true
+                }
+            }
+
+            HardwareKeyAction.CloseTab,
+            HardwareKeyAction.PreviousTab,
+            HardwareKeyAction.NextTab,
+            HardwareKeyAction.KeepTabOpen,
+            HardwareKeyAction.CloseOtherTabs,
+            -> {
+                if (latestUsesWideTabletLayout) {
+                    codeOpsState.wideShellKeyCommand = TabletWideShellKeyCommand(action = action)
+                    true
+                } else {
+                    false
+                }
+            }
+
+            HardwareKeyAction.OpenQuickCapture -> {
+                if (latestActiveProfile == null) {
+                    false
+                } else {
+                    showingSwitcher = false
+                    showingShortcutHud = false
+                    quickCaptureInitialHostId = nativeHomeStore.currentState.selectedHostId
+                    quickCaptureAutoScan = false
+                    showingQuickCapture = true
+                    true
+                }
+            }
+
+            HardwareKeyAction.OpenVoiceMode -> {
+                val prof = latestActiveProfile ?: return false
+                if (!AppLockPolicy.allowsVoiceModePresentation(isLocked = false)) {
+                    false
+                } else {
+                    openVoiceModeOverlay(
+                        profile = prof,
+                        triggerWebStart = !chromeStore.voice.voice.active,
+                    )
+                    true
+                }
+            }
+
+            HardwareKeyAction.OpenMeetingRecorder -> {
+                if (latestActiveProfile == null ||
+                    !AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = false)
+                ) {
+                    false
+                } else {
+                    showingSwitcher = false
+                    showingShortcutHud = false
+                    meetingRecorderInitialHostId = nativeHomeStore.currentState.selectedHostId
+                    meetingRecorderInitialVaultId = null
+                    showingMeetingRecorder = true
+                    true
+                }
+            }
+
+            HardwareKeyAction.OpenDiff -> {
+                if (latestActiveProfile == null ||
+                    !AppLockPolicy.allowsDiffViewerPresentation(isLocked = false)
+                ) {
+                    false
+                } else if (latestUsesWideTabletLayout) {
+                    codeOpsState.wideShellKeyCommand = TabletWideShellKeyCommand(action = action)
+                    true
+                } else {
+                    val activeProf = latestActiveProfile ?: return false
+                    val fp = fastPathRouter.currentState
+                    val req = if (fp.shouldShowNativeSurface) {
+                        fp.selectedTarget?.diffViewerRequest
+                    } else {
+                        val hash = (webControllerRef?.currentLiveUrl ?: shellState.currentUrl)?.let {
+                            DeepLinkRouter.extractHashRoute(it, allowedOrigin = activeProf.origin)
+                        }
+                        SessionRouteExtractor.extractDiffRequestFromHash(hash)
+                    }
+                    if (req != null) {
+                        activeDiffViewerRequest = req
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+
+            HardwareKeyAction.OpenFiles -> {
+                if (latestActiveProfile == null ||
+                    !AppLockPolicy.allowsFileBrowserPresentation(isLocked = false)
+                ) {
+                    false
+                } else if (latestUsesWideTabletLayout) {
+                    codeOpsState.wideShellKeyCommand = TabletWideShellKeyCommand(action = action)
+                    true
+                } else {
+                    val target = fastPathRouter.currentState.selectedTarget
+                    val req = when (target) {
+                        is FastPathTargetSelection.CodingSession -> FileBrowserOpenRequest.forSession(
+                            sessionId = target.sessionId,
+                            hostId = target.hostId,
+                            title = target.title,
+                            cwd = target.cwd,
+                            transport = DiffViewerSessionTransport.STRUCTURED,
+                        )
+
+                        is FastPathTargetSelection.TerminalSession -> FileBrowserOpenRequest.forSession(
+                            sessionId = target.sessionId,
+                            hostId = target.hostId,
+                            title = target.title,
+                            cwd = target.cwd,
+                            transport = DiffViewerSessionTransport.TERMINAL,
+                        )
+
+                        else -> null
+                    }
+                    if (req != null) {
+                        openFileBrowserIfUnlocked(req)
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+
+            HardwareKeyAction.OpenAttentionInbox -> {
+                val prof = latestActiveProfile ?: return false
+                if (!AppLockPolicy.allowsAttentionInboxPresentation(isLocked = false)) {
+                    false
+                } else {
+                    openAttentionInboxIfUnlocked(section = null, profile = prof)
+                    true
+                }
+            }
+
+            HardwareKeyAction.OpenActivity -> {
+                val prof = latestActiveProfile ?: return false
+                if (tryOpenNativeAgentsTabInFastPath()) {
+                    true
+                } else {
+                    val hash = FastPathRouteBuilder.agentsHash(
+                        serverKind = prof.kind,
+                        hostId = nativeHomeStore.currentState.selectedHostId,
+                    )
+                    dispatchResolvedRoute(hashRoute = hash, action = null, prefersAdjacentWindow = false, targetProfile = prof)
+                    true
+                }
+            }
+
+            HardwareKeyAction.OpenOpsConsole -> {
+                if (latestActiveProfile == null ||
+                    !AppLockPolicy.allowsOpsConsolePresentation(isLocked = false)
+                ) {
+                    false
+                } else {
+                    openOpsConsoleIfUnlocked(
+                        initialTab = NativeOpsConsoleTab.CRON,
+                        initialHostId = nativeHomeStore.currentState.selectedHostId,
+                    )
+                    true
+                }
+            }
+
+            HardwareKeyAction.ToggleFullWeb -> {
+                val prof = latestActiveProfile ?: return false
+                if (latestUsesWideTabletLayout) {
+                    codeOpsState.wideShellKeyCommand = TabletWideShellKeyCommand(action = action)
+                    true
+                } else if (fastPathRouter.currentState.shouldShowNativeSurface) {
+                    val route = fastPathRouter.currentState.selectedTarget?.fullWebHashRoute
+                        ?: FastPathRouteBuilder.homeHash(nativeHomeStore.currentState.selectedHostId)
+                    fastPathRouter.handoffToWebView(WebViewHandoffReason.FULL_WEB_VIEW)
+                    dispatchResolvedRoute(hashRoute = route, action = null, prefersAdjacentWindow = false, targetProfile = prof)
+                    true
+                } else if (fastPathRouter.currentState.canReturnToNativeHome) {
+                    fastPathRouter.returnToNativeHome()
                     true
                 } else {
                     false
@@ -3120,6 +3416,14 @@ fun RootShellScreen(
                 isLocked = appLockManager.isLocked,
             )
         }
+        if (prevId == null &&
+            activeProfile != null &&
+            fastPathRouter.currentState.isFastPathEnabled &&
+            fastPathRouter.currentState.activeSurface == FastPathSurface.WebView(WebViewHandoffReason.FAST_PATH_DISABLED)
+        ) {
+            // Fresh server added after deleting the last server: re-enter Native Home smoothly.
+            fastPathRouter.handleServerSwitched()
+        }
         if (pendingInboxOpenForProfileId != null && pendingInboxOpenForProfileId == activeProfile?.id) {
             pendingInboxOpenForProfileId = null
             openAttentionInboxIfUnlocked(section = null, profile = activeProfile)
@@ -3376,33 +3680,12 @@ fun RootShellScreen(
         onProgressChange = { predictiveBackProgress = it },
     )
 
-    val isDesktopOrFreeform = externalDisplayMetrics.environment ==
-        com.shifamily.pocketagent.core.DisplayEnvironmentKind.EXTERNAL_OR_DESKTOP_DISPLAY
     val useAdaptiveDarkTheme = isSystemInDarkTheme() &&
         TabletWideLayoutPolicy.supportsAdaptiveDarkTheme(
             layoutProfile = layoutProfile,
             desktopChromeMode = desktopChromeMode,
             isDesktopOrFreeform = isDesktopOrFreeform,
         )
-    val usesWideTabletLayout = remember(
-        layoutProfile,
-        desktopChromeMode,
-        isDesktopOrFreeform,
-        fastPathState.isFastPathEnabled,
-        activeProfile,
-        appLockState.isLocked,
-        fastPathState.activeSurface,
-    ) {
-        TabletWideLayoutPolicy.usesWideTabletLayout(
-            layoutProfile = layoutProfile,
-            desktopChromeMode = desktopChromeMode,
-            isDesktopOrFreeform = isDesktopOrFreeform,
-            isFastPathEnabled = fastPathState.isFastPathEnabled,
-            hasActiveProfile = activeProfile != null,
-            isLocked = appLockState.isLocked,
-            activeSurface = fastPathState.activeSurface,
-        )
-    }
 
     val effectiveSurface = remember(
         activeProfile,
@@ -3597,6 +3880,9 @@ fun RootShellScreen(
         context = context,
         coroutineScope = coroutineScope,
         windowInstanceId = windowInstanceId,
+        windowTabStore = windowTabStore,
+        windowInspectorHandle = windowInspectorHandle,
+        windowInspectorDiffStore = windowInspectorDiffStore,
         services = overlayServices,
         shellState = shellState,
         controller = controller,
@@ -3643,6 +3929,8 @@ fun RootShellScreen(
         externalDisplayMetrics = externalDisplayMetrics,
         desktopChromeMode = desktopChromeMode,
         usesWideTabletLayout = usesWideTabletLayout,
+        usesSessionTabPool = usesSessionTabPool,
+        webBackDecision = backDecision,
         effectiveSurface = effectiveSurface,
         backgroundColor = backgroundColor,
         postureLabel = postureLabel,

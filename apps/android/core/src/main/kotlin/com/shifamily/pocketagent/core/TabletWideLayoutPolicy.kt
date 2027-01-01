@@ -108,6 +108,45 @@ object TabletWideLayoutPolicy {
     }
 
     /**
+     * True when this window should keep a per-window [SessionTabStore] pool alive even while
+     * temporarily resized into compact width (`< 600 dp`, `FOLD_CLOSED`, or `FOLD_HALF_OPENED_TABLETOP`)
+     * so live streams, drafts, scroll positions, and terminal scrollback survive fold/unfold
+     * and Android split-screen transitions (`PA-454`).
+     *
+     * Handheld phones (`PHONE` with short display edge `< 480 dp` and no desktop mode) stay on
+     * single non-pooled fallback stores and return `false`.
+     */
+    fun usesSessionTabPool(
+        layoutProfile: DeviceLayoutProfile,
+        desktopChromeMode: DesktopChromeMode = DesktopChromeMode.COMPACT,
+        isDesktopOrFreeform: Boolean = false,
+    ): Boolean {
+        if (isDesktopOrFreeform || desktopChromeMode == DesktopChromeMode.DESKTOP_FULL) return true
+        return when (layoutProfile.layoutKind) {
+            DeviceLayoutKind.FOLD_OPEN,
+            DeviceLayoutKind.FOLD_CLOSED,
+            DeviceLayoutKind.FOLD_HALF_OPENED_BOOK,
+            DeviceLayoutKind.FOLD_HALF_OPENED_TABLETOP,
+            -> true
+
+            DeviceLayoutKind.TABLET,
+            DeviceLayoutKind.PHONE,
+            -> {
+                val shortDisplayEdgeDp = minOf(
+                    layoutProfile.maxDisplayWidthDp,
+                    layoutProfile.maxDisplayHeightDp,
+                )
+                val longDisplayEdgeDp = maxOf(
+                    layoutProfile.maxDisplayWidthDp,
+                    layoutProfile.maxDisplayHeightDp,
+                )
+                shortDisplayEdgeDp >= MIN_TABLET_SHORT_EDGE_DP &&
+                    longDisplayEdgeDp >= MIN_WIDE_WINDOW_WIDTH_DP
+            }
+        }
+    }
+
+    /**
      * True when adaptive Material 3 Dark Mode (`isSystemInDarkTheme()`) should apply.
      * Wide tablet, unfolded/book foldable, and DeX/freeform windows follow system dark mode;
      * compact phone and closed foldable layouts remain light-only for visual consistency.

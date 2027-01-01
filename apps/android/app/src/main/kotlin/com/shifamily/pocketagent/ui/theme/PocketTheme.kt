@@ -1,5 +1,9 @@
 package com.shifamily.pocketagent.ui.theme
 
+import android.app.UiModeManager
+import android.content.Context
+import android.os.Build
+import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -12,6 +16,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -21,6 +26,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -129,6 +136,65 @@ val PocketDarkColorPalette = PocketColorPalette(
     HighlightBackground = Color(0xFF5C4B16),
 )
 
+/** High-contrast light palette honoring Android High Contrast Text & API 34+ Display Contrast (`PA-454`). */
+val PocketLightHighContrastPalette = PocketLightColorPalette.copy(
+    Elevated = Color(0xFFEEEEF2),
+    SidebarSurface = Color(0xFFF2F2F6),
+    SelectedRow = Color(0xFFD7D7E0),
+    Border = Color(0xFF9A9AA6),
+    BorderStrong = Color(0xFF595966),
+    Text = Color(0xFF000000),
+    TextDim = Color(0xFF4A4A52),
+    Accent = Color(0xFF0047CC),
+    Ok = Color(0xFF127A3B),
+    Warn = Color(0xFF8C5100),
+    Danger = Color(0xFFB71C1C),
+)
+
+/** High-contrast dark palette honoring Android High Contrast Text & API 34+ Display Contrast (`PA-454`). */
+val PocketDarkHighContrastPalette = PocketDarkColorPalette.copy(
+    Background = Color(0xFF08090C),
+    Elevated = Color(0xFF14171F),
+    SidebarSurface = Color(0xFF101319),
+    SelectedRow = Color(0xFF2D3546),
+    Border = Color(0xFF5A6376),
+    BorderStrong = Color(0xFF8A95AC),
+    Text = Color(0xFFFFFFFF),
+    TextDim = Color(0xFFC5CCD8),
+    Accent = Color(0xFF78B3FF),
+    Ok = Color(0xFF52E085),
+    Warn = Color(0xFFFFB840),
+    Danger = Color(0xFFFF6961),
+)
+
+/**
+ * Observes Android system high-contrast settings (`UiModeManager.contrast` on API 34+ and
+ * `Settings.Secure` high-text-contrast) so wide tablet chrome sharpens borders and secondary text.
+ */
+@Composable
+fun rememberHighContrastEnabled(): Boolean {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    return remember(context, configuration.uiMode, configuration.fontWeightAdjustment) {
+        val highTextContrast = try {
+            Settings.Secure.getInt(context.contentResolver, "high_text_contrast_enabled", 0) == 1
+        } catch (_: Exception) {
+            false
+        }
+        val uiContrastHigh = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            try {
+                val mgr = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+                (mgr?.contrast ?: 0f) >= 0.5f
+            } catch (_: Exception) {
+                false
+            }
+        } else {
+            false
+        }
+        highTextContrast || uiContrastHigh
+    }
+}
+
 val LocalPocketColors = staticCompositionLocalOf { PocketLightColorPalette }
 
 val PocketLightColorScheme = lightColorScheme(
@@ -178,10 +244,48 @@ val PocketDarkColorScheme = darkColorScheme(
 @Composable
 fun PocketAgentTheme(
     darkTheme: Boolean = false,
+    highContrast: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val palette = if (darkTheme) PocketDarkColorPalette else PocketLightColorPalette
-    val colorScheme = if (darkTheme) PocketDarkColorScheme else PocketLightColorScheme
+    val palette = when {
+        darkTheme && highContrast -> PocketDarkHighContrastPalette
+        darkTheme -> PocketDarkColorPalette
+        highContrast -> PocketLightHighContrastPalette
+        else -> PocketLightColorPalette
+    }
+    val colorScheme = if (darkTheme) {
+        if (highContrast) {
+            PocketDarkColorScheme.copy(
+                primary = palette.Accent,
+                background = palette.Background,
+                onBackground = palette.Text,
+                surface = palette.Background,
+                onSurface = palette.Text,
+                surfaceVariant = palette.Elevated,
+                onSurfaceVariant = palette.TextDim,
+                outline = palette.BorderStrong,
+                outlineVariant = palette.Border,
+                error = palette.Danger,
+            )
+        } else {
+            PocketDarkColorScheme
+        }
+    } else if (highContrast) {
+        PocketLightColorScheme.copy(
+            primary = palette.Accent,
+            background = palette.Background,
+            onBackground = palette.Text,
+            surface = palette.Background,
+            onSurface = palette.Text,
+            surfaceVariant = palette.Elevated,
+            onSurfaceVariant = palette.TextDim,
+            outline = palette.BorderStrong,
+            outlineVariant = palette.Border,
+            error = palette.Danger,
+        )
+    } else {
+        PocketLightColorScheme
+    }
     CompositionLocalProvider(LocalPocketColors provides palette) {
         MaterialTheme(
             colorScheme = colorScheme,

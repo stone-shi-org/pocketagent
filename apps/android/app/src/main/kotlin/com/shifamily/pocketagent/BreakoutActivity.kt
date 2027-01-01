@@ -703,7 +703,26 @@ private fun BreakoutShellScreen(
                 }
             }
 
-            HardwareKeyAction.ToggleWorkspaceInspector -> false
+            HardwareKeyAction.ToggleWorkspaceInspector,
+            HardwareKeyAction.ToggleSidebar,
+            HardwareKeyAction.NewTab,
+            HardwareKeyAction.CloseTab,
+            HardwareKeyAction.PreviousTab,
+            HardwareKeyAction.NextTab,
+            HardwareKeyAction.KeepTabOpen,
+            HardwareKeyAction.CloseOtherTabs,
+            HardwareKeyAction.NewCodingSession,
+            HardwareKeyAction.NewPocketAgentChat,
+            HardwareKeyAction.OpenQuickCapture,
+            HardwareKeyAction.OpenVoiceMode,
+            HardwareKeyAction.OpenMeetingRecorder,
+            HardwareKeyAction.OpenDiff,
+            HardwareKeyAction.OpenFiles,
+            HardwareKeyAction.OpenAttentionInbox,
+            HardwareKeyAction.OpenActivity,
+            HardwareKeyAction.OpenOpsConsole,
+            HardwareKeyAction.ToggleFullWeb,
+            -> false
         }
     }
 

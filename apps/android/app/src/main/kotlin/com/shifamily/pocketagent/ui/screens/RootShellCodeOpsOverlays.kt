@@ -39,6 +39,7 @@ import com.shifamily.pocketagent.core.DiffViewerAskAgentDeliveryOutcome
 import com.shifamily.pocketagent.core.DiffViewerAskAgentPayload
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerSessionTransport
+import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.DiffViewerStoreRegistry
 import com.shifamily.pocketagent.core.DismissApprovalBannerPayload
 import com.shifamily.pocketagent.core.ExternalDisplayScalingMetrics
@@ -111,6 +112,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.SessionRouteExtractor
 import com.shifamily.pocketagent.core.SessionTabSecurityBoundaryReason
+import com.shifamily.pocketagent.core.SessionTabStore
 import com.shifamily.pocketagent.core.SessionTabStoreRegistry
 import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.core.TerminalKeyEncoder
@@ -163,6 +165,7 @@ import com.shifamily.pocketagent.ui.notes.NativeNotesBrowserScreen
 import com.shifamily.pocketagent.ui.ops.NativeCiLogScreen
 import com.shifamily.pocketagent.ui.ops.NativeCronWebhooksScreen
 import com.shifamily.pocketagent.ui.search.NativeGlobalSearchScreen
+import com.shifamily.pocketagent.ui.tablet.TabletWideShellKeyCommand
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalTabletopNav
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroBar
 import com.shifamily.pocketagent.ui.terminal.TerminalMacroEditorSheet
@@ -203,6 +206,8 @@ internal class RootShellCodeOpsState {
     var showingGlobalSearch by mutableStateOf(false)
     var activeGlobalSearchTarget by mutableStateOf<FastPathTargetSelection?>(null)
     var primaryNativeTerminalFocused by mutableStateOf(false)
+    var primaryTextInputFocused by mutableStateOf(false)
+    var wideShellKeyCommand by mutableStateOf<TabletWideShellKeyCommand?>(null)
     var activePdfAnnotatorRequest by mutableStateOf<PdfAnnotatorOpenRequest?>(null)
     var activePdfAnnotatorFromBridge by mutableStateOf(false)
     var pendingPdfReplacementRequest by mutableStateOf<PdfAnnotatorOpenRequest?>(null)
@@ -236,6 +241,8 @@ internal class RootShellCodeOpsState {
         showingGlobalSearch = false
         activeGlobalSearchTarget = null
         primaryNativeTerminalFocused = false
+        primaryTextInputFocused = false
+        wideShellKeyCommand = null
         activePdfAnnotatorRequest = null
         activePdfAnnotatorFromBridge = false
         pendingPdfReplacementRequest = null
@@ -347,6 +354,8 @@ internal fun resolveWindowHardwareKeyFocusTarget(
     isPrimaryTerminalViewFocused: Boolean,
     inspectorHandle: WorkspaceInspectorWindowHandle?,
     isWebTerminalFocused: Boolean,
+    isWideTabletShellActive: Boolean = false,
+    isPrimaryTextInputFocused: Boolean = false,
 ): HardwareKeyFocusTarget {
     val selectedTarget = fastPathState.selectedTarget
     val hasPrimaryNativeTerminal = fastPathState.shouldShowNativeSurface &&
@@ -354,15 +363,21 @@ internal fun resolveWindowHardwareKeyFocusTarget(
         selectedTarget is FastPathTargetSelection.TerminalSession
     val inspectorState = inspectorHandle?.inspectorStore?.currentState
     val isInspectorOpen = inspectorState?.isInspectorOpen == true
-    val isInspectorTerminalTabActive = if (isInspectorOpen && selectedTarget != null) {
-        val splitContext = buildWorkspaceSplitContext(selectedTarget)
-        if (splitContext != null) {
-            WorkspaceSplitLayoutCalculator.resolveTab(
-                preferred = inspectorState.selectedTab,
-                available = splitContext.availableTabs,
-            ) == WorkspaceInspectorTab.TERMINAL
-        } else {
+    val isInspectorTerminalTabActive = if (isInspectorOpen) {
+        if (isWideTabletShellActive) {
             inspectorState.selectedTab == WorkspaceInspectorTab.TERMINAL
+        } else if (selectedTarget != null) {
+            val splitContext = buildWorkspaceSplitContext(selectedTarget)
+            if (splitContext != null) {
+                WorkspaceSplitLayoutCalculator.resolveTab(
+                    preferred = inspectorState.selectedTab,
+                    available = splitContext.availableTabs,
+                ) == WorkspaceInspectorTab.TERMINAL
+            } else {
+                inspectorState.selectedTab == WorkspaceInspectorTab.TERMINAL
+            }
+        } else {
+            false
         }
     } else {
         false
@@ -381,6 +396,7 @@ internal fun resolveWindowHardwareKeyFocusTarget(
         isPairedTerminalViewFocused = inspectorState?.isPairedTerminalFocused == true,
         isInspectorTextInputFocused = inspectorState?.isInspectorTextInputFocused == true,
         isWebTerminalFocused = isWebTerminalFocused,
+        isPrimaryTextInputFocused = isPrimaryTextInputFocused,
     )
 }
 
@@ -764,6 +780,10 @@ internal fun RootShellTabletopDeckSlot(
 internal fun RootShellNativeHomeSlot(
     activity: FragmentActivity,
     windowInstanceId: String,
+    usesSessionTabPool: Boolean,
+    tabStore: SessionTabStore?,
+    inspectorHandle: WorkspaceInspectorWindowHandle,
+    inspectorDiffStore: DiffViewerStore,
     services: RootShellOverlayServices,
     activeProfile: ServerProfile,
     fastPathState: FastPathRouterState,
@@ -791,36 +811,75 @@ internal fun RootShellNativeHomeSlot(
     tabletopNav: NativeTerminalTabletopNav? = null,
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
-    val inspectorHandle = remember(services.workspaceInspectorRegistry, windowInstanceId) {
-        services.workspaceInspectorRegistry.acquireHandle(windowInstanceId)
+    val pooledStore = if (usesSessionTabPool) tabStore else null
+    val selectedTarget = fastPathState.selectedTarget
+    val effectiveChatStore = remember(pooledStore, selectedTarget?.id, services.nativeChatStore) {
+        pooledStore?.resolveChatStore(selectedTarget, useTabPool = true) ?: services.nativeChatStore
     }
-    val inspectorDiffOwnerId = remember(windowInstanceId) { "inspector-diff-$windowInstanceId" }
-    val inspectorDiffStore = remember(services.diffViewerStoreRegistry, inspectorDiffOwnerId) {
-        services.diffViewerStoreRegistry.acquireStore(inspectorDiffOwnerId)
+    val effectiveTerminalStore = remember(pooledStore, selectedTarget?.id, services.nativeTerminalStore) {
+        pooledStore?.resolveTerminalStore(selectedTarget, useTabPool = true) ?: services.nativeTerminalStore
     }
-    DisposableEffect(services.workspaceInspectorRegistry, windowInstanceId, services.diffViewerStoreRegistry, inspectorDiffOwnerId) {
+    val effectiveNotesStore = remember(pooledStore, selectedTarget?.id, services.nativeNotesStore) {
+        pooledStore?.resolveNotesStore(selectedTarget, useTabPool = true) ?: services.nativeNotesStore
+    }
+    val effectiveAnnotationsStore = remember(pooledStore, selectedTarget?.id, services.nativeAnnotationsStore) {
+        pooledStore?.resolveAnnotationsStore(selectedTarget, useTabPool = true) ?: services.nativeAnnotationsStore
+    }
+    val effectiveDocWorkspacesStore = remember(pooledStore, selectedTarget?.id, services.nativeDocWorkspacesStore) {
+        pooledStore?.resolveDocWorkspacesStore(selectedTarget, useTabPool = true) ?: services.nativeDocWorkspacesStore
+    }
+
+    // Keep the shared window tab pool synchronized while a tablet or foldable operates in compact
+    // split-screen or folded posture so live streams, drafts, scroll positions, and PTY scrollback
+    // survive fold <-> unfold and split-screen resize transitions (`PA-454`).
+    LaunchedEffect(pooledStore, selectedTarget, isLocked) {
+        if (pooledStore != null && !isLocked && selectedTarget != null && pooledStore.activeTarget != selectedTarget) {
+            pooledStore.openPreview(selectedTarget)
+        }
+    }
+    DisposableEffect(pooledStore, effectiveChatStore) {
+        if (pooledStore != null) {
+            effectiveChatStore.onRequiresFullView = { route ->
+                services.fastPathRouter.handoffToWebView(WebViewHandoffReason.FULL_WEB_VIEW)
+                onOpenWebRoute(route, activeProfile)
+            }
+            effectiveChatStore.onApprovalHaptic = { style ->
+                onHaptic(style)
+            }
+        }
         onDispose {
-            services.workspaceInspectorRegistry.releaseHandle(windowInstanceId)
-            services.diffViewerStoreRegistry.releaseStore(inspectorDiffOwnerId)
+            if (pooledStore != null) {
+                effectiveChatStore.onRequiresFullView = null
+                effectiveChatStore.onApprovalHaptic = null
+            }
         }
     }
 
     NativeHomeScreen(
         activity = activity,
         homeStore = services.nativeHomeStore,
-        chatStore = services.nativeChatStore,
+        chatStore = effectiveChatStore,
         profile = activeProfile,
-        selectedTarget = fastPathState.selectedTarget,
+        selectedTarget = selectedTarget,
         layoutProfile = layoutProfile,
         isLocked = isLocked,
         audioFocusManager = services.audioFocusManager,
         onSelectTarget = { target: FastPathTargetSelection? ->
-            if (target == null || target.isNotesVault || target.isDocWorkspace || target.isTerminalSession) {
-                services.nativeChatStore.closeActiveTarget()
-            }
-            if (target == null || !target.isTerminalSession) {
-                services.codeOpsState.primaryNativeTerminalFocused = false
-                services.nativeTerminalStore.disconnectAndWipe()
+            if (pooledStore != null) {
+                if (target != null && !isLockedLiveProvider()) {
+                    pooledStore.openPreview(target)
+                }
+                if (target == null || !target.isTerminalSession) {
+                    services.codeOpsState.primaryNativeTerminalFocused = false
+                }
+            } else {
+                if (target == null || target.isNotesVault || target.isDocWorkspace || target.isTerminalSession) {
+                    services.nativeChatStore.closeActiveTarget()
+                }
+                if (target == null || !target.isTerminalSession) {
+                    services.codeOpsState.primaryNativeTerminalFocused = false
+                    services.nativeTerminalStore.disconnectAndWipe()
+                }
             }
             services.fastPathRouter.selectNativeTarget(target)
         },
@@ -865,11 +924,11 @@ internal fun RootShellNativeHomeSlot(
                 onStartLiveTextForComposer(LiveTextScanRequest(requestId = "fastpath-ocr-${UUID.randomUUID()}"))
             }
         },
-        notesStore = services.nativeNotesStore,
+        notesStore = effectiveNotesStore,
         notesTreePreferences = services.nativeNotesTreePreferences,
         noteEditorStore = services.nativeNoteEditorStore,
-        annotationsStore = services.nativeAnnotationsStore,
-        docWorkspacesStore = services.nativeDocWorkspacesStore,
+        annotationsStore = effectiveAnnotationsStore,
+        docWorkspacesStore = effectiveDocWorkspacesStore,
         quickLookTempStaging = services.quickLookTempStaging,
         cookieHeaderProvider = { origin ->
             services.sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
@@ -902,9 +961,10 @@ internal fun RootShellNativeHomeSlot(
                 promptText = promptText,
                 hostId = hId,
                 isLockedLiveProvider = isLockedLiveProvider,
+                windowInstanceId = if (pooledStore != null) windowInstanceId else null,
             )
         },
-        terminalStore = services.nativeTerminalStore,
+        terminalStore = effectiveTerminalStore,
         missionControlStore = services.nativeMissionControlStore,
         usageStore = services.nativeUsageStore,
         isShowingMissionControl = fastPathState.isShowingMissionControl,
@@ -996,12 +1056,12 @@ internal fun RootShellNativeHomeSlot(
                 isLocked = isLockedLiveProvider(),
                 activeProfile = activeProfile,
                 fastPathRouter = services.fastPathRouter,
-                nativeChatStore = services.nativeChatStore,
+                nativeChatStore = effectiveChatStore,
                 nativeHomeStore = services.nativeHomeStore,
                 controller = controller,
                 payload = payload,
                 unavailableMessage = "Open the matching coding session or terminal to pre-fill Ask Agent.",
-                nativeTerminalStore = services.nativeTerminalStore,
+                nativeTerminalStore = effectiveTerminalStore,
             )
         },
         onOpenWorktreeManager = { hId, focusedCwd ->
@@ -1034,6 +1094,31 @@ internal fun RootShellNativeHomeSlot(
         },
         onPrimaryTerminalFocusChanged = { focused ->
             services.codeOpsState.primaryNativeTerminalFocused = focused
+        },
+        isManagedByTabPool = pooledStore != null,
+        scrollMemory = if (pooledStore != null) services.chatScrollMemory else null,
+        shouldKeepChatStreamOnDisappear = if (pooledStore != null) {
+            { tabId ->
+                pooledStore.currentState.isConnected(tabId) &&
+                    !isLockedLiveProvider() &&
+                    services.fastPathRouter.currentState.shouldShowNativeSurface
+            }
+        } else {
+            null
+        },
+        shouldKeepTerminalConnectionOnDisappear = if (pooledStore != null) {
+            { tabId ->
+                pooledStore.currentState.isConnected(tabId) &&
+                    !isLockedLiveProvider() &&
+                    services.fastPathRouter.currentState.shouldShowNativeSurface
+            }
+        } else {
+            null
+        },
+        onChatDraftDidBecomeNonEmpty = if (pooledStore != null) {
+            { tabId -> pooledStore.pinPreviewTab(tabId) }
+        } else {
+            null
         },
         onHaptic = onHaptic,
         modifier = Modifier.fillMaxSize(),
@@ -1307,6 +1392,7 @@ internal fun RootShellSecondaryOverlays(
     }
 
     if (activeProfile != null && !isLocked) {
+        val activeWindowTabStore = services.sessionTabStoreRegistry.getStore(windowInstanceId)
         RootShellCodeOpsOverlays(
             windowInstanceId = windowInstanceId,
             activeProfile = activeProfile,
@@ -1322,8 +1408,8 @@ internal fun RootShellSecondaryOverlays(
             nativeOpsConsoleStore = services.nativeOpsConsoleStore,
             fastPathRouter = services.fastPathRouter,
             nativeHomeStore = services.nativeHomeStore,
-            nativeChatStore = services.nativeChatStore,
-            nativeTerminalStore = services.nativeTerminalStore,
+            nativeChatStore = activeWindowTabStore?.activeChatStore ?: services.nativeChatStore,
+            nativeTerminalStore = activeWindowTabStore?.activeTerminalStore ?: services.nativeTerminalStore,
             controller = controller,
             quickLookTempStaging = services.quickLookTempStaging,
             sessionCookieMirror = services.sessionCookieMirror,
@@ -1843,12 +1929,18 @@ private fun RootShellGlobalSearchScreenOverlay(
                     return@NativeGlobalSearchScreen
                 }
                 services.nativeNotesStore.bumpOpenNoteRequestNonce()
+                val windowTabStore = services.sessionTabStoreRegistry.getStore(windowInstanceId)
+                windowTabStore?.notesStore(target.id)?.bumpOpenNoteRequestNonce()
                 services.codeOpsState.showingGlobalSearch = false
                 services.nativeGlobalSearchStore.clearAll()
                 if (fastPathState.isFastPathEnabled) {
                     services.codeOpsState.activeGlobalSearchTarget = null
-                    services.nativeChatStore.closeActiveTarget()
-                    services.nativeTerminalStore.disconnectAndWipe()
+                    if (windowTabStore == null) {
+                        services.nativeChatStore.closeActiveTarget()
+                        services.nativeTerminalStore.disconnectAndWipe()
+                    } else {
+                        windowTabStore.openPermanent(target)
+                    }
                     services.fastPathRouter.returnToNativeHome()
                     services.fastPathRouter.selectNativeTarget(target)
                 } else {
@@ -2003,7 +2095,10 @@ private fun RootShellMissionControlOverlays(
             onOpenSession = { target ->
                 services.codeOpsState.activeWorktreeManagerRequest = null
                 if (!isLockedLiveProvider()) {
-                    if (target.isTerminalSession) {
+                    val windowTabStore = services.sessionTabStoreRegistry.getStore(windowInstanceId)
+                    if (windowTabStore != null) {
+                        windowTabStore.openPermanent(target)
+                    } else if (target.isTerminalSession) {
                         services.nativeChatStore.closeActiveTarget()
                     } else {
                         services.nativeTerminalStore.disconnectAndWipe()
@@ -2014,14 +2109,23 @@ private fun RootShellMissionControlOverlays(
             onCreatedAndLaunched = { result ->
                 services.codeOpsState.activeWorktreeManagerRequest = null
                 if (isLockedLiveProvider()) return@NativeWorktreeManagerScreen
+                val windowTabStore = services.sessionTabStoreRegistry.getStore(windowInstanceId)
                 when (val dest = result.destination(useNativeTerminal = fastPathState.shouldUseNativeTerminal)) {
                     is NativeSessionLaunchDestination.NativeChat -> {
-                        services.nativeTerminalStore.disconnectAndWipe()
+                        if (windowTabStore != null) {
+                            windowTabStore.openPermanent(dest.target)
+                        } else {
+                            services.nativeTerminalStore.disconnectAndWipe()
+                        }
                         services.fastPathRouter.selectNativeTarget(dest.target)
                     }
 
                     is NativeSessionLaunchDestination.NativeTerminal -> {
-                        services.nativeChatStore.closeActiveTarget()
+                        if (windowTabStore != null) {
+                            windowTabStore.openPermanent(dest.target)
+                        } else {
+                            services.nativeChatStore.closeActiveTarget()
+                        }
                         services.fastPathRouter.selectNativeTarget(dest.target)
                     }
 

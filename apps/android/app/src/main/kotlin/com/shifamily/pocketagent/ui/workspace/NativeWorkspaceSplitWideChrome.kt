@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -70,6 +71,7 @@ import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.WorkspaceInspectorTab
 import com.shifamily.pocketagent.core.WorkspaceSplitLayoutCalculator
 import com.shifamily.pocketagent.core.WorkspaceSplitLayoutCalculator.InspectorWidthAdjustmentDirection
+import com.shifamily.pocketagent.ui.chrome.DesktopTooltipBox
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlin.math.roundToInt
@@ -131,109 +133,122 @@ internal fun WideTabletSplitDividerOverlay(
         else -> colors.BorderStrong
     }
 
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = modifier
-            .width(TabletWideLayoutPolicy.INSPECTOR_DIVIDER_HIT_WIDTH_DP.dp)
-            .fillMaxHeight()
-            .then(
-                if (isInteractive) {
-                    Modifier
-                        .hoverable(interactionSource = interactionSource, enabled = true)
-                        .pointerHoverIcon(horizontalResizeIcon)
-                        .pointerInput(totalWidthDp, dividerLayoutWidthDp, isLocked) {
-                            detectTapGestures(
-                                onDoubleTap = {
-                                    dragStartRatio = null
-                                    isDragging = false
-                                    onDraggingChanged(false)
-                                    onResetRatio()
-                                },
-                            )
-                        }
-                        .pointerInput(totalWidthDp, dividerLayoutWidthDp, isLocked) {
-                            detectHorizontalDragGestures(
-                                onDragStart = {
-                                    dragStartRatio = currentRatioProvider()
-                                    cumulativeDxPx = 0.0
-                                    isDragging = true
-                                    onDraggingChanged(true)
-                                },
-                                onHorizontalDrag = { change, dragAmount ->
-                                    change.consume()
-                                    val start = dragStartRatio ?: currentRatioProvider().also { dragStartRatio = it }
-                                    cumulativeDxPx += dragAmount
-                                    val next = WorkspaceSplitLayoutCalculator.updatedRatio(
-                                        startingRatio = start,
-                                        dragTranslationXDp = cumulativeDxPx / density.density,
-                                        totalWidthDp = totalWidthDp,
-                                        dividerWidthDp = dividerLayoutWidthDp,
-                                    )
-                                    onRatioChanged(next, false)
-                                },
-                                onDragEnd = {
-                                    val start = dragStartRatio
-                                    if (start != null) {
-                                        val finalRatio = WorkspaceSplitLayoutCalculator.updatedRatio(
+    val dividerBody: @Composable (Modifier) -> Unit = { boxModifier ->
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = boxModifier
+                .width(TabletWideLayoutPolicy.INSPECTOR_DIVIDER_HIT_WIDTH_DP.dp)
+                .fillMaxHeight()
+                .then(
+                    if (isInteractive) {
+                        Modifier
+                            .hoverable(interactionSource = interactionSource, enabled = true)
+                            .pointerHoverIcon(horizontalResizeIcon)
+                            .pointerInput(totalWidthDp, dividerLayoutWidthDp, isLocked) {
+                                detectTapGestures(
+                                    onDoubleTap = {
+                                        dragStartRatio = null
+                                        isDragging = false
+                                        onDraggingChanged(false)
+                                        onResetRatio()
+                                    },
+                                )
+                            }
+                            .pointerInput(totalWidthDp, dividerLayoutWidthDp, isLocked) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = {
+                                        dragStartRatio = currentRatioProvider()
+                                        cumulativeDxPx = 0.0
+                                        isDragging = true
+                                        onDraggingChanged(true)
+                                    },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        change.consume()
+                                        val start = dragStartRatio ?: currentRatioProvider().also { dragStartRatio = it }
+                                        cumulativeDxPx += dragAmount
+                                        val next = WorkspaceSplitLayoutCalculator.updatedRatio(
                                             startingRatio = start,
                                             dragTranslationXDp = cumulativeDxPx / density.density,
                                             totalWidthDp = totalWidthDp,
                                             dividerWidthDp = dividerLayoutWidthDp,
                                         )
-                                        onRatioChanged(finalRatio, true)
-                                    }
-                                    dragStartRatio = null
-                                    cumulativeDxPx = 0.0
-                                    isDragging = false
-                                    onDraggingChanged(false)
-                                },
-                                onDragCancel = {
-                                    dragStartRatio = null
-                                    cumulativeDxPx = 0.0
-                                    isDragging = false
-                                    onDraggingChanged(false)
-                                },
-                            )
-                        }
-                } else {
-                    Modifier
-                },
-            )
-            .semantics {
-                contentDescription = if (hingeAligned) "Foldable hinge divider" else "Inspector width"
-                stateDescription = "${inspectorWidthDp.roundToInt()} dp"
-                if (isInteractive) {
-                    customActions = listOf(
-                        CustomAccessibilityAction("Widen Inspector") {
-                            onAdjustWidth(InspectorWidthAdjustmentDirection.WIDEN_INSPECTOR)
-                            true
-                        },
-                        CustomAccessibilityAction("Narrow Inspector") {
-                            onAdjustWidth(InspectorWidthAdjustmentDirection.NARROW_INSPECTOR)
-                            true
-                        },
-                        CustomAccessibilityAction("Reset Inspector Width") {
-                            onResetRatio()
-                            true
-                        },
-                    )
+                                        onRatioChanged(next, false)
+                                    },
+                                    onDragEnd = {
+                                        val start = dragStartRatio
+                                        if (start != null) {
+                                            val finalRatio = WorkspaceSplitLayoutCalculator.updatedRatio(
+                                                startingRatio = start,
+                                                dragTranslationXDp = cumulativeDxPx / density.density,
+                                                totalWidthDp = totalWidthDp,
+                                                dividerWidthDp = dividerLayoutWidthDp,
+                                            )
+                                            onRatioChanged(finalRatio, true)
+                                        }
+                                        dragStartRatio = null
+                                        cumulativeDxPx = 0.0
+                                        isDragging = false
+                                        onDraggingChanged(false)
+                                    },
+                                    onDragCancel = {
+                                        dragStartRatio = null
+                                        cumulativeDxPx = 0.0
+                                        isDragging = false
+                                        onDraggingChanged(false)
+                                    },
+                                )
+                            }
+                    } else {
+                        Modifier
+                    },
+                )
+                .semantics {
+                    contentDescription = if (hingeAligned) "Foldable hinge divider" else "Inspector width"
+                    stateDescription = "${inspectorWidthDp.roundToInt()} dp"
+                    if (isInteractive) {
+                        customActions = listOf(
+                            CustomAccessibilityAction("Widen Inspector") {
+                                onAdjustWidth(InspectorWidthAdjustmentDirection.WIDEN_INSPECTOR)
+                                true
+                            },
+                            CustomAccessibilityAction("Narrow Inspector") {
+                                onAdjustWidth(InspectorWidthAdjustmentDirection.NARROW_INSPECTOR)
+                                true
+                            },
+                            CustomAccessibilityAction("Reset Inspector Width") {
+                                onResetRatio()
+                                true
+                            },
+                        )
+                    }
                 }
-            }
-            .testTag("workspaceSplit.divider"),
-    ) {
-        Box(
-            modifier = Modifier
-                .width(TabletWideLayoutPolicy.INSPECTOR_DIVIDER_VISUAL_WIDTH_DP.dp)
-                .fillMaxHeight()
-                .background(seamColor),
-        )
-        Box(
-            modifier = Modifier
-                .width(if (isActive && !hingeAligned) 4.5.dp else 4.dp)
-                .height(if (isActive && !hingeAligned) 44.dp else 36.dp)
-                .clip(CircleShape)
-                .background(gripColor),
-        )
+                .testTag("workspaceSplit.divider"),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(TabletWideLayoutPolicy.INSPECTOR_DIVIDER_VISUAL_WIDTH_DP.dp)
+                    .fillMaxHeight()
+                    .background(seamColor),
+            )
+            Box(
+                modifier = Modifier
+                    .width(if (isActive && !hingeAligned) 4.5.dp else 4.dp)
+                    .height(if (isActive && !hingeAligned) 44.dp else 36.dp)
+                    .clip(CircleShape)
+                    .background(gripColor),
+            )
+        }
+    }
+
+    if (isInteractive) {
+        DesktopTooltipBox(
+            tooltipText = "Drag to resize · Double-tap to reset",
+            modifier = modifier,
+        ) {
+            dividerBody(Modifier)
+        }
+    } else {
+        dividerBody(modifier)
     }
 }
 
@@ -297,72 +312,97 @@ internal fun WideTabletInspectorHeaderBar(
 
             if (!cwd.isNullOrBlank()) {
                 val worktreesAllowed = AppLockPolicy.allowsWorktreeManagerPresentation(isLocked = isLocked)
-                TextButton(
-                    onClick = {
-                        if (worktreesAllowed) {
-                            onHaptic(NativeHapticStyle.LIGHT)
-                            onOpenWorktrees()
-                        }
-                    },
-                    enabled = worktreesAllowed,
-                    modifier = Modifier
-                        .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                        .testTag("workspaceSplit.worktreesButton")
-                        .semantics { contentDescription = "Manage Git Worktrees" },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AccountTree,
-                        contentDescription = null,
-                        tint = colors.TextDim,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "Worktrees",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = colors.TextDim,
-                        maxLines = 1,
-                    )
+                DesktopTooltipBox(tooltipText = "Manage Git Worktrees") {
+                    TextButton(
+                        onClick = {
+                            if (worktreesAllowed) {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                onOpenWorktrees()
+                            }
+                        },
+                        enabled = worktreesAllowed,
+                        modifier = Modifier
+                            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(10.dp),
+                                isDarkSurface = colors.isDark,
+                                enabled = worktreesAllowed,
+                            )
+                            .testTag("workspaceSplit.worktreesButton")
+                            .semantics { contentDescription = "Manage Git Worktrees" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountTree,
+                            contentDescription = null,
+                            tint = colors.TextDim,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "Worktrees",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.TextDim,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
 
             Spacer(Modifier.weight(1f))
 
             if (isSheet) {
-                TextButton(
-                    onClick = {
-                        onHaptic(NativeHapticStyle.LIGHT)
-                        onClose()
-                    },
-                    modifier = Modifier
-                        .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                        .testTag("workspaceSplit.closeButton")
-                        .semantics { contentDescription = "Close Inspector sheet" },
+                DesktopTooltipBox(
+                    tooltipText = "Close Inspector",
+                    shortcutHint = "Ctrl+Alt+I",
                 ) {
-                    Text(
-                        text = "Done",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.Accent,
-                    )
+                    TextButton(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onClose()
+                        },
+                        modifier = Modifier
+                            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(10.dp),
+                                isDarkSurface = colors.isDark,
+                            )
+                            .testTag("workspaceSplit.closeButton")
+                            .semantics { contentDescription = "Close Inspector sheet" },
+                    ) {
+                        Text(
+                            text = "Done",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.Accent,
+                        )
+                    }
                 }
             } else {
-                IconButton(
-                    onClick = {
-                        onHaptic(NativeHapticStyle.SELECTION)
-                        onClose()
-                    },
-                    modifier = Modifier
-                        .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                        .testTag("workspaceSplit.closeButton")
-                        .semantics { contentDescription = "Hide Inspector" },
+                DesktopTooltipBox(
+                    tooltipText = "Hide Inspector",
+                    shortcutHint = "Ctrl+Alt+I",
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
-                        contentDescription = "Hide Inspector",
-                        tint = colors.Accent,
-                        modifier = Modifier.size(20.dp),
-                    )
+                    IconButton(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.SELECTION)
+                            onClose()
+                        },
+                        modifier = Modifier
+                            .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .pocketHoverAndFocusRing(
+                                shape = CircleShape,
+                                isDarkSurface = colors.isDark,
+                            )
+                            .testTag("workspaceSplit.closeButton")
+                            .semantics { contentDescription = "Hide Inspector" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
+                            contentDescription = "Hide Inspector",
+                            tint = colors.Accent,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
         }
@@ -380,6 +420,7 @@ internal fun WideTabletInspectorHeaderBar(
             Row(
                 modifier = Modifier
                     .horizontalScroll(tabScrollState)
+                    .selectableGroup()
                     .padding(3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -387,41 +428,51 @@ internal fun WideTabletInspectorHeaderBar(
                 availableTabs.forEach { tab ->
                     val isSelected = tab == effectiveTab
                     val pillShape = RoundedCornerShape(999.dp)
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                            .clip(pillShape)
-                            .background(
-                                color = if (isSelected) colors.Background else Color.Transparent,
-                                shape = pillShape,
-                            )
-                            .pocketHoverAndFocusRing(
-                                shape = pillShape,
-                                isDarkSurface = colors.isDark,
-                                enabled = !isLocked,
-                            )
-                            .clickable(enabled = !isLocked, role = Role.Tab) {
-                                onHaptic(NativeHapticStyle.SELECTION)
-                                onSelectTab(tab)
-                            }
-                            .onGloballyPositioned { coords ->
-                                tabOffsets[tab] = coords.positionInParent().x.roundToInt()
-                            }
-                            .padding(horizontal = 14.dp)
-                            .testTag("workspaceSplit.tab.${tab.wireValue}")
-                            .semantics(mergeDescendants = true) {
-                                contentDescription = tab.wideTitle
-                                selected = isSelected
-                            },
+                    val shortcutHint = when (tab) {
+                        WorkspaceInspectorTab.DIFF -> "Ctrl+Shift+D"
+                        WorkspaceInspectorTab.CODE -> "Ctrl+Shift+O"
+                        else -> null
+                    }
+                    DesktopTooltipBox(
+                        tooltipText = tab.wideTitle,
+                        shortcutHint = shortcutHint,
                     ) {
-                        Text(
-                            text = tab.wideTitle,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (isSelected) colors.Text else colors.TextDim,
-                            maxLines = 1,
-                        )
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                                .clip(pillShape)
+                                .background(
+                                    color = if (isSelected) colors.Background else Color.Transparent,
+                                    shape = pillShape,
+                                )
+                                .pocketHoverAndFocusRing(
+                                    shape = pillShape,
+                                    isDarkSurface = colors.isDark,
+                                    enabled = !isLocked,
+                                )
+                                .clickable(enabled = !isLocked, role = Role.Tab) {
+                                    onHaptic(NativeHapticStyle.SELECTION)
+                                    onSelectTab(tab)
+                                }
+                                .onGloballyPositioned { coords ->
+                                    tabOffsets[tab] = coords.positionInParent().x.roundToInt()
+                                }
+                                .padding(horizontal = 14.dp)
+                                .testTag("workspaceSplit.tab.${tab.wireValue}")
+                                .semantics(mergeDescendants = true) {
+                                    contentDescription = tab.wideTitle
+                                    selected = isSelected
+                                },
+                        ) {
+                            Text(
+                                text = tab.wideTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isSelected) colors.Text else colors.TextDim,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
             }

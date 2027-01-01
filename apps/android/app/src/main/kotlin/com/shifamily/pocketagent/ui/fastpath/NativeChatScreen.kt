@@ -336,7 +336,7 @@ fun NativeChatScreen(
         }
     }
 
-    LaunchedEffect(target.id, profile.id, isLocked, isManagedByTabPool) {
+    LaunchedEffect(chatStore, target.id, profile.id, isLocked, isManagedByTabPool) {
         if (!isLocked) {
             val reattachedWarm = isManagedByTabPool && chatStore.reattachViewIfWarm(target = target, profile = profile)
             if (!reattachedWarm) {
@@ -345,7 +345,7 @@ fun NativeChatScreen(
         }
     }
 
-    DisposableEffect(target.id) {
+    DisposableEffect(chatStore, target.id) {
         onDispose {
             speechRecognizer.dispose()
             wipePendingCameraTemp()

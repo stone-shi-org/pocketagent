@@ -69,6 +69,7 @@ import com.shifamily.pocketagent.core.SidebarUsageLine
 import com.shifamily.pocketagent.core.SidebarUsageLineBuilder
 import com.shifamily.pocketagent.core.SidebarUsageMeterTone
 import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
+import com.shifamily.pocketagent.ui.chrome.DesktopTooltipBox
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
@@ -196,71 +197,73 @@ private fun TabletSidebarUsageLineRow(
             .background(colors.SidebarSurface),
     ) {
         HorizontalDivider(color = colors.Border)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                .pocketHoverAndFocusRing(
-                    shape = RoundedCornerShape(0.dp),
-                    isDarkSurface = colors.isDark,
-                )
-                .clickable(role = Role.Button, onClick = onClick)
-                .padding(horizontal = 14.dp, vertical = 10.dp)
-                .testTag("tabletWide.sidebar.usageLine")
-                .semantics(mergeDescendants = true) {
-                    contentDescription = line.accessibilityLabel
-                },
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = line.providerDisplayName,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = textColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Spacer(Modifier.size(6.dp))
-                Text(
-                    text = "${line.roundedPercent}%",
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = textColor,
-                    maxLines = 1,
-                )
-            }
-
-            Box(
+        DesktopTooltipBox(tooltipText = "View Usage & Today's Cost") {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(trackColor),
+                    .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                    .pocketHoverAndFocusRing(
+                        shape = RoundedCornerShape(0.dp),
+                        isDarkSurface = colors.isDark,
+                    )
+                    .clickable(role = Role.Button, onClick = onClick)
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .testTag("tabletWide.sidebar.usageLine")
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = line.accessibilityLabel
+                    },
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (animatedFraction > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(fraction = animatedFraction.coerceIn(0.02f, 1f))
-                            .height(4.dp)
-                            .clip(CircleShape)
-                            .background(barColor),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = line.providerDisplayName,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = textColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    Spacer(Modifier.size(6.dp))
+                    Text(
+                        text = "${line.roundedPercent}%",
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = textColor,
+                        maxLines = 1,
                     )
                 }
-            }
 
-            val resetText = line.resetText
-            if (isWarn && !resetText.isNullOrBlank()) {
-                Text(
-                    text = resetText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.Warn,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(trackColor),
+                ) {
+                    if (animatedFraction > 0f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(fraction = animatedFraction.coerceIn(0.02f, 1f))
+                                .height(4.dp)
+                                .clip(CircleShape)
+                                .background(barColor),
+                        )
+                    }
+                }
+
+                val resetText = line.resetText
+                if (isWarn && !resetText.isNullOrBlank()) {
+                    Text(
+                        text = resetText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.Warn,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -349,38 +352,49 @@ private fun TabletUsageDetailSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    IconButton(
-                        onClick = {
-                            if (!isLocked) {
-                                onHaptic(NativeHapticStyle.LIGHT)
-                                scope.launch {
-                                    usageStore.refresh(profile = profile, knownHosts = knownHosts)
+                    DesktopTooltipBox(tooltipText = "Refresh Usage") {
+                        IconButton(
+                            onClick = {
+                                if (!isLocked) {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    scope.launch {
+                                        usageStore.refresh(profile = profile, knownHosts = knownHosts)
+                                    }
                                 }
+                            },
+                            enabled = !isLocked && !usageState.isLoading,
+                            modifier = Modifier
+                                .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                                .pocketHoverAndFocusRing(
+                                    shape = CircleShape,
+                                    isDarkSurface = colors.isDark,
+                                    enabled = !isLocked && !usageState.isLoading,
+                                )
+                                .testTag("tabletWide.usageSheet.refreshButton"),
+                        ) {
+                            if (usageState.isLoading) {
+                                CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    color = colors.Accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = "Refresh Usage",
+                                    tint = colors.Text,
+                                )
                             }
-                        },
-                        enabled = !isLocked && !usageState.isLoading,
-                        modifier = Modifier
-                            .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                            .testTag("tabletWide.usageSheet.refreshButton"),
-                    ) {
-                        if (usageState.isLoading) {
-                            CircularProgressIndicator(
-                                strokeWidth = 2.dp,
-                                color = colors.Accent,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Refresh,
-                                contentDescription = "Refresh Usage",
-                                tint = colors.Text,
-                            )
                         }
                     }
                     TextButton(
                         onClick = onDismiss,
                         modifier = Modifier
                             .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(10.dp),
+                                isDarkSurface = colors.isDark,
+                            )
                             .testTag("tabletWide.usageSheet.doneButton"),
                     ) {
                         Text("Done", fontWeight = FontWeight.SemiBold, color = colors.Accent)

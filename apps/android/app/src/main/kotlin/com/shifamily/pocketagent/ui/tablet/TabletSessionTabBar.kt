@@ -62,6 +62,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -88,6 +89,7 @@ import com.shifamily.pocketagent.core.TabFrameBounds
 import com.shifamily.pocketagent.core.TabReorderDragState
 import com.shifamily.pocketagent.core.TabUnsavedNoteSnapshot
 import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
+import com.shifamily.pocketagent.ui.chrome.DesktopTooltipBox
 import com.shifamily.pocketagent.ui.chrome.pocketSecondaryClick
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
@@ -191,15 +193,15 @@ fun TabletSessionTabBar(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .height(TabletWideLayoutPolicy.TAB_BAR_HEIGHT_DP.dp)
+            .heightIn(min = TabletWideLayoutPolicy.TAB_BAR_HEIGHT_DP.dp)
             .background(colors.Background)
             .testTag("tabletWide.sessionTabBar")
             .semantics { contentDescription = "Open tabs" },
     ) {
         BoxWithConstraints(
             modifier = Modifier
-                .weight(1f)
                 .fillMaxWidth()
+                .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                 .padding(horizontal = 12.dp, vertical = 2.dp),
         ) {
             val useEqualDistribution = tabs.size <= 3 && maxWidth >= 360.dp
@@ -225,16 +227,21 @@ fun TabletSessionTabBar(
                 shape = RoundedCornerShape(999.dp),
                 color = trackBg,
                 border = BorderStroke(0.75.dp, trackBorder),
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp),
             ) {
                 val rowModifier = if (useEqualDistribution) {
                     Modifier
-                        .fillMaxSize()
+                        .fillMaxWidth()
+                        .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .selectableGroup()
                         .padding(2.dp)
                 } else {
                     Modifier
-                        .fillMaxHeight()
+                        .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                         .horizontalScroll(scrollState)
+                        .selectableGroup()
                         .padding(2.dp)
                 }
 
@@ -303,11 +310,11 @@ fun TabletSessionTabBar(
                                 if (isDragging) {
                                     Modifier
                                         .zIndex(2f)
-                                        .scale(1.02f)
+                                        .scale(if (reducedMotion) 1f else 1.02f)
                                         .alpha(0.92f)
                                         .offset {
                                             IntOffset(
-                                                x = dragState.dragTranslationX.roundToInt(),
+                                                x = if (reducedMotion) 0 else dragState.dragTranslationX.roundToInt(),
                                                 y = 0,
                                             )
                                         }
@@ -478,157 +485,179 @@ private fun TabletSessionTabPill(
         )
     }
 
-    Box(
-        modifier = modifier
-            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-            .clip(pillShape)
-            .background(pillBg, pillShape)
-            .then(
-                if (pillBorder != Color.Transparent) {
-                    Modifier.border(0.75.dp, pillBorder, pillShape)
-                } else {
-                    Modifier
-                },
-            )
-            .hoverable(interactionSource = interactionSource, enabled = !isLocked)
-            .pocketHoverAndFocusRing(
-                shape = pillShape,
-                isDarkSurface = colors.isDark,
-                enabled = !isLocked,
-            )
-            .pocketSecondaryClick(enabled = !isLocked) { menuExpanded = true }
-            .testTag("tabletWide.sessionTabBar.tab.${tab.id}"),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    val tooltipText = remember(title, hostLabel, tab.isPreview, isDirty) {
+        buildString {
+            if (!hostLabel.isNullOrBlank()) append("$hostLabel · ")
+            append(title)
+            if (tab.isPreview) append(" (Preview — double-tap to keep open)")
+            if (isDirty) append(" · Unsaved edits")
+        }
+    }
+
+    DesktopTooltipBox(tooltipText = tooltipText) {
+        Box(
+            modifier = modifier
+                .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                .clip(pillShape)
+                .background(pillBg, pillShape)
+                .then(
+                    if (pillBorder != Color.Transparent) {
+                        Modifier.border(0.75.dp, pillBorder, pillShape)
+                    } else {
+                        Modifier
+                    },
+                )
+                .hoverable(interactionSource = interactionSource, enabled = !isLocked)
+                .pocketHoverAndFocusRing(
+                    shape = pillShape,
+                    isDarkSurface = colors.isDark,
+                    enabled = !isLocked,
+                )
+                .pocketSecondaryClick(enabled = !isLocked) { menuExpanded = true }
+                .testTag("tabletWide.sessionTabBar.tab.${tab.id}"),
         ) {
             Row(
                 modifier = Modifier
-                    .weight(1f)
-                    .fillMaxHeight()
-                    .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                    .combinedClickable(
-                        enabled = !isLocked,
-                        role = Role.Tab,
-                        onClick = onSelect,
-                        onDoubleClick = onDoubleTapPin,
-                        onLongClick = { menuExpanded = true },
-                    )
-                    .padding(start = 12.dp, end = if (showCloseButton) 2.dp else 12.dp)
-                    .semantics(mergeDescendants = true) {
-                        contentDescription = a11yLabel
-                        selected = isActive
-                        stateDescription = "Tab ${index + 1} of $totalCount"
-                        val actions = mutableListOf<CustomAccessibilityAction>()
-                        if (onMoveLeft != null) {
-                            actions.add(CustomAccessibilityAction("Move Tab Left") { onMoveLeft(); true })
-                        }
-                        if (onMoveRight != null) {
-                            actions.add(CustomAccessibilityAction("Move Tab Right") { onMoveRight(); true })
-                        }
-                        if (tab.isPreview) {
-                            actions.add(CustomAccessibilityAction("Keep Tab Open") { onPin(); true })
-                        }
-                        if (actions.isNotEmpty()) {
-                            customActions = actions
-                        }
-                    },
+                    .fillMaxWidth()
+                    .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                TabletSidebarTrailingDotView(dot)
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .combinedClickable(
+                            enabled = !isLocked,
+                            role = Role.Tab,
+                            onClick = onSelect,
+                            onDoubleClick = onDoubleTapPin,
+                            onLongClick = { menuExpanded = true },
+                        )
+                        .padding(start = 12.dp, end = if (showCloseButton) 2.dp else 12.dp)
+                        .semantics(mergeDescendants = true) {
+                            contentDescription = a11yLabel
+                            selected = isActive
+                            stateDescription = "Tab ${index + 1} of $totalCount"
+                            val actions = mutableListOf<CustomAccessibilityAction>()
+                            if (onMoveLeft != null) {
+                                actions.add(CustomAccessibilityAction("Move Tab Left") { onMoveLeft(); true })
+                            }
+                            if (onMoveRight != null) {
+                                actions.add(CustomAccessibilityAction("Move Tab Right") { onMoveRight(); true })
+                            }
+                            if (tab.isPreview) {
+                                actions.add(CustomAccessibilityAction("Keep Tab Open") { onPin(); true })
+                            }
+                            actions.add(CustomAccessibilityAction("Close Tab") { onClose(); true })
+                            if (totalCount >= 2) {
+                                actions.add(CustomAccessibilityAction("Close Other Tabs") { onCloseOthers(); true })
+                            }
+                            customActions = actions
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    TabletSidebarTrailingDotView(dot)
 
-                if (!hostLabel.isNullOrBlank()) {
+                    if (!hostLabel.isNullOrBlank()) {
+                        Text(
+                            text = hostLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.TextDim,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+
                     Text(
-                        text = hostLabel,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.TextDim,
+                        text = title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
+                        fontStyle = if (tab.isPreview) FontStyle.Italic else FontStyle.Normal,
+                        color = if (isActive) colors.Text else colors.TextDim,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                 }
 
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
-                    fontStyle = if (tab.isPreview) FontStyle.Italic else FontStyle.Normal,
-                    color = if (isActive) colors.Text else colors.TextDim,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-            }
-
-            if (showCloseButton) {
-                IconButton(
-                    onClick = onClose,
-                    enabled = !isLocked,
-                    modifier = Modifier
-                        .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                        .testTag("tabletWide.sessionTabBar.close.${tab.id}")
-                        .semantics {
-                            contentDescription = if (isDirty) {
-                                "Close $title, unsaved edits"
-                            } else {
-                                "Close $title"
-                            }
-                        },
-                ) {
-                    if (isDirty && !isHovered && !isActive) {
-                        Box(
+                if (showCloseButton) {
+                    DesktopTooltipBox(
+                        tooltipText = if (isDirty) "Close $title (unsaved edits)" else "Close Tab",
+                        shortcutHint = "Ctrl+W",
+                    ) {
+                        IconButton(
+                            onClick = onClose,
+                            enabled = !isLocked,
                             modifier = Modifier
-                                .size(7.dp)
-                                .background(colors.TextDim.copy(alpha = 0.85f), CircleShape),
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = null,
-                            tint = colors.TextDim,
-                            modifier = Modifier.size(16.dp),
-                        )
+                                .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                                .pocketHoverAndFocusRing(
+                                    shape = CircleShape,
+                                    isDarkSurface = colors.isDark,
+                                    enabled = !isLocked,
+                                )
+                                .testTag("tabletWide.sessionTabBar.close.${tab.id}")
+                                .semantics {
+                                    contentDescription = if (isDirty) {
+                                        "Close $title, unsaved edits"
+                                    } else {
+                                        "Close $title"
+                                    }
+                                },
+                        ) {
+                            if (isDirty && !isHovered && !isActive) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .background(colors.TextDim.copy(alpha = 0.85f), CircleShape),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = null,
+                                    tint = colors.TextDim,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
                     }
                 }
             }
-        }
 
-        TabletSessionTabContextMenu(
-            expanded = menuExpanded && !isLocked,
-            isPreview = tab.isPreview,
-            canCloseOthers = totalCount >= 2,
-            isMultiWindowSupported = isMultiWindowSupported,
-            canMoveLeft = onMoveLeft != null,
-            canMoveRight = onMoveRight != null,
-            onDismiss = { menuExpanded = false },
-            onPin = {
-                menuExpanded = false
-                onPin()
-            },
-            onClose = {
-                menuExpanded = false
-                onClose()
-            },
-            onCloseOthers = {
-                menuExpanded = false
-                onCloseOthers()
-            },
-            onMoveLeft = {
-                menuExpanded = false
-                onMoveLeft?.invoke()
-            },
-            onMoveRight = {
-                menuExpanded = false
-                onMoveRight?.invoke()
-            },
-            onOpenInNewWindow = {
-                menuExpanded = false
-                onOpenInNewWindow()
-            },
-        )
+            TabletSessionTabContextMenu(
+                expanded = menuExpanded && !isLocked,
+                isPreview = tab.isPreview,
+                canCloseOthers = totalCount >= 2,
+                isMultiWindowSupported = isMultiWindowSupported,
+                canMoveLeft = onMoveLeft != null,
+                canMoveRight = onMoveRight != null,
+                onDismiss = { menuExpanded = false },
+                onPin = {
+                    menuExpanded = false
+                    onPin()
+                },
+                onClose = {
+                    menuExpanded = false
+                    onClose()
+                },
+                onCloseOthers = {
+                    menuExpanded = false
+                    onCloseOthers()
+                },
+                onMoveLeft = {
+                    menuExpanded = false
+                    onMoveLeft?.invoke()
+                },
+                onMoveRight = {
+                    menuExpanded = false
+                    onMoveRight?.invoke()
+                },
+                onOpenInNewWindow = {
+                    menuExpanded = false
+                    onOpenInNewWindow()
+                },
+            )
+        }
     }
 }
 

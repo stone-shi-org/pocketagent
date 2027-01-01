@@ -2,7 +2,6 @@ package com.shifamily.pocketagent.ui.screens
 
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.fragment.app.FragmentActivity
@@ -12,6 +11,7 @@ import com.shifamily.pocketagent.core.AttentionInboxSection
 import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
+import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.FastPathRouterState
 import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.FileBrowserOpenRequest
@@ -23,11 +23,14 @@ import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OriginGuard
+import com.shifamily.pocketagent.core.PredictiveBackDecision
 import com.shifamily.pocketagent.core.RouteHandoffQRResult
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.SessionTabStore
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.core.WindowTitlePayload
+import com.shifamily.pocketagent.core.WorkspaceInspectorWindowHandle
 import com.shifamily.pocketagent.core.WorktreeManagerOpenRequest
 import com.shifamily.pocketagent.meeting.MeetingRecorderUiState
 import com.shifamily.pocketagent.multiwindow.MultiWindowLauncher
@@ -48,6 +51,10 @@ import java.util.UUID
 internal fun RootShellTabletWideSlot(
     activity: FragmentActivity,
     windowInstanceId: String,
+    tabStore: SessionTabStore,
+    inspectorHandle: WorkspaceInspectorWindowHandle,
+    inspectorDiffStore: DiffViewerStore,
+    webBackDecision: PredictiveBackDecision,
     services: RootShellOverlayServices,
     activeProfile: ServerProfile,
     fastPathState: FastPathRouterState,
@@ -89,30 +96,6 @@ internal fun RootShellTabletWideSlot(
     onToggleKeepAwake: () -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
-    val tabStore = remember(services.sessionTabStoreRegistry, windowInstanceId) {
-        services.sessionTabStoreRegistry.acquireStore(windowInstanceId)
-    }
-    val inspectorHandle = remember(services.workspaceInspectorRegistry, windowInstanceId) {
-        services.workspaceInspectorRegistry.acquireHandle(windowInstanceId)
-    }
-    val inspectorDiffOwnerId = remember(windowInstanceId) { "wide-inspector-diff-$windowInstanceId" }
-    val inspectorDiffStore = remember(services.diffViewerStoreRegistry, inspectorDiffOwnerId) {
-        services.diffViewerStoreRegistry.acquireStore(inspectorDiffOwnerId)
-    }
-    DisposableEffect(
-        services.sessionTabStoreRegistry,
-        services.workspaceInspectorRegistry,
-        windowInstanceId,
-        services.diffViewerStoreRegistry,
-        inspectorDiffOwnerId,
-    ) {
-        onDispose {
-            services.sessionTabStoreRegistry.releaseStore(windowInstanceId)
-            services.workspaceInspectorRegistry.releaseHandle(windowInstanceId)
-            services.diffViewerStoreRegistry.releaseStore(inspectorDiffOwnerId)
-        }
-    }
-
     val stores = remember(services, tabStore, inspectorHandle, inspectorDiffStore) {
         TabletWideShellStores(
             homeStore = services.nativeHomeStore,
@@ -354,6 +337,16 @@ internal fun RootShellTabletWideSlot(
             onDeviceSummaryState.shouldShowAction(isLocked),
         reducedMotion = services.reducedMotion,
         callbacks = callbacks,
+        webBackDecision = webBackDecision,
+        externalKeyCommand = services.codeOpsState.wideShellKeyCommand,
+        onExternalKeyCommandHandled = { handledId ->
+            if (services.codeOpsState.wideShellKeyCommand?.id == handledId) {
+                services.codeOpsState.wideShellKeyCommand = null
+            }
+        },
+        onSidebarSearchFocusChanged = { focused ->
+            services.codeOpsState.primaryTextInputFocused = focused
+        },
         modifier = Modifier.fillMaxSize(),
     )
 }

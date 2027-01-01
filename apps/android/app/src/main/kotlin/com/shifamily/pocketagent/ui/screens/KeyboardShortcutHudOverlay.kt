@@ -12,12 +12,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,7 +53,8 @@ import com.shifamily.pocketagent.core.ExternalDisplayLayout
 import com.shifamily.pocketagent.core.HardwareKeyCatalog
 import com.shifamily.pocketagent.core.HardwareKeyHudEntry
 import com.shifamily.pocketagent.core.HardwareKeyHudSection
-import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.chrome.DesktopTooltipBox
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 
 /**
@@ -74,6 +76,7 @@ fun KeyboardShortcutHudOverlay(
 ) {
     if (isLocked) return
 
+    val colors = LocalPocketColors.current
     val sections = remember(supportsMultiWindow, isAppLockEnabled, isLocked) {
         HardwareKeyCatalog.hudSections(
             supportsMultiWindow = supportsMultiWindow,
@@ -128,13 +131,12 @@ fun KeyboardShortcutHudOverlay(
         }
         Surface(
             shape = RoundedCornerShape(22.dp),
-            color = PocketColors.Background,
+            color = colors.Background,
             tonalElevation = 6.dp,
             shadowElevation = 18.dp,
-            border = BorderStroke(1.dp, PocketColors.Border),
+            border = BorderStroke(1.dp, colors.Border),
             modifier = Modifier
-                .statusBarsPadding()
-                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 20.dp, vertical = 24.dp)
                 .widthIn(max = dialogMaxWidth)
                 .fillMaxWidth()
@@ -158,7 +160,7 @@ fun KeyboardShortcutHudOverlay(
                         Icon(
                             imageVector = Icons.Rounded.Keyboard,
                             contentDescription = null,
-                            tint = PocketColors.Accent,
+                            tint = colors.Accent,
                             modifier = Modifier.size(22.dp),
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -166,34 +168,36 @@ fun KeyboardShortcutHudOverlay(
                                 text = "Keyboard Shortcuts",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
+                                color = colors.Text,
                                 modifier = Modifier.testTag("shortcutHud.title"),
                             )
                             Text(
                                 text = "Ctrl+/ or Meta+/ to toggle · Esc to close · Meta also works on external keyboards",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = colors.TextDim,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .pocketHoverAndFocusRing(shape = CircleShape, isDarkSurface = false)
-                            .testTag("shortcutHud.closeButton")
-                            .semantics { contentDescription = "Close Keyboard Shortcuts" },
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close",
-                            tint = PocketColors.TextDim,
-                        )
+                    DesktopTooltipBox(tooltipText = "Close Keyboard Shortcuts", shortcutHint = "Esc") {
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .pocketHoverAndFocusRing(shape = CircleShape, isDarkSurface = colors.isDark)
+                                .testTag("shortcutHud.closeButton")
+                                .semantics { contentDescription = "Close Keyboard Shortcuts" },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close",
+                                tint = colors.TextDim,
+                            )
+                        }
                     }
                 }
 
-                HorizontalDivider(color = PocketColors.Border)
+                HorizontalDivider(color = colors.Border)
 
                 BoxWithConstraints(
                     modifier = Modifier
@@ -245,10 +249,11 @@ fun KeyboardShortcutHudOverlay(
 
 @Composable
 private fun ShortcutGroupCard(section: HardwareKeyHudSection) {
+    val colors = LocalPocketColors.current
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Elevated,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = colors.Elevated,
+        border = BorderStroke(1.dp, colors.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("shortcutHud.group.${section.group.name}"),
@@ -258,16 +263,16 @@ private fun ShortcutGroupCard(section: HardwareKeyHudSection) {
                 text = section.group.title.uppercase(),
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.Accent,
+                color = colors.Accent,
                 modifier = Modifier
                     .padding(horizontal = 14.dp, vertical = 10.dp)
                     .testTag("shortcutHud.groupTitle.${section.group.name}"),
             )
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = colors.Border)
             section.entries.forEachIndexed { idx, entry ->
                 if (idx > 0) {
                     HorizontalDivider(
-                        color = PocketColors.Border.copy(alpha = 0.65f),
+                        color = colors.Border.copy(alpha = 0.65f),
                         modifier = Modifier.padding(horizontal = 14.dp),
                     )
                 }
@@ -279,6 +284,7 @@ private fun ShortcutGroupCard(section: HardwareKeyHudSection) {
 
 @Composable
 private fun ShortcutRow(entry: HardwareKeyHudEntry) {
+    val colors = LocalPocketColors.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -297,7 +303,7 @@ private fun ShortcutRow(entry: HardwareKeyHudEntry) {
                 text = entry.title,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
-                color = PocketColors.Text,
+                color = colors.Text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -306,7 +312,7 @@ private fun ShortcutRow(entry: HardwareKeyHudEntry) {
                 Text(
                     text = contextNote,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = colors.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -319,15 +325,15 @@ private fun ShortcutRow(entry: HardwareKeyHudEntry) {
             entry.keycaps.forEach { cap ->
                 Surface(
                     shape = RoundedCornerShape(7.dp),
-                    color = PocketColors.Background,
-                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                    color = colors.Background,
+                    border = BorderStroke(1.dp, colors.BorderStrong),
                 ) {
                     Text(
                         text = cap,
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = colors.Text,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                     )
                 }

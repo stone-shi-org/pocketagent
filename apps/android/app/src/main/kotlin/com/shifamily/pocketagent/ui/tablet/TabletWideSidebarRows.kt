@@ -210,7 +210,7 @@ internal fun TabletSidebarSectionHeader(
         modifier = Modifier
             .fillMaxWidth()
             .padding(start = 8.dp, end = 8.dp, top = 10.dp, bottom = 2.dp)
-            .heightIn(min = 38.dp)
+            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
             .clip(shape)
             .pocketHoverAndFocusRing(shape = shape, isDarkSurface = colors.isDark)
             .clickable(role = Role.Button, onClick = onToggle)

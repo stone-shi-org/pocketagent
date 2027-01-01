@@ -1,6 +1,7 @@
 package com.shifamily.pocketagent.ui.tablet
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -63,14 +64,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.traversalIndex
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import com.shifamily.pocketagent.audio.AudioFocusManager
@@ -89,6 +96,7 @@ import com.shifamily.pocketagent.core.FastPathSurface
 import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.FileBrowserOpenRequest
 import com.shifamily.pocketagent.core.FleetSessionItem
+import com.shifamily.pocketagent.core.HardwareKeyAction
 import com.shifamily.pocketagent.core.HostColorTag
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
@@ -114,6 +122,8 @@ import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
 import com.shifamily.pocketagent.core.PendingTabClosePrompt
+import com.shifamily.pocketagent.core.PredictiveBackDecision
+import com.shifamily.pocketagent.core.PredictiveBackPolicy
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
 import com.shifamily.pocketagent.core.RouteHandoffQRResult
@@ -130,10 +140,12 @@ import com.shifamily.pocketagent.core.TabletToolbarSurfaceKind
 import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.WebViewHandoffReason
+import com.shifamily.pocketagent.core.WideTabletPredictiveBackDecision
 import com.shifamily.pocketagent.core.WindowTitlePayload
 import com.shifamily.pocketagent.core.WorkspaceInspectorDeferredAction
 import com.shifamily.pocketagent.core.WorkspaceInspectorTab
 import com.shifamily.pocketagent.core.WorkspaceInspectorWindowHandle
+import com.shifamily.pocketagent.core.WorkspaceSplitPresentationMode
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.meeting.MeetingRecorderUiState
 import com.shifamily.pocketagent.offline.OfflineNotesUiState
@@ -141,11 +153,23 @@ import com.shifamily.pocketagent.ui.docs.NativeDocWorkspacesScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeChatScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeMissionControlScreen
 import com.shifamily.pocketagent.ui.notes.NativeNotesBrowserScreen
+import com.shifamily.pocketagent.ui.screens.PredictiveBackEdgeIndicator
+import com.shifamily.pocketagent.ui.screens.PredictiveBackProgressState
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalScreen
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
+import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import com.shifamily.pocketagent.ui.workspace.NativeWorkspaceSplitScreen
 import com.shifamily.pocketagent.ui.workspace.WorkspaceSplitStyle
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import java.util.UUID
+
+/** One-shot hardware keyboard command routed from `RootShellScreen` into [TabletWideShellScreen] (`PA-454`). */
+@Immutable
+data class TabletWideShellKeyCommand(
+    val id: String = UUID.randomUUID().toString(),
+    val action: HardwareKeyAction,
+)
 
 /** Stable bundle of long-lived stores passed into [TabletWideShellScreen] (DEX hygiene). */
 @Stable
@@ -252,6 +276,10 @@ fun TabletWideShellScreen(
     showSummarizeAction: Boolean,
     reducedMotion: Boolean,
     callbacks: TabletWideShellCallbacks,
+    webBackDecision: PredictiveBackDecision = PredictiveBackDecision.ALLOW_SYSTEM_BACK,
+    externalKeyCommand: TabletWideShellKeyCommand? = null,
+    onExternalKeyCommandHandled: (String) -> Unit = {},
+    onSidebarSearchFocusChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPocketColors.current
@@ -1045,9 +1073,114 @@ fun TabletWideShellScreen(
         onToggleDocWorkspaces = { isDocWorkspacesExpanded = !isDocWorkspacesExpanded },
     )
 
+    // Handle wide-tablet hardware keyboard commands dispatched from RootShellScreen (`PA-454`).
+    LaunchedEffect(externalKeyCommand?.id) {
+        val cmd = externalKeyCommand ?: return@LaunchedEffect
+        if (!isLocked) {
+            when (cmd.action) {
+                HardwareKeyAction.ToggleSidebar -> {
+                    callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                    sidebarVisibility = sidebarVisibility.toggle()
+                }
+
+                HardwareKeyAction.CloseTab -> {
+                    val activeId = stores.tabStore.activeTab?.id
+                    if (activeId != null) {
+                        callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                        requestCloseTab(activeId)
+                    }
+                }
+
+                HardwareKeyAction.CloseOtherTabs -> {
+                    val activeId = stores.tabStore.activeTab?.id
+                    if (activeId != null && stores.tabStore.currentState.tabs.size > 1) {
+                        callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                        requestCloseOtherTabs(activeId)
+                    }
+                }
+
+                HardwareKeyAction.PreviousTab -> {
+                    if (stores.tabStore.currentState.tabs.size > 1) {
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                        stores.tabStore.selectPreviousTab()
+                        syncRouterToActiveTab()
+                    }
+                }
+
+                HardwareKeyAction.NextTab -> {
+                    if (stores.tabStore.currentState.tabs.size > 1) {
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                        stores.tabStore.selectNextTab()
+                        syncRouterToActiveTab()
+                    }
+                }
+
+                HardwareKeyAction.KeepTabOpen -> {
+                    val activeTab = stores.tabStore.activeTab
+                    if (activeTab != null && activeTab.isPreview) {
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                        stores.tabStore.pinPreviewTab(activeTab.id)
+                    }
+                }
+
+                HardwareKeyAction.OpenDiff -> {
+                    val diffReq = toolbarCapabilities.diffRequest
+                    if (diffReq != null) {
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                        if (inspectorSupported) {
+                            stores.workspaceInspectorHandle.inspectorStore.openInspector(
+                                tab = if (diffReq.initialTab == com.shifamily.pocketagent.core.DiffViewerTab.ARTIFACTS) {
+                                    WorkspaceInspectorTab.ARTIFACTS
+                                } else {
+                                    WorkspaceInspectorTab.DIFF
+                                },
+                            )
+                        } else {
+                            callbacks.onOpenDiffViewer(diffReq)
+                        }
+                    }
+                }
+
+                HardwareKeyAction.OpenFiles -> {
+                    val fileReq = toolbarCapabilities.fileBrowserRequest
+                    if (fileReq != null) {
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                        if (inspectorSupported) {
+                            stores.workspaceInspectorHandle.inspectorStore.openInspector(
+                                tab = WorkspaceInspectorTab.CODE,
+                            )
+                        } else {
+                            callbacks.onOpenFileBrowser(fileReq)
+                        }
+                    }
+                }
+
+                HardwareKeyAction.ToggleFullWeb -> {
+                    callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                    if (isShowingFullWeb) {
+                        if (fastPathState.canReturnToNativeHome) {
+                            callbacks.onReturnToNativeHome()
+                        }
+                    } else {
+                        val reason = when (activeToolbarSurface) {
+                            TabletToolbarSurfaceKind.TERMINAL -> WebViewHandoffReason.TERMINAL
+                            TabletToolbarSurfaceKind.NOTES -> WebViewHandoffReason.NOTES
+                            else -> WebViewHandoffReason.FULL_WEB_VIEW
+                        }
+                        callbacks.onOpenWebRoute(currentFullWebRoute, reason)
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+        onExternalKeyCommandHandled(cmd.id)
+    }
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
+            .semantics { isTraversalGroup = true }
             .testTag("tabletWide.shell"),
     ) {
         val containerWidthDp = maxWidth.value.toInt()
@@ -1061,11 +1194,34 @@ fun TabletWideShellScreen(
             isSidebarOpen = isSidebarOpen,
         )
 
+        val isLandscape = containerWidthDp > containerHeightDp
+        val hasSeparatingVerticalHinge = layoutProfile.foldingFeature?.let {
+            it.isSeparating && it.hasValidVerticalHingeBounds
+        } == true
+        val inspectorModeOverride = if (hasSeparatingVerticalHinge) {
+            null
+        } else {
+            TabletWideLayoutPolicy.inspectorPresentationMode(
+                widthDp = containerWidthDp,
+                heightDp = containerHeightDp,
+                isSidebarOpen = isSidebarOpen,
+            )
+        }
+        val isInspectorSheet = inspectorSupported &&
+            inspectorState.isInspectorOpen &&
+            (inspectorModeOverride == WorkspaceSplitPresentationMode.SHEET || !isInspectorDocked)
+
         LaunchedEffect(canDockSidebar) {
             sidebarVisibility = sidebarVisibility.applyDockCapability(canDockSidebar)
         }
         LaunchedEffect(dockedInsetDp) {
             callbacks.onDockedLeadingInsetChanged(dockedInsetDp)
+        }
+        // Keep portrait overlay sidebar and inspector sheet mutually exclusive so neither overlaps.
+        LaunchedEffect(isInspectorSheet, canDockSidebar) {
+            if (isInspectorSheet && !canDockSidebar && sidebarVisibility.isOpen) {
+                sidebarVisibility = sidebarVisibility.close()
+            }
         }
 
         val animatedDockedInset by animateDpAsState(
@@ -1074,9 +1230,162 @@ fun TabletWideShellScreen(
             label = "tabletWideDockedInset",
         )
 
-        // System back closes overlaid portrait sidebar before navigating away.
-        BackHandler(enabled = !canDockSidebar && isSidebarOpen && !isLocked) {
-            sidebarVisibility = sidebarVisibility.close()
+        val hasAnyWideModal = hasModalOverlay ||
+            sessionPendingStop != null ||
+            confirmingStopActiveSession ||
+            showingDiscardNoteDraftDialog ||
+            pendingTabClosePrompt != null
+        val wideBackDecision = remember(
+            isLocked,
+            hasAnyWideModal,
+            canDockSidebar,
+            isSidebarOpen,
+            inspectorState.isInspectorOpen,
+            inspectorSupported,
+            isInspectorSheet,
+            isShowingFullWeb,
+            fastPathState.canReturnToNativeHome,
+            isShowingMissionControl,
+            activeToolbarSurface,
+            tabState.tabs.size,
+            selectedTarget,
+            noteEditorState.isEditing,
+            webBackDecision,
+        ) {
+            PredictiveBackPolicy.evaluateWideTablet(
+                isLocked = isLocked,
+                hasNativeModal = hasAnyWideModal,
+                canDockSidebar = canDockSidebar,
+                isSidebarOpen = isSidebarOpen,
+                isInspectorOpen = inspectorState.isInspectorOpen && inspectorSupported,
+                isInspectorSheet = isInspectorSheet,
+                isShowingFullWeb = isShowingFullWeb,
+                canReturnToNativeHome = fastPathState.canReturnToNativeHome,
+                isShowingMissionControl = isShowingMissionControl,
+                activeSurface = activeToolbarSurface,
+                openTabCount = tabState.tabs.size,
+                hasSelectedTarget = selectedTarget != null,
+                isNotesEditing = noteEditorState.isEditing,
+                webBackDecision = webBackDecision,
+            )
+        }
+
+        var sidebarBackProgress by remember { mutableFloatStateOf(0f) }
+        var detailBackProgress by remember { mutableStateOf<PredictiveBackProgressState?>(null) }
+
+        LaunchedEffect(wideBackDecision) {
+            if (wideBackDecision != WideTabletPredictiveBackDecision.DISMISS_OVERLAY_SIDEBAR) {
+                sidebarBackProgress = 0f
+            }
+            if (wideBackDecision != WideTabletPredictiveBackDecision.CLOSE_MISSION_CONTROL &&
+                wideBackDecision != WideTabletPredictiveBackDecision.RETURN_TO_NATIVE_HOME &&
+                wideBackDecision != WideTabletPredictiveBackDecision.SELECT_PREVIOUS_TAB &&
+                wideBackDecision != WideTabletPredictiveBackDecision.CLEAR_DETAIL_TO_HOME
+            ) {
+                detailBackProgress = null
+            }
+        }
+
+        // 1) Android 14+ Predictive Back: dismiss portrait/narrow overlay sidebar scrim FIRST.
+        PredictiveBackHandler(
+            enabled = wideBackDecision == WideTabletPredictiveBackDecision.DISMISS_OVERLAY_SIDEBAR,
+        ) { progressFlow ->
+            var didTriggerHaptic = false
+            try {
+                progressFlow.collect { backEvent ->
+                    val clamped = backEvent.progress.coerceIn(0f, 1f)
+                    sidebarBackProgress = clamped
+                    if (PredictiveBackPolicy.shouldTriggerThresholdHaptic(
+                            progress = clamped,
+                            alreadyTriggered = didTriggerHaptic,
+                            isLocked = isLocked,
+                        )
+                    ) {
+                        didTriggerHaptic = true
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                    }
+                }
+                sidebarBackProgress = 0f
+                sidebarVisibility = sidebarVisibility.close()
+                if (!didTriggerHaptic) {
+                    callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                }
+            } catch (cancelled: CancellationException) {
+                sidebarBackProgress = 0f
+                throw cancelled
+            }
+        }
+
+        // 2) Inspector sheet fallback dismissal (ModalBottomSheet handles Back in its own Dialog,
+        //    this guards any transition frame before dialog attachment).
+        BackHandler(
+            enabled = wideBackDecision == WideTabletPredictiveBackDecision.DISMISS_INSPECTOR_SHEET,
+        ) {
+            stores.workspaceInspectorHandle.inspectorStore.closeInspector()
+        }
+
+        // 3) Android 14+ Predictive Back for detail/tab/Mission-Control/Full-Web-return navigation.
+        val isDetailPredictiveBackEnabled =
+            wideBackDecision == WideTabletPredictiveBackDecision.CLOSE_MISSION_CONTROL ||
+                wideBackDecision == WideTabletPredictiveBackDecision.RETURN_TO_NATIVE_HOME ||
+                wideBackDecision == WideTabletPredictiveBackDecision.SELECT_PREVIOUS_TAB ||
+                wideBackDecision == WideTabletPredictiveBackDecision.CLEAR_DETAIL_TO_HOME
+        PredictiveBackHandler(enabled = isDetailPredictiveBackEnabled) { progressFlow ->
+            var didTriggerHaptic = false
+            try {
+                progressFlow.collect { backEvent ->
+                    val clamped = backEvent.progress.coerceIn(0f, 1f)
+                    detailBackProgress = PredictiveBackProgressState(
+                        progress = clamped,
+                        swipeEdge = backEvent.swipeEdge,
+                        touchY = backEvent.touchY,
+                    )
+                    if (PredictiveBackPolicy.shouldTriggerThresholdHaptic(
+                            progress = clamped,
+                            alreadyTriggered = didTriggerHaptic,
+                            isLocked = isLocked,
+                        )
+                    ) {
+                        didTriggerHaptic = true
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                    }
+                }
+                detailBackProgress = null
+                when (wideBackDecision) {
+                    WideTabletPredictiveBackDecision.CLOSE_MISSION_CONTROL -> callbacks.onCloseMissionControl()
+                    WideTabletPredictiveBackDecision.RETURN_TO_NATIVE_HOME -> callbacks.onReturnToNativeHome()
+                    WideTabletPredictiveBackDecision.SELECT_PREVIOUS_TAB -> {
+                        stores.tabStore.selectPreviousTab()
+                        syncRouterToActiveTab()
+                    }
+
+                    WideTabletPredictiveBackDecision.CLEAR_DETAIL_TO_HOME -> {
+                        val activeId = stores.tabStore.activeTab?.id
+                        if (activeId != null) {
+                            requestCloseTab(activeId)
+                        } else {
+                            callbacks.onSelectTarget(null)
+                        }
+                    }
+
+                    else -> Unit
+                }
+                if (!didTriggerHaptic) {
+                    callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                }
+            } catch (cancelled: CancellationException) {
+                detailBackProgress = null
+                throw cancelled
+            }
+        }
+
+        // 4) Protected interactive native surfaces (live terminal or active note editor) absorb
+        //    accidental edge-swipe back so PTY output or unsaved edits are never disrupted.
+        BackHandler(
+            enabled = wideBackDecision == WideTabletPredictiveBackDecision.ABSORB_PROTECTED_WORKSPACE &&
+                !isShowingFullWeb,
+        ) {
+            // Intentionally absorbed; user exits via tab bar, sidebar, or explicit controls.
         }
 
         val sidebarCallbacks = TabletWideSidebarCallbacks(
@@ -1166,23 +1475,11 @@ fun TabletWideShellScreen(
             onHaptic = callbacks.onHaptic,
         )
 
-        val isLandscape = containerWidthDp > containerHeightDp
-        val hasSeparatingVerticalHinge = layoutProfile.foldingFeature?.let {
-            it.isSeparating && it.hasValidVerticalHingeBounds
-        } == true
-        val inspectorModeOverride = if (hasSeparatingVerticalHinge) {
-            null
-        } else {
-            TabletWideLayoutPolicy.inspectorPresentationMode(
-                widthDp = containerWidthDp,
-                heightDp = containerHeightDp,
-                isSidebarOpen = isSidebarOpen,
-            )
-        }
         val showTabBar = isShowingNativeFastPath &&
             !isShowingMissionControl &&
             tabState.shouldShowTabBar &&
             !isLocked
+        val isDetailOccludedByOverlaySidebar = !canDockSidebar && isSidebarOpen && !isLocked
 
         // Single stable detail + 5-tab Inspector container covering Chat, Terminal, AND Full Web:
         // NEVER unmounts across landscape <-> portrait rotations, tab switches, or sidebar toggles.
@@ -1243,7 +1540,17 @@ fun TabletWideShellScreen(
             onHaptic = callbacks.onHaptic,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(start = animatedDockedInset),
+                .padding(start = animatedDockedInset)
+                .then(
+                    if (isDetailOccludedByOverlaySidebar) {
+                        Modifier.clearAndSetSemantics { hideFromAccessibility() }
+                    } else {
+                        Modifier.semantics {
+                            isTraversalGroup = true
+                            traversalIndex = 1f
+                        }
+                    },
+                ),
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 TabletWideToolbar(
@@ -1386,10 +1693,11 @@ fun TabletWideShellScreen(
             enter = if (reducedMotion) EnterTransition.None else fadeIn(tween(180)),
             exit = if (reducedMotion) ExitTransition.None else fadeOut(tween(150)),
         ) {
+            val scrimAlpha = (0.32f * (1f - sidebarBackProgress * 0.55f)).coerceIn(0.08f, 0.32f)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.32f))
+                    .background(Color.Black.copy(alpha = scrimAlpha))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1398,7 +1706,10 @@ fun TabletWideShellScreen(
                         sidebarVisibility = sidebarVisibility.close()
                     }
                     .testTag("tabletWide.sidebar.scrim")
-                    .semantics { contentDescription = "Dismiss Sidebar" },
+                    .semantics {
+                        contentDescription = "Dismiss Sidebar"
+                        traversalIndex = 1f
+                    },
             )
         }
 
@@ -1418,6 +1729,7 @@ fun TabletWideShellScreen(
             modifier = Modifier.align(Alignment.CenterStart),
         ) {
             val closeCommitPx = with(density) { TabletWideLayoutPolicy.EDGE_SWIPE_COMMIT_DISTANCE_DP.dp.toPx() }
+            val sidebarWidthPx = with(density) { sidebarWidthDp.dp.toPx() }
             var closeDragTotal by remember { mutableFloatStateOf(0f) }
             Box(
                 modifier = Modifier
@@ -1428,6 +1740,15 @@ fun TabletWideShellScreen(
                     )
                     .width(sidebarWidthDp.dp)
                     .fillMaxHeight()
+                    .graphicsLayer {
+                        if (!canDockSidebar && !reducedMotion && sidebarBackProgress > 0f) {
+                            translationX = -sidebarWidthPx * 0.45f * sidebarBackProgress
+                        }
+                    }
+                    .semantics {
+                        isTraversalGroup = true
+                        traversalIndex = 0f
+                    }
                     .then(
                         if (!canDockSidebar) {
                             Modifier.pointerInput(closeCommitPx) {
@@ -1471,9 +1792,18 @@ fun TabletWideShellScreen(
                     reducedMotion = reducedMotion,
                     treeState = sidebarTreeState,
                     callbacks = sidebarCallbacks,
+                    onSearchFocusChanged = onSidebarSearchFocusChanged,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
+        }
+
+        if (!isLocked && detailBackProgress != null) {
+            PredictiveBackEdgeIndicator(
+                state = detailBackProgress,
+                reducedMotion = reducedMotion,
+                modifier = Modifier.fillMaxSize(),
+            )
         }
     }
 
@@ -2071,11 +2401,21 @@ private fun TabletWideEmptyHomeView(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(12.dp),
+                                isDarkSurface = colors.isDark,
+                            )
                             .testTag("tabletWide.emptyHome.newSessionButton"),
                     ) {
                         Icon(Icons.Rounded.Terminal, contentDescription = null, tint = colors.OnAccent, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("New Session", color = colors.OnAccent, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(
+                            text = "New Session",
+                            color = colors.OnAccent,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     OutlinedButton(
                         onClick = onNewPocketAgentChat,
@@ -2085,11 +2425,20 @@ private fun TabletWideEmptyHomeView(
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(12.dp),
+                                isDarkSurface = colors.isDark,
+                            )
                             .testTag("tabletWide.emptyHome.newChatButton"),
                     ) {
                         Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = colors.Accent, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("New Chat", color = colors.Accent, maxLines = 1)
+                        Text(
+                            text = "New Chat",
+                            color = colors.Accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
                 Row(
@@ -2103,11 +2452,20 @@ private fun TabletWideEmptyHomeView(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp),
+                            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(12.dp),
+                                isDarkSurface = colors.isDark,
+                            ),
                     ) {
                         Icon(Icons.Rounded.MonitorHeart, contentDescription = null, tint = colors.Text, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Activity", color = colors.Text, maxLines = 1)
+                        Text(
+                            text = "Activity",
+                            color = colors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                     OutlinedButton(
                         onClick = onOpenGlobalSearch,
@@ -2116,11 +2474,20 @@ private fun TabletWideEmptyHomeView(
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp),
+                            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .pocketHoverAndFocusRing(
+                                shape = RoundedCornerShape(12.dp),
+                                isDarkSurface = colors.isDark,
+                            ),
                     ) {
                         Icon(Icons.Rounded.Search, contentDescription = null, tint = colors.Text, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Search", color = colors.Text, maxLines = 1)
+                        Text(
+                            text = "Search",
+                            color = colors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }

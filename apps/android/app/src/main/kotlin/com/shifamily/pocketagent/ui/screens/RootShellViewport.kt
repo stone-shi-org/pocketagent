@@ -21,15 +21,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -94,6 +95,7 @@ import com.shifamily.pocketagent.core.DesktopWindowLaunchTarget
 import com.shifamily.pocketagent.core.DesktopWindowRegistry
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DiffViewerOpenRequest
+import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.DisplayEnvironmentKind
 import com.shifamily.pocketagent.core.ExternalDisplayScalingMetrics
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
@@ -124,6 +126,7 @@ import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OriginCookieExpiryPlanner
 import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.PiPStatusStateMachine
+import com.shifamily.pocketagent.core.PredictiveBackDecision
 import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.RemotePushUiState
 import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
@@ -136,6 +139,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStoreMergeDiff
 import com.shifamily.pocketagent.core.ServerStoreSnapshot
 import com.shifamily.pocketagent.core.SessionRouteExtractor
+import com.shifamily.pocketagent.core.SessionTabStore
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.TerminalTrackpadEligibilityPolicy
@@ -143,6 +147,7 @@ import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
 import com.shifamily.pocketagent.core.WindowLaunchRequest
 import com.shifamily.pocketagent.core.WindowTitleStateMachine
+import com.shifamily.pocketagent.core.WorkspaceInspectorWindowHandle
 import com.shifamily.pocketagent.download.AuthenticatedDownloadManager
 import com.shifamily.pocketagent.download.DownloadBannerState
 import com.shifamily.pocketagent.drop.DropZoneOverlay
@@ -200,6 +205,9 @@ internal class RootShellViewportDeps(
     val context: Context,
     val coroutineScope: CoroutineScope,
     val windowInstanceId: String,
+    val windowTabStore: SessionTabStore?,
+    val windowInspectorHandle: WorkspaceInspectorWindowHandle,
+    val windowInspectorDiffStore: DiffViewerStore,
     val services: RootShellOverlayServices,
     val shellState: WebShellState,
     val controller: PocketWebViewController,
@@ -248,6 +256,8 @@ internal class RootShellViewportSnapshots(
     val externalDisplayMetrics: ExternalDisplayScalingMetrics,
     val desktopChromeMode: DesktopChromeMode,
     val usesWideTabletLayout: Boolean,
+    val usesSessionTabPool: Boolean,
+    val webBackDecision: PredictiveBackDecision,
     val effectiveSurface: ThemeSurfacePayload,
     val backgroundColor: Color,
     val postureLabel: String,
@@ -438,7 +448,13 @@ internal fun RootShellViewport(
                         view = snapshots.webControllerRef?.webView,
                     )
                 },
-                onPairingCookiesInjected = { uiState.reloadToken += 1 },
+                onPairingCookiesInjected = {
+                    services.store.activeProfile?.origin?.let {
+                        services.sessionCookieMirror.syncFromCookieManager(it)
+                    }
+                    services.fastPathRouter.handleAuthenticatedChanged(true)
+                    uiState.reloadToken += 1
+                },
                 onComplete = { /* activeProfile automatically switches to the newly added server */ },
             )
         }
@@ -813,9 +829,7 @@ private fun RootShellActiveServerContent(
     Row(
         modifier = Modifier
             .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
+            .windowInsetsPadding(WindowInsets.safeDrawing)
             .then(
                 if (appLockState.isLocked) {
                     Modifier
@@ -1487,10 +1501,14 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         )
     }
 
-    if (usesWideTabletLayout) {
+    if (usesWideTabletLayout && deps.windowTabStore != null) {
         RootShellTabletWideSlot(
             activity = deps.activity,
             windowInstanceId = deps.windowInstanceId,
+            tabStore = deps.windowTabStore,
+            inspectorHandle = deps.windowInspectorHandle,
+            inspectorDiffStore = deps.windowInspectorDiffStore,
+            webBackDecision = snapshots.webBackDecision,
             services = services,
             activeProfile = activeProfile,
             fastPathState = fastPathState,
@@ -1583,6 +1601,10 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         RootShellNativeHomeSlot(
             activity = deps.activity,
             windowInstanceId = deps.windowInstanceId,
+            usesSessionTabPool = snapshots.usesSessionTabPool,
+            tabStore = deps.windowTabStore,
+            inspectorHandle = deps.windowInspectorHandle,
+            inspectorDiffStore = deps.windowInspectorDiffStore,
             services = services,
             activeProfile = activeProfile,
             fastPathState = fastPathState,

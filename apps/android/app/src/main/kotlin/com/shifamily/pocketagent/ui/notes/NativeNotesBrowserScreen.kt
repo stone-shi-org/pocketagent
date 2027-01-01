@@ -367,7 +367,7 @@ fun NativeNotesBrowserScreen(
         )
     }
 
-    LaunchedEffect(profile.id, vaultId, hostId, initialNotePath, isLocked, uiState.openNoteRequestNonce, isManagedByTabPool) {
+    LaunchedEffect(notesStore, profile.id, vaultId, hostId, initialNotePath, isLocked, uiState.openNoteRequestNonce, isManagedByTabPool) {
         if (!isLocked) {
             val savedPrefs = treePreferences?.load(
                 serverId = profile.id,

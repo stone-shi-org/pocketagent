@@ -75,10 +75,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -94,6 +97,7 @@ import com.shifamily.pocketagent.core.TabletToolbarCapabilities
 import com.shifamily.pocketagent.core.TabletToolbarSurfaceKind
 import com.shifamily.pocketagent.core.TabletToolbarTitlePresentation
 import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
+import com.shifamily.pocketagent.ui.chrome.DesktopTooltipBox
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
@@ -209,6 +213,7 @@ fun TabletWideToolbar(
                 ToolbarCircleIconButton(
                     icon = Icons.Rounded.Menu,
                     contentDescription = "Show Sidebar",
+                    shortcutHint = "Ctrl+Alt+S",
                     enabled = !state.isLocked,
                     testTag = "tabletWide.toolbar.sidebarButton",
                     onClick = {
@@ -222,6 +227,7 @@ fun TabletWideToolbar(
                 ToolbarCircleIconButton(
                     icon = Icons.AutoMirrored.Rounded.ArrowBack,
                     contentDescription = "Return to Native Home",
+                    shortcutHint = "Ctrl+Alt+W",
                     enabled = true,
                     testTag = "tabletWide.toolbar.returnNativeButton",
                     onClick = {
@@ -232,47 +238,63 @@ fun TabletWideToolbar(
             }
 
             // Title & subtitle + optional host safety color badge
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .widthIn(min = 72.dp),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+            val titleTooltip = titlePresentation.tooltip?.takeIf { it.isNotBlank() && !state.isLocked }
+            val titleContent: @Composable () -> Unit = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(min = 72.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
                 ) {
-                    Text(
-                        text = titlePresentation.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.Text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f, fill = false)
-                            .semantics { heading() }
-                            .testTag("tabletWide.toolbar.title"),
-                    )
-                    if (hostColorBadge != null && !state.isLocked) {
-                        HostColorBadgePill(
-                            badge = hostColorBadge,
-                            isDarkSurface = colors.isDark,
-                            compact = true,
-                            modifier = Modifier.testTag("tabletWide.toolbar.hostColorBadge"),
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = titlePresentation.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .semantics { heading() }
+                                .testTag("tabletWide.toolbar.title"),
+                        )
+                        if (hostColorBadge != null && !state.isLocked) {
+                            HostColorBadgePill(
+                                badge = hostColorBadge,
+                                isDarkSurface = colors.isDark,
+                                compact = true,
+                                modifier = Modifier.testTag("tabletWide.toolbar.hostColorBadge"),
+                            )
+                        }
+                    }
+                    val subtitleText = titlePresentation.subtitle
+                    if (!subtitleText.isNullOrBlank() && !state.isLocked) {
+                        Text(
+                            text = subtitleText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.TextDim,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("tabletWide.toolbar.subtitle"),
                         )
                     }
                 }
-                val subtitleText = titlePresentation.subtitle
-                if (!subtitleText.isNullOrBlank() && !state.isLocked) {
-                    Text(
-                        text = subtitleText,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.TextDim,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag("tabletWide.toolbar.subtitle"),
-                    )
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .widthIn(min = 72.dp),
+            ) {
+                if (titleTooltip != null) {
+                    DesktopTooltipBox(tooltipText = titleTooltip) {
+                        titleContent()
+                    }
+                } else {
+                    titleContent()
                 }
             }
 
@@ -332,6 +354,8 @@ fun TabletWideToolbar(
                         ToolbarCircleIconButton(
                             icon = Icons.AutoMirrored.Rounded.ViewSidebar,
                             contentDescription = if (state.isInspectorOpen) "Hide Inspector" else "Show Inspector",
+                            shortcutHint = "Ctrl+Alt+I",
+                            stateDescriptionText = if (state.isInspectorOpen) "Open" else "Closed",
                             enabled = true,
                             isActive = state.isInspectorOpen,
                             testTag = "tabletWide.toolbar.inspectorButton",
@@ -387,6 +411,8 @@ private fun ToolbarCircleIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDescription: String,
     enabled: Boolean,
+    shortcutHint: String? = null,
+    stateDescriptionText: String? = null,
     isActive: Boolean = false,
     testTag: String,
     onClick: () -> Unit,
@@ -400,25 +426,35 @@ private fun ToolbarCircleIconButton(
         else -> colors.Text
     }
 
-    Surface(
-        shape = CircleShape,
-        color = fill,
-        border = BorderStroke(1.dp, stroke),
-        modifier = Modifier
-            .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-            .clip(CircleShape)
-            .pocketHoverAndFocusRing(shape = CircleShape, isDarkSurface = colors.isDark, enabled = enabled)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .testTag(testTag)
-            .semantics { this.contentDescription = contentDescription },
+    DesktopTooltipBox(
+        tooltipText = contentDescription,
+        shortcutHint = shortcutHint,
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(20.dp),
-            )
+        Surface(
+            shape = CircleShape,
+            color = fill,
+            border = BorderStroke(1.dp, stroke),
+            modifier = Modifier
+                .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                .clip(CircleShape)
+                .pocketHoverAndFocusRing(shape = CircleShape, isDarkSurface = colors.isDark, enabled = enabled)
+                .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+                .testTag(testTag)
+                .semantics {
+                    this.contentDescription = contentDescription
+                    if (!stateDescriptionText.isNullOrBlank()) {
+                        this.stateDescription = stateDescriptionText
+                    }
+                },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
     }
 }
@@ -431,40 +467,47 @@ private fun ToolbarAttentionPill(
     val colors = LocalPocketColors.current
     val tint = if (item.tone == TabletToolbarAttentionTone.RED) colors.Danger else colors.Warn
 
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-            .clip(CircleShape)
-            .pocketHoverAndFocusRing(shape = CircleShape, isDarkSurface = colors.isDark)
-            .clickable(role = Role.Button, onClick = onClick)
-            .testTag("tabletWide.toolbar.attention.${item.id}")
-            .semantics { contentDescription = "${item.label}: ${item.detail}" },
-    ) {
-        Surface(
-            shape = CircleShape,
-            color = tint.copy(alpha = if (colors.isDark) 0.20f else 0.14f),
-            border = BorderStroke(0.75.dp, tint.copy(alpha = 0.40f)),
+    DesktopTooltipBox(tooltipText = item.tooltip) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                .clip(CircleShape)
+                .pocketHoverAndFocusRing(shape = CircleShape, isDarkSurface = colors.isDark)
+                .clickable(role = Role.Button, onClick = onClick)
+                .testTag("tabletWide.toolbar.attention.${item.id}")
+                .semantics {
+                    contentDescription = "${item.label}: ${item.detail}"
+                    if (item.kind.isLiveAudio) {
+                        liveRegion = LiveRegionMode.Polite
+                    }
+                },
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            Surface(
+                shape = CircleShape,
+                color = tint.copy(alpha = if (colors.isDark) 0.20f else 0.14f),
+                border = BorderStroke(0.75.dp, tint.copy(alpha = 0.40f)),
             ) {
-                Icon(
-                    imageVector = attentionIconFor(item.kind),
-                    contentDescription = null,
-                    tint = tint,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = item.label,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = tint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = attentionIconFor(item.kind),
+                        contentDescription = null,
+                        tint = tint,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = item.label,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }
@@ -483,6 +526,7 @@ private fun ToolbarNewMenuButton(
         ToolbarCircleIconButton(
             icon = Icons.Rounded.EditNote,
             contentDescription = "New Session, Chat, Quick Capture, or Voice",
+            shortcutHint = "Ctrl+Shift+N",
             enabled = true,
             testTag = "tabletWide.toolbar.newMenu",
             onClick = {
@@ -573,31 +617,36 @@ private fun ToolbarDiffAndMoreCapsule(
         border = BorderStroke(1.dp, colors.Border),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                    .clip(CircleShape)
-                    .pocketHoverAndFocusRing(
-                        shape = CircleShape,
-                        isDarkSurface = colors.isDark,
-                        enabled = capabilities.canShowDiff,
-                    )
-                    .clickable(enabled = capabilities.canShowDiff, role = Role.Button) {
-                        callbacks.onHaptic(NativeHapticStyle.LIGHT)
-                        callbacks.onOpenDiff()
-                    }
-                    .testTag("tabletWide.toolbar.diffButton")
-                    .semantics {
-                        contentDescription = if (capabilities.canShowDiff) "View Git Diff" else "Diff unavailable"
-                    },
+            DesktopTooltipBox(
+                tooltipText = if (capabilities.canShowDiff) "View Git Diff" else "Diff unavailable",
+                shortcutHint = if (capabilities.canShowDiff) "Ctrl+Shift+D" else null,
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Difference,
-                    contentDescription = null,
-                    tint = if (capabilities.canShowDiff) colors.Text else colors.TextDim.copy(alpha = 0.45f),
-                    modifier = Modifier.size(20.dp),
-                )
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                        .clip(CircleShape)
+                        .pocketHoverAndFocusRing(
+                            shape = CircleShape,
+                            isDarkSurface = colors.isDark,
+                            enabled = capabilities.canShowDiff,
+                        )
+                        .clickable(enabled = capabilities.canShowDiff, role = Role.Button) {
+                            callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                            callbacks.onOpenDiff()
+                        }
+                        .testTag("tabletWide.toolbar.diffButton")
+                        .semantics {
+                            contentDescription = if (capabilities.canShowDiff) "View Git Diff" else "Diff unavailable"
+                        },
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Difference,
+                        contentDescription = null,
+                        tint = if (capabilities.canShowDiff) colors.Text else colors.TextDim.copy(alpha = 0.45f),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
 
             VerticalDivider(
@@ -606,25 +655,27 @@ private fun ToolbarDiffAndMoreCapsule(
             )
 
             Box {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
-                        .clip(CircleShape)
-                        .pocketHoverAndFocusRing(shape = CircleShape, isDarkSurface = colors.isDark)
-                        .clickable(role = Role.Button) {
-                            callbacks.onHaptic(NativeHapticStyle.LIGHT)
-                            showMoreMenu = true
-                        }
-                        .testTag("tabletWide.toolbar.moreButton")
-                        .semantics { contentDescription = "More actions" },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreHoriz,
-                        contentDescription = null,
-                        tint = colors.Text,
-                        modifier = Modifier.size(20.dp),
-                    )
+                DesktopTooltipBox(tooltipText = "More actions") {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
+                            .clip(CircleShape)
+                            .pocketHoverAndFocusRing(shape = CircleShape, isDarkSurface = colors.isDark)
+                            .clickable(role = Role.Button) {
+                                callbacks.onHaptic(NativeHapticStyle.LIGHT)
+                                showMoreMenu = true
+                            }
+                            .testTag("tabletWide.toolbar.moreButton")
+                            .semantics { contentDescription = "More actions" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MoreHoriz,
+                            contentDescription = null,
+                            tint = colors.Text,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
 
                 ToolbarMoreDropdownMenu(

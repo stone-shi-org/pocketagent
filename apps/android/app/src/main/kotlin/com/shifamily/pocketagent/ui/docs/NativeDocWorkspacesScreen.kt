@@ -160,7 +160,7 @@ fun NativeDocWorkspacesScreen(
         }
     }
 
-    LaunchedEffect(profile.id, workspaceId, hostId, isLocked) {
+    LaunchedEffect(store, profile.id, workspaceId, hostId, isLocked) {
         if (!isLocked) {
             store.openWorkspace(
                 profile = profile,
@@ -190,7 +190,7 @@ fun NativeDocWorkspacesScreen(
         }
     }
 
-    DisposableEffect(profile.id, workspaceId, hostId) {
+    DisposableEffect(store, profile.id, workspaceId, hostId) {
         onDispose {
             clearStagedMarkupExport()
         }
