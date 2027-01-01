@@ -277,6 +277,10 @@ internal fun TabletSidebarSwipeableRow(
         enableDismissFromEndToStart = onSwipeEndToStart != null,
         backgroundContent = {
             val dir = swipeState.dismissDirection
+            if (dir == SwipeToDismissBoxValue.Settled) {
+                Box(modifier = Modifier.fillMaxSize())
+                return@SwipeToDismissBox
+            }
             val bg = when (dir) {
                 SwipeToDismissBoxValue.StartToEnd -> startTint.copy(alpha = 0.16f)
                 SwipeToDismissBoxValue.EndToStart -> endTint.copy(alpha = 0.16f)
