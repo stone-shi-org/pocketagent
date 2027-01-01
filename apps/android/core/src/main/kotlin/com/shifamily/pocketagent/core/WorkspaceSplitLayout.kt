@@ -17,18 +17,23 @@ import kotlin.math.roundToInt
 
 /**
  * Tabs hosted inside the docked right-hand inspector pane (or compact modal sheet)
- * alongside `NativeChatScreen` and `NativeTerminalScreen`.
+ * alongside `NativeChatScreen`, `NativeTerminalScreen`, and Full Web (`PA-413`, `PA-453`).
  */
 enum class WorkspaceInspectorTab(
     val wireValue: String,
     val title: String,
+    val wideTitle: String = title,
 ) {
-    DIFF("diff", "Diff"),
-    CODE("code", "Files"),
-    TERMINAL("terminal", "Terminal"),
-    ARTIFACTS("artifacts", "Artifacts");
+    INFO("info", "Info", "Info"),
+    DIFF("diff", "Diff", "Changes"),
+    CODE("code", "Files", "Files"),
+    ARTIFACTS("artifacts", "Artifacts", "Artifacts"),
+    TERMINAL("terminal", "Terminal", "Terminal");
 
     companion object {
+        /** Ordered 5-tab Mac/iPad/Android wide-tablet inspector tabs (`PA-453`). */
+        val WIDE_TABS: List<WorkspaceInspectorTab> = listOf(INFO, DIFF, CODE, ARTIFACTS, TERMINAL)
+
         fun fromWire(raw: String?): WorkspaceInspectorTab? {
             val normalized = raw?.trim()?.lowercase(Locale.US) ?: return null
             return entries.firstOrNull { it.wireValue == normalized }
@@ -108,14 +113,25 @@ data class WorkspaceSplitPaneWidths(
  */
 object WorkspaceSplitLayoutCalculator {
     const val DEFAULT_PRIMARY_RATIO: Double = 0.54
+    /**
+     * Default primary-pane ratio on landscape tablets when sidebar, detail, and inspector
+     * are docked together (~62% primary / ~38% inspector within detail area, `PA-453`).
+     */
+    const val TABLET_LANDSCAPE_DEFAULT_PRIMARY_RATIO: Double = 0.62
     const val MIN_PRIMARY_RATIO: Double = 0.35
     const val MAX_PRIMARY_RATIO: Double = 0.72
     const val DEFAULT_DIVIDER_WIDTH_DP: Double = 10.0
+    /** Hairline visual seam width (dp) for the wide tablet docked inspector (`PA-453`). */
+    const val WIDE_DIVIDER_WIDTH_DP: Double = 1.0
+    /** Centered interactive drag hit target width (dp) for the wide tablet divider (`PA-453`). */
+    const val WIDE_DIVIDER_HIT_WIDTH_DP: Double = 48.0
+    /** Accessibility width-adjustment step (dp) for TalkBack resize actions (`PA-453`). */
+    const val DEFAULT_ACCESSIBILITY_STEP_WIDTH_DP: Double = 40.0
 
-    /** Minimum width (dp) for the primary (Chat / Terminal) pane when docked side-by-side. */
+    /** Minimum width (dp) for the primary (Chat / Terminal / Web) pane when docked side-by-side. */
     const val MIN_PRIMARY_PANE_WIDTH_DP: Double = 280.0
 
-    /** Minimum width (dp) for the inspector (Diff / Files / Terminal / Artifacts) pane when docked. */
+    /** Minimum width (dp) for the inspector (Info / Changes / Files / Artifacts / Terminal) pane when docked. */
     const val MIN_INSPECTOR_PANE_WIDTH_DP: Double = 260.0
 
     /**
@@ -123,6 +139,64 @@ object WorkspaceSplitLayoutCalculator {
      * toolbar or composer overlap (`minPrimary + divider + minInspector + margin`).
      */
     const val MIN_DOCKED_CONTAINER_WIDTH_DP: Double = 600.0
+
+    /**
+     * Minimum detail-area width (dp, excluding docked sidebar) required to dock the 5-tab
+     * inspector side-by-side in wide tablet landscape (`PA-453`). Shrinking yields inspector
+     * to a sheet first (`< 660 dp` detail) before sidebar collapses to overlay (`< 760 dp` window).
+     */
+    const val WIDE_TABLET_MIN_DOCKED_DETAIL_WIDTH_DP: Double = 660.0
+
+    /** Direction for discrete inspector-width adjustments (e.g. TalkBack custom actions). */
+    enum class InspectorWidthAdjustmentDirection {
+        /** Widens the right-hand inspector pane (moves the split divider left). */
+        WIDEN_INSPECTOR,
+
+        /** Narrows the right-hand inspector pane (moves the split divider right). */
+        NARROW_INSPECTOR,
+    }
+
+    /** Default inspector tab per device class (`INFO` on tablet/fold-open/desktop, `DIFF` on compact). */
+    fun defaultTab(deviceClass: WorkspaceDeviceClass): WorkspaceInspectorTab = when (deviceClass) {
+        WorkspaceDeviceClass.TABLET_LANDSCAPE,
+        WorkspaceDeviceClass.TABLET_PORTRAIT,
+        WorkspaceDeviceClass.FOLD_OPEN,
+        WorkspaceDeviceClass.DESKTOP,
+        -> WorkspaceInspectorTab.INFO
+
+        WorkspaceDeviceClass.PHONE,
+        WorkspaceDeviceClass.FOLD_CLOSED,
+        -> WorkspaceInspectorTab.DIFF
+    }
+
+    /** Default primary-pane ratio per device class (`0.62` on `TABLET_LANDSCAPE`, `0.54` otherwise). */
+    fun defaultPrimaryRatio(deviceClass: WorkspaceDeviceClass): Double = when (deviceClass) {
+        WorkspaceDeviceClass.TABLET_LANDSCAPE -> TABLET_LANDSCAPE_DEFAULT_PRIMARY_RATIO
+        WorkspaceDeviceClass.PHONE,
+        WorkspaceDeviceClass.FOLD_CLOSED,
+        WorkspaceDeviceClass.FOLD_OPEN,
+        WorkspaceDeviceClass.TABLET_PORTRAIT,
+        WorkspaceDeviceClass.DESKTOP,
+        -> DEFAULT_PRIMARY_RATIO
+    }
+
+    /**
+     * Resolves docked vs. sheet presentation for the wide tablet inspector (`PA-453`):
+     * - Portrait ALWAYS presents as [WorkspaceSplitPresentationMode.SHEET].
+     * - Landscape docks side-by-side only when `detailWidthDp >= WIDE_TABLET_MIN_DOCKED_DETAIL_WIDTH_DP` (660 dp).
+     */
+    fun wideTabletPresentationMode(
+        isLandscape: Boolean,
+        detailWidthDp: Double,
+    ): WorkspaceSplitPresentationMode {
+        if (!isLandscape || !detailWidthDp.isFinite() || detailWidthDp < WIDE_TABLET_MIN_DOCKED_DETAIL_WIDTH_DP) {
+            return WorkspaceSplitPresentationMode.SHEET
+        }
+        return WorkspaceSplitPresentationMode.DOCKED_SIDE_BY_SIDE
+    }
+
+    fun resetPrimaryRatio(deviceClass: WorkspaceDeviceClass = WorkspaceDeviceClass.TABLET_LANDSCAPE): Double =
+        defaultPrimaryRatio(deviceClass)
 
     /**
      * Clamps a primary-pane ratio into `[MIN_PRIMARY_RATIO, MAX_PRIMARY_RATIO]`, falling back
@@ -266,7 +340,11 @@ object WorkspaceSplitLayoutCalculator {
         )
     }
 
-    /** Computes a newly clamped primary ratio after dragging the split divider horizontally. */
+    /**
+     * Computes a newly clamped primary ratio after dragging the split divider horizontally.
+     * Starts from the rendered (min-width-clamped) primary width so dragging away from a
+     * minimum-width stop responds immediately without a dead zone (`PA-453`).
+     */
     fun updatedRatio(
         startingRatio: Double,
         dragTranslationXDp: Double,
@@ -279,7 +357,14 @@ object WorkspaceSplitLayoutCalculator {
         val available = totalWidthDp - safeDivider
         if (available <= 0.0) return base
 
-        var nextPrimary = available * base + dragTranslationXDp
+        var currentPrimary = available * base
+        if (available >= MIN_PRIMARY_PANE_WIDTH_DP + MIN_INSPECTOR_PANE_WIDTH_DP) {
+            currentPrimary = currentPrimary.coerceIn(
+                MIN_PRIMARY_PANE_WIDTH_DP,
+                available - MIN_INSPECTOR_PANE_WIDTH_DP,
+            )
+        }
+        var nextPrimary = currentPrimary + dragTranslationXDp
         if (available >= MIN_PRIMARY_PANE_WIDTH_DP + MIN_INSPECTOR_PANE_WIDTH_DP) {
             nextPrimary = nextPrimary.coerceIn(
                 MIN_PRIMARY_PANE_WIDTH_DP,
@@ -289,14 +374,37 @@ object WorkspaceSplitLayoutCalculator {
         return clampRatio(nextPrimary / available)
     }
 
+    /** Steps the inspector wider or narrower by [stepWidthDp] for TalkBack resize actions (`PA-453`). */
+    fun steppedRatio(
+        currentRatio: Double,
+        direction: InspectorWidthAdjustmentDirection,
+        stepWidthDp: Double = DEFAULT_ACCESSIBILITY_STEP_WIDTH_DP,
+        totalWidthDp: Double,
+        dividerWidthDp: Double = DEFAULT_DIVIDER_WIDTH_DP,
+    ): Double {
+        if (!stepWidthDp.isFinite() || stepWidthDp <= 0.0) return clampRatio(currentRatio)
+        val deltaX = when (direction) {
+            InspectorWidthAdjustmentDirection.WIDEN_INSPECTOR -> -stepWidthDp
+            InspectorWidthAdjustmentDirection.NARROW_INSPECTOR -> stepWidthDp
+        }
+        return updatedRatio(
+            startingRatio = currentRatio,
+            dragTranslationXDp = deltaX,
+            totalWidthDp = totalWidthDp,
+            dividerWidthDp = dividerWidthDp,
+        )
+    }
+
     /** Returns the ordered inspector tabs supported for a given primary view context. */
     fun availableTabs(
         hasGitDiff: Boolean,
         hasWorkspaceFiles: Boolean,
         hasPairedTerminalCwd: Boolean,
         hasArtifacts: Boolean,
+        hasInfo: Boolean = false,
     ): List<WorkspaceInspectorTab> {
-        val tabs = ArrayList<WorkspaceInspectorTab>(4)
+        val tabs = ArrayList<WorkspaceInspectorTab>(5)
+        if (hasInfo) tabs.add(WorkspaceInspectorTab.INFO)
         if (hasGitDiff) tabs.add(WorkspaceInspectorTab.DIFF)
         if (hasWorkspaceFiles) tabs.add(WorkspaceInspectorTab.CODE)
         if (hasPairedTerminalCwd) tabs.add(WorkspaceInspectorTab.TERMINAL)
@@ -345,7 +453,7 @@ class InMemoryWorkspaceSplitPreferenceStore : WorkspaceSplitPreferenceStore {
     private val ratios = HashMap<WorkspaceDeviceClass, Double>()
 
     override fun loadTab(deviceClass: WorkspaceDeviceClass): WorkspaceInspectorTab =
-        synchronized(lock) { tabs[deviceClass] ?: WorkspaceInspectorTab.DIFF }
+        synchronized(lock) { tabs[deviceClass] ?: WorkspaceSplitLayoutCalculator.defaultTab(deviceClass) }
 
     override fun saveTab(tab: WorkspaceInspectorTab, deviceClass: WorkspaceDeviceClass) {
         synchronized(lock) { tabs[deviceClass] = tab }
@@ -354,7 +462,7 @@ class InMemoryWorkspaceSplitPreferenceStore : WorkspaceSplitPreferenceStore {
     override fun loadPrimaryRatio(deviceClass: WorkspaceDeviceClass): Double =
         synchronized(lock) {
             ratios[deviceClass]?.let { WorkspaceSplitLayoutCalculator.clampRatio(it) }
-                ?: WorkspaceSplitLayoutCalculator.DEFAULT_PRIMARY_RATIO
+                ?: WorkspaceSplitLayoutCalculator.defaultPrimaryRatio(deviceClass)
         }
 
     override fun savePrimaryRatio(ratio: Double, deviceClass: WorkspaceDeviceClass) {
@@ -413,14 +521,218 @@ data class WorkspaceInspectorGenerationToken(
     val scope: WorkspaceInspectorScope,
 )
 
+// ---- Full Web Route Parsing for Inspector Context (PA-453, mirrors MacInspectorRouteParser) ----
+
+data class WorkspaceInspectorRouteTarget(
+    val hostId: String? = null,
+    val sessionId: String? = null,
+    val kind: DiffViewerTargetKind? = null,
+) {
+    val diffRequest: DiffViewerOpenRequest?
+        get() {
+            val sid = sessionId ?: return null
+            val k = kind ?: return null
+            if (!NativeChromeValidator.isValidOpaqueId(sid)) return null
+            val safeHost = hostId?.takeIf { NativeChromeValidator.isValidOpaqueId(it) }
+            return DiffViewerOpenRequest(
+                sessionId = sid,
+                hostId = safeHost,
+                kind = k,
+                initialTab = if (k == DiffViewerTargetKind.PLANNER_CHAT) DiffViewerTab.ARTIFACTS else DiffViewerTab.DIFF,
+            )
+        }
+}
+
+object WorkspaceInspectorRouteParser {
+    /**
+     * Parses `#/s/<sessionId>`, `#/h/<hostId>/s/<sessionId>`, `#/planner/<chatId>`,
+     * `#/h/<hostId>/planner/<chatId>`, or `#/h/<hostId>/...` from a same-origin URL.
+     */
+    fun parseUrl(url: String?, allowedOrigin: Origin? = null): WorkspaceInspectorRouteTarget {
+        if (url.isNullOrBlank()) return WorkspaceInspectorRouteTarget()
+        val hash = if (allowedOrigin != null) {
+            DeepLinkRouter.extractHashRoute(url, allowedOrigin = allowedOrigin)
+        } else {
+            val idx = url.indexOf('#')
+            if (idx >= 0) url.substring(idx) else null
+        } ?: return WorkspaceInspectorRouteTarget()
+        return parseHashRoute(hash)
+    }
+
+    fun parseHashRoute(hashRoute: String): WorkspaceInspectorRouteTarget {
+        val trimmed = hashRoute.trim()
+        val stripped = if (trimmed.startsWith("#")) trimmed.substring(1) else trimmed
+        val pathOnly = stripped.substringBefore('?')
+        val parts = pathOnly.split('/').filter { it.isNotEmpty() }.map { segment ->
+            try {
+                java.net.URLDecoder.decode(segment, "UTF-8")
+            } catch (_: Exception) {
+                segment
+            }
+        }
+        if (parts.isEmpty()) return WorkspaceInspectorRouteTarget()
+        var idx = 0
+        var hostId: String? = null
+        if (parts.size >= 2 && parts[0] == "h") {
+            hostId = parts[1].takeIf { NativeChromeValidator.isValidOpaqueId(it) }
+            idx = 2
+        }
+        if (idx + 1 < parts.size) {
+            val kindSegment = parts[idx]
+            val targetId = parts[idx + 1]
+            if (NativeChromeValidator.isValidOpaqueId(targetId)) {
+                when (kindSegment) {
+                    "s", "session" -> return WorkspaceInspectorRouteTarget(
+                        hostId = hostId,
+                        sessionId = targetId,
+                        kind = DiffViewerTargetKind.SESSION,
+                    )
+
+                    "planner", "p" -> return WorkspaceInspectorRouteTarget(
+                        hostId = hostId,
+                        sessionId = targetId,
+                        kind = DiffViewerTargetKind.PLANNER_CHAT,
+                    )
+                }
+            }
+        }
+        return WorkspaceInspectorRouteTarget(hostId = hostId)
+    }
+}
+
+// ---- Deferred Sheet Actions & Strictly In-RAM Per-Tab Scroll Preservation (PA-453) ----
+
+/**
+ * Actions triggered from inside the Workspace Inspector that open a sibling modal/sheet
+ * or navigate the underlying shell. When the inspector is presented as a `ModalBottomSheet`
+ * (portrait / narrow window), these queue through [WorkspaceInspectorPendingActionQueue] and
+ * execute cleanly in `onDismiss` after the sheet closes. Strictly memory-only.
+ */
+sealed class WorkspaceInspectorDeferredAction {
+    data class OpenWorktreeManager(val hostId: String?, val cwd: String? = null) : WorkspaceInspectorDeferredAction()
+    data class OpenFullDiffViewer(val request: DiffViewerOpenRequest) : WorkspaceInspectorDeferredAction()
+    data class OpenFullFileBrowser(val request: FileBrowserOpenRequest) : WorkspaceInspectorDeferredAction()
+    data class OpenRouteInWindow(val hashRoute: String) : WorkspaceInspectorDeferredAction()
+    data class SelectTarget(val target: FastPathTargetSelection) : WorkspaceInspectorDeferredAction()
+    data class OpenDocWorkspace(
+        val workspaceId: String,
+        val workspaceName: String,
+        val hostId: String?,
+    ) : WorkspaceInspectorDeferredAction()
+
+    data object OpenVoiceMode : WorkspaceInspectorDeferredAction()
+    data class OpenBrowser(val request: NativeBrowserOpenRequest) : WorkspaceInspectorDeferredAction()
+    data object OpenMacroEditor : WorkspaceInspectorDeferredAction()
+}
+
+data class WorkspaceInspectorPendingActionTicket<Action>(
+    val action: Action,
+    val profileId: String,
+    val generation: Long,
+)
+
+/**
+ * Pure-JVM single-slot queue sequencing sheet-triggered inspector actions to run cleanly
+ * on dismiss while invalidating immediately on App Lock, logout, server switch, or reopen.
+ */
+class WorkspaceInspectorPendingActionQueue<Action> {
+    private val lock = Any()
+    private var pending: WorkspaceInspectorPendingActionTicket<Action>? = null
+    private var generation: Long = 0L
+
+    val hasPendingAction: Boolean
+        get() = synchronized(lock) { pending != null }
+
+    val currentGeneration: Long
+        get() = synchronized(lock) { generation }
+
+    fun enqueue(
+        action: Action,
+        profileId: String,
+        isLocked: Boolean,
+        isAuthenticated: Boolean,
+    ): Boolean = synchronized(lock) {
+        if (!AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = isLocked) ||
+            !isAuthenticated ||
+            profileId.isBlank()
+        ) {
+            wipeLocked()
+            return@synchronized false
+        }
+        generation += 1L
+        pending = WorkspaceInspectorPendingActionTicket(
+            action = action,
+            profileId = profileId,
+            generation = generation,
+        )
+        true
+    }
+
+    fun takeOnDismiss(
+        isLocked: Boolean,
+        isAuthenticated: Boolean,
+        activeProfileId: String?,
+    ): WorkspaceInspectorPendingActionTicket<Action>? = synchronized(lock) {
+        val candidate = pending ?: return@synchronized null
+        pending = null
+        if (!AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = isLocked) ||
+            !isAuthenticated ||
+            activeProfileId == null ||
+            activeProfileId != candidate.profileId ||
+            candidate.generation != generation
+        ) {
+            generation += 1L
+            return@synchronized null
+        }
+        candidate
+    }
+
+    fun shouldExecute(
+        ticket: WorkspaceInspectorPendingActionTicket<Action>,
+        isLocked: Boolean,
+        isAuthenticated: Boolean,
+        activeProfileId: String?,
+    ): Boolean = synchronized(lock) {
+        AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = isLocked) &&
+            isAuthenticated &&
+            activeProfileId != null &&
+            activeProfileId == ticket.profileId &&
+            ticket.generation == generation
+    }
+
+    fun wipe() = synchronized(lock) { wipeLocked() }
+
+    private fun wipeLocked() {
+        pending = null
+        generation += 1L
+    }
+}
+
+/** Strictly RAM-only per-tab scroll position preserved across docked <-> sheet rotations (`PA-453`). */
+data class WorkspaceInspectorScrollPosition(
+    val firstVisibleItemIndex: Int = 0,
+    val firstVisibleItemScrollOffset: Int = 0,
+    val scrollValuePx: Int = 0,
+) {
+    val safeIndex: Int get() = firstVisibleItemIndex.coerceAtLeast(0)
+    val safeOffset: Int get() = firstVisibleItemScrollOffset.coerceAtLeast(0)
+    val safeScrollValuePx: Int get() = scrollValuePx.coerceAtLeast(0)
+}
+
 /** Immutable UI state published by [WorkspaceInspectorStore]. */
 data class WorkspaceInspectorUiState(
     val isInspectorOpen: Boolean = false,
-    val selectedTab: WorkspaceInspectorTab = WorkspaceInspectorTab.DIFF,
-    val primaryRatio: Double = WorkspaceSplitLayoutCalculator.DEFAULT_PRIMARY_RATIO,
+    val selectedTab: WorkspaceInspectorTab = WorkspaceInspectorTab.INFO,
+    val primaryRatio: Double = WorkspaceSplitLayoutCalculator.TABLET_LANDSCAPE_DEFAULT_PRIMARY_RATIO,
     val activeDeviceClass: WorkspaceDeviceClass = WorkspaceDeviceClass.TABLET_LANDSCAPE,
     /** Incremented when an adjacent chat turn completes (`isStreaming`: true -> false) while open. */
     val diffAutoRefreshToken: Int = 0,
+    /** Strictly memory-only requested relative file path to focus in the Changes (Diff) tab (`PA-453`). */
+    val pendingDiffFilePath: String? = null,
+    val pendingDiffFileSelectionToken: Long = 0L,
+    /** Strictly memory-only requested relative file path to open in the Files (Code Reader) tab (`PA-453`). */
+    val pendingCodeFilePath: String? = null,
+    val pendingCodeFileSelectionToken: Long = 0L,
     /** Strictly memory-only paired shell attachment for the Terminal inspector tab. */
     val pairedTerminal: WorkspacePairedTerminalBinding? = null,
     val isStartingPairedTerminal: Boolean = false,
@@ -455,6 +767,12 @@ class WorkspaceInspectorStore(
     private var generation: Long = 0L
     private var isLocked: Boolean = initialLocked
     private var isAuthenticated: Boolean = true
+    private val pendingActionQueue = WorkspaceInspectorPendingActionQueue<WorkspaceInspectorDeferredAction>()
+    private val scrollPositionsByTab = HashMap<WorkspaceInspectorTab, WorkspaceInspectorScrollPosition>()
+    private var scrollScopeId: String? = null
+
+    val hasPendingSheetAction: Boolean
+        get() = pendingActionQueue.hasPendingAction
 
     /** Invoked (outside [lock]) whenever paired terminal binding or session scope is wiped. */
     @Volatile
@@ -484,9 +802,11 @@ class WorkspaceInspectorStore(
         synchronized(lock) {
             val cur = _state.value
             if (cur.activeDeviceClass == deviceClass) return
+            // Rotating with the inspector open preserves the active tab (`PA-453`);
+            // only reload per-device-class preferred tab when the inspector is closed.
             _state.value = cur.copy(
                 activeDeviceClass = deviceClass,
-                selectedTab = preferences.loadTab(deviceClass),
+                selectedTab = if (cur.isInspectorOpen) cur.selectedTab else preferences.loadTab(deviceClass),
                 primaryRatio = preferences.loadPrimaryRatio(deviceClass),
             )
         }
@@ -534,9 +854,14 @@ class WorkspaceInspectorStore(
                 generation += 1L
                 didWipeSession = true
                 didWipeTerminal = true
+                pendingActionQueue.wipe()
+                scrollPositionsByTab.clear()
+                scrollScopeId = null
                 _state.value = cur.copy(
                     isInspectorOpen = false,
                     diffAutoRefreshToken = 0,
+                    pendingDiffFilePath = null,
+                    pendingCodeFilePath = null,
                     pairedTerminal = null,
                     isStartingPairedTerminal = false,
                     pairedTerminalError = null,
@@ -552,9 +877,13 @@ class WorkspaceInspectorStore(
                     generation += 1L
                     didWipeSession = true
                     didWipeTerminal = true
+                    scrollPositionsByTab.clear()
+                    scrollScopeId = null
                 }
                 _state.value = cur.copy(
                     diffAutoRefreshToken = 0,
+                    pendingDiffFilePath = null,
+                    pendingCodeFilePath = null,
                     pairedTerminal = null,
                     isStartingPairedTerminal = false,
                     pairedTerminalError = null,
@@ -687,6 +1016,7 @@ class WorkspaceInspectorStore(
             } else {
                 val cur = _state.value
                 val next = !cur.isInspectorOpen
+                pendingActionQueue.wipe()
                 _state.value = cur.copy(
                     isInspectorOpen = next,
                     isPairedTerminalFocused = if (next) cur.isPairedTerminalFocused else false,
@@ -716,6 +1046,7 @@ class WorkspaceInspectorStore(
             }
             val cur = _state.value
             val nextTab = tab ?: cur.selectedTab
+            pendingActionQueue.wipe()
             if (tab != null) {
                 preferences.saveTab(tab, cur.activeDeviceClass)
             }
@@ -731,8 +1062,78 @@ class WorkspaceInspectorStore(
         }
     }
 
+    /** Opens the inspector directly to Changes (`DIFF`) focused on [relativePath] (`PA-453`). */
+    fun openDiffFile(relativePath: String, isLockedOverride: Boolean? = null) {
+        val cleaned = relativePath.trim().replace('\\', '/')
+        if (cleaned.isEmpty()) {
+            openInspector(tab = WorkspaceInspectorTab.DIFF, isLockedOverride = isLockedOverride)
+            return
+        }
+        var didWipe = false
+        synchronized(lock) {
+            val lockedNow = isLockedOverride ?: isLocked
+            if (!AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = lockedNow) ||
+                !isAuthenticated
+            ) {
+                clearTransientLocked(wipedBySecurityBoundary = true, resetScope = true)
+                didWipe = true
+                return@synchronized
+            }
+            val cur = _state.value
+            pendingActionQueue.wipe()
+            preferences.saveTab(WorkspaceInspectorTab.DIFF, cur.activeDeviceClass)
+            _state.value = cur.copy(
+                isInspectorOpen = true,
+                selectedTab = WorkspaceInspectorTab.DIFF,
+                pendingDiffFilePath = cleaned,
+                pendingDiffFileSelectionToken = cur.pendingDiffFileSelectionToken + 1L,
+                diffAutoRefreshToken = cur.diffAutoRefreshToken + 1,
+                wipedBySecurityBoundary = false,
+            )
+        }
+        if (didWipe) {
+            onPairedTerminalWiped?.invoke()
+            onSessionScopeWiped?.invoke()
+        }
+    }
+
+    /** Opens the inspector directly to Files (`CODE`) focused on [relativePath] (`PA-453`). */
+    fun openCodeFile(relativePath: String, isLockedOverride: Boolean? = null) {
+        val cleaned = relativePath.trim().replace('\\', '/')
+        if (cleaned.isEmpty()) {
+            openInspector(tab = WorkspaceInspectorTab.CODE, isLockedOverride = isLockedOverride)
+            return
+        }
+        var didWipe = false
+        synchronized(lock) {
+            val lockedNow = isLockedOverride ?: isLocked
+            if (!AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = lockedNow) ||
+                !isAuthenticated
+            ) {
+                clearTransientLocked(wipedBySecurityBoundary = true, resetScope = true)
+                didWipe = true
+                return@synchronized
+            }
+            val cur = _state.value
+            pendingActionQueue.wipe()
+            preferences.saveTab(WorkspaceInspectorTab.CODE, cur.activeDeviceClass)
+            _state.value = cur.copy(
+                isInspectorOpen = true,
+                selectedTab = WorkspaceInspectorTab.CODE,
+                pendingCodeFilePath = cleaned,
+                pendingCodeFileSelectionToken = cur.pendingCodeFileSelectionToken + 1L,
+                wipedBySecurityBoundary = false,
+            )
+        }
+        if (didWipe) {
+            onPairedTerminalWiped?.invoke()
+            onSessionScopeWiped?.invoke()
+        }
+    }
+
     fun closeInspector() {
         synchronized(lock) {
+            pendingActionQueue.wipe()
             val cur = _state.value
             if (!cur.isInspectorOpen && !cur.isPairedTerminalFocused && !cur.isInspectorTextInputFocused) return
             _state.value = cur.copy(
@@ -741,6 +1142,133 @@ class WorkspaceInspectorStore(
                 isInspectorTextInputFocused = false,
             )
         }
+    }
+
+    /** Queues a sheet-triggered inspector action and dismisses the sheet cleanly (`PA-453`). */
+    fun requestDeferredActionFromSheet(
+        action: WorkspaceInspectorDeferredAction,
+        profileId: String,
+        isLockedOverride: Boolean? = null,
+        isAuthenticatedOverride: Boolean? = null,
+    ): Boolean {
+        var didWipe = false
+        val queued = synchronized(lock) {
+            val lockedNow = isLockedOverride ?: isLocked
+            val authNow = isAuthenticatedOverride ?: isAuthenticated
+            if (!AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = lockedNow) || !authNow) {
+                clearTransientLocked(wipedBySecurityBoundary = true, resetScope = true)
+                didWipe = true
+                return@synchronized false
+            }
+            val cur = _state.value
+            if (!cur.isInspectorOpen) return@synchronized false
+            val ok = pendingActionQueue.enqueue(
+                action = action,
+                profileId = profileId,
+                isLocked = lockedNow,
+                isAuthenticated = authNow,
+            )
+            if (!ok) {
+                clearTransientLocked(wipedBySecurityBoundary = true, resetScope = true)
+                didWipe = true
+                return@synchronized false
+            }
+            _state.value = cur.copy(
+                isInspectorOpen = false,
+                isPairedTerminalFocused = false,
+                isInspectorTextInputFocused = false,
+            )
+            true
+        }
+        if (didWipe) {
+            onPairedTerminalWiped?.invoke()
+            onSessionScopeWiped?.invoke()
+        }
+        return queued
+    }
+
+    fun takePendingActionOnSheetDismiss(
+        activeProfileId: String?,
+        isLockedOverride: Boolean? = null,
+        isAuthenticatedOverride: Boolean? = null,
+    ): WorkspaceInspectorPendingActionTicket<WorkspaceInspectorDeferredAction>? = synchronized(lock) {
+        pendingActionQueue.takeOnDismiss(
+            isLocked = isLockedOverride ?: isLocked,
+            isAuthenticated = isAuthenticatedOverride ?: isAuthenticated,
+            activeProfileId = activeProfileId,
+        )
+    }
+
+    fun shouldExecuteDeferredAction(
+        ticket: WorkspaceInspectorPendingActionTicket<WorkspaceInspectorDeferredAction>,
+        activeProfileId: String?,
+        isLockedOverride: Boolean? = null,
+        isAuthenticatedOverride: Boolean? = null,
+    ): Boolean = synchronized(lock) {
+        pendingActionQueue.shouldExecute(
+            ticket = ticket,
+            isLocked = isLockedOverride ?: isLocked,
+            isAuthenticated = isAuthenticatedOverride ?: isAuthenticated,
+            activeProfileId = activeProfileId,
+        )
+    }
+
+    fun clearPendingAction() {
+        pendingActionQueue.wipe()
+    }
+
+    /** Saves a tab's scroll position strictly in RAM for docked <-> sheet rotations (`PA-453`). */
+    fun saveScrollPosition(
+        tab: WorkspaceInspectorTab,
+        scopeId: String,
+        position: WorkspaceInspectorScrollPosition,
+    ) = synchronized(lock) {
+        if (isLocked || !isAuthenticated || scopeId.isBlank()) return@synchronized
+        if (scrollScopeId != scopeId) {
+            scrollPositionsByTab.clear()
+            scrollScopeId = scopeId
+        }
+        scrollPositionsByTab[tab] = WorkspaceInspectorScrollPosition(
+            firstVisibleItemIndex = position.safeIndex,
+            firstVisibleItemScrollOffset = position.safeOffset,
+            scrollValuePx = position.safeScrollValuePx,
+        )
+    }
+
+    fun scrollPosition(
+        tab: WorkspaceInspectorTab,
+        scopeId: String,
+    ): WorkspaceInspectorScrollPosition? = synchronized(lock) {
+        if (isLocked || !isAuthenticated || scrollScopeId != scopeId) null else scrollPositionsByTab[tab]
+    }
+
+    fun clearScrollPositions() = synchronized(lock) {
+        scrollPositionsByTab.clear()
+        scrollScopeId = null
+    }
+
+    fun resetPrimaryRatio(persist: Boolean = true) {
+        val defaultRatio = synchronized(lock) {
+            WorkspaceSplitLayoutCalculator.defaultPrimaryRatio(_state.value.activeDeviceClass)
+        }
+        setPrimaryRatio(defaultRatio, persist = persist)
+    }
+
+    fun adjustInspectorWidth(
+        direction: WorkspaceSplitLayoutCalculator.InspectorWidthAdjustmentDirection,
+        totalWidthDp: Double,
+        stepWidthDp: Double = WorkspaceSplitLayoutCalculator.DEFAULT_ACCESSIBILITY_STEP_WIDTH_DP,
+        dividerWidthDp: Double = WorkspaceSplitLayoutCalculator.DEFAULT_DIVIDER_WIDTH_DP,
+        persist: Boolean = true,
+    ) {
+        val next = WorkspaceSplitLayoutCalculator.steppedRatio(
+            currentRatio = currentState.primaryRatio,
+            direction = direction,
+            stepWidthDp = stepWidthDp,
+            totalWidthDp = totalWidthDp,
+            dividerWidthDp = dividerWidthDp,
+        )
+        setPrimaryRatio(next, persist = persist)
     }
 
     fun selectTab(tab: WorkspaceInspectorTab) {
@@ -1043,10 +1571,15 @@ class WorkspaceInspectorStore(
         resetScope: Boolean,
     ) {
         generation += 1L
+        pendingActionQueue.wipe()
+        scrollPositionsByTab.clear()
+        scrollScopeId = null
         val cur = _state.value
         _state.value = cur.copy(
             isInspectorOpen = false,
             diffAutoRefreshToken = 0,
+            pendingDiffFilePath = null,
+            pendingCodeFilePath = null,
             pairedTerminal = null,
             isStartingPairedTerminal = false,
             pairedTerminalError = null,

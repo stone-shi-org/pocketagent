@@ -516,8 +516,16 @@ data class NativeChatUiState(
     val commandOutputIds: Set<String> = emptySet(),
     val pageDeltasById: Map<String, NativeChatPageDeltaItem> = emptyMap(),
     val docWorkspaces: List<NativeChatAttachedDocWorkspace> = emptyList(),
+    val attachedDocWorkspaceFileCount: Int = 0,
+    val geminiLiveStatus: NativeChatGeminiLiveStatus = NativeChatGeminiLiveStatus.DEFAULT,
+    val touchedFiles: List<String> = emptyList(),
+    val plannerSubagentTasks: List<NativeChatBackgroundTaskItem> = emptyList(),
+    val isCancellingWakeTimer: Boolean = false,
+    val isUpdatingDocWorkspace: Boolean = false,
     val artifactsSupported: Boolean = false,
     val artifactsTotalCount: Int = 0,
+    val primaryArtifactsCount: Int = 0,
+    val hasPendingInitialPrompt: Boolean = false,
 ) {
     val connectionBadgeState: NativeChatConnectionBadgeState
         get() = when {
@@ -667,6 +675,42 @@ data class NativeChatUiState(
                 versionStoreAvailable = true,
             )
         }
+
+    /** Live background commands, pending wake timers, and subagents summarized for the Info inspector (`PA-453`). */
+    val backgroundTasks: List<NativeChatBackgroundTaskItem>
+        get() {
+            if (isLocked) return emptyList()
+            return when (target) {
+                is FastPathTargetSelection.CodingSession -> {
+                    val commands = if (sessionIsLive) sessionMetadata?.backgroundCommands.orEmpty() else emptyList()
+                    commands.mapIndexed { idx, cmd ->
+                        NativeChatBackgroundTaskItem.Command(
+                            id = "bg-cmd-$idx-${cmd.take(24)}",
+                            command = cmd,
+                        )
+                    }
+                }
+                is FastPathTargetSelection.PlannerChat -> {
+                    val items = mutableListOf<NativeChatBackgroundTaskItem>()
+                    plannerMetadata?.pendingWakeTimer?.let { timer ->
+                        items.add(
+                            NativeChatBackgroundTaskItem.WakeTimer(
+                                id = "timer-${timer.dueAtMs}",
+                                dueAtMs = timer.dueAtMs,
+                                delaySeconds = timer.safeDelaySeconds,
+                            ),
+                        )
+                    }
+                    items.addAll(plannerSubagentTasks)
+                    items
+                }
+                else -> emptyList()
+            }
+        }
+
+    /** True while an in-place resume or pending launch/post-resume initial prompt is in flight (`PA-453`). */
+    val hasInFlightResumeOrInitialPrompt: Boolean
+        get() = !isLocked && (isResumingSession || hasPendingInitialPrompt)
 
     val effectiveSlashCommandsResolution: NativeSlashCommandResolution
         get() {
@@ -872,6 +916,8 @@ class NativeChatStore(
     private var isStreamClosedForSessionEnd: Boolean = false
     private var pendingAskAgentPrefill: PendingAskAgentPrefill? = null
     private var pendingLaunchInitialPrompt: PendingLaunchInitialPrompt? = null
+    private var inFlightLaunchOpenJob: Job? = null
+    private var inFlightLaunchOpenKey: NativePromptSessionKey? = null
     private var pendingJumpTarget: NativeChatJumpTarget? = null
     private var jumpNonceCounter: Long = 0L
     private var isHistoryWindowed: Boolean = false
@@ -897,6 +943,20 @@ class NativeChatStore(
         if (cur.isLocked) return
         val key = activeSessionKeyLocked() ?: return
         promptQueueStore.saveDraft(cur.draftText, key)
+    }
+
+    private fun persistActiveStagedAttachmentsInMemoryLocked() {
+        val cur = _state.value
+        if (cur.isLocked) return
+        val key = activeSessionKeyLocked() ?: return
+        promptQueueStore.saveStagedAttachments(cur.stagedAttachments, key)
+    }
+
+    private fun persistActiveUploadedAttachmentIdsInMemoryLocked() {
+        val cur = _state.value
+        if (cur.isLocked) return
+        val key = activeSessionKeyLocked() ?: return
+        promptQueueStore.saveUploadedAttachmentIds(cur.pendingUploadedAttachmentIds, key)
     }
 
     private fun syncPublishedQueueFromStoreLocked() {
@@ -1067,7 +1127,49 @@ class NativeChatStore(
             text = trimmed,
             attachmentIds = attachmentIds,
         )
+        _state.value = cur.copy(hasPendingInitialPrompt = true)
         true
+    }
+
+    /** Pre-fills strictly memory-only staged attachments for `(profileId, targetId)`. */
+    fun prefillStagedAttachmentsInMemory(
+        attachments: List<NativeChatComposerAttachment>,
+        profileId: String,
+        targetId: String,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || attachments.isEmpty() || profileId.isBlank() || targetId.isBlank()) return@synchronized
+        val key = NativePromptSessionKey(profileId = profileId, targetId = targetId)
+        val merged = promptQueueStore.stagedAttachments(key).toMutableList()
+        for (att in attachments) {
+            if (merged.none { it.id == att.id } && merged.size < SharePayloadExtractor.MAX_ATTACHMENTS) {
+                merged.add(att)
+            }
+        }
+        promptQueueStore.saveStagedAttachments(merged, key)
+        if (activeProfile?.id == profileId && cur.target?.id == targetId) {
+            _state.value = cur.copy(stagedAttachments = merged)
+        }
+    }
+
+    /** Pre-fills strictly memory-only uploaded attachment IDs for `(profileId, targetId)`. */
+    fun prefillUploadedAttachmentIdsInMemory(
+        ids: List<String>,
+        profileId: String,
+        targetId: String,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || ids.isEmpty() || profileId.isBlank() || targetId.isBlank()) return@synchronized
+        val key = NativePromptSessionKey(profileId = profileId, targetId = targetId)
+        val merged = promptQueueStore.uploadedAttachmentIds(key).toMutableList()
+        for (raw in ids) {
+            val cleaned = raw.trim()
+            if (cleaned.isNotEmpty() && cleaned !in merged) merged.add(cleaned)
+        }
+        promptQueueStore.saveUploadedAttachmentIds(merged, key)
+        if (activeProfile?.id == profileId && cur.target?.id == targetId) {
+            _state.value = cur.copy(pendingUploadedAttachmentIds = merged)
+        }
     }
 
     fun addAttachment(attachment: NativeChatComposerAttachment) = synchronized(lock) {
@@ -1089,11 +1191,13 @@ class NativeChatStore(
             stagedAttachments = cur.stagedAttachments + attachment,
             errorMessage = null,
         )
+        persistActiveStagedAttachmentsInMemoryLocked()
     }
 
     fun removeAttachment(id: String) = synchronized(lock) {
         val cur = _state.value
         _state.value = cur.copy(stagedAttachments = cur.stagedAttachments.filterNot { it.id == id })
+        persistActiveStagedAttachmentsInMemoryLocked()
     }
 
     // ---- Lifecycle & Memory-Only Wipes ----
@@ -1180,13 +1284,15 @@ class NativeChatStore(
 
     /**
      * Tears down live streams and clears the active native chat [target] when leaving or
-     * disposing the chat screen, while retaining any unsent draft strictly in memory inside
-     * [promptQueueStore] (if unlocked) so accidental navigation recovers cleanly.
+     * disposing the chat screen, while retaining any unsent draft & attachments strictly in
+     * memory inside [promptQueueStore] (if unlocked) so accidental navigation recovers cleanly.
      */
     fun disconnectStreamsForDisappear(targetId: String) = synchronized(lock) {
         if (_state.value.target?.id != targetId) return@synchronized
         if (!_state.value.isLocked) {
             persistActiveDraftInMemoryLocked()
+            persistActiveStagedAttachmentsInMemoryLocked()
+            persistActiveUploadedAttachmentIdsInMemoryLocked()
         }
         val preservedPrefill = pendingAskAgentPrefill?.takeIf { it.targetId != targetId }
         val preservedJump = pendingJumpTarget?.takeIf { !_state.value.isLocked && it.targetId != targetId }
@@ -1197,6 +1303,121 @@ class NativeChatStore(
         )
         pendingAskAgentPrefill = preservedPrefill
         pendingJumpTarget = preservedJump
+    }
+
+    /**
+     * Disconnects and wipes this store's timeline and streams without clearing sibling tabs'
+     * drafts inside the shared [promptQueueStore] (used by [SessionTabStore] on LRU eviction
+     * or single-tab close, `PA-453`).
+     */
+    fun disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: Boolean) = synchronized(lock) {
+        if (saveActiveDraftFirst && !_state.value.isLocked) {
+            persistActiveDraftInMemoryLocked()
+            persistActiveStagedAttachmentsInMemoryLocked()
+            persistActiveUploadedAttachmentIdsInMemoryLocked()
+        }
+        clearLocked(
+            locked = _state.value.isLocked,
+            clearPromptQueueStore = false,
+            deferSessionEditSocketClose = false,
+        )
+    }
+
+    /**
+     * Detaches the Compose view when switching to another connected tablet session tab while
+     * keeping this tab's live SSE/WS stream, timeline, draft, and staged attachments warm in RAM (`PA-453`).
+     */
+    fun detachViewKeepingStreamWarm(targetId: String) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.target?.id != targetId) return@synchronized
+        if (!cur.isLocked) {
+            persistActiveDraftInMemoryLocked()
+            persistActiveStagedAttachmentsInMemoryLocked()
+            persistActiveUploadedAttachmentIdsInMemoryLocked()
+        }
+        isViewAttached = false
+        if (cur.highlightedTimelineItemId != null) {
+            _state.value = cur.copy(highlightedTimelineItemId = null)
+        }
+    }
+
+    /**
+     * Re-attaches a Compose view to an already-warm pooled [NativeChatStore] for `(profile.id, target.id)`
+     * without tearing down live streams or refetching history (`PA-453`).
+     * Returns `true` if the warm session was re-attached, or `false` if [open] should run.
+     */
+    fun reattachViewIfWarm(
+        target: FastPathTargetSelection,
+        profile: ServerProfile?,
+    ): Boolean = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || profile == null) return@synchronized false
+        if (activeProfile?.id != profile.id || cur.target?.id != target.id) return@synchronized false
+        val isWarm = cur.isConnectedStream ||
+            cur.isLoadingHistory ||
+            cur.isStreaming ||
+            cur.timeline.isNotEmpty() ||
+            cur.hasLoadedSessionOrConvMetadata
+        if (!isWarm) return@synchronized false
+        isViewAttached = true
+        applyPendingJumpTargetIfMatchingLocked(
+            profileId = profile.id,
+            targetId = target.id,
+            keepIfUnmatched = false,
+        )
+        true
+    }
+
+    /**
+     * Starts [open] inside this store's coroutine scope when a launch or post-resume initial prompt
+     * is staged for `(profile.id, target.id)` so switching tabs never cancels first-prompt delivery (`PA-453`).
+     */
+    fun ensureOpenForPendingInitialPrompt(
+        target: FastPathTargetSelection,
+        profile: ServerProfile,
+        attachView: Boolean = false,
+    ): Boolean {
+        val shouldStart = synchronized(lock) {
+            val cur = _state.value
+            val pending = pendingLaunchInitialPrompt
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked) ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                pending == null ||
+                pending.profileId != profile.id ||
+                pending.targetId != target.id
+            ) {
+                false
+            } else {
+                val key = NativePromptSessionKey(profile.id, target.id)
+                if (inFlightLaunchOpenKey == key && inFlightLaunchOpenJob?.isActive == true) {
+                    if (attachView) isViewAttached = true
+                    return true
+                }
+                inFlightLaunchOpenKey = key
+                true
+            }
+        }
+        if (!shouldStart) return false
+        val job = scope.launch {
+            try {
+                open(target = target, profile = profile)
+            } finally {
+                synchronized(lock) {
+                    if (!attachView) {
+                        isViewAttached = false
+                    }
+                    if (inFlightLaunchOpenKey == NativePromptSessionKey(profile.id, target.id)) {
+                        inFlightLaunchOpenKey = null
+                        inFlightLaunchOpenJob = null
+                    }
+                }
+            }
+        }
+        synchronized(lock) {
+            inFlightLaunchOpenJob = job
+        }
+        return true
     }
 
     // ---- Jump-to-Turn Navigation from Global Search (PA-411, Strictly Memory-Only) ----
@@ -1527,6 +1748,8 @@ class NativeChatStore(
             }
             if (!cur.isLocked && prevProfile != null && prevProfile.id == resolvedProfile.id) {
                 persistActiveDraftInMemoryLocked()
+                persistActiveStagedAttachmentsInMemoryLocked()
+                persistActiveUploadedAttachmentIdsInMemoryLocked()
             } else if ((prevProfile != null && prevProfile.id != resolvedProfile.id) ||
                 (inFlightSessionServerEditProfileId != null && inFlightSessionServerEditProfileId != resolvedProfile.id)
             ) {
@@ -1595,17 +1818,22 @@ class NativeChatStore(
                 combinedDraft
             }
             val queued = promptQueueStore.queuedPrompts(sessionKey)
+            val restoredStaged = promptQueueStore.stagedAttachments(sessionKey)
+            val restoredUploaded = promptQueueStore.uploadedAttachmentIds(sessionKey)
             _state.value = NativeChatUiState(
                 target = target,
                 isLoadingHistory = true,
                 sessionIsLive = live,
                 isLocked = cur.isLocked,
                 draftText = initialDraft,
+                stagedAttachments = restoredStaged,
+                pendingUploadedAttachmentIds = restoredUploaded,
                 draftRecoveredBanner = restoredDraft.trim().isNotEmpty(),
                 queuedPrompts = queued,
                 queuedPromptCount = queued.size,
                 isMutatingQueue = promptQueueStore.isMutatingQueue,
                 skipApprovalsEnabled = target.initialSkipApprovalsEnabled(),
+                hasPendingInitialPrompt = matchedLaunchPrompt != null,
             )
             if (prefillText.isNotEmpty() || matchedLaunchPrompt != null) {
                 promptQueueStore.saveDraft(initialDraft, sessionKey)
@@ -1725,13 +1953,17 @@ class NativeChatStore(
                         true
                     }
                     is NativeChatError.NotFound -> {
-                        if (pendingLaunchInitialPrompt?.profileId == resolvedProfile.id &&
+                        val clearedLaunchPrompt = pendingLaunchInitialPrompt?.profileId == resolvedProfile.id &&
                             pendingLaunchInitialPrompt?.targetId == target.id
-                        ) {
+                        if (clearedLaunchPrompt) {
                             pendingLaunchInitialPrompt = null
                         }
                         isStreamClosedForSessionEnd = true
-                        _state.value = cur.copy(isLoadingHistory = false, errorMessage = err.userMessage)
+                        _state.value = cur.copy(
+                            isLoadingHistory = false,
+                            errorMessage = err.userMessage,
+                            hasPendingInitialPrompt = if (clearedLaunchPrompt) false else cur.hasPendingInitialPrompt,
+                        )
                         return
                     }
                     else -> {
@@ -1844,6 +2076,7 @@ class NativeChatStore(
         val key = activeSessionKeyLocked() ?: NativePromptSessionKey(profileId = profile.id, targetId = targetId)
         restoreFailedDraftInMemoryLocked(text = p.text, sessionKey = key, generation = generation)
         pendingLaunchInitialPrompt = null
+        _state.value = _state.value.copy(hasPendingInitialPrompt = false)
     }
 
     private fun clearPendingLaunchPromptIfMatchingLocked(launchPrompt: PendingLaunchInitialPrompt?) {
@@ -1851,6 +2084,7 @@ class NativeChatStore(
         val current = pendingLaunchInitialPrompt ?: return
         if (current.profileId == lp.profileId && current.targetId == lp.targetId && current.text == lp.text) {
             pendingLaunchInitialPrompt = null
+            _state.value = _state.value.copy(hasPendingInitialPrompt = false)
         }
     }
 
@@ -1878,6 +2112,9 @@ class NativeChatStore(
         }
         if (attachments.isNotEmpty() && _state.value.stagedAttachments.isEmpty()) {
             _state.value = _state.value.copy(stagedAttachments = attachments)
+            if (sessionKey != null) {
+                promptQueueStore.saveStagedAttachments(attachments, sessionKey)
+            }
         }
         if (uploadedAttachmentIds.isNotEmpty()) {
             val merged = _state.value.pendingUploadedAttachmentIds.toMutableList()
@@ -1885,6 +2122,9 @@ class NativeChatStore(
                 if (id !in merged) merged.add(id)
             }
             _state.value = _state.value.copy(pendingUploadedAttachmentIds = merged)
+            if (sessionKey != null) {
+                promptQueueStore.saveUploadedAttachmentIds(merged, sessionKey)
+            }
         }
     }
 
@@ -2079,7 +2319,11 @@ class NativeChatStore(
                     }
                     recordSentPromptHistoryLocked(text)
                     val key = activeSessionKeyLocked()
-                    key?.let { promptQueueStore.clearDraft(it) }
+                    key?.let {
+                        promptQueueStore.clearDraft(it)
+                        promptQueueStore.clearStagedAttachments(it)
+                        promptQueueStore.clearUploadedAttachmentIds(it)
+                    }
                     clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                     _state.value = _state.value.copy(
                         draftText = if (_state.value.draftText.trim() == text) "" else _state.value.draftText,
@@ -2205,6 +2449,8 @@ class NativeChatStore(
                             val key = activeSessionKeyLocked()
                             if (key != null) {
                                 promptQueueStore.clearDraft(key)
+                                promptQueueStore.clearStagedAttachments(key)
+                                promptQueueStore.clearUploadedAttachmentIds(key)
                                 promptQueueStore.applyPlannerQueueSnapshot(snapshot, key)
                             }
                             recordSentPromptHistoryLocked(text)
@@ -2277,7 +2523,11 @@ class NativeChatStore(
                                     if (!clearedComposer) {
                                         clearedComposer = true
                                         recordSentPromptHistoryLocked(text)
-                                        activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+                                        activeSessionKeyLocked()?.let {
+                                            promptQueueStore.clearDraft(it)
+                                            promptQueueStore.clearStagedAttachments(it)
+                                            promptQueueStore.clearUploadedAttachmentIds(it)
+                                        }
                                         clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                         val afterHist = _state.value
                                         _state.value = afterHist.copy(
@@ -2297,12 +2547,17 @@ class NativeChatStore(
                             if (cur.isLocked || stateGeneration != capturedGen) return@synchronized
                             didConfirmDelivery = true
                             if (!clearedComposer) {
-                                activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
+                                activeSessionKeyLocked()?.let {
+                                    promptQueueStore.clearDraft(it)
+                                    promptQueueStore.clearStagedAttachments(it)
+                                    promptQueueStore.clearUploadedAttachmentIds(it)
+                                }
                                 clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                 _state.value = cur.copy(
                                     draftText = if (cur.draftText.trim() == text) "" else cur.draftText,
                                     draftRecoveredBanner = false,
                                     stagedAttachments = emptyList(),
+                                    pendingUploadedAttachmentIds = emptyList(),
                                 )
                             }
                             finishOpenStreamingMessagesLocked()
@@ -2339,12 +2594,15 @@ class NativeChatStore(
                                             val key = activeSessionKeyLocked()
                                             if (key != null) {
                                                 promptQueueStore.clearDraft(key)
+                                                promptQueueStore.clearStagedAttachments(key)
+                                                promptQueueStore.clearUploadedAttachmentIds(key)
                                                 promptQueueStore.applyPlannerQueueSnapshot(snapshot, key)
                                             }
                                             _state.value = cur.copy(
                                                 draftText = "",
                                                 draftRecoveredBanner = false,
                                                 stagedAttachments = emptyList(),
+                                                pendingUploadedAttachmentIds = emptyList(),
                                                 queuedPromptCount = maxOf(1, snapshot.size),
                                             )
                                             clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
@@ -2443,6 +2701,8 @@ class NativeChatStore(
                             if (!cur.isLocked && stateGeneration == capturedGen) {
                                 recordSentPromptHistoryLocked(text)
                                 promptQueueStore.clearDraft(sessionKey)
+                                promptQueueStore.clearStagedAttachments(sessionKey)
+                                promptQueueStore.clearUploadedAttachmentIds(sessionKey)
                                 clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                                 _state.value = _state.value.copy(
                                     draftText = "",
@@ -2463,7 +2723,11 @@ class NativeChatStore(
                         val cur = _state.value
                         if (!cur.isLocked && stateGeneration == capturedGen) {
                             recordSentPromptHistoryLocked(text)
-                            sessionKey?.let { promptQueueStore.clearDraft(it) }
+                            sessionKey?.let {
+                                promptQueueStore.clearDraft(it)
+                                promptQueueStore.clearStagedAttachments(it)
+                                promptQueueStore.clearUploadedAttachmentIds(it)
+                            }
                             clearPendingLaunchPromptIfMatchingLocked(launchPrompt)
                             val afterHist = _state.value
                             _state.value = afterHist.copy(
@@ -3268,6 +3532,7 @@ class NativeChatStore(
         var pageDeltasById = cur.pageDeltasById
         var turnChangedFilesByFooterId = cur.turnChangedFilesByFooterId
         var toolMutationsByToolId = cur.toolMutationsByToolId
+        var touchedFiles = cur.touchedFiles
 
         when (event) {
             is NativeChatEvent.UserPrompt -> {
@@ -3380,6 +3645,10 @@ class NativeChatStore(
                 finishOpenStreamingInList(timeline)
                 if (event.fileMutations.isNotEmpty()) {
                     toolMutationsByToolId = toolMutationsByToolId + (event.id to event.fileMutations)
+                }
+                val touchedPath = event.filePath?.trim()?.takeIf { it.isNotEmpty() }
+                if (touchedPath != null && touchedPath !in touchedFiles) {
+                    touchedFiles = touchedFiles + touchedPath
                 }
                 timeline.add(
                     NativeChatTimelineItem.ToolCall(
@@ -3625,6 +3894,7 @@ class NativeChatStore(
                 pageDeltasById = emptyMap()
                 turnChangedFilesByFooterId = emptyMap()
                 toolMutationsByToolId = emptyMap()
+                touchedFiles = emptyList()
                 latestTurnSuggestions = emptyList()
                 promptSuggestion = null
                 seenEventKeys.clear()
@@ -3689,6 +3959,7 @@ class NativeChatStore(
             pageDeltasById = pageDeltasById,
             turnChangedFilesByFooterId = turnChangedFilesByFooterId,
             toolMutationsByToolId = toolMutationsByToolId,
+            touchedFiles = touchedFiles,
             streamTick = cur.streamTick + 1L,
         )
         if (event is NativeChatEvent.TurnComplete && !isReplayOrHistory && !event.isError) {
@@ -3915,17 +4186,43 @@ class NativeChatStore(
             try {
                 when (target) {
                     is FastPathTargetSelection.PlannerChat -> {
+                        val (workspaceId, docWorkspaceId) = synchronized(lock) {
+                            val meta = _state.value.plannerMetadata
+                            meta?.workspaceId to meta?.docWorkspaceId
+                        }
                         val modelsDef = async {
                             runCatching { service.fetchPlannerModelsAndProviders(profile, target.hostId) }.getOrNull()
                         }
                         val docWsDef = async {
                             runCatching { service.fetchDocWorkspaces(profile, target.hostId) }.getOrNull()
                         }
+                        val docWsCountDef = if (!docWorkspaceId.isNullOrBlank()) {
+                            async {
+                                runCatching {
+                                    service.fetchDocWorkspaceFileCount(profile, docWorkspaceId, target.hostId)
+                                }.getOrNull()
+                            }
+                        } else {
+                            null
+                        }
+                        val geminiDef = async {
+                            runCatching {
+                                service.fetchGeminiLiveStatus(profile, target.hostId, workspaceId)
+                            }.getOrNull()
+                        }
+                        val subagentsDef = async {
+                            runCatching {
+                                service.fetchPlannerSubagents(profile, target.chatId, target.hostId)
+                            }.getOrNull()
+                        }
                         val artDef = async {
                             runCatching { service.fetchArtifactsSummary(profile, target) }.getOrNull()
                         }
                         val models = modelsDef.await()
                         val docWs = docWsDef.await()
+                        val docWsCount = docWsCountDef?.await()
+                        val gemini = geminiDef.await()
+                        val subagents = subagentsDef.await()
                         val art = artDef.await()
                         synchronized(lock) {
                             val cur = _state.value
@@ -3933,8 +4230,12 @@ class NativeChatStore(
                             _state.value = cur.copy(
                                 availableModels = models?.takeIf { it.isNotEmpty() } ?: cur.availableModels,
                                 docWorkspaces = docWs ?: cur.docWorkspaces,
+                                attachedDocWorkspaceFileCount = docWsCount?.second ?: cur.attachedDocWorkspaceFileCount,
+                                geminiLiveStatus = gemini ?: cur.geminiLiveStatus,
+                                plannerSubagentTasks = subagents ?: cur.plannerSubagentTasks,
                                 artifactsSupported = art?.supported ?: cur.artifactsSupported,
                                 artifactsTotalCount = art?.totalCount ?: cur.artifactsTotalCount,
+                                primaryArtifactsCount = art?.primaryCount ?: cur.primaryArtifactsCount,
                             )
                         }
                     }
@@ -3980,6 +4281,7 @@ class NativeChatStore(
                                 agentsCatalog = agents?.takeIf { it.isNotEmpty() } ?: cur.agentsCatalog,
                                 artifactsSupported = art?.supported ?: cur.artifactsSupported,
                                 artifactsTotalCount = art?.totalCount ?: cur.artifactsTotalCount,
+                                primaryArtifactsCount = art?.primaryCount ?: cur.primaryArtifactsCount,
                             )
                         }
                     }
@@ -5032,6 +5334,150 @@ class NativeChatStore(
         }
     }
 
+    /** Attaches, switches, or detaches (`docWorkspaceId == null`) a document workspace on the active Pocket Agent chat (`PA-453`). */
+    suspend fun attachDocWorkspace(
+        docWorkspaceId: String?,
+        profile: ServerProfile?,
+    ): Boolean {
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.PlannerChat ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                cur.isUpdatingDocWorkspace
+            ) {
+                return false
+            }
+            _state.value = cur.copy(isUpdatingDocWorkspace = true)
+            Triple(t, p, stateGeneration)
+        }
+        return try {
+            val updated = service.updatePlannerChatDocWorkspace(
+                profile = effectiveProfile,
+                chatId = target.chatId,
+                hostId = target.hostId,
+                docWorkspaceId = docWorkspaceId,
+            )
+            val fileCountPair = if (!docWorkspaceId.isNullOrBlank()) {
+                runCatching {
+                    service.fetchDocWorkspaceFileCount(
+                        profile = effectiveProfile,
+                        workspaceId = docWorkspaceId,
+                        hostId = target.hostId,
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                resetMentionFilesLocked(clearFiles = true)
+                val updatedDocWsList = fileCountPair?.first?.let { ws ->
+                    val existingIdx = cur.docWorkspaces.indexOfFirst { it.id == ws.id }
+                    if (existingIdx >= 0) {
+                        cur.docWorkspaces.toMutableList().also { it[existingIdx] = ws }
+                    } else {
+                        cur.docWorkspaces + ws
+                    }
+                } ?: cur.docWorkspaces
+                val nextPlannerMeta = updated ?: cur.plannerMetadata?.copy(
+                    docWorkspaceId = docWorkspaceId,
+                    docWorkspaceName = docWorkspaceId?.let { id ->
+                        updatedDocWsList.firstOrNull { it.id == id }?.name
+                    },
+                    docWorkspaceAutoApproveEdits = docWorkspaceId?.let { id ->
+                        updatedDocWsList.firstOrNull { it.id == id }?.autoApproveEdits
+                    } ?: false,
+                )
+                _state.value = cur.copy(
+                    plannerMetadata = nextPlannerMeta,
+                    docWorkspaces = updatedDocWsList,
+                    attachedDocWorkspaceFileCount = if (docWorkspaceId.isNullOrBlank()) 0 else (fileCountPair?.second ?: 0),
+                    isUpdatingDocWorkspace = false,
+                )
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeChatError) {
+            var notifyUnauth = false
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    if (err == NativeChatError.Unauthorized) {
+                        clearLocked(cur.isLocked, requiresWebLogin = true)
+                        notifyUnauth = true
+                    } else {
+                        _state.value = cur.copy(
+                            isUpdatingDocWorkspace = false,
+                            errorMessage = err.userMessage,
+                        )
+                    }
+                }
+            }
+            if (notifyUnauth) onUnauthorized?.invoke()
+            false
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(
+                        isUpdatingDocWorkspace = false,
+                        errorMessage = err.message ?: "Could not update document workspace.",
+                    )
+                }
+            }
+            false
+        }
+    }
+
+    /** Cancels a pending Pocket Agent `check_back_in` wake timer (`PA-453`). */
+    suspend fun cancelPlannerWakeTimer(profile: ServerProfile?): Boolean {
+        val (target, effectiveProfile, capturedGen) = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.target as? FastPathTargetSelection.PlannerChat ?: return false
+            val p = profile ?: activeProfile ?: return false
+            if (cur.isLocked ||
+                !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                cur.isCancellingWakeTimer
+            ) {
+                return false
+            }
+            _state.value = cur.copy(isCancellingWakeTimer = true)
+            Triple(t, p, stateGeneration)
+        }
+        return try {
+            service.interruptPlannerChat(effectiveProfile, target.chatId, target.hostId)
+            val refreshed = runCatching {
+                service.fetchFullTargetMetadata(effectiveProfile, target)?.plannerMetadata
+            }.getOrNull()
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != capturedGen) return@synchronized false
+                _state.value = cur.copy(
+                    plannerMetadata = refreshed ?: cur.plannerMetadata?.copy(pendingWakeTimer = null),
+                    isCancellingWakeTimer = false,
+                )
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == capturedGen) {
+                    _state.value = cur.copy(
+                        isCancellingWakeTimer = false,
+                        errorMessage = err.message ?: "Could not cancel wake timer.",
+                    )
+                }
+            }
+            false
+        }
+    }
+
     fun exportTranscriptMarkdown(titleOverride: String? = null): String = synchronized(lock) {
         val cur = _state.value
         if (cur.isLocked) return@synchronized ""
@@ -5549,6 +5995,9 @@ class NativeChatStore(
         isStreamClosedForSessionEnd = false
         pendingAskAgentPrefill = null
         pendingLaunchInitialPrompt = null
+        inFlightLaunchOpenJob?.cancel()
+        inFlightLaunchOpenJob = null
+        inFlightLaunchOpenKey = null
         pendingJumpTarget = null
         isHistoryWindowed = false
         isViewAttached = false

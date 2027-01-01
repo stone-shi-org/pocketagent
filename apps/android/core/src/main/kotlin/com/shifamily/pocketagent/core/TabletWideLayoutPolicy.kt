@@ -21,6 +21,8 @@ import kotlin.math.roundToInt
 object TabletWideLayoutPolicy {
     /** Unified single-row toolbar height (dp) accommodating >= 48x48 dp touch targets. */
     const val TOOLBAR_HEIGHT_DP: Int = 56
+    /** Quiet session tab bar height (dp) accommodating >= 48x48 dp tap & close targets (`PA-453`). */
+    const val TAB_BAR_HEIGHT_DP: Int = 52
     const val SIDEBAR_LEADING_PADDING_DP: Int = 10
     const val SIDEBAR_TOP_PADDING_DP: Int = 6
     const val SIDEBAR_BOTTOM_PADDING_DP: Int = 10
@@ -32,6 +34,10 @@ object TabletWideLayoutPolicy {
 
     /** Material 3 accessible touch target floor (48x48 dp). */
     const val MIN_TAP_TARGET_DP: Int = 48
+
+    /** Interactive horizontal drag target width (dp) centered on the 1 dp inspector seam (`PA-453`). */
+    const val INSPECTOR_DIVIDER_HIT_WIDTH_DP: Int = 48
+    const val INSPECTOR_DIVIDER_VISUAL_WIDTH_DP: Int = 1
 
     /** Minimum window width (dp) to activate the wide tablet shell. */
     const val MIN_WIDE_WINDOW_WIDTH_DP: Int = DeviceLayoutProfile.EXPANDED_WIDTH_DP
@@ -145,6 +151,35 @@ object TabletWideLayoutPolicy {
     ): Int {
         if (!canDockSidebar(widthDp, heightDp) || !isSidebarOpen) return 0
         return SIDEBAR_LEADING_PADDING_DP + sidebarWidthDp(widthDp) + SIDEBAR_DETAIL_GAP_DP
+    }
+
+    /**
+     * Resolves docked vs. sheet presentation for the 5-tab Workspace Inspector inside
+     * the wide tablet shell (`PA-453`, mirroring iOS `IPadWideLayoutPolicy.inspectorPresentationMode`).
+     *
+     * Responsive shrinking priority:
+     * 1. Landscape wide tablet (e.g. 1280 dp total - 304 dp sidebar = 976 dp detail >= 660 dp):
+     *    sidebar, chat/terminal/web, and inspector all dock cleanly side-by-side.
+     * 2. Shrinking landscape window (detail < 660 dp while window >= 760 dp):
+     *    **inspector yields to a sheet first** while sidebar remains docked.
+     * 3. Narrow landscape (< 760 dp) or portrait:
+     *    **sidebar yields to overlay** and portrait ALWAYS presents inspector as a sheet.
+     */
+    fun inspectorPresentationMode(
+        widthDp: Int,
+        heightDp: Int,
+        isSidebarOpen: Boolean,
+    ): WorkspaceSplitPresentationMode {
+        val leadingInset = dockedLeadingInsetDp(
+            widthDp = widthDp,
+            heightDp = heightDp,
+            isSidebarOpen = isSidebarOpen,
+        )
+        val detailWidthDp = maxOf(0, widthDp - leadingInset).toDouble()
+        return WorkspaceSplitLayoutCalculator.wideTabletPresentationMode(
+            isLandscape = isLandscape(widthDp, heightDp),
+            detailWidthDp = detailWidthDp,
+        )
     }
 
     /**

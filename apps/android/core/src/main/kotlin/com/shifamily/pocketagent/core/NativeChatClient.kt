@@ -1544,6 +1544,75 @@ object NativeChatRequestBuilder {
         return makeGet(baseUrlString, "$prefix/api/doc-workspaces", "application/json", cookieHeader)
     }
 
+    fun docWorkspaceFilesRequest(
+        baseUrlString: String,
+        hostId: String?,
+        workspaceId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(workspaceId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(workspaceId)
+        return makeGet(baseUrlString, "$prefix/api/doc-workspaces/$enc/files", "application/json", cookieHeader)
+    }
+
+    fun plannerUpdateDocWorkspaceRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        docWorkspaceId: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(chatId)) return null
+        if (docWorkspaceId != null && !NativeChromeValidator.isValidOpaqueId(docWorkspaceId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(chatId)
+        val body = buildJsonObject {
+            if (docWorkspaceId != null) {
+                put("docWorkspaceId", docWorkspaceId)
+            } else {
+                put("docWorkspaceId", JsonNull)
+            }
+        }
+        return makeJsonPatch(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/planner/chats/$enc",
+            bodyJson = Json.encodeToString(body),
+            accept = "application/json",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun plannerWorkspacesRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/planner/workspaces", "application/json", cookieHeader)
+    }
+
+    fun geminiLiveSettingsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/planner/gemini-live", "application/json", cookieHeader)
+    }
+
+    fun plannerSubagentsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(chatId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(chatId)
+        return makeGet(baseUrlString, "$prefix/api/planner/chats/$enc/subagents", "application/json", cookieHeader)
+    }
+
     fun sessionArtifactsRequest(
         baseUrlString: String,
         hostId: String?,
@@ -1813,6 +1882,31 @@ interface NativeChatService {
         profile: ServerProfile,
         hostId: String?,
     ): List<NativeChatAttachedDocWorkspace> = emptyList()
+
+    suspend fun fetchDocWorkspaceFileCount(
+        profile: ServerProfile,
+        workspaceId: String,
+        hostId: String?,
+    ): Pair<NativeChatAttachedDocWorkspace?, Int> = null to 0
+
+    suspend fun updatePlannerChatDocWorkspace(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        docWorkspaceId: String?,
+    ): NativeChatPlannerMetadata? = null
+
+    suspend fun fetchGeminiLiveStatus(
+        profile: ServerProfile,
+        hostId: String?,
+        workspaceId: String?,
+    ): NativeChatGeminiLiveStatus = NativeChatGeminiLiveStatus.DEFAULT
+
+    suspend fun fetchPlannerSubagents(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+    ): List<NativeChatBackgroundTaskItem> = emptyList()
 
     suspend fun fetchArtifactsSummary(
         profile: ServerProfile,
@@ -2413,6 +2507,172 @@ class NativeChatClient(
         return (root["workspaces"] as? JsonArray)
             ?.mapNotNull { (it as? JsonObject)?.let { w -> NativeChatAttachedDocWorkspace.parse(w) } }
             .orEmpty()
+    }
+
+    override suspend fun fetchDocWorkspaceFileCount(
+        profile: ServerProfile,
+        workspaceId: String,
+        hostId: String?,
+    ): Pair<NativeChatAttachedDocWorkspace?, Int> {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.docWorkspaceFilesRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            workspaceId = workspaceId,
+            cookieHeader = cookieHeader,
+        ) ?: return null to 0
+        return try {
+            val resp = performData(req, originGuard)
+            val root = try {
+                json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+            } catch (_: Exception) {
+                null
+            } ?: return null to 0
+            val ws = (root["workspace"] as? JsonObject)?.let { NativeChatAttachedDocWorkspace.parse(it) }
+            val entries = (root["entries"] as? JsonArray).orEmpty()
+            val fileCount = entries.count { elem ->
+                ((elem as? JsonObject)?.get("isDir") as? JsonPrimitive)?.booleanOrNull != true
+            }
+            ws to fileCount
+        } catch (_: NativeChatError.NotFound) {
+            null to 0
+        }
+    }
+
+    override suspend fun updatePlannerChatDocWorkspace(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        docWorkspaceId: String?,
+    ): NativeChatPlannerMetadata? {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.plannerUpdateDocWorkspaceRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            chatId = chatId,
+            docWorkspaceId = docWorkspaceId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        val resp = performData(req, originGuard)
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        val chatObj = (root["chat"] as? JsonObject) ?: root
+        return NativeChatPlannerMetadata.parse(chatObj)
+    }
+
+    override suspend fun fetchGeminiLiveStatus(
+        profile: ServerProfile,
+        hostId: String?,
+        workspaceId: String?,
+    ): NativeChatGeminiLiveStatus {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        var selectedForAgent = false
+        if (!workspaceId.isNullOrBlank()) {
+            val wsReq = NativeChatRequestBuilder.plannerWorkspacesRequest(normalized, hostId, cookieHeader)
+            if (wsReq != null) {
+                val wsRoot = runCatching {
+                    val resp = performData(wsReq, originGuard)
+                    json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+                }.getOrNull()
+                val workspaces = wsRoot?.get("workspaces") as? JsonArray
+                val matched = workspaces?.firstOrNull { elem ->
+                    ((elem as? JsonObject)?.get("id") as? JsonPrimitive)?.contentOrNull == workspaceId
+                } as? JsonObject
+                selectedForAgent = (matched?.get("liveProvider") as? JsonPrimitive)?.contentOrNull == "gemini-live"
+            }
+        }
+        var serverAvailable = false
+        val geminiReq = NativeChatRequestBuilder.geminiLiveSettingsRequest(normalized, hostId, cookieHeader)
+        if (geminiReq != null) {
+            val gRoot = runCatching {
+                val resp = performData(geminiReq, originGuard)
+                json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+            }.getOrNull()
+            serverAvailable = (gRoot?.get("available") as? JsonPrimitive)?.booleanOrNull == true
+        }
+        return NativeChatGeminiLiveStatus(
+            selectedForAgent = selectedForAgent,
+            serverAvailable = serverAvailable,
+        )
+    }
+
+    override suspend fun fetchPlannerSubagents(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+    ): List<NativeChatBackgroundTaskItem> {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.plannerSubagentsRequest(normalized, hostId, chatId, cookieHeader)
+            ?: return emptyList()
+        val resp = try {
+            performData(req, originGuard)
+        } catch (_: NativeChatError.NotFound) {
+            return emptyList()
+        }
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return emptyList()
+        val out = mutableListOf<NativeChatBackgroundTaskItem>()
+        val sessions = root["sessions"] as? JsonArray
+        sessions?.forEach { elem ->
+            val obj = elem as? JsonObject ?: return@forEach
+            val sid = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return@forEach
+            val title = (obj["title"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: (obj["agentDisplayName"] as? JsonPrimitive)?.contentOrNull
+                ?: "Subagent"
+            val agentDisplay = (obj["agentDisplayName"] as? JsonPrimitive)?.contentOrNull
+                ?: (obj["agent"] as? JsonPrimitive)?.contentOrNull
+                ?: "Agent"
+            val status = (obj["status"] as? JsonPrimitive)?.contentOrNull ?: "running"
+            val running = status == "running" || status == "starting" ||
+                (obj["busy"] as? JsonPrimitive)?.booleanOrNull == true
+            val cwd = (obj["cwd"] as? JsonPrimitive)?.contentOrNull
+            val skip = (obj["skipPermissionsEnabled"] as? JsonPrimitive)?.booleanOrNull == true
+            val itemHost = (obj["hostId"] as? JsonPrimitive)?.contentOrNull ?: hostId
+            out.add(
+                NativeChatBackgroundTaskItem.SubagentSession(
+                    id = "sub-sess:$sid",
+                    sessionId = sid,
+                    title = title,
+                    subtitle = "$agentDisplay · ${if (running) "Running" else status}",
+                    isRunning = running,
+                    hostId = itemHost,
+                    cwd = cwd,
+                    agentDisplayName = agentDisplay,
+                    skipPermissionsEnabled = skip,
+                ),
+            )
+        }
+        val chats = root["chats"] as? JsonArray
+        chats?.forEach { elem ->
+            val obj = elem as? JsonObject ?: return@forEach
+            val cid = (obj["id"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() } ?: return@forEach
+            val title = (obj["title"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotEmpty() }
+                ?: (obj["workspaceName"] as? JsonPrimitive)?.contentOrNull
+                ?: "Subagent Chat"
+            val wsName = (obj["workspaceName"] as? JsonPrimitive)?.contentOrNull ?: "Pocket Agent"
+            val running = (obj["busy"] as? JsonPrimitive)?.booleanOrNull == true
+            val skip = (obj["skipToolApprovalsEnabled"] as? JsonPrimitive)?.booleanOrNull == true
+            val itemHost = (obj["hostId"] as? JsonPrimitive)?.contentOrNull ?: hostId
+            out.add(
+                NativeChatBackgroundTaskItem.SubagentChat(
+                    id = "sub-chat:$cid",
+                    chatId = cid,
+                    title = title,
+                    subtitle = "$wsName · ${if (running) "Running" else "Idle"}",
+                    isRunning = running,
+                    hostId = itemHost,
+                    workspaceName = wsName,
+                    skipToolApprovalsEnabled = skip,
+                ),
+            )
+        }
+        return out
     }
 
     override suspend fun fetchArtifactsSummary(
