@@ -195,6 +195,7 @@ class MainActivity : AppCompatActivity() {
                     nativeMissionControlStore = app.nativeMissionControlStore,
                     nativeUsageStore = app.nativeUsageStore,
                     workspaceInspectorRegistry = app.workspaceInspectorRegistry,
+                    sessionTabStoreRegistry = app.sessionTabStoreRegistry,
                     nativeWorktreeManagerStore = app.nativeWorktreeManagerStore,
                     tabletChatScrollMemory = app.tabletChatScrollMemory,
                     pdfAnnotationService = app.pdfAnnotationService,

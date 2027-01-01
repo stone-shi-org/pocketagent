@@ -648,9 +648,11 @@ private fun RootShellActiveServerContent(
 
     val usesWideTabletLayout = snapshots.usesWideTabletLayout
     var wideDockedLeadingInsetDp by remember { mutableIntStateOf(0) }
+    var wideDockedTrailingInsetDp by remember { mutableIntStateOf(0) }
     LaunchedEffect(usesWideTabletLayout) {
         if (!usesWideTabletLayout) {
             wideDockedLeadingInsetDp = 0
+            wideDockedTrailingInsetDp = 0
         }
     }
 
@@ -947,6 +949,8 @@ private fun RootShellActiveServerContent(
                     isTerminalControlsEligibleNow = isTerminalControlsEligibleNow,
                     wideDockedLeadingInsetDp = wideDockedLeadingInsetDp,
                     onWideDockedLeadingInsetChanged = { wideDockedLeadingInsetDp = it },
+                    wideDockedTrailingInsetDp = wideDockedTrailingInsetDp,
+                    onWideDockedTrailingInsetChanged = { wideDockedTrailingInsetDp = it },
                     sharedTabletopNav = sharedTabletopNav,
                     deps = deps,
                     snapshots = snapshots,
@@ -1310,6 +1314,8 @@ private fun BoxScope.RootShellMainWorkspaceStage(
     isTerminalControlsEligibleNow: Boolean,
     wideDockedLeadingInsetDp: Int,
     onWideDockedLeadingInsetChanged: (Int) -> Unit,
+    wideDockedTrailingInsetDp: Int,
+    onWideDockedTrailingInsetChanged: (Int) -> Unit,
     sharedTabletopNav: NativeTerminalTabletopNav,
     deps: RootShellViewportDeps,
     snapshots: RootShellViewportSnapshots,
@@ -1344,6 +1350,15 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         animationSpec = tween(durationMillis = if (services.reducedMotion) 0 else 220),
         label = "wideWebStartInset",
     )
+    val animatedWideWebEndInset by animateDpAsState(
+        targetValue = if (usesWideTabletLayout && !fastPathState.shouldShowNativeSurface) {
+            wideDockedTrailingInsetDp.dp
+        } else {
+            0.dp
+        },
+        animationSpec = tween(durationMillis = if (services.reducedMotion) 0 else 220),
+        label = "wideWebEndInset",
+    )
     val wideWebTopInset = if (usesWideTabletLayout && !fastPathState.shouldShowNativeSurface) {
         TabletWideLayoutPolicy.TOOLBAR_HEIGHT_DP.dp
     } else {
@@ -1359,7 +1374,7 @@ private fun BoxScope.RootShellMainWorkspaceStage(
             supportsNativeInk = services.supportsNativeInk,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = wideWebTopInset, start = animatedWideWebStartInset)
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset, end = animatedWideWebEndInset)
                 .then(
                     if (fastPathState.isPrewarmingOffscreen) {
                         Modifier
@@ -1384,7 +1399,7 @@ private fun BoxScope.RootShellMainWorkspaceStage(
             isSplitLayout = layoutProfile.supportsMultiWindow,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = wideWebTopInset, start = animatedWideWebStartInset),
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset, end = animatedWideWebEndInset),
         )
     }
 
@@ -1399,7 +1414,7 @@ private fun BoxScope.RootShellMainWorkspaceStage(
             trackColor = Color.Transparent,
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = wideWebTopInset, start = animatedWideWebStartInset)
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset, end = animatedWideWebEndInset)
                 .height(2.dp)
                 .align(Alignment.TopCenter),
         )
@@ -1468,7 +1483,7 @@ private fun BoxScope.RootShellMainWorkspaceStage(
             offlineNotesCount = snapshots.offlineNotesState.stats.noteCount,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(top = wideWebTopInset, start = animatedWideWebStartInset),
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset, end = animatedWideWebEndInset),
         )
     }
 
@@ -1496,6 +1511,7 @@ private fun BoxScope.RootShellMainWorkspaceStage(
             isLockedLiveProvider = { appLockManager.isLocked },
             originGuardProvider = { snapshots.webControllerRef?.currentOriginGuard },
             onDockedLeadingInsetChanged = onWideDockedLeadingInsetChanged,
+            onDockedTrailingInsetChanged = onWideDockedTrailingInsetChanged,
             onReloadWebView = {
                 if (!appLockManager.isLocked) {
                     uiState.reloadToken += 1
@@ -2607,7 +2623,11 @@ private fun RootShellMediaAndCaptureOverlays(
                     if (forComposer) {
                         val extracted = payload.text?.trim()
                         if (payload.status == "ok" && !extracted.isNullOrEmpty() && !appLockManager.isLocked) {
-                            services.nativeChatStore.appendCapturedText(extracted)
+                            val activeChat = services.sessionTabStoreRegistry
+                                .getStore(deps.windowInstanceId)
+                                ?.activeChatStore
+                                ?: services.nativeChatStore
+                            activeChat.appendCapturedText(extracted)
                         }
                     } else {
                         deps.controller.dispatchNativeLiveTextResult(payload)

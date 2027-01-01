@@ -89,7 +89,7 @@ class SharedPreferencesWorkspaceSplitPreferenceStore(
 
     override fun loadTab(deviceClass: WorkspaceDeviceClass): WorkspaceInspectorTab =
         WorkspaceInspectorTab.fromWire(prefs.getString(WorkspaceSplitPreferenceStore.tabKey(deviceClass), null))
-            ?: WorkspaceInspectorTab.DIFF
+            ?: WorkspaceSplitLayoutCalculator.defaultTab(deviceClass)
 
     override fun saveTab(tab: WorkspaceInspectorTab, deviceClass: WorkspaceDeviceClass) {
         prefs.edit()
@@ -99,8 +99,9 @@ class SharedPreferencesWorkspaceSplitPreferenceStore(
 
     override fun loadPrimaryRatio(deviceClass: WorkspaceDeviceClass): Double {
         val key = WorkspaceSplitPreferenceStore.ratioKey(deviceClass)
-        if (!prefs.contains(key)) return WorkspaceSplitLayoutCalculator.DEFAULT_PRIMARY_RATIO
-        return WorkspaceSplitLayoutCalculator.clampRatio(prefs.getFloat(key, WorkspaceSplitLayoutCalculator.DEFAULT_PRIMARY_RATIO.toFloat()).toDouble())
+        val defaultRatio = WorkspaceSplitLayoutCalculator.defaultPrimaryRatio(deviceClass)
+        if (!prefs.contains(key)) return defaultRatio
+        return WorkspaceSplitLayoutCalculator.clampRatio(prefs.getFloat(key, defaultRatio.toFloat()).toDouble())
     }
 
     override fun savePrimaryRatio(ratio: Double, deviceClass: WorkspaceDeviceClass) {

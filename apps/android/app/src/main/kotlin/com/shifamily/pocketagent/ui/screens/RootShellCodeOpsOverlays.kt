@@ -110,6 +110,8 @@ import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.SessionRouteExtractor
+import com.shifamily.pocketagent.core.SessionTabSecurityBoundaryReason
+import com.shifamily.pocketagent.core.SessionTabStoreRegistry
 import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.core.TerminalKeyEncoder
 import com.shifamily.pocketagent.core.TerminalMacroStore
@@ -279,6 +281,7 @@ internal class RootShellOverlayServices(
     val nativeMissionControlStore: NativeMissionControlStore,
     val nativeUsageStore: NativeUsageStore,
     val workspaceInspectorRegistry: WorkspaceInspectorStoreRegistry,
+    val sessionTabStoreRegistry: SessionTabStoreRegistry,
     val nativeWorktreeManagerStore: NativeWorktreeManagerStore,
     val chatScrollMemory: TabletChatScrollMemory,
     val terminalMacroStore: TerminalMacroStore,
@@ -518,6 +521,7 @@ internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServic
     services.nativeMissionControlStore.handleServerDeleted()
     services.nativeUsageStore.handleServerDeleted()
     services.workspaceInspectorRegistry.handleServerDeleted()
+    services.sessionTabStoreRegistry.wipeAllForSecurityBoundary(SessionTabSecurityBoundaryReason.SERVER_DELETE)
     services.nativeWorktreeManagerStore.handleServerDeleted()
 }
 
@@ -1337,6 +1341,7 @@ internal fun RootShellSecondaryOverlays(
         )
 
         RootShellMissionControlOverlays(
+            windowInstanceId = windowInstanceId,
             services = services,
             activeProfile = activeProfile,
             isLocked = isLocked,
@@ -1551,6 +1556,7 @@ internal fun RootShellSecondaryOverlays(
             },
             onHelpResolved = { helpId, outcome ->
                 services.nativeChatStore.markBrowserHelpResolvedLocally(helpId, outcome)
+                services.sessionTabStoreRegistry.markBrowserHelpResolvedLocally(helpId, outcome)
                 services.attentionInboxStore.removeBrowserHelpLocally(helpId, browserReq.browserId)
                 coroutineScope.launch {
                     services.nativeHomeStore.refresh(profile = activeProfile)
@@ -1573,6 +1579,7 @@ internal fun RootShellSecondaryOverlays(
         AppLockPolicy.allowsGlobalSearchPresentation(isLocked = isLocked)
     ) {
         RootShellGlobalSearchScreenOverlay(
+            windowInstanceId = windowInstanceId,
             services = services,
             activeProfile = activeProfile,
             fastPathState = fastPathState,
@@ -1743,6 +1750,7 @@ private fun RootShellGlobalSearchTargetOverlay(
 
 @Composable
 private fun RootShellGlobalSearchScreenOverlay(
+    windowInstanceId: String,
     services: RootShellOverlayServices,
     activeProfile: ServerProfile,
     fastPathState: FastPathRouterState,
@@ -1790,6 +1798,12 @@ private fun RootShellGlobalSearchScreenOverlay(
                     return@NativeGlobalSearchScreen
                 }
                 services.nativeChatStore.requestJumpToTurn(
+                    profileId = activeProfile.id,
+                    targetId = target.id,
+                    turnIndex = hit.turnIndex,
+                    eventId = hit.eventId,
+                )
+                services.sessionTabStoreRegistry.getStore(windowInstanceId)?.requestJumpToTurn(
                     profileId = activeProfile.id,
                     targetId = target.id,
                     turnIndex = hit.turnIndex,
@@ -1856,6 +1870,7 @@ private fun RootShellGlobalSearchScreenOverlay(
 
 @Composable
 private fun RootShellMissionControlOverlays(
+    windowInstanceId: String,
     services: RootShellOverlayServices,
     activeProfile: ServerProfile,
     isLocked: Boolean,
@@ -1885,7 +1900,10 @@ private fun RootShellMissionControlOverlays(
 
                 when (val dest = result.destination(useNativeTerminal = fastPathState.shouldUseNativeTerminal)) {
                     is NativeSessionLaunchDestination.NativeChat -> {
-                        services.nativeTerminalStore.disconnectAndWipe()
+                        val windowTabStore = services.sessionTabStoreRegistry.getStore(windowInstanceId)
+                        if (windowTabStore == null) {
+                            services.nativeTerminalStore.disconnectAndWipe()
+                        }
                         val launchPrompt = dest.initialPrompt
                         if (!launchPrompt.isNullOrEmpty()) {
                             services.nativeChatStore.queueInitialPromptForLaunch(
@@ -1893,12 +1911,22 @@ private fun RootShellMissionControlOverlays(
                                 profileId = activeProfile.id,
                                 targetId = dest.target.id,
                             )
+                            windowTabStore?.queueInitialPromptForLaunch(
+                                text = launchPrompt,
+                                profileId = activeProfile.id,
+                                targetId = dest.target.id,
+                            )
                         }
+                        windowTabStore?.openPermanent(dest.target)
                         services.fastPathRouter.selectNativeTarget(dest.target)
                     }
 
                     is NativeSessionLaunchDestination.NativeTerminal -> {
-                        services.nativeChatStore.closeActiveTarget()
+                        val windowTabStore = services.sessionTabStoreRegistry.getStore(windowInstanceId)
+                        if (windowTabStore == null) {
+                            services.nativeChatStore.closeActiveTarget()
+                        }
+                        windowTabStore?.openPermanent(dest.target)
                         services.fastPathRouter.selectNativeTarget(dest.target)
                     }
 
@@ -2289,6 +2317,7 @@ internal fun handleAskVaultAIFromNotes(
     promptText: String,
     hostId: String?,
     isLockedLiveProvider: () -> Boolean,
+    windowInstanceId: String? = null,
 ) {
     val lockedNow = isLockedLiveProvider()
     if (!AppLockPolicy.allowsAnnotationsPresentation(isLocked = lockedNow) ||
@@ -2318,6 +2347,16 @@ internal fun handleAskVaultAIFromNotes(
             profileId = activeProfile.id,
             targetId = target.id,
         )
+        if (windowInstanceId != null) {
+            services.sessionTabStoreRegistry.getStore(windowInstanceId)?.let { tabStore ->
+                tabStore.prefillDraftInMemory(
+                    text = promptText,
+                    profileId = activeProfile.id,
+                    targetId = target.id,
+                )
+                tabStore.openPermanent(target)
+            }
+        }
         services.fastPathRouter.selectNativeTarget(target)
         services.toastPresenter.show(
             NativeToastPayload(

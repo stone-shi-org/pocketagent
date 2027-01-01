@@ -357,6 +357,7 @@ private fun BubbleOverlayScreen(
                     },
                     onHelpResolved = { helpId, outcome ->
                         app.nativeChatStore.markBrowserHelpResolvedLocally(helpId, outcome)
+                        app.sessionTabStoreRegistry.markBrowserHelpResolvedLocally(helpId, outcome)
                         app.attentionInboxStore.removeBrowserHelpLocally(helpId, browserReq.browserId)
                         statusMessage = if (outcome == com.shifamily.pocketagent.core.NativeBrowserHelpOutcome.DONE) {
                             "Browser handed back to agent."

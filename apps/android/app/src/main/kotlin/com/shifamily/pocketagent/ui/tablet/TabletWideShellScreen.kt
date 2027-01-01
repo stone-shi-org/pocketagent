@@ -115,6 +115,7 @@ import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
 import com.shifamily.pocketagent.core.RouteHandoffQRResult
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.SessionTabStore
 import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.core.TabletSidebarVisibilityState
 import com.shifamily.pocketagent.core.TabletToolbarModel
@@ -141,6 +142,7 @@ import kotlinx.coroutines.launch
 @Stable
 class TabletWideShellStores(
     val homeStore: NativeHomeStore,
+    val tabStore: SessionTabStore,
     val chatStore: NativeChatStore,
     val terminalStore: NativeTerminalStore,
     val notesStore: NativeNotesBrowserStore,
@@ -167,6 +169,7 @@ class TabletWideShellStores(
 @Immutable
 data class TabletWideShellCallbacks(
     val onDockedLeadingInsetChanged: (Int) -> Unit,
+    val onDockedTrailingInsetChanged: (Int) -> Unit = {},
     val onSelectTarget: (FastPathTargetSelection?) -> Unit,
     val onOpenMissionControl: () -> Unit,
     val onCloseMissionControl: () -> Unit,

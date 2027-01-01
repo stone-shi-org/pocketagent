@@ -173,6 +173,8 @@ import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
 import com.shifamily.pocketagent.core.NativeWorktreeClient
 import com.shifamily.pocketagent.core.NativeWorktreeManagerStore
+import com.shifamily.pocketagent.core.SessionTabSecurityBoundaryReason
+import com.shifamily.pocketagent.core.SessionTabStoreRegistry
 import com.shifamily.pocketagent.core.WorkspaceInspectorStoreRegistry
 import com.shifamily.pocketagent.core.OnDeviceSummaryKind
 import com.shifamily.pocketagent.core.OnDeviceSummaryPolicy
@@ -674,6 +676,79 @@ fun RootShellScreen(
                     service = NativeTerminalClient(
                         transport = FastPathNetworkFactory.createStreamingHttpTransport(),
                         webSocketFactory = FastPathNetworkFactory.createTerminalWebSocketFactory(),
+                        cookieHeaderProvider = { origin ->
+                            sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                        },
+                    ),
+                    initialLocked = initialLocked,
+                )
+            },
+            initialLocked = appLockManager.isLocked,
+        )
+    },
+    sessionTabStoreRegistry: SessionTabStoreRegistry = remember(sessionCookieMirror) {
+        SessionTabStoreRegistry(
+            chatStoreFactory = { initialLocked, sharedQueueStore ->
+                NativeChatStore(
+                    service = NativeChatClient(
+                        transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                        webSocketFactory = FastPathNetworkFactory.createStructuredWebSocketFactory(),
+                        cookieHeaderProvider = { origin ->
+                            sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                        },
+                    ),
+                    initialLocked = initialLocked,
+                    promptQueueStore = sharedQueueStore,
+                )
+            },
+            terminalStoreFactory = { initialLocked ->
+                NativeTerminalStore(
+                    service = NativeTerminalClient(
+                        transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                        webSocketFactory = FastPathNetworkFactory.createTerminalWebSocketFactory(),
+                        cookieHeaderProvider = { origin ->
+                            sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                        },
+                    ),
+                    initialLocked = initialLocked,
+                )
+            },
+            notesStoreFactory = { initialLocked ->
+                NativeNotesBrowserStore(
+                    service = NativeNotesClient(
+                        transport = OkHttpSameOriginTransport(
+                            client = OkHttpSameOriginTransport.defaultClient(readTimeoutSeconds = 60),
+                        ),
+                        cookieHeaderProvider = { origin ->
+                            sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                        },
+                        sseTransport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                    ),
+                    offlineCache = offlineNotesCoordinator.cache,
+                    initialLocked = initialLocked,
+                )
+            },
+            annotationsStoreFactory = { initialLocked ->
+                NativeAnnotationsStore(
+                    service = NativeAnnotationsClient(
+                        transport = OkHttpSameOriginTransport(
+                            client = OkHttpSameOriginTransport.defaultClient(readTimeoutSeconds = 60),
+                            maxResponseBytes = 5 * 1024 * 1024,
+                        ),
+                        cookieHeaderProvider = { origin ->
+                            sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                        },
+                    ),
+                    initialLocked = initialLocked,
+                )
+            },
+            docWorkspacesStoreFactory = { initialLocked ->
+                NativeDocWorkspacesStore(
+                    service = NativeDocWorkspacesClient(
+                        transport = OkHttpSameOriginTransport(
+                            client = OkHttpSameOriginTransport.defaultClient(readTimeoutSeconds = 60),
+                            maxResponseBytes = 5 * 1024 * 1024,
+                        ),
                         cookieHeaderProvider = { origin ->
                             sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
                         },
@@ -1859,22 +1934,27 @@ fun RootShellScreen(
         }
     }
 
-    fun currentHardwareFocusTarget(): HardwareKeyFocusTarget =
-        resolveWindowHardwareKeyFocusTarget(
+    fun currentHardwareFocusTarget(): HardwareKeyFocusTarget {
+        val activeTerminal = sessionTabStoreRegistry.getStore(windowInstanceId)?.activeTerminalStore
+            ?: nativeTerminalStore
+        return resolveWindowHardwareKeyFocusTarget(
             isLocked = appLockManager.isLocked,
             fastPathState = fastPathRouter.currentState,
-            primaryTerminalStore = nativeTerminalStore,
+            primaryTerminalStore = activeTerminal,
             isPrimaryTerminalViewFocused = codeOpsState.primaryNativeTerminalFocused,
             inspectorHandle = workspaceInspectorRegistry.getHandle(windowInstanceId),
             isWebTerminalFocused = shellState.isTerminalFocused,
         )
+    }
 
     fun handleHardwareAction(action: HardwareKeyAction): Boolean {
         if (appLockManager.isLocked) return false
         if (onboardingMode != null) return false
         when (HardwareKeyRouterPolicy.resolveDispatchTarget(action, currentHardwareFocusTarget())) {
             HardwareKeyDispatchTarget.PRIMARY_NATIVE_TERMINAL -> {
-                return dispatchHardwareActionToNativeTerminal(action, nativeTerminalStore) == true
+                val activeTerminal = sessionTabStoreRegistry.getStore(windowInstanceId)?.activeTerminalStore
+                    ?: nativeTerminalStore
+                return dispatchHardwareActionToNativeTerminal(action, activeTerminal) == true
             }
 
             HardwareKeyDispatchTarget.INSPECTOR_PAIRED_TERMINAL -> {
@@ -1962,10 +2042,13 @@ fun RootShellScreen(
             HardwareKeyAction.ToggleWorkspaceInspector -> {
                 val fp = fastPathRouter.currentState
                 val target = fp.selectedTarget
-                val supportsInspector = fp.shouldShowNativeSurface &&
-                    target != null &&
-                    !target.isNotesVault &&
-                    !target.isDocWorkspace
+                val hasWideTabWindow = sessionTabStoreRegistry.getStore(windowInstanceId) != null
+                val supportsInspector = when {
+                    fp.shouldShowNativeSurface && !fp.isShowingMissionControl ->
+                        target != null && !target.isNotesVault && !target.isDocWorkspace
+                    !fp.shouldShowNativeSurface && hasWideTabWindow -> true
+                    else -> false
+                }
                 if (supportsInspector && AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = false)) {
                     workspaceInspectorRegistry.getHandle(windowInstanceId)?.inspectorStore?.toggleInspector()
                     true
@@ -2223,6 +2306,7 @@ fun RootShellScreen(
                                 nativeMissionControlStore = nativeMissionControlStore,
                                 nativeUsageStore = nativeUsageStore,
                                 workspaceInspectorRegistry = workspaceInspectorRegistry,
+                                sessionTabStoreRegistry = sessionTabStoreRegistry,
                                 nativeWorktreeManagerStore = nativeWorktreeManagerStore,
                                 tabletChatScrollMemory = chatScrollMemory,
                                 onDeviceSummaryManager = onDeviceSummaryManager,
@@ -2268,6 +2352,7 @@ fun RootShellScreen(
                                 true,
                             )
                             syncWorkspaceStoresAuth(workspaceInspectorRegistry, nativeWorktreeManagerStore, true)
+                            sessionTabStoreRegistry.setAuthenticated(true)
                             fastPathRouter.handleAuthenticatedChanged(true)
                         }
                     }
@@ -2785,6 +2870,10 @@ fun RootShellScreen(
                 isOnline = payload.online,
                 profile = latestActiveProfile,
             )
+            sessionTabStoreRegistry.recordNetworkReachability(
+                isOnline = payload.online,
+                profile = latestActiveProfile,
+            )
             if (payload.online && !appLockManager.isLocked) {
                 nativeBrowserStore.handleNetworkPathRecovered()
             }
@@ -3018,6 +3107,7 @@ fun RootShellScreen(
                 nativeDocWorkspacesStore,
             )
             syncWorkspaceStoresSwitched(workspaceInspectorRegistry, nativeWorktreeManagerStore)
+            sessionTabStoreRegistry.wipeAllForSecurityBoundary(SessionTabSecurityBoundaryReason.SERVER_SWITCH)
             dropOverlayState.clear()
             documentScannerLauncher.cancelActive(DocumentScanCancelReason.DISMISSED)
             chromeStore.resetStateOnLogoutOrServerSwitch()
@@ -3174,6 +3264,7 @@ fun RootShellScreen(
                 true,
             )
             syncWorkspaceStoresLocked(workspaceInspectorRegistry, nativeWorktreeManagerStore, true)
+            sessionTabStoreRegistry.setLocked(true)
             showingSwitcher = false
             showingDiagnostics = false
             showingShortcutHud = false
@@ -3200,6 +3291,7 @@ fun RootShellScreen(
         } else {
             didAutoPromptUnlock = false
             pdfAnnotationStoreRegistry.setLocked(false)
+            sessionTabStoreRegistry.setLocked(false)
             when (val deferred = deferredUnlock.takeIfUnlocked(isLocked = false)) {
                 is DeferredUnlockEvent.DeepLink -> handleDeepLinkNow(deferred.link)
                 is DeferredUnlockEvent.NotificationTap -> handleNotificationTapNow(deferred)
@@ -3417,6 +3509,7 @@ fun RootShellScreen(
         nativeMissionControlStore,
         nativeUsageStore,
         workspaceInspectorRegistry,
+        sessionTabStoreRegistry,
         nativeWorktreeManagerStore,
         chatScrollMemory,
         terminalMacroStore,
@@ -3473,6 +3566,7 @@ fun RootShellScreen(
             nativeMissionControlStore = nativeMissionControlStore,
             nativeUsageStore = nativeUsageStore,
             workspaceInspectorRegistry = workspaceInspectorRegistry,
+            sessionTabStoreRegistry = sessionTabStoreRegistry,
             nativeWorktreeManagerStore = nativeWorktreeManagerStore,
             chatScrollMemory = chatScrollMemory,
             terminalMacroStore = terminalMacroStore,

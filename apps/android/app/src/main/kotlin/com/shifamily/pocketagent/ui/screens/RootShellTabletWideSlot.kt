@@ -67,6 +67,7 @@ internal fun RootShellTabletWideSlot(
     isLockedLiveProvider: () -> Boolean,
     originGuardProvider: () -> OriginGuard?,
     onDockedLeadingInsetChanged: (Int) -> Unit,
+    onDockedTrailingInsetChanged: (Int) -> Unit,
     onReloadWebView: () -> Unit,
     onOpenServerSwitcher: () -> Unit,
     onOpenInbox: (AttentionInboxSection?) -> Unit,
@@ -88,6 +89,9 @@ internal fun RootShellTabletWideSlot(
     onToggleKeepAwake: () -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
 ) {
+    val tabStore = remember(services.sessionTabStoreRegistry, windowInstanceId) {
+        services.sessionTabStoreRegistry.acquireStore(windowInstanceId)
+    }
     val inspectorHandle = remember(services.workspaceInspectorRegistry, windowInstanceId) {
         services.workspaceInspectorRegistry.acquireHandle(windowInstanceId)
     }
@@ -96,20 +100,23 @@ internal fun RootShellTabletWideSlot(
         services.diffViewerStoreRegistry.acquireStore(inspectorDiffOwnerId)
     }
     DisposableEffect(
+        services.sessionTabStoreRegistry,
         services.workspaceInspectorRegistry,
         windowInstanceId,
         services.diffViewerStoreRegistry,
         inspectorDiffOwnerId,
     ) {
         onDispose {
+            services.sessionTabStoreRegistry.releaseStore(windowInstanceId)
             services.workspaceInspectorRegistry.releaseHandle(windowInstanceId)
             services.diffViewerStoreRegistry.releaseStore(inspectorDiffOwnerId)
         }
     }
 
-    val stores = remember(services, inspectorHandle, inspectorDiffStore) {
+    val stores = remember(services, tabStore, inspectorHandle, inspectorDiffStore) {
         TabletWideShellStores(
             homeStore = services.nativeHomeStore,
+            tabStore = tabStore,
             chatStore = services.nativeChatStore,
             terminalStore = services.nativeTerminalStore,
             notesStore = services.nativeNotesStore,
@@ -137,13 +144,10 @@ internal fun RootShellTabletWideSlot(
 
     val callbacks = TabletWideShellCallbacks(
         onDockedLeadingInsetChanged = onDockedLeadingInsetChanged,
+        onDockedTrailingInsetChanged = onDockedTrailingInsetChanged,
         onSelectTarget = { target: FastPathTargetSelection? ->
-            if (target == null || target.isNotesVault || target.isDocWorkspace || target.isTerminalSession) {
-                services.nativeChatStore.closeActiveTarget()
-            }
             if (target == null || !target.isTerminalSession) {
                 services.codeOpsState.primaryNativeTerminalFocused = false
-                services.nativeTerminalStore.disconnectAndWipe()
             }
             services.fastPathRouter.selectNativeTarget(target)
         },
@@ -199,12 +203,12 @@ internal fun RootShellTabletWideSlot(
                 isLocked = isLockedLiveProvider(),
                 activeProfile = activeProfile,
                 fastPathRouter = services.fastPathRouter,
-                nativeChatStore = services.nativeChatStore,
+                nativeChatStore = tabStore.activeChatStore,
                 nativeHomeStore = services.nativeHomeStore,
                 controller = controller,
                 payload = payload,
                 unavailableMessage = "Open the matching coding session or terminal to pre-fill Ask Agent.",
-                nativeTerminalStore = services.nativeTerminalStore,
+                nativeTerminalStore = tabStore.activeTerminalStore,
             )
         },
         onOpenWorktreeManager = { hId, focusedCwd ->
@@ -279,6 +283,7 @@ internal fun RootShellTabletWideSlot(
                 promptText = promptText,
                 hostId = hId,
                 isLockedLiveProvider = isLockedLiveProvider,
+                windowInstanceId = windowInstanceId,
             )
         },
         onRequestLiveTextOcrForComposer = {

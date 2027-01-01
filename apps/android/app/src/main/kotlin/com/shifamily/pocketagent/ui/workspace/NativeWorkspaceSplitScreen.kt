@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Button
@@ -871,6 +872,14 @@ private fun WorkspaceInspectorPaneContent(
                 .fillMaxWidth(),
         ) {
             when (effectiveTab) {
+                WorkspaceInspectorTab.INFO -> {
+                    InspectorEmptyPlaceholder(
+                        icon = Icons.Rounded.Info,
+                        title = "Session Info",
+                        detail = "Session details, usage meters, and changed files appear here.",
+                    )
+                }
+
                 WorkspaceInspectorTab.DIFF -> {
                     val diffReq = context.diffRequest
                     if (diffReq != null && diffReq.kind == DiffViewerTargetKind.SESSION) {
@@ -1260,6 +1269,7 @@ private fun InspectorEmptyPlaceholder(
 }
 
 private fun WorkspaceInspectorTab.icon(): ImageVector = when (this) {
+    WorkspaceInspectorTab.INFO -> Icons.Rounded.Info
     WorkspaceInspectorTab.DIFF -> Icons.Rounded.Difference
     WorkspaceInspectorTab.CODE -> Icons.Rounded.Folder
     WorkspaceInspectorTab.TERMINAL -> Icons.Rounded.Terminal
