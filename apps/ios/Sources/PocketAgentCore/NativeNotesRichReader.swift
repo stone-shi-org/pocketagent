@@ -579,6 +579,124 @@ public enum NativeNoteEmbedResolver {
     }
 }
 
+// MARK: - Scroll & Card ID Namespacing for Recursive Embeds (PA-457)
+
+/// Pure Foundation helper that keeps parent-note `ScrollViewReader` IDs unchanged at depth 0
+/// while strictly namespacing nested embed block, heading, and rich-card IDs (`depth >= 1`)
+/// so Find, Outline, heading-anchor, and Backlink jumps always target the parent note.
+public enum NativeNoteScrollIDNamespace {
+    /// Reserved prefix for nested embed IDs. Contains `:` which never appears in `"note-block-N"`
+    /// or normalized heading slugs/IDs (`[a-z0-9-]`), preventing any parent/embed collision.
+    public static let embedPrefix = "note-embed:"
+
+    /// Builds a hierarchical embed scope key chaining parent scope, target path, optional heading,
+    /// depth, and optional parent block/item slot so sibling embeds and nested depth 2/3 paths
+    /// (including diamond embed graphs) always map to distinct namespaces.
+    public static func childScope(
+        parentScope: String?,
+        targetPath: String,
+        heading: String? = nil,
+        depth: Int,
+        slotKey: String? = nil
+    ) -> String {
+        let cleanPath = targetPath
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let cleanHeading = heading?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        let cleanSlot = slotKey?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var hop = "d\(max(1, depth))[\(cleanPath)"
+        if !cleanHeading.isEmpty {
+            hop += "#\(cleanHeading)"
+        }
+        if !cleanSlot.isEmpty {
+            hop += "@\(cleanSlot)"
+        }
+        hop += "]"
+        if let parentScope, !parentScope.isEmpty {
+            return "\(parentScope)/\(hop)"
+        }
+        return hop
+    }
+
+    /// Returns the `ScrollViewReader` ID for a rendered rich note block.
+    /// - Depth `<= 0` (parent note): returns `"note-block-\(blockIndex)"` unchanged.
+    /// - Depth `> 0` (nested embed): returns a strictly namespaced ID under `embedPrefix`.
+    public static func blockScrollID(
+        blockIndex: Int,
+        embedDepth: Int,
+        embedScope: String? = nil,
+        sourcePath: String? = nil
+    ) -> String {
+        if embedDepth <= 0 {
+            return "note-block-\(blockIndex)"
+        }
+        let scope = resolvedEmbedScope(
+            embedDepth: embedDepth,
+            embedScope: embedScope,
+            sourcePath: sourcePath
+        )
+        return "\(embedPrefix)\(scope):block-\(blockIndex)"
+    }
+
+    /// Returns the `ScrollViewReader` ID for a rendered Markdown heading.
+    /// - Depth `<= 0` (parent note): returns `headingID ?? anchorSlug` unchanged.
+    /// - Depth `> 0` (nested embed): returns a strictly namespaced ID under `embedPrefix`.
+    public static func headingScrollID(
+        headingID: String?,
+        anchorSlug: String,
+        embedDepth: Int,
+        embedScope: String? = nil,
+        sourcePath: String? = nil
+    ) -> String {
+        let base = headingID ?? anchorSlug
+        if embedDepth <= 0 {
+            return base
+        }
+        let scope = resolvedEmbedScope(
+            embedDepth: embedDepth,
+            embedScope: embedScope,
+            sourcePath: sourcePath
+        )
+        return "\(embedPrefix)\(scope):heading-\(base)"
+    }
+
+    /// Returns a unique card ID for Mermaid/KaTeX rich blocks in parent notes and nested embeds.
+    public static func richCardBlockID(
+        kind: String,
+        blockIndex: Int,
+        embedDepth: Int,
+        embedScope: String? = nil,
+        sourcePath: String? = nil
+    ) -> String {
+        if embedDepth <= 0 {
+            return "note-\(kind)-0-\(blockIndex)"
+        }
+        let scope = resolvedEmbedScope(
+            embedDepth: embedDepth,
+            embedScope: embedScope,
+            sourcePath: sourcePath
+        )
+        return "\(embedPrefix)\(scope):\(kind)-\(blockIndex)"
+    }
+
+    private static func resolvedEmbedScope(
+        embedDepth: Int,
+        embedScope: String?,
+        sourcePath: String?
+    ) -> String {
+        if let embedScope, !embedScope.isEmpty {
+            return embedScope
+        }
+        let fallbackPath = (sourcePath ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return "d\(max(1, embedDepth))[\(fallbackPath)]"
+    }
+}
+
 // MARK: - Rich Note Document Parser (Exact Line Ranges + Mermaid + KaTeX + Unique Heading IDs)
 
 public struct NativeRichNoteBlock: Identifiable, Equatable, Hashable, Sendable {
@@ -1634,10 +1752,13 @@ public extension NativeNotesBrowserStore {
 
     /// Recursively pre-fetches nested Markdown embeds (`![[Other Note]]` / `![[Other Note#Heading]]`)
     /// up to `NativeNoteEmbedLimits.maxDepth` (<= 3) with cycle detection and strictly memory-only storage.
+    /// Automatically retries previously failed embeds when connectivity returns (`false -> true`)
+    /// or when `retryFailed` is explicitly requested.
     func loadEmbeddedNotes(
         for document: NativeNoteDocument,
         profile: ServerProfile?,
-        isOnline: Bool = true
+        isOnline: Bool = true,
+        retryFailed: Bool = false
     ) async {
         guard AppLockPolicy.allowsNativeNotesPresentation(isLocked: isLocked),
               let profile,
@@ -1645,6 +1766,12 @@ public extension NativeNotesBrowserStore {
               document.vaultID == vault.vaultID,
               document.hostID == vault.hostID else {
             return
+        }
+
+        let connectivityReturned = isOnline && (lastEmbedLoadOnline == false)
+        lastEmbedLoadOnline = isOnline
+        if (retryFailed || connectivityReturned) && isOnline && !document.isOfflineFallback && !failedEmbeddedNotePaths.isEmpty {
+            failedEmbeddedNotePaths.removeAll()
         }
 
         let startGen = stateGeneration

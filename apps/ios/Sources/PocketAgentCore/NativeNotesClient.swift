@@ -2591,6 +2591,8 @@ public final class NativeNotesBrowserStore: ObservableObject {
     /// Strictly memory-only cache of pre-fetched Markdown bodies for nested `![[Other Note]]` embeds (`PA-457`).
     @Published public internal(set) var embeddedNoteContents: [String: String] = [:]
     @Published public internal(set) var failedEmbeddedNotePaths: Set<String> = []
+    /// Tracks connectivity state of the most recent embed prefetch so failed embeds retry on reconnect (`PA-457`).
+    internal var lastEmbedLoadOnline: Bool?
 
     @Published public var searchQuery: String = ""
     @Published public internal(set) var onlineSearchResults: [NativeNoteSearchResult] = []
@@ -2774,6 +2776,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
         activeHeadingAnchor = nil
         embeddedNoteContents = [:]
         failedEmbeddedNotePaths = []
+        lastEmbedLoadOnline = nil
         searchQuery = ""
         onlineSearchResults = []
         isSearchingOnline = false
@@ -2952,6 +2955,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
             activeDocument = nil
             embeddedNoteContents = [:]
             failedEmbeddedNotePaths = []
+            lastEmbedLoadOnline = nil
             entries = []
             treeNodes = []
             aliasesByPath = [:]

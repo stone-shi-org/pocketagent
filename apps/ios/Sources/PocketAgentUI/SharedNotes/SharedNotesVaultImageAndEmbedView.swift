@@ -20,6 +20,7 @@ public struct SharedNoteRichContext {
     public let isTreeTruncated: Bool
     public let isOnline: Bool
     public let embedDepth: Int
+    public let embedScope: String?
     public let visitedPaths: Set<String>
     public let onNavigateEmbeddedNote: ((_ path: String, _ heading: String?) -> Void)?
 
@@ -36,6 +37,7 @@ public struct SharedNoteRichContext {
         isTreeTruncated: Bool = false,
         isOnline: Bool = true,
         embedDepth: Int = 0,
+        embedScope: String? = nil,
         visitedPaths: Set<String>? = nil,
         onNavigateEmbeddedNote: ((_ path: String, _ heading: String?) -> Void)? = nil
     ) {
@@ -51,6 +53,7 @@ public struct SharedNoteRichContext {
         self.isTreeTruncated = isTreeTruncated
         self.isOnline = isOnline
         self.embedDepth = embedDepth
+        self.embedScope = embedScope
         if let visitedPaths {
             self.visitedPaths = visitedPaths
         } else if let sourcePath, !sourcePath.isEmpty {
@@ -63,8 +66,10 @@ public struct SharedNoteRichContext {
 
     public func childContext(
         targetPath: String,
+        heading: String? = nil,
         childDepth: Int,
-        childVisitedPaths: Set<String>
+        childVisitedPaths: Set<String>,
+        slotKey: String? = nil
     ) -> SharedNoteRichContext {
         SharedNoteRichContext(
             profile: profile,
@@ -79,6 +84,13 @@ public struct SharedNoteRichContext {
             isTreeTruncated: isTreeTruncated,
             isOnline: isOnline,
             embedDepth: childDepth,
+            embedScope: NativeNoteScrollIDNamespace.childScope(
+                parentScope: embedScope,
+                targetPath: targetPath,
+                heading: heading,
+                depth: childDepth,
+                slotKey: slotKey
+            ),
             visitedPaths: childVisitedPaths,
             onNavigateEmbeddedNote: onNavigateEmbeddedNote
         )
@@ -325,6 +337,7 @@ public struct SharedNotesEmbeddedNoteCardView: View {
     public let target: NativeNoteEmbedTarget
     public let richContext: SharedNoteRichContext
     public let isLocked: Bool
+    public let slotKey: String?
     public let onTapWikilink: ((String) -> Void)?
     public let onTapTag: ((String) -> Void)?
     public let onCopyRichSource: ((String, String) -> Void)?
@@ -333,6 +346,7 @@ public struct SharedNotesEmbeddedNoteCardView: View {
         target: NativeNoteEmbedTarget,
         richContext: SharedNoteRichContext,
         isLocked: Bool,
+        slotKey: String? = nil,
         onTapWikilink: ((String) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil,
         onCopyRichSource: ((String, String) -> Void)? = nil
@@ -340,6 +354,7 @@ public struct SharedNotesEmbeddedNoteCardView: View {
         self.target = target
         self.richContext = richContext
         self.isLocked = isLocked
+        self.slotKey = slotKey
         self.onTapWikilink = onTapWikilink
         self.onTapTag = onTapTag
         self.onCopyRichSource = onCopyRichSource
@@ -427,8 +442,10 @@ public struct SharedNotesEmbeddedNoteCardView: View {
                             isLocked: isLocked,
                             richContext: richContext.childContext(
                                 targetPath: path,
+                                heading: heading,
                                 childDepth: childDepth,
-                                childVisitedPaths: childVisited
+                                childVisitedPaths: childVisited,
+                                slotKey: slotKey
                             ),
                             onToggleCheckbox: nil,
                             onTapWikilink: onTapWikilink,

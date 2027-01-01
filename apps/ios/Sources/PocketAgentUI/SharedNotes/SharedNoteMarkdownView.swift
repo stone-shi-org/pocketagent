@@ -105,7 +105,14 @@ public struct SharedNoteMarkdownView: View {
                             : (isSectionHighlighted ? NotesPlatformColor.accent.opacity(0.11) : Color.clear),
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                     )
-                    .id("note-block-\(idx)")
+                    .id(
+                        NativeNoteScrollIDNamespace.blockScrollID(
+                            blockIndex: idx,
+                            embedDepth: richContext?.embedDepth ?? 0,
+                            embedScope: richContext?.embedScope,
+                            sourcePath: richContext?.sourcePath
+                        )
+                    )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -142,10 +149,17 @@ public struct SharedNoteMarkdownView: View {
     @ViewBuilder
     private func renderRichBlock(_ richBlock: NativeRichNoteBlock, isActiveFindBlock: Bool) -> some View {
         let blockIndex = richBlock.id
+        let embedDepth = richContext?.embedDepth ?? 0
         switch richBlock.segment {
         case .mermaidDiagram(let source, let isComplete):
             MacMermaidDiagramCardView(
-                blockID: "note-mmd-\(richContext?.embedDepth ?? 0)-\(blockIndex)",
+                blockID: NativeNoteScrollIDNamespace.richCardBlockID(
+                    kind: "mmd",
+                    blockIndex: blockIndex,
+                    embedDepth: embedDepth,
+                    embedScope: richContext?.embedScope,
+                    sourcePath: richContext?.sourcePath
+                ),
                 source: source,
                 isComplete: isComplete,
                 isStreaming: false,
@@ -157,7 +171,13 @@ public struct SharedNoteMarkdownView: View {
 
         case .mathBlock(let tex):
             MacMathBlockCardView(
-                blockID: "note-math-\(richContext?.embedDepth ?? 0)-\(blockIndex)",
+                blockID: NativeNoteScrollIDNamespace.richCardBlockID(
+                    kind: "math",
+                    blockIndex: blockIndex,
+                    embedDepth: embedDepth,
+                    embedScope: richContext?.embedScope,
+                    sourcePath: richContext?.sourcePath
+                ),
                 tex: tex,
                 isStreaming: false,
                 isLocked: isLocked,
@@ -194,14 +214,23 @@ public struct SharedNoteMarkdownView: View {
                 .foregroundStyle(NotesPlatformColor.text)
                 .textSelection(.enabled)
                 .padding(.top, level <= 2 ? 8 : 3)
-                .id(headingID ?? anchorSlug)
+                .id(
+                    NativeNoteScrollIDNamespace.headingScrollID(
+                        headingID: headingID,
+                        anchorSlug: anchorSlug,
+                        embedDepth: richContext?.embedDepth ?? 0,
+                        embedScope: richContext?.embedScope,
+                        sourcePath: richContext?.sourcePath
+                    )
+                )
 
         case .paragraph(let segments):
             renderRichFlowSegments(
                 segments,
                 font: .body,
                 baseColor: NotesPlatformColor.text,
-                isActiveFindBlock: isActiveFindBlock
+                isActiveFindBlock: isActiveFindBlock,
+                blockSlot: "b\(blockIndex)"
             )
 
         case .codeBlock(let language, let code):
@@ -241,7 +270,8 @@ public struct SharedNoteMarkdownView: View {
                     font: .body,
                     baseColor: NotesPlatformColor.textDim,
                     italic: true,
-                    isActiveFindBlock: isActiveFindBlock
+                    isActiveFindBlock: isActiveFindBlock,
+                    blockSlot: "b\(blockIndex)"
                 )
             }
             .padding(.vertical, 2)
@@ -264,7 +294,8 @@ public struct SharedNoteMarkdownView: View {
                     segments,
                     font: .body,
                     baseColor: NotesPlatformColor.text,
-                    isActiveFindBlock: isActiveFindBlock
+                    isActiveFindBlock: isActiveFindBlock,
+                    blockSlot: "b\(blockIndex)"
                 )
             }
             .padding(.leading, CGFloat(indentLevel) * 16)
@@ -279,7 +310,8 @@ public struct SharedNoteMarkdownView: View {
                     segments,
                     font: .body,
                     baseColor: NotesPlatformColor.text,
-                    isActiveFindBlock: isActiveFindBlock
+                    isActiveFindBlock: isActiveFindBlock,
+                    blockSlot: "b\(blockIndex)"
                 )
             }
             .padding(.leading, CGFloat(indentLevel) * 16)
@@ -405,7 +437,8 @@ public struct SharedNoteMarkdownView: View {
         baseColor: Color,
         strikethrough: Bool = false,
         italic: Bool = false,
-        isActiveFindBlock: Bool = false
+        isActiveFindBlock: Bool = false,
+        blockSlot: String = "b0"
     ) -> some View {
         let items = splitIntoFlowItems(segments)
         if items.count == 1, case .prose(let proseSegs) = items[0] {
@@ -419,7 +452,7 @@ public struct SharedNoteMarkdownView: View {
             )
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                ForEach(Array(items.enumerated()), id: \.offset) { itemOffset, item in
                     switch item {
                     case .prose(let proseSegs):
                         renderInlineSegments(
@@ -447,6 +480,7 @@ public struct SharedNoteMarkdownView: View {
                                 target: target,
                                 richContext: ctx,
                                 isLocked: isLocked,
+                                slotKey: "\(blockSlot)-\(itemOffset)",
                                 onTapWikilink: onTapWikilink,
                                 onTapTag: onTapTag,
                                 onCopyRichSource: onCopyRichSource
@@ -814,7 +848,8 @@ public struct SharedNoteMarkdownView: View {
                 font: .body,
                 baseColor: checked ? NotesPlatformColor.textDim : NotesPlatformColor.text,
                 strikethrough: checked,
-                isActiveFindBlock: isActiveFindBlock
+                isActiveFindBlock: isActiveFindBlock,
+                blockSlot: "line\(line)"
             )
             .padding(.top, NotesPlatform.isMac ? 0 : 4)
         }
@@ -1086,7 +1121,8 @@ public struct SharedNoteMarkdownView: View {
                     NativeNoteMarkdownParser.parseInlineSegments(joined),
                     font: NotesPlatform.isMac ? .callout : .subheadline,
                     baseColor: NotesPlatformColor.text,
-                    isActiveFindBlock: isActiveFindBlock
+                    isActiveFindBlock: isActiveFindBlock,
+                    blockSlot: "callout\(blockIndex)"
                 )
             }
         }

@@ -16,6 +16,12 @@ private final class MockRichReaderHTTPTransport: HeadlessHTTPTransport, @uncheck
         self.handler = handler
     }
 
+    func recordedRequestCount(matching substring: String) -> Int {
+        lock.withLock {
+            recordedPaths.filter { $0.contains(substring) }.count
+        }
+    }
+
     func data(for request: URLRequest, originGuard: OriginGuard) async throws -> (Data, HTTPURLResponse) {
         let fn: (@Sendable (URLRequest) throws -> (Data, Int)) = lock.withLock {
             if let path = request.url?.absoluteString {
@@ -702,5 +708,253 @@ final class NativeNotesRichReaderTests: XCTestCase {
         XCTAssertTrue(pyTokens.contains { $0.kind == .keyword && $0.text == "def" })
         XCTAssertTrue(pyTokens.contains { $0.kind == .string && $0.text == "\"hi\"" })
         XCTAssertTrue(pyTokens.contains { $0.kind == .comment && $0.text.contains("# ok") })
+    }
+
+    // MARK: - 9. Recursive Embed Scroll ID Namespacing (PA-457 Review Finding 1)
+
+    func testScrollIDNamespaceKeepsDepth0UnchangedAndPreventsParentCollisions() {
+        // Depth 0 block IDs match `ScrollViewReader` targets verbatim
+        XCTAssertEqual(
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 0, embedDepth: 0),
+            "note-block-0"
+        )
+        XCTAssertEqual(
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 7, embedDepth: 0, embedScope: "ignored", sourcePath: "Notes/Overview.md"),
+            "note-block-7"
+        )
+
+        // Depth 0 heading IDs preserve explicit headingID or fallback anchorSlug verbatim
+        XCTAssertEqual(
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: "overview-2", anchorSlug: "overview", embedDepth: 0),
+            "overview-2"
+        )
+        XCTAssertEqual(
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: nil, anchorSlug: "setup-steps", embedDepth: 0),
+            "setup-steps"
+        )
+        XCTAssertEqual(
+            NativeNoteScrollIDNamespace.richCardBlockID(kind: "mmd", blockIndex: 2, embedDepth: 0),
+            "note-mmd-0-2"
+        )
+
+        // Depth 1 embed IDs never collide with parent depth 0 IDs, even with identical block index & heading slug
+        let d1Scope = NativeNoteScrollIDNamespace.childScope(
+            parentScope: nil,
+            targetPath: "Notes/Child.md",
+            heading: nil,
+            depth: 1,
+            slotKey: "b2-0"
+        )
+        let d1Block0 = NativeNoteScrollIDNamespace.blockScrollID(
+            blockIndex: 0,
+            embedDepth: 1,
+            embedScope: d1Scope,
+            sourcePath: "Notes/Child.md"
+        )
+        let d1Heading = NativeNoteScrollIDNamespace.headingScrollID(
+            headingID: "overview",
+            anchorSlug: "overview",
+            embedDepth: 1,
+            embedScope: d1Scope,
+            sourcePath: "Notes/Child.md"
+        )
+        let d1Card = NativeNoteScrollIDNamespace.richCardBlockID(
+            kind: "mmd",
+            blockIndex: 2,
+            embedDepth: 1,
+            embedScope: d1Scope,
+            sourcePath: "Notes/Child.md"
+        )
+
+        XCTAssertTrue(d1Block0.hasPrefix(NativeNoteScrollIDNamespace.embedPrefix))
+        XCTAssertNotEqual(d1Block0, "note-block-0")
+        XCTAssertTrue(d1Heading.hasPrefix(NativeNoteScrollIDNamespace.embedPrefix))
+        XCTAssertNotEqual(d1Heading, "overview")
+        XCTAssertNotEqual(d1Card, "note-mmd-0-2")
+
+        // Fallback when embedScope is nil still namespaces cleanly via depth + sourcePath
+        let fallbackBlock0 = NativeNoteScrollIDNamespace.blockScrollID(
+            blockIndex: 0,
+            embedDepth: 1,
+            embedScope: nil,
+            sourcePath: "Notes/Child.md"
+        )
+        let fallbackHeading = NativeNoteScrollIDNamespace.headingScrollID(
+            headingID: "overview",
+            anchorSlug: "overview",
+            embedDepth: 1,
+            embedScope: nil,
+            sourcePath: "Notes/Child.md"
+        )
+        XCTAssertTrue(fallbackBlock0.hasPrefix(NativeNoteScrollIDNamespace.embedPrefix))
+        XCTAssertNotEqual(fallbackBlock0, "note-block-0")
+        XCTAssertTrue(fallbackHeading.hasPrefix(NativeNoteScrollIDNamespace.embedPrefix))
+        XCTAssertNotEqual(fallbackHeading, "overview")
+
+        // Even a crafted parent heading titled like the embed prefix normalizes to slug without `:` so zero collision
+        let adversarialSlug = NativeWikilinkResolver.headingSlug(d1Heading)
+        XCTAssertNotEqual(
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: nil, anchorSlug: adversarialSlug, embedDepth: 0),
+            d1Heading
+        )
+    }
+
+    func testScrollIDNamespaceGuaranteesSiblingAndNestedDepth2And3Uniqueness() {
+        // Sibling embeds of the same note (different headings / slots) stay strictly unique
+        let d1ChildA = NativeNoteScrollIDNamespace.childScope(
+            parentScope: nil,
+            targetPath: "Notes/Shared.md",
+            heading: "Intro",
+            depth: 1,
+            slotKey: "b1-0"
+        )
+        let d1ChildB = NativeNoteScrollIDNamespace.childScope(
+            parentScope: nil,
+            targetPath: "Notes/Shared.md",
+            heading: "Summary",
+            depth: 1,
+            slotKey: "b4-0"
+        )
+        let d1Other = NativeNoteScrollIDNamespace.childScope(
+            parentScope: nil,
+            targetPath: "Notes/Other.md",
+            heading: nil,
+            depth: 1,
+            slotKey: "b5-0"
+        )
+
+        // Nested depth 2 and depth 3 chains + diamond paths reaching the same target note
+        let d2ViaA = NativeNoteScrollIDNamespace.childScope(
+            parentScope: d1ChildA,
+            targetPath: "Notes/Deep.md",
+            heading: nil,
+            depth: 2,
+            slotKey: "b0-0"
+        )
+        let d2ViaOther = NativeNoteScrollIDNamespace.childScope(
+            parentScope: d1Other,
+            targetPath: "Notes/Deep.md",
+            heading: nil,
+            depth: 2,
+            slotKey: "b0-0"
+        )
+        let d3ViaA = NativeNoteScrollIDNamespace.childScope(
+            parentScope: d2ViaA,
+            targetPath: "Notes/Deepest.md",
+            heading: "Details",
+            depth: 3,
+            slotKey: "b0-0"
+        )
+        let d3ViaOther = NativeNoteScrollIDNamespace.childScope(
+            parentScope: d2ViaOther,
+            targetPath: "Notes/Deepest.md",
+            heading: "Details",
+            depth: 3,
+            slotKey: "b0-0"
+        )
+
+        let allBlock0IDs: [String] = [
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 0, embedDepth: 0),
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 0, embedDepth: 1, embedScope: d1ChildA),
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 0, embedDepth: 1, embedScope: d1ChildB),
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 0, embedDepth: 1, embedScope: d1Other),
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 0, embedDepth: 2, embedScope: d2ViaA),
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 0, embedDepth: 2, embedScope: d2ViaOther),
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 0, embedDepth: 3, embedScope: d3ViaA),
+            NativeNoteScrollIDNamespace.blockScrollID(blockIndex: 0, embedDepth: 3, embedScope: d3ViaOther),
+        ]
+        XCTAssertEqual(Set(allBlock0IDs).count, allBlock0IDs.count)
+
+        let allHeadingIDs: [String] = [
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: "details", anchorSlug: "details", embedDepth: 0),
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: "details", anchorSlug: "details", embedDepth: 1, embedScope: d1ChildA),
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: "details", anchorSlug: "details", embedDepth: 1, embedScope: d1ChildB),
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: "details", anchorSlug: "details", embedDepth: 1, embedScope: d1Other),
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: "details", anchorSlug: "details", embedDepth: 2, embedScope: d2ViaA),
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: "details", anchorSlug: "details", embedDepth: 2, embedScope: d2ViaOther),
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: "details", anchorSlug: "details", embedDepth: 3, embedScope: d3ViaA),
+            NativeNoteScrollIDNamespace.headingScrollID(headingID: "details", anchorSlug: "details", embedDepth: 3, embedScope: d3ViaOther),
+        ]
+        XCTAssertEqual(Set(allHeadingIDs).count, allHeadingIDs.count)
+
+        let allCardIDs: [String] = [
+            NativeNoteScrollIDNamespace.richCardBlockID(kind: "math", blockIndex: 1, embedDepth: 0),
+            NativeNoteScrollIDNamespace.richCardBlockID(kind: "math", blockIndex: 1, embedDepth: 1, embedScope: d1ChildA),
+            NativeNoteScrollIDNamespace.richCardBlockID(kind: "math", blockIndex: 1, embedDepth: 1, embedScope: d1ChildB),
+            NativeNoteScrollIDNamespace.richCardBlockID(kind: "math", blockIndex: 1, embedDepth: 2, embedScope: d2ViaA),
+            NativeNoteScrollIDNamespace.richCardBlockID(kind: "math", blockIndex: 1, embedDepth: 3, embedScope: d3ViaA),
+        ]
+        XCTAssertEqual(Set(allCardIDs).count, allCardIDs.count)
+    }
+
+    // MARK: - 10. Failed Embeds Retry Automatically When Connectivity Returns
+
+    @MainActor
+    func testFailedEmbedsRetryWhenConnectivityReturns() async {
+        let notesByPath: [String: String] = [
+            "Notes/Overview.md": "# Root\n\n![[Child]]\n",
+            "Notes/Child.md": "## Child Section\n\nLoaded after reconnect.\n",
+        ]
+        let transport = MockRichReaderHTTPTransport { request in
+            let comps = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+            if comps.path.hasSuffix("/tree") {
+                let json = """
+                {
+                  "vault": { "id": "v1", "name": "Main Vault" },
+                  "entries": [
+                    { "path": "Notes/Overview.md", "name": "Overview.md", "isDir": false },
+                    { "path": "Notes/Child.md", "name": "Child.md", "isDir": false }
+                  ]
+                }
+                """
+                return (Data(json.utf8), 200)
+            }
+            if comps.path.hasSuffix("/index/notes") {
+                return (Data(#"{"notes":[]}"#.utf8), 200)
+            }
+            if comps.path.hasSuffix("/note"),
+               let path = comps.queryItems?.first(where: { $0.name == "path" })?.value,
+               let content = notesByPath[path] {
+                let payload: [String: Any] = [
+                    "path": path,
+                    "name": NativeNotesPathPolicy.baseName(of: path),
+                    "content": content,
+                    "version": "1234567890abcdef",
+                ]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                return (data, 200)
+            }
+            return (Data(#"{"error":{"message":"Not found"}}"#.utf8), 404)
+        }
+
+        let client = NativeNotesClient(
+            transport: transport,
+            cookieProvider: MockRichReaderCookieProvider(cookie: "pocketagent_sid=ok")
+        )
+        let store = NativeNotesBrowserStore(service: client)
+
+        await store.openVault(
+            profile: profile,
+            vaultID: "v1",
+            vaultName: "Main Vault",
+            hostID: nil,
+            initialNotePath: "Notes/Overview.md",
+            isOnline: true
+        )
+        guard let rootDoc = store.activeDocument else {
+            return XCTFail("Expected active root document")
+        }
+
+        // Simulate connectivity drop during embed prefetch: Child.md is recorded as failed without network call
+        await store.loadEmbeddedNotes(for: rootDoc, profile: profile, isOnline: false)
+        XCTAssertTrue(store.failedEmbeddedNotePaths.contains("Notes/Child.md"))
+        XCTAssertNil(store.embeddedNoteContents["Notes/Child.md"])
+        XCTAssertEqual(transport.recordedRequestCount(matching: "Child.md"), 0)
+
+        // Connectivity returns (`isOnline: false -> true`): failed embeds clear and fetch cleanly
+        await store.loadEmbeddedNotes(for: rootDoc, profile: profile, isOnline: true)
+        XCTAssertFalse(store.failedEmbeddedNotePaths.contains("Notes/Child.md"))
+        XCTAssertEqual(store.embeddedNoteContents["Notes/Child.md"], notesByPath["Notes/Child.md"])
+        XCTAssertEqual(transport.recordedRequestCount(matching: "Child.md"), 1)
     }
 }
