@@ -31,11 +31,16 @@ public struct SharedNoteMarkdownView: View {
     public let findQuery: String
     public let activeFindMatch: NativeNoteReadFindMatch?
     public let richContext: SharedNoteRichContext?
+    public let annotations: [NativeNoteAnnotation]
     public let onToggleCheckbox: ((Int) -> Void)?
     public let onTapWikilink: ((String) -> Void)?
     public let onTapTag: ((String) -> Void)?
+    public let onTapAnnotation: ((NativeNoteAnnotation) -> Void)?
+    public let onTranslateText: ((String) -> Void)?
+    public let onAskVaultAIText: ((String) -> Void)?
     public let onCopyRichSource: ((String, String) -> Void)?
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var collapsedCalloutIndices: Set<Int> = []
     @State private var initializedCalloutIndices: Set<Int> = []
     @State private var copiedCodeBlockIndex: Int?
@@ -50,9 +55,13 @@ public struct SharedNoteMarkdownView: View {
         findQuery: String = "",
         activeFindMatch: NativeNoteReadFindMatch? = nil,
         richContext: SharedNoteRichContext? = nil,
+        annotations: [NativeNoteAnnotation] = [],
         onToggleCheckbox: ((Int) -> Void)? = nil,
         onTapWikilink: ((String) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil,
+        onTapAnnotation: ((NativeNoteAnnotation) -> Void)? = nil,
+        onTranslateText: ((String) -> Void)? = nil,
+        onAskVaultAIText: ((String) -> Void)? = nil,
         onCopyRichSource: ((String, String) -> Void)? = nil
     ) {
         self.markdown = markdown
@@ -64,9 +73,13 @@ public struct SharedNoteMarkdownView: View {
         self.findQuery = findQuery
         self.activeFindMatch = activeFindMatch
         self.richContext = richContext
+        self.annotations = annotations
         self.onToggleCheckbox = onToggleCheckbox
         self.onTapWikilink = onTapWikilink
         self.onTapTag = onTapTag
+        self.onTapAnnotation = onTapAnnotation
+        self.onTranslateText = onTranslateText
+        self.onAskVaultAIText = onAskVaultAIText
         self.onCopyRichSource = onCopyRichSource
     }
 
@@ -96,6 +109,17 @@ public struct SharedNoteMarkdownView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.openURL, OpenURLAction { url in
+            if let annID = NativeNoteInlineAnnotationLink.annotationID(from: url) {
+                guard !isLocked else { return .handled }
+                if let matched = annotations.first(where: { $0.id == annID }) {
+                    NotesPlatform.triggerHaptic(.selection, isLocked: isLocked)
+                    onTapAnnotation?(matched)
+                }
+                return .handled
+            }
+            return .systemAction
+        })
         .onChange(of: isLocked) { _, locked in
             if locked {
                 collapsedCalloutIndices.removeAll()
@@ -504,19 +528,80 @@ public struct SharedNoteMarkdownView: View {
                     }
                 )
             } else {
+                let baseAttr = combinedAttributedText(
+                    from: segments,
+                    baseColor: baseColor,
+                    strikethrough: strikethrough,
+                    italic: italic
+                )
+                let (annotatedAttr, matchedSpans) = applyInlineAnnotations(to: baseAttr)
                 let inlineText = applyFindHighlight(
-                    to: combinedAttributedText(
-                        from: segments,
-                        baseColor: baseColor,
-                        strikethrough: strikethrough,
-                        italic: italic
-                    ),
+                    to: annotatedAttr,
                     isActiveFindBlock: isActiveFindBlock
                 )
+                let plainBlockText = String(baseAttr.characters).trimmingCharacters(in: .whitespacesAndNewlines)
                 Text(inlineText)
                     .font(font)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+                    .contextMenu {
+                        if !isLocked && !plainBlockText.isEmpty {
+                            if let onTranslateText {
+                                Button {
+                                    onTranslateText(plainBlockText)
+                                } label: {
+                                    Label("Translate Passage", systemImage: "globe")
+                                }
+                            }
+                            if let onAskVaultAIText {
+                                Button {
+                                    onAskVaultAIText(plainBlockText)
+                                } label: {
+                                    Label("Ask Vault AI", systemImage: "sparkles")
+                                }
+                            }
+                        }
+                    }
+
+                // Inline Callout cards (`displayMode == .inline`) matched in this block
+                let inlineCallouts = matchedSpans
+                    .map(\.annotation)
+                    .filter { $0.kind == .callout && $0.displayMode == .inline }
+                if !inlineCallouts.isEmpty {
+                    ForEach(inlineCallouts) { calloutAnn in
+                        Button {
+                            guard !isLocked else { return }
+                            NotesPlatform.triggerHaptic(.selection, isLocked: isLocked)
+                            onTapAnnotation?(calloutAnn)
+                        } label: {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: SharedNotesAnnotationPalette.calloutIcon(for: calloutAnn.calloutStyle))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(SharedNotesAnnotationPalette.swatchColor(for: calloutAnn.color))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(calloutAnn.title ?? (calloutAnn.calloutStyle?.displayName ?? "Callout"))
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(NotesPlatformColor.text)
+                                    if !calloutAnn.body.isEmpty {
+                                        Text(calloutAnn.body)
+                                            .font(.caption)
+                                            .foregroundStyle(NotesPlatformColor.textDim)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                }
+                                Spacer(minLength: 4)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(
+                                SharedNotesAnnotationPalette.highlightFill(for: calloutAnn.color, scheme: colorScheme),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("\(NotesPlatform.accessibilityPrefix).inlineCallout.\(calloutAnn.id)")
+                    }
+                }
             }
 
             if hasInteractiveChips {
@@ -616,6 +701,41 @@ public struct SharedNoteMarkdownView: View {
             }
         }
         return result
+    }
+
+    private func applyInlineAnnotations(
+        to input: AttributedString
+    ) -> (AttributedString, [NativeNoteInlineAnnotationSpan]) {
+        guard !isLocked, !annotations.isEmpty else { return (input, []) }
+        let plain = String(input.characters)
+        let spans = NativeNoteInlineAnnotationMatcher.matchSpans(in: plain, annotations: annotations)
+        guard !spans.isEmpty else { return (input, []) }
+
+        var out = input
+        let nsPlain = plain as NSString
+        for span in spans {
+            guard span.utf16Location >= 0,
+                  span.utf16End <= nsPlain.length,
+                  let swiftRange = Range(NSRange(location: span.utf16Location, length: span.utf16Length), in: plain),
+                  let lower = AttributedString.Index(swiftRange.lowerBound, within: out),
+                  let upper = AttributedString.Index(swiftRange.upperBound, within: out),
+                  lower < upper else {
+                continue
+            }
+            let attrRange = lower..<upper
+            out[attrRange].backgroundColor = SharedNotesAnnotationPalette.highlightFill(
+                for: span.annotation.color,
+                scheme: colorScheme
+            )
+            if span.annotation.kind == .remark || span.annotation.kind == .callout {
+                out[attrRange].underlineStyle = .single
+            }
+            if onTapAnnotation != nil,
+               let linkURL = NativeNoteInlineAnnotationLink.url(forAnnotationID: span.annotation.id) {
+                out[attrRange].link = linkURL
+            }
+        }
+        return (out, spans)
     }
 
     private func applyFindHighlight(

@@ -2833,6 +2833,8 @@ public struct RootShellView: View {
         MacSandboxedRichRenderer.shared.wipeAll()
         ChatPlatformQuickLook.cancelAndDismissAll(reason: reason)
         ChatPlatformFilePanels.wipeAllTemporaryFiles()
+        NativePdfInkPresenter.removeAllStagedFiles()
+        NotificationCenter.default.post(name: .pocketAgentNativeNotesSecurityWipe, object: nil)
     }
 
     private func handleRootInitialTask() async {

@@ -17,10 +17,14 @@ public struct NativeNoteMarkdownView: View {
     public let findQuery: String
     public let activeFindMatch: NativeNoteReadFindMatch?
     public let richContext: SharedNoteRichContext?
+    public let annotations: [NativeNoteAnnotation]
     public let onToggleCheckbox: ((Int) -> Void)?
     public let onTapWikilink: ((String) -> Void)?
     public let onTapTag: ((String) -> Void)?
     public let onCopyRichSource: ((String, String) -> Void)?
+    public let onTapAnnotation: ((NativeNoteAnnotation) -> Void)?
+    public let onTranslateText: ((String) -> Void)?
+    public let onAskVaultAIText: ((String) -> Void)?
 
     public init(
         markdown: String,
@@ -32,10 +36,14 @@ public struct NativeNoteMarkdownView: View {
         findQuery: String = "",
         activeFindMatch: NativeNoteReadFindMatch? = nil,
         richContext: SharedNoteRichContext? = nil,
+        annotations: [NativeNoteAnnotation] = [],
         onToggleCheckbox: ((Int) -> Void)? = nil,
         onTapWikilink: ((String) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil,
-        onCopyRichSource: ((String, String) -> Void)? = nil
+        onCopyRichSource: ((String, String) -> Void)? = nil,
+        onTapAnnotation: ((NativeNoteAnnotation) -> Void)? = nil,
+        onTranslateText: ((String) -> Void)? = nil,
+        onAskVaultAIText: ((String) -> Void)? = nil
     ) {
         self.markdown = markdown
         self.inFlightCheckboxLines = inFlightCheckboxLines
@@ -46,10 +54,14 @@ public struct NativeNoteMarkdownView: View {
         self.findQuery = findQuery
         self.activeFindMatch = activeFindMatch
         self.richContext = richContext
+        self.annotations = annotations
         self.onToggleCheckbox = onToggleCheckbox
         self.onTapWikilink = onTapWikilink
         self.onTapTag = onTapTag
         self.onCopyRichSource = onCopyRichSource
+        self.onTapAnnotation = onTapAnnotation
+        self.onTranslateText = onTranslateText
+        self.onAskVaultAIText = onAskVaultAIText
     }
 
     public var body: some View {
@@ -63,9 +75,13 @@ public struct NativeNoteMarkdownView: View {
             findQuery: findQuery,
             activeFindMatch: activeFindMatch,
             richContext: richContext,
+            annotations: annotations,
             onToggleCheckbox: onToggleCheckbox,
             onTapWikilink: onTapWikilink,
             onTapTag: onTapTag,
+            onTapAnnotation: onTapAnnotation,
+            onTranslateText: onTranslateText,
+            onAskVaultAIText: onAskVaultAIText,
             onCopyRichSource: onCopyRichSource
         )
     }
@@ -81,6 +97,8 @@ public struct NativeNoteReaderView: View {
     @ObservedObject public var notesStore: NativeNotesBrowserStore
     @ObservedObject public var editorStore: NativeNoteEditorStore
     @ObservedObject public var annotationsStore: NativeAnnotationsStore
+    @ObservedObject public var tier2Store: NativeNotesTier2Store
+    @ObservedObject public var translateStore: NativeNoteTranslateStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var sharedCoordinator = SharedContainerCoordinator.shared
     @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
@@ -94,6 +112,7 @@ public struct NativeNoteReaderView: View {
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let onTapTag: ((String) -> Void)?
     public let onAskVaultAI: ((String, String, String?) -> Void)?
+    public let onAskVaultAIWithContext: ((String?, NativeNoteSelectionContext?) -> Void)?
     public let onSelectBreadcrumbFolder: ((String) -> Void)?
 
     @State private var showingSummarySheet = false
@@ -112,6 +131,11 @@ public struct NativeNoteReaderView: View {
     @State private var dictationBaseText = ""
     @State private var showCloudSpeechAlert = false
     @State private var pendingQuickEditDocument: NativeNoteDocument?
+    @State private var inspectingAnnotation: NativeNoteAnnotation?
+    @State private var showingTranslateSheet = false
+    @State private var translateInitialText: String = ""
+    @State private var translateInitialContext: NativeNoteTranslateContext?
+    @State private var showingVersionHistorySheet = false
 
     private let imageCookieProvider: SessionCookieProvider = ZeroLoadSessionCookieProvider()
 
@@ -119,6 +143,8 @@ public struct NativeNoteReaderView: View {
         notesStore: NativeNotesBrowserStore,
         editorStore: NativeNoteEditorStore,
         annotationsStore: NativeAnnotationsStore,
+        tier2Store: NativeNotesTier2Store,
+        translateStore: NativeNoteTranslateStore,
         appLock: AppLockManager,
         profile: ServerProfile,
         isOnline: Bool,
@@ -127,11 +153,14 @@ public struct NativeNoteReaderView: View {
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil,
         onAskVaultAI: ((String, String, String?) -> Void)? = nil,
+        onAskVaultAIWithContext: ((String?, NativeNoteSelectionContext?) -> Void)? = nil,
         onSelectBreadcrumbFolder: ((String) -> Void)? = nil
     ) {
         self.notesStore = notesStore
         self.editorStore = editorStore
         self.annotationsStore = annotationsStore
+        self.tier2Store = tier2Store
+        self.translateStore = translateStore
         self.appLock = appLock
         self.profile = profile
         self.isOnline = isOnline
@@ -140,6 +169,7 @@ public struct NativeNoteReaderView: View {
         self.onShareRouteQR = onShareRouteQR
         self.onTapTag = onTapTag
         self.onAskVaultAI = onAskVaultAI
+        self.onAskVaultAIWithContext = onAskVaultAIWithContext
         self.onSelectBreadcrumbFolder = onSelectBreadcrumbFolder
     }
 
@@ -151,6 +181,10 @@ public struct NativeNoteReaderView: View {
     }
 
     public var body: some View {
+        attachTier2Sheets(to: readerBaseContent)
+    }
+
+    private var readerBaseContent: some View {
         VStack(spacing: 0) {
             if let doc = notesStore.activeDocument, !appLock.isLocked {
                 if editorStore.matches(document: doc) {
@@ -174,271 +208,17 @@ public struct NativeNoteReaderView: View {
                         onExitEditMode: {},
                         onOpenFullWebEditor: {
                             onOpenFullEditor(doc.fullWebHashRoute)
+                        },
+                        onRequestTranslate: { selectedText, ctx in
+                            openTranslateSheet(text: selectedText, context: ctx, for: doc)
+                        },
+                        onRequestVersionHistory: {
+                            guard !appLock.isLocked, !doc.isOfflineFallback else { return }
+                            showingVersionHistorySheet = true
                         }
                     )
                 } else {
-                    let parsedRich = NativeNoteRichDocumentParser.parse(doc.content)
-                    let outlineHeadings = NativeNoteOutlineExtractor.extract(
-                        from: doc.content,
-                        richDocument: parsedRich
-                    )
-                    let readFindMatches = showingFindBar
-                        ? NativeNoteFindEngine.findReadModeMatches(in: parsedRich, query: findQuery)
-                        : []
-                    let clampedFindIdx = (activeFindMatchIndex >= 0 && activeFindMatchIndex < readFindMatches.count)
-                        ? activeFindMatchIndex
-                        : (readFindMatches.isEmpty ? -1 : 0)
-                    let activeReadMatch = clampedFindIdx >= 0 ? readFindMatches[clampedFindIdx] : nil
-
-                    if showingFindBar {
-                        SharedNotesFindBar(
-                            query: $findQuery,
-                            matchCount: readFindMatches.count,
-                            activeMatchIndex: clampedFindIdx,
-                            isLocked: appLock.isLocked,
-                            onNext: {
-                                activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
-                                    current: clampedFindIdx,
-                                    matchCount: readFindMatches.count,
-                                    delta: 1
-                                )
-                                findScrollNonce &+= 1
-                            },
-                            onPrevious: {
-                                activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
-                                    current: clampedFindIdx,
-                                    matchCount: readFindMatches.count,
-                                    delta: -1
-                                )
-                                findScrollNonce &+= 1
-                            },
-                            onClose: {
-                                showingFindBar = false
-                                findQuery = ""
-                                activeFindMatchIndex = -1
-                            }
-                        )
-                    }
-
-                    GeometryReader { geo in
-                        let canDockSidePanel = geo.size.width >= 700
-                        HStack(spacing: 0) {
-                            ScrollViewReader { proxy in
-                                ScrollView {
-                                    VStack(alignment: .leading, spacing: 14) {
-                                        documentHeader(
-                                            doc,
-                                            canDockSidePanel: canDockSidePanel,
-                                            outlineCount: outlineHeadings.count
-                                        )
-
-                                        if let conflict = notesStore.conflictBannerMessage {
-                                            bannerCard(
-                                                icon: "exclamationmark.triangle.fill",
-                                                tint: PocketTheme.warn,
-                                                message: conflict,
-                                                identifier: "nativeNotes.conflictBanner"
-                                            )
-                                        } else if let err = notesStore.errorMessage ?? speechRecognizer.errorMessage ?? voiceRecorder.errorMessage {
-                                            bannerCard(
-                                                icon: "exclamationmark.circle.fill",
-                                                tint: PocketTheme.danger,
-                                                message: err,
-                                                identifier: "nativeNotes.errorBanner"
-                                            )
-                                        } else if let toast = richCopyToast {
-                                            bannerCard(
-                                                icon: "checkmark.circle.fill",
-                                                tint: PocketTheme.ok,
-                                                message: toast,
-                                                identifier: "nativeNotes.copyToastBanner"
-                                            )
-                                        } else if let status = notesStore.statusBannerMessage {
-                                            bannerCard(
-                                                icon: notesStore.isOfflineMode ? "wifi.slash" : "checkmark.circle.fill",
-                                                tint: notesStore.isOfflineMode ? PocketTheme.warn : PocketTheme.ok,
-                                                message: status,
-                                                identifier: "nativeNotes.statusBanner"
-                                            )
-                                        }
-
-                                        if doc.truncated {
-                                            bannerCard(
-                                                icon: "info.circle.fill",
-                                                tint: PocketTheme.warn,
-                                                message: "Long note truncated to fit offline cache limits. Reconnect or open Full Editor to view all content.",
-                                                identifier: "nativeNotes.truncatedBanner"
-                                            )
-                                        }
-
-                                        if !doc.frontmatter.isEmpty {
-                                            frontmatterStrip(doc.frontmatter)
-                                        }
-
-                                        NativeNoteMarkdownView(
-                                            markdown: doc.content,
-                                            inFlightCheckboxLines: notesStore.inFlightCheckboxLines,
-                                            isInteractiveCheckboxesEnabled: !appLock.isLocked && !NativeNotesPathPolicy.isForbiddenSystemPath(doc.path),
-                                            isLocked: appLock.isLocked,
-                                            highlightedLine: notesStore.activeScrollTargetLine,
-                                            highlightedHeadingID: highlightedOutlineHeadingID,
-                                            findQuery: showingFindBar ? findQuery : "",
-                                            activeFindMatch: activeReadMatch,
-                                            richContext: SharedNoteRichContext(
-                                                profile: profile,
-                                                cookieProvider: imageCookieProvider,
-                                                vaultID: doc.vaultID,
-                                                hostID: doc.hostID,
-                                                sourcePath: doc.path,
-                                                entries: notesStore.entries,
-                                                aliasesByPath: notesStore.aliasesByPath,
-                                                embeddedNoteContents: notesStore.embeddedNoteContents,
-                                                failedEmbeddedNotePaths: notesStore.failedEmbeddedNotePaths,
-                                                isTreeTruncated: notesStore.isTreeTruncated,
-                                                isOnline: isOnline,
-                                                onNavigateEmbeddedNote: { targetPath, heading in
-                                                    Task {
-                                                        await notesStore.openNote(
-                                                            profile: profile,
-                                                            path: targetPath,
-                                                            headingAnchor: heading,
-                                                            pushHistory: true,
-                                                            isOnline: isOnline
-                                                        )
-                                                    }
-                                                }
-                                            ),
-                                            onToggleCheckbox: { line in
-                                                Task {
-                                                    let outcome = await notesStore.toggleCheckbox(line: line, profile: profile)
-                                                    if case .toggled = outcome {
-                                                        HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
-                                                    } else if case .versionConflict = outcome {
-                                                        HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
-                                                    }
-                                                }
-                                            },
-                                            onTapWikilink: { rawInner in
-                                                Task {
-                                                    let resolved = await notesStore.handleWikilinkTap(
-                                                        rawInner: rawInner,
-                                                        profile: profile,
-                                                        isOnline: isOnline
-                                                    )
-                                                    if case .resolved(let targetPath, let isMarkdown, _, _, _, _) = resolved,
-                                                       (!isMarkdown || NativeNotesPathPolicy.prefersFullWebEditor(targetPath)) {
-                                                        let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
-                                                            vaultID: doc.vaultID,
-                                                            notePath: targetPath,
-                                                            hostID: doc.hostID
-                                                        )
-                                                        onOpenFullEditor(route)
-                                                    }
-                                                }
-                                            },
-                                            onTapTag: onTapTag,
-                                            onCopyRichSource: { source, message in
-                                                NotesPlatform.copyToPasteboard(source, isLocked: appLock.isLocked)
-                                                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                                                richCopyToast = message
-                                                Task { @MainActor in
-                                                    try? await Task.sleep(for: .milliseconds(1600))
-                                                    if richCopyToast == message {
-                                                        richCopyToast = nil
-                                                    }
-                                                }
-                                            }
-                                        )
-                                        .padding(16)
-                                        .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                                .stroke(PocketTheme.border, lineWidth: 1)
-                                        )
-
-                                        NativeAnnotationsSectionView(
-                                            annotationsStore: annotationsStore,
-                                            appLock: appLock,
-                                            document: doc,
-                                            profile: profile,
-                                            onAskVaultAI: onAskVaultAI.map { handler in
-                                                { promptText in
-                                                    handler(doc.vaultID, promptText, doc.hostID)
-                                                }
-                                            }
-                                        )
-                                    }
-                                    .padding(16)
-                                    .frame(maxWidth: 820, alignment: .leading)
-                                    .frame(maxWidth: .infinity)
-                                }
-                                .background(PocketTheme.elevated)
-                                .onChange(of: notesStore.activeHeadingAnchor) { _, newAnchor in
-                                    if let anchor = newAnchor {
-                                        if let idx = parsedRich.blockIndex(forAnchorSlug: anchor) {
-                                            withAnimation(.easeInOut(duration: 0.22)) {
-                                                proxy.scrollTo("note-block-\(idx)", anchor: .top)
-                                            }
-                                        } else {
-                                            withAnimation(.easeInOut(duration: 0.22)) {
-                                                proxy.scrollTo(anchor, anchor: .top)
-                                            }
-                                        }
-                                    }
-                                }
-                                .onChange(of: notesStore.scrollTargetNonce) { _, _ in
-                                    scrollToTargetLineIfNeeded(doc: doc, proxy: proxy)
-                                }
-                                .onChange(of: doc.id) { _, _ in
-                                    findQuery = ""
-                                    activeFindMatchIndex = -1
-                                    showingFindBar = false
-                                    activeOutlineHeadingID = nil
-                                    highlightedOutlineHeadingID = nil
-                                    scrollToTargetLineIfNeeded(doc: doc, proxy: proxy)
-                                }
-                                .onChange(of: outlineJumpNonce) { _, _ in
-                                    guard let targetID = activeOutlineHeadingID else { return }
-                                    let targetBlock = parsedRich.blockIndex(forHeadingID: targetID)
-                                    withAnimation(.easeInOut(duration: 0.22)) {
-                                        if let targetBlock {
-                                            proxy.scrollTo("note-block-\(targetBlock)", anchor: .top)
-                                        } else {
-                                            proxy.scrollTo(targetID, anchor: .top)
-                                        }
-                                    }
-                                }
-                                .onChange(of: findQuery) { _, _ in
-                                    activeFindMatchIndex = readFindMatches.isEmpty ? -1 : 0
-                                    if let first = readFindMatches.first {
-                                        withAnimation(.easeInOut(duration: 0.18)) {
-                                            proxy.scrollTo("note-block-\(first.blockIndex)", anchor: .center)
-                                        }
-                                    }
-                                }
-                                .onChange(of: findScrollNonce) { _, _ in
-                                    if let match = activeReadMatch {
-                                        withAnimation(.easeInOut(duration: 0.18)) {
-                                            proxy.scrollTo("note-block-\(match.blockIndex)", anchor: .center)
-                                        }
-                                    }
-                                }
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                            if canDockSidePanel && showingOutlinePanel {
-                                Divider()
-                                outlinePanelView(headings: outlineHeadings, isSheet: false)
-                                    .frame(width: 260)
-                            } else if canDockSidePanel && showingBacklinksPanel {
-                                Divider()
-                                backlinksPanelView(for: doc, isSheet: false)
-                                    .frame(width: 280)
-                            }
-                        }
-                    }
-
-                    quickAppendBar(for: doc)
+                    readerDocumentView(for: doc)
                 }
             } else if notesStore.isLoadingNote {
                 VStack(spacing: 12) {
@@ -481,7 +261,13 @@ public struct NativeNoteReaderView: View {
                 profile: profile,
                 isOnline: isOnline
             )
-            _ = await (annTask, blTask, embedTask)
+            async let lessonTask: Void = tier2Store.loadLessonContext(
+                profile: profile,
+                vaultID: doc.vaultID,
+                hostID: doc.hostID,
+                notePath: doc.path
+            )
+            _ = await (annTask, blTask, embedTask, lessonTask)
         }
         .onAppear {
             speechRecognizer.onTranscriptChanged = { recognized, _ in
@@ -511,8 +297,20 @@ public struct NativeNoteReaderView: View {
                 activeFindMatchIndex = -1
                 richCopyToast = nil
                 pendingQuickEditDocument = nil
+                inspectingAnnotation = nil
+                showingTranslateSheet = false
+                translateInitialText = ""
+                translateInitialContext = nil
+                showingVersionHistorySheet = false
                 summaryManager.clearAll()
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentNativeNotesSecurityWipe)) { _ in
+            inspectingAnnotation = nil
+            showingTranslateSheet = false
+            translateInitialText = ""
+            translateInitialContext = nil
+            showingVersionHistorySheet = false
         }
         .onDisappear {
             speechRecognizer.cancel()
@@ -592,6 +390,510 @@ public struct NativeNoteReaderView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+        }
+    }
+
+    private func readerDocumentView(for doc: NativeNoteDocument) -> some View {
+        let parsedRich = NativeNoteRichDocumentParser.parse(doc.content)
+        let outlineHeadings = NativeNoteOutlineExtractor.extract(
+            from: doc.content,
+            richDocument: parsedRich
+        )
+        let readFindMatches = showingFindBar
+            ? NativeNoteFindEngine.findReadModeMatches(in: parsedRich, query: findQuery)
+            : []
+        let clampedFindIdx = (activeFindMatchIndex >= 0 && activeFindMatchIndex < readFindMatches.count)
+            ? activeFindMatchIndex
+            : (readFindMatches.isEmpty ? -1 : 0)
+        let activeReadMatch = clampedFindIdx >= 0 ? readFindMatches[clampedFindIdx] : nil
+
+        return VStack(spacing: 0) {
+            if showingFindBar {
+                SharedNotesFindBar(
+                    query: $findQuery,
+                    matchCount: readFindMatches.count,
+                    activeMatchIndex: clampedFindIdx,
+                    isLocked: appLock.isLocked,
+                    onNext: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: readFindMatches.count,
+                            delta: 1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onPrevious: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: readFindMatches.count,
+                            delta: -1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onClose: {
+                        showingFindBar = false
+                        findQuery = ""
+                        activeFindMatchIndex = -1
+                    }
+                )
+            }
+
+            GeometryReader { geo in
+                let canDockSidePanel = geo.size.width >= 700
+                HStack(spacing: 0) {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                documentHeader(
+                                    doc,
+                                    canDockSidePanel: canDockSidePanel,
+                                    outlineCount: outlineHeadings.count
+                                )
+
+                                readerBanners(for: doc)
+
+                                if !doc.frontmatter.isEmpty {
+                                    frontmatterStrip(doc.frontmatter)
+                                }
+
+                                readerLessonStrip(for: doc)
+
+                                readerMarkdownCard(for: doc, activeReadMatch: activeReadMatch)
+
+                                NativeAnnotationsSectionView(
+                                    annotationsStore: annotationsStore,
+                                    appLock: appLock,
+                                    document: doc,
+                                    profile: profile,
+                                    onAskVaultAI: onAskVaultAI.map { handler in
+                                        { promptText in
+                                            handler(doc.vaultID, promptText, doc.hostID)
+                                        }
+                                    }
+                                )
+                            }
+                            .padding(16)
+                            .frame(maxWidth: 820, alignment: .leading)
+                            .frame(maxWidth: .infinity)
+                        }
+                        .background(PocketTheme.elevated)
+                        .onChange(of: notesStore.activeHeadingAnchor) { _, newAnchor in
+                            if let anchor = newAnchor {
+                                if let idx = parsedRich.blockIndex(forAnchorSlug: anchor) {
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        proxy.scrollTo("note-block-\(idx)", anchor: .top)
+                                    }
+                                } else {
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        proxy.scrollTo(anchor, anchor: .top)
+                                    }
+                                }
+                            }
+                        }
+                        .onChange(of: notesStore.scrollTargetNonce) { _, _ in
+                            scrollToTargetLineIfNeeded(doc: doc, proxy: proxy)
+                        }
+                        .onChange(of: doc.id) { _, _ in
+                            findQuery = ""
+                            activeFindMatchIndex = -1
+                            showingFindBar = false
+                            activeOutlineHeadingID = nil
+                            highlightedOutlineHeadingID = nil
+                            scrollToTargetLineIfNeeded(doc: doc, proxy: proxy)
+                        }
+                        .onChange(of: outlineJumpNonce) { _, _ in
+                            guard let targetID = activeOutlineHeadingID else { return }
+                            let targetBlock = parsedRich.blockIndex(forHeadingID: targetID)
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                if let targetBlock {
+                                    proxy.scrollTo("note-block-\(targetBlock)", anchor: .top)
+                                } else {
+                                    proxy.scrollTo(targetID, anchor: .top)
+                                }
+                            }
+                        }
+                        .onChange(of: findQuery) { _, _ in
+                            activeFindMatchIndex = readFindMatches.isEmpty ? -1 : 0
+                            if let first = readFindMatches.first {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    proxy.scrollTo("note-block-\(first.blockIndex)", anchor: .center)
+                                }
+                            }
+                        }
+                        .onChange(of: findScrollNonce) { _, _ in
+                            if let match = activeReadMatch {
+                                withAnimation(.easeInOut(duration: 0.18)) {
+                                    proxy.scrollTo("note-block-\(match.blockIndex)", anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if canDockSidePanel && showingOutlinePanel {
+                        Divider()
+                        outlinePanelView(headings: outlineHeadings, isSheet: false)
+                            .frame(width: 260)
+                    } else if canDockSidePanel && showingBacklinksPanel {
+                        Divider()
+                        backlinksPanelView(for: doc, isSheet: false)
+                            .frame(width: 280)
+                    }
+                }
+            }
+
+            quickAppendBar(for: doc)
+        }
+    }
+
+    private func attachTier2Sheets<Content: View>(to content: Content) -> some View {
+        content
+        .sheet(item: Binding(
+            get: { appLock.isLocked ? nil : inspectingAnnotation },
+            set: { inspectingAnnotation = appLock.isLocked ? nil : $0 }
+        )) { ann in
+            if let doc = notesStore.activeDocument {
+                SharedNotesAnnotationInspectSheet(
+                    annotationsStore: annotationsStore,
+                    annotation: ann,
+                    document: doc,
+                    profile: profile,
+                    isLocked: appLock.isLocked,
+                    onAskVaultAI: { promptText in
+                        inspectingAnnotation = nil
+                        if let onAskVaultAIWithContext {
+                            let sel = NativeNoteSelectionContext(
+                                notePath: doc.path,
+                                text: ann.quote.exact
+                            )
+                            onAskVaultAIWithContext(promptText, sel)
+                        } else {
+                            onAskVaultAI?(doc.vaultID, promptText, doc.hostID)
+                        }
+                    },
+                    onTranslateQuote: { quote in
+                        inspectingAnnotation = nil
+                        let ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                            markdown: doc.content,
+                            selectedText: quote,
+                            articleTitle: doc.title
+                        )
+                        openTranslateSheet(text: quote, context: ctx, for: doc)
+                    },
+                    onDismiss: { inspectingAnnotation = nil }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { showingTranslateSheet && !appLock.isLocked },
+                set: {
+                    showingTranslateSheet = appLock.isLocked ? false : $0
+                    if !$0 {
+                        translateStore.clearAll()
+                    }
+                }
+            )
+        ) {
+            SharedNotesTranslateSheet(
+                translateStore: translateStore,
+                annotationsStore: annotationsStore,
+                profile: profile,
+                document: notesStore.activeDocument,
+                initialText: translateInitialText,
+                initialContext: translateInitialContext,
+                isLocked: appLock.isLocked,
+                isOnline: isOnline,
+                onDismiss: {
+                    showingTranslateSheet = false
+                    translateStore.clearAll()
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { showingVersionHistorySheet && !appLock.isLocked },
+                set: {
+                    showingVersionHistorySheet = appLock.isLocked ? false : $0
+                    if !$0 {
+                        tier2Store.clearVersionHistoryState()
+                    }
+                }
+            )
+        ) {
+            if let doc = notesStore.activeDocument {
+                SharedNotesVersionHistorySheet(
+                    tier2Store: tier2Store,
+                    profile: profile,
+                    vaultID: doc.vaultID,
+                    vaultName: doc.vaultName ?? notesStore.activeVault?.name ?? doc.vaultID,
+                    hostID: doc.hostID,
+                    notePath: doc.path,
+                    isLocked: appLock.isLocked,
+                    nativeDiffViewerBuilder: { compare, onCloseDiff in
+                        AnyView(
+                            NativeVersionDiffHostView(
+                                compare: compare,
+                                vaultID: doc.vaultID,
+                                vaultName: doc.vaultName ?? notesStore.activeVault?.name ?? doc.vaultID,
+                                hostID: doc.hostID,
+                                profile: profile,
+                                appLock: appLock,
+                                onDismiss: onCloseDiff
+                            )
+                        )
+                    },
+                    onVersionRestored: {
+                        Task {
+                            await notesStore.openNote(
+                                profile: profile,
+                                path: doc.path,
+                                pushHistory: false,
+                                isOnline: isOnline
+                            )
+                            if let refreshed = notesStore.activeDocument,
+                               editorStore.matches(document: refreshed) {
+                                editorStore.applyRemoteReload(document: refreshed)
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        showingVersionHistorySheet = false
+                        tier2Store.clearVersionHistoryState()
+                    }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func readerBanners(for doc: NativeNoteDocument) -> some View {
+        if let conflict = notesStore.conflictBannerMessage {
+            bannerCard(
+                icon: "exclamationmark.triangle.fill",
+                tint: PocketTheme.warn,
+                message: conflict,
+                identifier: "nativeNotes.conflictBanner"
+            )
+        } else if let err = notesStore.errorMessage ?? speechRecognizer.errorMessage ?? voiceRecorder.errorMessage {
+            bannerCard(
+                icon: "exclamationmark.circle.fill",
+                tint: PocketTheme.danger,
+                message: err,
+                identifier: "nativeNotes.errorBanner"
+            )
+        } else if let toast = richCopyToast {
+            bannerCard(
+                icon: "checkmark.circle.fill",
+                tint: PocketTheme.ok,
+                message: toast,
+                identifier: "nativeNotes.copyToastBanner"
+            )
+        } else if let status = notesStore.statusBannerMessage {
+            bannerCard(
+                icon: notesStore.isOfflineMode ? "wifi.slash" : "checkmark.circle.fill",
+                tint: notesStore.isOfflineMode ? PocketTheme.warn : PocketTheme.ok,
+                message: status,
+                identifier: "nativeNotes.statusBanner"
+            )
+        }
+
+        if doc.truncated {
+            bannerCard(
+                icon: "info.circle.fill",
+                tint: PocketTheme.warn,
+                message: "Long note truncated to fit offline cache limits. Reconnect or open Full Editor to view all content.",
+                identifier: "nativeNotes.truncatedBanner"
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func readerLessonStrip(for doc: NativeNoteDocument) -> some View {
+        if tier2Store.matchesLessonContext(vaultID: doc.vaultID, path: doc.path),
+           let lessonCtx = tier2Store.lessonContext,
+           lessonCtx.shouldShowLessonHeaderStrip {
+            SharedNotesLessonHeaderStrip(
+                context: lessonCtx,
+                isUpdatingMastery: tier2Store.isUpdatingMastery,
+                conflictMessage: tier2Store.masteryConflictMessage,
+                errorMessage: tier2Store.masteryErrorMessage,
+                isLocked: appLock.isLocked,
+                isOnline: isOnline && !doc.isOfflineFallback,
+                onSelectMastery: { level in
+                    Task {
+                        let outcome = await tier2Store.updateMastery(
+                            profile: profile,
+                            vaultID: doc.vaultID,
+                            hostID: doc.hostID,
+                            notePath: doc.path,
+                            mastery: level,
+                            baseVersion: doc.version
+                        )
+                        if case .updated(let res) = outcome {
+                            notesStore.applyMasteryUpdate(
+                                vaultID: doc.vaultID,
+                                hostID: doc.hostID,
+                                path: doc.path,
+                                version: res.version,
+                                mastery: res.mastery,
+                                lastReviewed: res.lastReviewed,
+                                nextReview: res.nextReview,
+                                profile: profile
+                            )
+                            HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                        } else if case .versionConflict = outcome {
+                            HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                        }
+                    }
+                },
+                onNavigateNote: { targetPath in
+                    Task {
+                        await notesStore.openNote(
+                            profile: profile,
+                            path: targetPath,
+                            pushHistory: true,
+                            isOnline: isOnline
+                        )
+                    }
+                },
+                onStartStudy: onStartFlashcardStudy
+            )
+        }
+    }
+
+    private func readerMarkdownCard(
+        for doc: NativeNoteDocument,
+        activeReadMatch: NativeNoteReadFindMatch?
+    ) -> some View {
+        NativeNoteMarkdownView(
+            markdown: doc.content,
+            inFlightCheckboxLines: notesStore.inFlightCheckboxLines,
+            isInteractiveCheckboxesEnabled: !appLock.isLocked && !NativeNotesPathPolicy.isForbiddenSystemPath(doc.path),
+            isLocked: appLock.isLocked,
+            highlightedLine: notesStore.activeScrollTargetLine,
+            highlightedHeadingID: highlightedOutlineHeadingID,
+            findQuery: showingFindBar ? findQuery : "",
+            activeFindMatch: activeReadMatch,
+            richContext: SharedNoteRichContext(
+                profile: profile,
+                cookieProvider: imageCookieProvider,
+                vaultID: doc.vaultID,
+                hostID: doc.hostID,
+                sourcePath: doc.path,
+                entries: notesStore.entries,
+                aliasesByPath: notesStore.aliasesByPath,
+                embeddedNoteContents: notesStore.embeddedNoteContents,
+                failedEmbeddedNotePaths: notesStore.failedEmbeddedNotePaths,
+                isTreeTruncated: notesStore.isTreeTruncated,
+                isOnline: isOnline,
+                onNavigateEmbeddedNote: { targetPath, heading in
+                    Task {
+                        await notesStore.openNote(
+                            profile: profile,
+                            path: targetPath,
+                            headingAnchor: heading,
+                            pushHistory: true,
+                            isOnline: isOnline
+                        )
+                    }
+                }
+            ),
+            annotations: annotationsStore.annotations,
+            onToggleCheckbox: { line in
+                Task {
+                    let outcome = await notesStore.toggleCheckbox(line: line, profile: profile)
+                    if case .toggled = outcome {
+                        HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                    } else if case .versionConflict = outcome {
+                        HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+                    }
+                }
+            },
+            onTapWikilink: { rawInner in
+                Task {
+                    let resolved = await notesStore.handleWikilinkTap(
+                        rawInner: rawInner,
+                        profile: profile,
+                        isOnline: isOnline
+                    )
+                    if case .resolved(let targetPath, let isMarkdown, _, _, _, _) = resolved,
+                       (!isMarkdown || NativeNotesPathPolicy.prefersFullWebEditor(targetPath)) {
+                        let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
+                            vaultID: doc.vaultID,
+                            notePath: targetPath,
+                            hostID: doc.hostID
+                        )
+                        onOpenFullEditor(route)
+                    }
+                }
+            },
+            onTapTag: onTapTag,
+            onCopyRichSource: { source, message in
+                NotesPlatform.copyToPasteboard(source, isLocked: appLock.isLocked)
+                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                richCopyToast = message
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(1600))
+                    if richCopyToast == message {
+                        richCopyToast = nil
+                    }
+                }
+            },
+            onTapAnnotation: { ann in
+                guard !appLock.isLocked else { return }
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                inspectingAnnotation = ann
+            },
+            onTranslateText: { text in
+                let ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                    markdown: doc.content,
+                    selectedText: text,
+                    articleTitle: doc.title
+                )
+                openTranslateSheet(text: text, context: ctx, for: doc)
+            },
+            onAskVaultAIText: { text in
+                handleAskVaultAIFromPassage(text, in: doc)
+            }
+        )
+        .padding(16)
+        .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(PocketTheme.border, lineWidth: 1)
+        )
+    }
+
+    private func openTranslateSheet(
+        text: String,
+        context: NativeNoteTranslateContext?,
+        for doc: NativeNoteDocument
+    ) {
+        guard !appLock.isLocked,
+              AppLockPolicy.allowsNativeNotesTranslate(isLocked: appLock.isLocked) else { return }
+        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+        translateInitialText = text
+        translateInitialContext = context ?? NativeNoteTranslateContext(articleTitle: doc.title)
+        showingTranslateSheet = true
+    }
+
+    private func handleAskVaultAIFromPassage(_ passage: String, in doc: NativeNoteDocument) {
+        guard !appLock.isLocked else { return }
+        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+        let clipped = String(passage.trimmingCharacters(in: .whitespacesAndNewlines).prefix(800))
+        if let onAskVaultAIWithContext {
+            let sel = NativeNoteSelectionContext(text: clipped)
+            onAskVaultAIWithContext(nil, sel)
+        } else {
+            let prompt = "Regarding this passage in \(doc.path):\n> \(clipped)\n\n"
+            onAskVaultAI?(doc.vaultID, prompt, doc.hostID)
         }
     }
 
@@ -868,6 +1170,61 @@ public struct NativeNoteReaderView: View {
                             }
                         )
                         .keyboardShortcut("b", modifiers: [.command, .shift])
+                    }
+
+                    if !doc.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(doc.path) {
+                        Button {
+                            let defaultPassage = String(
+                                doc.content
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .prefix(500)
+                            )
+                            openTranslateSheet(
+                                text: defaultPassage,
+                                context: NativeNoteTranslateContext(articleTitle: doc.title),
+                                for: doc
+                            )
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "globe")
+                                    .font(.caption.weight(.semibold))
+                                Text("Translate")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(PocketTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .background(PocketTheme.accent.opacity(0.10), in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appLock.isLocked || !isOnline)
+                        .accessibilityLabel("Translate note or passage")
+                        .accessibilityIdentifier("nativeNotes.translateButton")
+
+                        Button {
+                            guard !appLock.isLocked else { return }
+                            HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                            showingVersionHistorySheet = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "clock.arrow.circlepath")
+                                    .font(.caption.weight(.semibold))
+                                Text("History")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(PocketTheme.accent)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .background(PocketTheme.accent.opacity(0.10), in: Capsule())
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appLock.isLocked || !isOnline)
+                        .accessibilityLabel("File version history")
+                        .accessibilityIdentifier("nativeNotes.versionHistoryButton")
                     }
 
                     if let mastery = doc.mastery {
@@ -1161,6 +1518,60 @@ public struct NativeNoteReaderView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(PocketTheme.elevated)
         .accessibilityIdentifier("nativeNotes.emptyReaderState")
+    }
+}
+
+/// Hosts `NativeDiffViewerView` backed by a preloaded `NativePreloadedVersionDiffService`
+/// so File Version History Compare reuses the native unified/side-by-side diff viewer (`PA-459`).
+private struct NativeVersionDiffHostView: View {
+    @StateObject private var diffStore: NativeDiffViewerStore
+    @ObservedObject var appLock: AppLockManager
+    let profile: ServerProfile
+    let request: DiffViewerOpenRequest
+    let onDismiss: () -> Void
+
+    init(
+        compare: NativeDocVersionCompareSnapshot,
+        vaultID: String,
+        vaultName: String,
+        hostID: String?,
+        profile: ServerProfile,
+        appLock: AppLockManager,
+        onDismiss: @escaping () -> Void
+    ) {
+        _diffStore = StateObject(
+            wrappedValue: NativeDiffViewerStore(
+                service: NativePreloadedVersionDiffService(compare: compare, vaultName: vaultName)
+            )
+        )
+        self.appLock = appLock
+        self.profile = profile
+        self.request = DiffViewerOpenRequest(
+            sessionId: vaultID,
+            hostId: hostID,
+            initialPath: compare.relPath,
+            kind: .session,
+            initialTab: .diff
+        )
+        self.onDismiss = onDismiss
+    }
+
+    var body: some View {
+        NativeDiffViewerView(
+            diffStore: diffStore,
+            appLock: appLock,
+            profile: profile,
+            request: request,
+            onAskAgent: { _ in .unavailable("Switch to Vault Chat to ask about this version.") },
+            lockedTab: .diff,
+            onDismiss: {
+                diffStore.clearAll()
+                onDismiss()
+            }
+        )
+        .onDisappear {
+            diffStore.clearAll()
+        }
     }
 }
 #endif

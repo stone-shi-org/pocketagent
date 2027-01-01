@@ -59,6 +59,18 @@ public struct MacNotesBrowserView: View {
     @State private var undoConflictRetryCount: Int = 0
     @State private var showingQuickSwitcher: Bool = false
     @State private var showingGitSyncPopover: Bool = false
+    @State private var showingVaultHealthSheet: Bool = false
+    @State private var showingVaultSettingsSheet: Bool = false
+    @State private var showingVaultChatDrawer: Bool = false
+    @State private var vaultChatIncludeNoteChip: Bool = true
+    @State private var vaultChatAttachedSelection: NativeNoteSelectionContext?
+    @State private var vaultChatPrefillPrompt: String?
+    @State private var vaultChatPrefillNonce: UInt64 = 0
+
+    @StateObject private var tier2Store: NativeNotesTier2Store
+    @StateObject private var translateStore: NativeNoteTranslateStore
+    @StateObject private var vaultChatStore: NativeChatStore
+    @StateObject private var vaultChatUsageStore: NativeUsageStore
 
     public init(
         appState: MacAppState,
@@ -113,6 +125,19 @@ public struct MacNotesBrowserView: View {
         self.onOpenImportTriage = onOpenImportTriage
         self.onOpenOfflineReader = onOpenOfflineReader
         self.onDismissSheet = onDismissSheet
+        let cookieProvider = appState.cookieProvider
+        _tier2Store = StateObject(wrappedValue: NativeNotesTier2Store(
+            service: NativeNotesTier2Client(cookieProvider: cookieProvider)
+        ))
+        _translateStore = StateObject(wrappedValue: NativeNoteTranslateStore(
+            service: NativeNotesTier2Client(cookieProvider: cookieProvider)
+        ))
+        _vaultChatStore = StateObject(wrappedValue: NativeChatStore(
+            service: NativeChatClient(cookieProvider: cookieProvider)
+        ))
+        _vaultChatUsageStore = StateObject(wrappedValue: NativeUsageStore(
+            service: NativeUsageClient(cookieProvider: cookieProvider)
+        ))
     }
 
     private var isOnline: Bool {
@@ -195,6 +220,8 @@ public struct MacNotesBrowserView: View {
                         notesStore: notesStore,
                         editorStore: editorStore,
                         annotationsStore: annotationsStore,
+                        tier2Store: tier2Store,
+                        translateStore: translateStore,
                         bridgeController: bridgeController,
                         profile: profile,
                         isOnline: isOnline,
@@ -210,7 +237,12 @@ public struct MacNotesBrowserView: View {
                                 await notesStore.jumpToTagFilter(tag, profile: profile, isOnline: isOnline)
                             }
                         },
-                        onAskVaultAI: onAskVaultAI,
+                        onAskVaultAI: { _, promptText, _ in
+                            openVaultChatWithContext(prompt: promptText, selection: nil)
+                        },
+                        onAskVaultAIWithContext: { promptText, selection in
+                            openVaultChatWithContext(prompt: promptText, selection: selection)
+                        },
                         onStartFlashcardStudy: onStartFlashcardStudy.map { handler in
                             {
                                 handler(MacFlashcardStudyRequest(
@@ -240,6 +272,38 @@ public struct MacNotesBrowserView: View {
                         }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if showingVaultChatDrawer {
+                        Divider()
+                        SharedNotesVaultChatDrawer(
+                            tier2Store: tier2Store,
+                            vaultChatStore: vaultChatStore,
+                            usageStore: vaultChatUsageStore,
+                            profile: profile,
+                            vaultID: vaultID,
+                            vaultName: notesStore.activeVault?.name ?? vaultName,
+                            hostID: hostID,
+                            activeNotePath: notesStore.activeDocument?.path,
+                            includeNoteChip: $vaultChatIncludeNoteChip,
+                            attachedSelection: $vaultChatAttachedSelection,
+                            prefillPrompt: vaultChatPrefillPrompt,
+                            prefillNonce: vaultChatPrefillNonce,
+                            isLocked: appState.isLocked,
+                            cookieProvider: appState.cookieProvider,
+                            onOpenFullWebView: onOpenFullWebView,
+                            onOpenChangedNote: { changedPath in
+                                if let clean = NativeNotesPathPolicy.normalizeSafeVaultPath(changedPath) {
+                                    openFile(path: clean)
+                                }
+                            },
+                            onClose: {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    showingVaultChatDrawer = false
+                                }
+                            }
+                        )
+                        .frame(width: 360)
+                    }
                 }
             }
         }
@@ -309,6 +373,10 @@ public struct MacNotesBrowserView: View {
                 clearTransientBrowserState()
             }
             .onChange(of: appState.isLocked) { _, locked in
+                tier2Store.setLocked(locked)
+                translateStore.setLocked(locked)
+                vaultChatStore.setLocked(locked)
+                vaultChatUsageStore.setLocked(locked)
                 if locked {
                     clearTransientBrowserState()
                 } else {
@@ -413,6 +481,49 @@ public struct MacNotesBrowserView: View {
                     },
                     onDismiss: { showingQuickSwitcher = false }
                 )
+            }
+            .sheet(isPresented: Binding(
+                get: { showingVaultHealthSheet && !appState.isLocked },
+                set: { showingVaultHealthSheet = appState.isLocked ? false : $0 }
+            )) {
+                SharedNotesVaultHealthSheet(
+                    tier2Store: tier2Store,
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: notesStore.activeVault?.name ?? vaultName,
+                    hostID: hostID,
+                    isLocked: appState.isLocked,
+                    onOpenNote: { path in
+                        showingVaultHealthSheet = false
+                        openFile(path: path)
+                    },
+                    onDismiss: { showingVaultHealthSheet = false }
+                )
+                .frame(minWidth: 540, minHeight: 460)
+            }
+            .sheet(isPresented: Binding(
+                get: { showingVaultSettingsSheet && !appState.isLocked },
+                set: {
+                    showingVaultSettingsSheet = appState.isLocked ? false : $0
+                    if !$0 {
+                        tier2Store.clearSettingsCache()
+                    }
+                }
+            )) {
+                SharedNotesVaultSettingsSheet(
+                    tier2Store: tier2Store,
+                    notesStore: notesStore,
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: notesStore.activeVault?.name ?? vaultName,
+                    hostID: hostID,
+                    isLocked: appState.isLocked,
+                    onDismiss: {
+                        showingVaultSettingsSheet = false
+                        tier2Store.clearSettingsCache()
+                    }
+                )
+                .frame(minWidth: 560, minHeight: 520)
             }
     }
 
@@ -564,6 +675,10 @@ public struct MacNotesBrowserView: View {
 
     private func clearTransientBrowserState() {
         notesStore.stopVaultEvents()
+        tier2Store.clearAll()
+        translateStore.clearAll()
+        vaultChatStore.clearAll()
+        vaultChatUsageStore.clearAll()
         expandedFolderPaths.removeAll()
         lastObservedActiveDocPath = nil
         pendingOpenFilePath = nil
@@ -576,8 +691,29 @@ public struct MacNotesBrowserView: View {
         undoConflictRetryCount = 0
         showingQuickSwitcher = false
         showingGitSyncPopover = false
+        showingVaultHealthSheet = false
+        showingVaultSettingsSheet = false
+        showingVaultChatDrawer = false
+        vaultChatAttachedSelection = nil
+        vaultChatPrefillPrompt = nil
         if !isPresentedAsSheet {
             bridgeController.clearNotesBrowserSurfaceActions()
+        }
+    }
+
+    private func openVaultChatWithContext(prompt: String?, selection: NativeNoteSelectionContext?) {
+        guard !appState.isLocked,
+              AppLockPolicy.allowsNativeNotesVaultChat(isLocked: appState.isLocked) else { return }
+        vaultChatIncludeNoteChip = notesStore.activeDocument != nil
+        if let selection {
+            vaultChatAttachedSelection = selection
+        }
+        if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            vaultChatPrefillPrompt = prompt
+            vaultChatPrefillNonce &+= 1
+        }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            showingVaultChatDrawer = true
         }
     }
 
@@ -743,6 +879,44 @@ public struct MacNotesBrowserView: View {
             }
 
             Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showingVaultChatDrawer.toggle()
+                }
+            } label: {
+                Label("Vault AI", systemImage: showingVaultChatDrawer ? "bubble.left.and.text.bubble.right.fill" : "bubble.left.and.text.bubble.right")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .tint(showingVaultChatDrawer ? .accentColor : nil)
+            .controlSize(.small)
+            .disabled(appState.isLocked || notesStore.isOfflineMode)
+            .help("Toggle Vault AI Chat side-panel")
+            .accessibilityIdentifier("macNotes.toolbarVaultChatButton")
+
+            Button {
+                showingVaultHealthSheet = true
+            } label: {
+                Label("Health", systemImage: "heart.text.square")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(appState.isLocked || notesStore.isOfflineMode)
+            .help("Vault Health diagnostics")
+            .accessibilityIdentifier("macNotes.toolbarVaultHealthButton")
+
+            Button {
+                showingVaultSettingsSheet = true
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .buttonStyle(.borderless)
+            .disabled(appState.isLocked || notesStore.isOfflineMode)
+            .help("Vault Settings")
+            .accessibilityLabel("Vault Settings")
+            .accessibilityIdentifier("macNotes.toolbarVaultSettingsButton")
+
+            Button {
                 onOpenFullWebView(inkRoute)
             } label: {
                 Label("Ink", systemImage: "pencil.and.scribble")
@@ -872,6 +1046,53 @@ public struct MacNotesBrowserView: View {
             }
             .padding(.horizontal, 10)
             .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            // Vault AI Chat, Vault Health & Vault Settings quick row (always accessible in embedded shell too)
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showingVaultChatDrawer.toggle()
+                    }
+                } label: {
+                    Label("Vault AI", systemImage: showingVaultChatDrawer ? "bubble.left.and.text.bubble.right.fill" : "bubble.left.and.text.bubble.right")
+                        .font(.caption2.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(showingVaultChatDrawer ? .accentColor : nil)
+                .controlSize(.small)
+                .disabled(appState.isLocked || notesStore.isOfflineMode)
+                .help("Toggle Vault AI Chat side-panel")
+                .accessibilityIdentifier("macNotes.sidebarVaultChatButton")
+
+                Button {
+                    showingVaultHealthSheet = true
+                } label: {
+                    Image(systemName: "heart.text.square")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked || notesStore.isOfflineMode)
+                .help("Vault Health diagnostics")
+                .accessibilityLabel("Vault Health")
+                .accessibilityIdentifier("macNotes.sidebarVaultHealthButton")
+
+                Button {
+                    showingVaultSettingsSheet = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked || notesStore.isOfflineMode)
+                .help("Vault Settings")
+                .accessibilityLabel("Vault Settings")
+                .accessibilityIdentifier("macNotes.sidebarVaultSettingsButton")
+            }
+            .padding(.horizontal, 10)
             .padding(.bottom, 6)
 
             if !isPresentedAsSheet && notesStore.activeVault?.isGitRepo == true {

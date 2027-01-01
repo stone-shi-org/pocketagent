@@ -452,6 +452,33 @@ public enum NativeNoteTranslateParser {
         return String(collapsed.prefix(NativeTranslateCatalog.maxContextChars))
     }
 
+    /// Convenience helper building a `NativeNoteTranslateContext` by locating `selectedText`
+    /// inside raw Markdown source (falling back to articleTitle-only context when not found).
+    public static func extractMarkdownSurroundingContext(
+        markdown: String,
+        selectedText: String,
+        articleTitle: String? = nil
+    ) -> NativeNoteTranslateContext {
+        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var surrounding: String?
+        if !trimmed.isEmpty, !markdown.isEmpty {
+            let ns = markdown as NSString
+            let found = ns.range(of: trimmed, options: [.literal])
+            if found.location != NSNotFound {
+                surrounding = extractMarkdownSurroundingContext(
+                    markdown: markdown,
+                    selectionLocationUTF16: found.location,
+                    selectionLengthUTF16: found.length
+                )
+            }
+        }
+        return NativeNoteTranslateContext(
+            articleTitle: articleTitle,
+            sectionHeading: nil,
+            surroundingText: surrounding
+        )
+    }
+
     /// Decodes a single SSE JSON payload from `POST /api/notes/vaults/:id/translate`.
     public static func parseSSEJSONPayload(_ jsonString: String) -> NativeNoteTranslateSSEEvent? {
         guard let data = jsonString.data(using: .utf8) else { return nil }

@@ -378,6 +378,8 @@ public struct MacNoteEditorView: View {
     public let onExitEditMode: () -> Void
     public let onOpenFullWebEditor: () -> Void
     public let onOpenWikilinkFromPreview: ((String) -> Void)?
+    public let onRequestTranslate: ((String, NativeNoteTranslateContext?) -> Void)?
+    public let onRequestVersionHistory: (() -> Void)?
 
     @State private var selectionLocationUTF16: Int = 0
     @State private var selectionLengthUTF16: Int = 0
@@ -403,7 +405,9 @@ public struct MacNoteEditorView: View {
         onSaved: @escaping (NativeNoteSavedSnapshot) -> Void,
         onExitEditMode: @escaping () -> Void,
         onOpenFullWebEditor: @escaping () -> Void,
-        onOpenWikilinkFromPreview: ((String) -> Void)? = nil
+        onOpenWikilinkFromPreview: ((String) -> Void)? = nil,
+        onRequestTranslate: ((String, NativeNoteTranslateContext?) -> Void)? = nil,
+        onRequestVersionHistory: (() -> Void)? = nil
     ) {
         self.appState = appState
         self.editorStore = editorStore
@@ -413,6 +417,18 @@ public struct MacNoteEditorView: View {
         self.onExitEditMode = onExitEditMode
         self.onOpenFullWebEditor = onOpenFullWebEditor
         self.onOpenWikilinkFromPreview = onOpenWikilinkFromPreview
+        self.onRequestTranslate = onRequestTranslate
+        self.onRequestVersionHistory = onRequestVersionHistory
+    }
+
+    private var selectedEditorSubstring: String {
+        guard selectionLengthUTF16 > 0 else { return "" }
+        let ns = editorStore.draftText as NSString
+        let loc = max(0, min(ns.length, selectionLocationUTF16))
+        let len = max(0, min(ns.length - loc, selectionLengthUTF16))
+        guard len > 0 else { return "" }
+        return ns.substring(with: NSRange(location: loc, length: len))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var activeWikilinkToken: NativeActiveWikilinkToken? {
@@ -544,6 +560,11 @@ public struct MacNoteEditorView: View {
 
             editorWorkspace(findMatches: editorFindMatches, activeFindIndex: clampedFindIdx)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: editorStore.draftText) { _, _ in
+                    editorStore.scheduleAutosaveIfEnabled(profile: profile) { snapshot in
+                        onSaved(snapshot)
+                    }
+                }
                 .onChange(of: findQuery) { _, _ in
                     let matches = NativeNoteFindEngine.findMatches(in: editorStore.draftText, query: findQuery)
                     activeFindMatchIndex = matches.isEmpty ? -1 : 0
@@ -585,6 +606,7 @@ public struct MacNoteEditorView: View {
             .onDisappear {
                 dictation.cancel()
                 dictationBaseText = ""
+                editorStore.cancelPendingAutosave()
             }
             .onDrop(of: SharedNotesAttachmentLoader.acceptedDropTypes, isTargeted: $isDropTargeted) { providers in
                 guard !appState.isLocked, editorStore.parkedConflict == nil else { return false }
@@ -718,6 +740,7 @@ public struct MacNoteEditorView: View {
         showFindBar = false
         findQuery = ""
         activeFindMatchIndex = -1
+        editorStore.cancelPendingAutosave()
     }
 
     // MARK: - Workspace (Editor Only vs Split Live Preview)
@@ -831,13 +854,49 @@ public struct MacNoteEditorView: View {
                     }
                 }
                 Text(
-                    "\(editorStore.isDirty ? "Unsaved changes" : "Saved") · \(MacNotesPolicy.formatLineAndWordCount(editorStore.draftText))"
+                    "\(editorStore.isAutosavePending ? "Autosaving…" : (editorStore.isDirty ? "Unsaved changes" : "Saved")) · \(MacNotesPolicy.formatLineAndWordCount(editorStore.draftText))"
                 )
                 .font(.caption2)
                 .foregroundStyle(editorStore.isDirty ? .orange : .secondary)
             }
 
             Spacer(minLength: 4)
+
+            Toggle(
+                "Autosave",
+                isOn: Binding(
+                    get: { editorStore.isAutosaveEnabled },
+                    set: { enabled in
+                        editorStore.isAutosaveEnabled = enabled
+                        if enabled {
+                            editorStore.scheduleAutosaveIfEnabled(profile: profile) { snapshot in
+                                onSaved(snapshot)
+                            }
+                        } else {
+                            editorStore.cancelPendingAutosave()
+                        }
+                    }
+                )
+            )
+            .toggleStyle(.checkbox)
+            .font(.caption)
+            .disabled(appState.isLocked || editorStore.parkedConflict != nil)
+            .help("Opt-in debounced autosave (respects baseVersion conflict detection)")
+            .accessibilityIdentifier("macNoteEditor.autosaveToggle")
+
+            if let onRequestVersionHistory {
+                Button {
+                    guard !appState.isLocked else { return }
+                    onRequestVersionHistory()
+                } label: {
+                    Label("History", systemImage: "clock.arrow.circlepath")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("File Version History & Restore")
+                .accessibilityIdentifier("macNoteEditor.versionHistoryButton")
+            }
 
             Button {
                 guard !appState.isLocked else { return }
@@ -996,6 +1055,28 @@ public struct MacNoteEditorView: View {
                 .disabled(appState.isLocked || editorStore.parkedConflict != nil)
                 .help("Dictate at cursor (prefers on-device speech recognition)")
                 .accessibilityIdentifier("macNoteEditor.toolbar.dictate")
+
+                if let onRequestTranslate, !selectedEditorSubstring.isEmpty {
+                    Button {
+                        guard !appState.isLocked else { return }
+                        let sel = selectedEditorSubstring
+                        let title = editorStore.notePath.map(NativeNotesPathPolicy.displayTitle(for:))
+                        let ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                            markdown: editorStore.draftText,
+                            selectedText: sel,
+                            articleTitle: title
+                        )
+                        onRequestTranslate(sel, ctx)
+                    } label: {
+                        Label("Translate", systemImage: "globe")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(appState.isLocked)
+                    .help("Fast AI Translate selected text")
+                    .accessibilityIdentifier("macNoteEditor.toolbar.translate")
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)

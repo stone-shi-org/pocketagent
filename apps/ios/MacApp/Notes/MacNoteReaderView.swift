@@ -19,10 +19,14 @@ public struct MacNoteMarkdownView: View {
     public let findQuery: String
     public let activeFindMatch: NativeNoteReadFindMatch?
     public let richContext: SharedNoteRichContext?
+    public let annotations: [NativeNoteAnnotation]
     public let onToggleCheckbox: ((Int) -> Void)?
     public let onTapWikilink: ((String) -> Void)?
     public let onTapTag: ((String) -> Void)?
     public let onCopyRichSource: ((String, String) -> Void)?
+    public let onTapAnnotation: ((NativeNoteAnnotation) -> Void)?
+    public let onTranslateText: ((String) -> Void)?
+    public let onAskVaultAIText: ((String) -> Void)?
 
     public init(
         markdown: String,
@@ -34,10 +38,14 @@ public struct MacNoteMarkdownView: View {
         findQuery: String = "",
         activeFindMatch: NativeNoteReadFindMatch? = nil,
         richContext: SharedNoteRichContext? = nil,
+        annotations: [NativeNoteAnnotation] = [],
         onToggleCheckbox: ((Int) -> Void)? = nil,
         onTapWikilink: ((String) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil,
-        onCopyRichSource: ((String, String) -> Void)? = nil
+        onCopyRichSource: ((String, String) -> Void)? = nil,
+        onTapAnnotation: ((NativeNoteAnnotation) -> Void)? = nil,
+        onTranslateText: ((String) -> Void)? = nil,
+        onAskVaultAIText: ((String) -> Void)? = nil
     ) {
         self.markdown = markdown
         self.inFlightCheckboxLines = inFlightCheckboxLines
@@ -48,10 +56,14 @@ public struct MacNoteMarkdownView: View {
         self.findQuery = findQuery
         self.activeFindMatch = activeFindMatch
         self.richContext = richContext
+        self.annotations = annotations
         self.onToggleCheckbox = onToggleCheckbox
         self.onTapWikilink = onTapWikilink
         self.onTapTag = onTapTag
         self.onCopyRichSource = onCopyRichSource
+        self.onTapAnnotation = onTapAnnotation
+        self.onTranslateText = onTranslateText
+        self.onAskVaultAIText = onAskVaultAIText
     }
 
     public var body: some View {
@@ -65,9 +77,13 @@ public struct MacNoteMarkdownView: View {
             findQuery: findQuery,
             activeFindMatch: activeFindMatch,
             richContext: richContext,
+            annotations: annotations,
             onToggleCheckbox: onToggleCheckbox,
             onTapWikilink: onTapWikilink,
             onTapTag: onTapTag,
+            onTapAnnotation: onTapAnnotation,
+            onTranslateText: onTranslateText,
+            onAskVaultAIText: onAskVaultAIText,
             onCopyRichSource: onCopyRichSource
         )
     }
@@ -87,6 +103,8 @@ public struct MacNoteReaderView: View {
     @ObservedObject var notesStore: NativeNotesBrowserStore
     @ObservedObject var editorStore: NativeNoteEditorStore
     @ObservedObject var annotationsStore: NativeAnnotationsStore
+    @ObservedObject var tier2Store: NativeNotesTier2Store
+    @ObservedObject var translateStore: NativeNoteTranslateStore
     @ObservedObject var bridgeController: MacShellWindowBridgeController
     @ObservedObject private var summaryManager = MacOnDeviceSummaryManager.shared
     @StateObject private var dictation = MacSpeechDictationController()
@@ -102,6 +120,7 @@ public struct MacNoteReaderView: View {
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let onTapTag: ((String) -> Void)?
     public let onAskVaultAI: ((String, String, String?) -> Void)?
+    public let onAskVaultAIWithContext: ((String?, NativeNoteSelectionContext?) -> Void)?
     public let onStartFlashcardStudy: (() -> Void)?
     public let onSelectBreadcrumbFolder: ((String) -> Void)?
 
@@ -119,12 +138,19 @@ public struct MacNoteReaderView: View {
     @State private var dictationBaseText: String = ""
     @State private var pendingQuickEditDocument: NativeNoteDocument?
     @State private var showOnDeviceSummary: Bool = false
+    @State private var inspectingAnnotation: NativeNoteAnnotation?
+    @State private var showTranslateSheet: Bool = false
+    @State private var translateInitialText: String = ""
+    @State private var translateInitialContext: NativeNoteTranslateContext?
+    @State private var showVersionHistorySheet: Bool = false
 
     public init(
         appState: MacAppState,
         notesStore: NativeNotesBrowserStore,
         editorStore: NativeNoteEditorStore,
         annotationsStore: NativeAnnotationsStore,
+        tier2Store: NativeNotesTier2Store,
+        translateStore: NativeNoteTranslateStore,
         bridgeController: MacShellWindowBridgeController,
         profile: ServerProfile,
         isOnline: Bool,
@@ -136,6 +162,7 @@ public struct MacNoteReaderView: View {
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil,
         onAskVaultAI: ((String, String, String?) -> Void)? = nil,
+        onAskVaultAIWithContext: ((String?, NativeNoteSelectionContext?) -> Void)? = nil,
         onStartFlashcardStudy: (() -> Void)? = nil,
         onSelectBreadcrumbFolder: ((String) -> Void)? = nil
     ) {
@@ -143,6 +170,8 @@ public struct MacNoteReaderView: View {
         self.notesStore = notesStore
         self.editorStore = editorStore
         self.annotationsStore = annotationsStore
+        self.tier2Store = tier2Store
+        self.translateStore = translateStore
         self.bridgeController = bridgeController
         self._voiceRecorder = StateObject(
             wrappedValue: MacVoiceMemoRecorder(stagingStore: appState.voiceMemoStagingStore)
@@ -157,6 +186,7 @@ public struct MacNoteReaderView: View {
         self.onShareRouteQR = onShareRouteQR
         self.onTapTag = onTapTag
         self.onAskVaultAI = onAskVaultAI
+        self.onAskVaultAIWithContext = onAskVaultAIWithContext
         self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onSelectBreadcrumbFolder = onSelectBreadcrumbFolder
     }
@@ -196,6 +226,13 @@ public struct MacNoteReaderView: View {
                         },
                         onOpenWikilinkFromPreview: { rawInner in
                             followWikilink(rawInner, from: doc)
+                        },
+                        onRequestTranslate: { selectedText, ctx in
+                            openTranslateSheet(text: selectedText, context: ctx, for: doc)
+                        },
+                        onRequestVersionHistory: {
+                            guard !appState.isLocked, !doc.isOfflineFallback else { return }
+                            showVersionHistorySheet = true
                         }
                     )
                 } else {
@@ -242,7 +279,13 @@ public struct MacNoteReaderView: View {
                 profile: profile,
                 isOnline: isOnline
             )
-            _ = await (annTask, blTask, embedTask)
+            async let lessonTask: Void = tier2Store.loadLessonContext(
+                profile: profile,
+                vaultID: doc.vaultID,
+                hostID: doc.hostID,
+                notePath: doc.path
+            )
+            _ = await (annTask, blTask, embedTask, lessonTask)
         }
         .onAppear {
             dictation.onTranscriptUpdate = { recognized in
@@ -282,6 +325,121 @@ public struct MacNoteReaderView: View {
             MacOnDeviceSummarySheet(appState: appState, manager: summaryManager) {
                 showOnDeviceSummary = false
                 summaryManager.clearAll()
+            }
+        }
+        .sheet(item: Binding(
+            get: { appState.isLocked ? nil : inspectingAnnotation },
+            set: { inspectingAnnotation = appState.isLocked ? nil : $0 }
+        )) { ann in
+            if let doc = notesStore.activeDocument {
+                SharedNotesAnnotationInspectSheet(
+                    annotationsStore: annotationsStore,
+                    annotation: ann,
+                    document: doc,
+                    profile: profile,
+                    isLocked: appState.isLocked,
+                    onAskVaultAI: { promptText in
+                        inspectingAnnotation = nil
+                        if let onAskVaultAIWithContext {
+                            let sel = NativeNoteSelectionContext(
+                                notePath: doc.path,
+                                text: ann.quote.exact
+                            )
+                            onAskVaultAIWithContext(promptText, sel)
+                        } else {
+                            onAskVaultAI?(doc.vaultID, promptText, doc.hostID)
+                        }
+                    },
+                    onTranslateQuote: { quote in
+                        inspectingAnnotation = nil
+                        let ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                            markdown: doc.content,
+                            selectedText: quote,
+                            articleTitle: doc.title
+                        )
+                        openTranslateSheet(text: quote, context: ctx, for: doc)
+                    },
+                    onDismiss: { inspectingAnnotation = nil }
+                )
+                .frame(minWidth: 440, minHeight: 360)
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { showTranslateSheet && !appState.isLocked },
+            set: {
+                showTranslateSheet = appState.isLocked ? false : $0
+                if !$0 {
+                    translateStore.clearAll()
+                }
+            }
+        )) {
+            SharedNotesTranslateSheet(
+                translateStore: translateStore,
+                annotationsStore: annotationsStore,
+                profile: profile,
+                document: notesStore.activeDocument,
+                initialText: translateInitialText,
+                initialContext: translateInitialContext,
+                isLocked: appState.isLocked,
+                isOnline: isOnline,
+                onDismiss: {
+                    showTranslateSheet = false
+                    translateStore.clearAll()
+                }
+            )
+            .frame(minWidth: 500, minHeight: 420)
+        }
+        .sheet(isPresented: Binding(
+            get: { showVersionHistorySheet && !appState.isLocked },
+            set: {
+                showVersionHistorySheet = appState.isLocked ? false : $0
+                if !$0 {
+                    tier2Store.clearVersionHistoryState()
+                }
+            }
+        )) {
+            if let doc = notesStore.activeDocument {
+                SharedNotesVersionHistorySheet(
+                    tier2Store: tier2Store,
+                    profile: profile,
+                    vaultID: doc.vaultID,
+                    vaultName: doc.vaultName ?? notesStore.activeVault?.name ?? doc.vaultID,
+                    hostID: doc.hostID,
+                    notePath: doc.path,
+                    isLocked: appState.isLocked,
+                    nativeDiffViewerBuilder: { compare, onCloseDiff in
+                        AnyView(
+                            MacVersionDiffHostView(
+                                appState: appState,
+                                compare: compare,
+                                vaultID: doc.vaultID,
+                                vaultName: doc.vaultName ?? notesStore.activeVault?.name ?? doc.vaultID,
+                                hostID: doc.hostID,
+                                profile: profile,
+                                onDismiss: onCloseDiff
+                            )
+                        )
+                    },
+                    onVersionRestored: {
+                        Task { @MainActor in
+                            await notesStore.openNote(
+                                profile: profile,
+                                path: doc.path,
+                                pushHistory: false,
+                                isOnline: isOnline
+                            )
+                            if let refreshed = notesStore.activeDocument,
+                               editorStore.matches(document: refreshed) {
+                                editorStore.applyRemoteReload(document: refreshed)
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        showVersionHistorySheet = false
+                        tier2Store.clearVersionHistoryState()
+                    }
+                )
+                .frame(minWidth: 560, minHeight: 460)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacGoBackActiveWindow)) { _ in
@@ -445,6 +603,11 @@ public struct MacNoteReaderView: View {
         activeFindMatchIndex = -1
         richCopyToast = nil
         showOnDeviceSummary = false
+        inspectingAnnotation = nil
+        showTranslateSheet = false
+        translateInitialText = ""
+        translateInitialContext = nil
+        showVersionHistorySheet = false
         summaryManager.clearAll()
         if isEmbeddedInShell {
             bridgeController.clearNoteReaderSurfaceActions()
@@ -651,6 +814,40 @@ public struct MacNoteReaderView: View {
                                                 .accessibilityIdentifier("macNotes.toggleAnnotationsButton")
 
                                                 if !doc.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(doc.path) {
+                                                    Button {
+                                                        let defaultPassage = String(
+                                                            doc.content
+                                                                .trimmingCharacters(in: .whitespacesAndNewlines)
+                                                                .prefix(500)
+                                                        )
+                                                        openTranslateSheet(
+                                                            text: defaultPassage,
+                                                            context: NativeNoteTranslateContext(articleTitle: doc.title),
+                                                            for: doc
+                                                        )
+                                                    } label: {
+                                                        Label("Translate", systemImage: "globe")
+                                                            .font(.caption.weight(.medium))
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                    .buttonStyle(.borderless)
+                                                    .disabled(appState.isLocked || !isOnline)
+                                                    .help("Fast AI Translate passage or note")
+                                                    .accessibilityIdentifier("macNotes.translateButton")
+
+                                                    Button {
+                                                        guard !appState.isLocked else { return }
+                                                        showVersionHistorySheet = true
+                                                    } label: {
+                                                        Label("History", systemImage: "clock.arrow.circlepath")
+                                                            .font(.caption.weight(.medium))
+                                                            .foregroundStyle(.secondary)
+                                                    }
+                                                    .buttonStyle(.borderless)
+                                                    .disabled(appState.isLocked || !isOnline)
+                                                    .help("File Version History & Restore")
+                                                    .accessibilityIdentifier("macNotes.versionHistoryButton")
+
                                                     SharedNotesBacklinksTriggerButton(
                                                         linkedCount: notesStore.backlinksSnapshot?.linkedCount ?? 0,
                                                         unlinkedCount: notesStore.backlinksSnapshot?.unlinkedCount ?? 0,
@@ -673,6 +870,54 @@ public struct MacNoteReaderView: View {
 
                                     if !doc.frontmatter.isEmpty {
                                         frontmatterStrip(doc.frontmatter)
+                                    }
+
+                                    if tier2Store.matchesLessonContext(vaultID: doc.vaultID, path: doc.path),
+                                       let lessonCtx = tier2Store.lessonContext,
+                                       lessonCtx.shouldShowLessonHeaderStrip {
+                                        SharedNotesLessonHeaderStrip(
+                                            context: lessonCtx,
+                                            isUpdatingMastery: tier2Store.isUpdatingMastery,
+                                            conflictMessage: tier2Store.masteryConflictMessage,
+                                            errorMessage: tier2Store.masteryErrorMessage,
+                                            isLocked: appState.isLocked,
+                                            isOnline: isOnline && !doc.isOfflineFallback,
+                                            onSelectMastery: { level in
+                                                Task { @MainActor in
+                                                    let outcome = await tier2Store.updateMastery(
+                                                        profile: profile,
+                                                        vaultID: doc.vaultID,
+                                                        hostID: doc.hostID,
+                                                        notePath: doc.path,
+                                                        mastery: level,
+                                                        baseVersion: doc.version
+                                                    )
+                                                    if case .updated(let res) = outcome {
+                                                        notesStore.applyMasteryUpdate(
+                                                            vaultID: doc.vaultID,
+                                                            hostID: doc.hostID,
+                                                            path: doc.path,
+                                                            version: res.version,
+                                                            mastery: res.mastery,
+                                                            lastReviewed: res.lastReviewed,
+                                                            nextReview: res.nextReview,
+                                                            profile: profile
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            onNavigateNote: { targetPath in
+                                                Task { @MainActor in
+                                                    await notesStore.openNote(
+                                                        profile: profile,
+                                                        path: targetPath,
+                                                        pushHistory: true,
+                                                        isOnline: isOnline
+                                                    )
+                                                }
+                                            },
+                                            onStartStudy: onStartFlashcardStudy
+                                        )
                                     }
 
                                     MacNoteMarkdownView(
@@ -709,6 +954,7 @@ public struct MacNoteReaderView: View {
                                                 }
                                             }
                                         ),
+                                        annotations: annotationsStore.annotations,
                                         onToggleCheckbox: { line in
                                             Task { @MainActor in
                                                 _ = await notesStore.toggleCheckbox(line: line, profile: profile)
@@ -727,6 +973,21 @@ public struct MacNoteReaderView: View {
                                                     richCopyToast = nil
                                                 }
                                             }
+                                        },
+                                        onTapAnnotation: { ann in
+                                            guard !appState.isLocked else { return }
+                                            inspectingAnnotation = ann
+                                        },
+                                        onTranslateText: { text in
+                                            let ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                                                markdown: doc.content,
+                                                selectedText: text,
+                                                articleTitle: doc.title
+                                            )
+                                            openTranslateSheet(text: text, context: ctx, for: doc)
+                                        },
+                                        onAskVaultAIText: { text in
+                                            handleAskVaultAIFromPassage(text, in: doc)
                                         }
                                     )
                                     .padding(20)
@@ -1075,6 +1336,40 @@ public struct MacNoteReaderView: View {
             }
 
             if !doc.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(doc.path) {
+                Button {
+                    let defaultPassage = String(
+                        doc.content
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .prefix(500)
+                    )
+                    openTranslateSheet(
+                        text: defaultPassage,
+                        context: NativeNoteTranslateContext(articleTitle: doc.title),
+                        for: doc
+                    )
+                } label: {
+                    Label("Translate", systemImage: "globe")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked || !isOnline)
+                .help("Fast AI Translate passage or note")
+                .accessibilityIdentifier("macNotes.translateButton")
+
+                Button {
+                    guard !appState.isLocked else { return }
+                    showVersionHistorySheet = true
+                } label: {
+                    Label("History", systemImage: "clock.arrow.circlepath")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked || !isOnline)
+                .help("File Version History & Restore")
+                .accessibilityIdentifier("macNotes.versionHistoryButton")
+
                 SharedNotesBacklinksTriggerButton(
                     linkedCount: notesStore.backlinksSnapshot?.linkedCount ?? 0,
                     unlinkedCount: notesStore.backlinksSnapshot?.unlinkedCount ?? 0,
@@ -1435,6 +1730,30 @@ public struct MacNoteReaderView: View {
         }
     }
 
+    private func openTranslateSheet(
+        text: String,
+        context: NativeNoteTranslateContext?,
+        for doc: NativeNoteDocument
+    ) {
+        guard !appState.isLocked,
+              AppLockPolicy.allowsNativeNotesTranslate(isLocked: appState.isLocked) else { return }
+        translateInitialText = text
+        translateInitialContext = context ?? NativeNoteTranslateContext(articleTitle: doc.title)
+        showTranslateSheet = true
+    }
+
+    private func handleAskVaultAIFromPassage(_ passage: String, in doc: NativeNoteDocument) {
+        guard !appState.isLocked else { return }
+        let clipped = String(passage.trimmingCharacters(in: .whitespacesAndNewlines).prefix(800))
+        if let onAskVaultAIWithContext {
+            let sel = NativeNoteSelectionContext(text: clipped)
+            onAskVaultAIWithContext(nil, sel)
+        } else {
+            let prompt = "Regarding this passage in \(doc.path):\n> \(clipped)\n\n"
+            onAskVaultAI?(doc.vaultID, prompt, doc.hostID)
+        }
+    }
+
     private var emptyReaderState: some View {
         VStack(spacing: 12) {
             Image(systemName: "doc.text.magnifyingglass")
@@ -1452,6 +1771,59 @@ public struct MacNoteReaderView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .textBackgroundColor))
         .accessibilityIdentifier("macNotes.emptyReaderState")
+    }
+}
+
+/// Hosts `MacNativeDiffViewerView` backed by `NativePreloadedVersionDiffService` for
+/// File Version History comparison on macOS (`PA-459`).
+private struct MacVersionDiffHostView: View {
+    @ObservedObject var appState: MacAppState
+    @StateObject private var diffStore: MacDiffViewerStore
+    let profile: ServerProfile
+    let request: DiffViewerOpenRequest
+    let onDismiss: () -> Void
+
+    init(
+        appState: MacAppState,
+        compare: NativeDocVersionCompareSnapshot,
+        vaultID: String,
+        vaultName: String,
+        hostID: String?,
+        profile: ServerProfile,
+        onDismiss: @escaping () -> Void
+    ) {
+        self.appState = appState
+        _diffStore = StateObject(
+            wrappedValue: MacDiffViewerStore(
+                service: NativePreloadedVersionDiffService(compare: compare, vaultName: vaultName)
+            )
+        )
+        self.profile = profile
+        self.request = DiffViewerOpenRequest(
+            sessionId: vaultID,
+            hostId: hostID,
+            initialPath: compare.relPath,
+            kind: .session,
+            initialTab: .diff
+        )
+        self.onDismiss = onDismiss
+    }
+
+    var body: some View {
+        MacNativeDiffViewerView(
+            appState: appState,
+            diffStore: diffStore,
+            profile: profile,
+            request: request,
+            onAskAgent: { _ in .unavailable("Switch to Vault AI Chat to ask about this version.") },
+            onDismiss: {
+                diffStore.clearAll()
+                onDismiss()
+            }
+        )
+        .onDisappear {
+            diffStore.clearAll()
+        }
     }
 }
 #endif

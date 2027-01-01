@@ -1,6 +1,11 @@
 #if canImport(UIKit)
 import PocketAgentCore
 import SwiftUI
+import UIKit
+
+public extension Notification.Name {
+    static let pocketAgentNativeNotesSecurityWipe = Notification.Name("com.pocketagent.nativeNotesSecurityWipe")
+}
 
 /// First-class online + offline Native Notes Browser (`PA-396`) with hierarchical
 /// folder tree, instant local + full-text search, 1-tap Knowledge Studio Flashcard
@@ -55,6 +60,33 @@ public struct NativeNotesBrowserView: View {
     @State private var undoConflictRetryCount: Int = 0
     @State private var showingQuickSwitcher: Bool = false
     @State private var showingGitSyncSheet: Bool = false
+    @State private var showingVaultHealthSheet: Bool = false
+    @State private var showingVaultSettingsSheet: Bool = false
+    @State private var showingVaultChatDrawer: Bool = false
+    @State private var vaultChatIncludeNoteChip: Bool = true
+    @State private var vaultChatAttachedSelection: NativeNoteSelectionContext?
+    @State private var vaultChatPrefillPrompt: String?
+    @State private var vaultChatPrefillNonce: UInt64 = 0
+    @State private var presenterViewController: UIViewController?
+    @State private var activeDirectPdfInkHandle: NativePdfInkPresentationHandle?
+    @State private var isOpeningDirectPdfInk: Bool = false
+    @State private var directPdfInkBanner: String?
+    @State private var showingPdfTranslateSheet: Bool = false
+    @State private var pdfTranslateInitialText: String = ""
+
+    @StateObject private var tier2Store = NativeNotesTier2Store(
+        service: NativeNotesTier2Client(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var translateStore = NativeNoteTranslateStore(
+        service: NativeNotesTier2Client(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var vaultChatStore = NativeChatStore(
+        service: NativeChatClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    @StateObject private var vaultChatUsageStore = NativeUsageStore(
+        service: NativeUsageClient(cookieProvider: ZeroLoadSessionCookieProvider())
+    )
+    private let chatCookieProvider: SessionCookieProvider = ZeroLoadSessionCookieProvider()
 
     public init(
         notesStore: NativeNotesBrowserStore,
@@ -160,19 +192,52 @@ public struct NativeNotesBrowserView: View {
                 )
             }
 
+            if let pdfBanner = directPdfInkBanner, !appLock.isLocked {
+                SharedNotesBannerCard(
+                    icon: isOpeningDirectPdfInk ? "doc.richtext" : "info.circle.fill",
+                    tint: PocketTheme.accent,
+                    message: pdfBanner,
+                    identifier: "nativeNotes.directPdfInkBanner",
+                    onDismiss: { directPdfInkBanner = nil }
+                )
+            }
+
             GeometryReader { proxy in
                 let isSideBySide = horizontalSizeClass == .regular && proxy.size.width >= 620
+                let canDockVaultChat = horizontalSizeClass == .regular && proxy.size.width >= 900
                 Group {
                     if appLock.isLocked {
                         Color.clear
                     } else if isSideBySide {
-                        wideTwoPaneLayout
+                        HStack(spacing: 0) {
+                            wideTwoPaneLayout
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            if canDockVaultChat && showingVaultChatDrawer {
+                                Divider()
+                                vaultChatDrawerContent
+                                    .frame(width: min(380, max(320, proxy.size.width * 0.34)))
+                            }
+                        }
                     } else {
                         singlePaneLayout
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .sheet(isPresented: Binding(
+                    get: { showingVaultChatDrawer && !canDockVaultChat && !appLock.isLocked },
+                    set: { showingVaultChatDrawer = appLock.isLocked ? false : $0 }
+                )) {
+                    vaultChatDrawerContent
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                }
             }
+            .background(
+                NativeNotesPresenterBridge { vc in
+                    presenterViewController = vc
+                }
+                .frame(width: 0, height: 0)
+            )
         }
         .background(PocketTheme.elevated)
         .navigationTitle(
@@ -250,13 +315,50 @@ public struct NativeNotesBrowserView: View {
                 .accessibilityIdentifier("nativeNotes.toolbarStudyButton")
 
                 Button {
+                    guard !appLock.isLocked else { return }
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    onOpenFullWebView(currentWebRoute)
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showingVaultChatDrawer.toggle()
+                    }
                 } label: {
-                    Label("Full Editor", systemImage: "safari")
+                    Label("Vault AI", systemImage: showingVaultChatDrawer ? "bubble.left.and.text.bubble.right.fill" : "bubble.left.and.text.bubble.right")
                 }
-                .accessibilityLabel("Open Full Editor in WebView")
-                .accessibilityIdentifier("nativeNotes.toolbarFullEditorButton")
+                .disabled(appLock.isLocked || notesStore.isOfflineMode)
+                .accessibilityLabel("Toggle Vault AI Chat")
+                .accessibilityIdentifier("nativeNotes.toolbarVaultChatButton")
+
+                Menu {
+                    Button {
+                        guard !appLock.isLocked else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        showingVaultHealthSheet = true
+                    } label: {
+                        Label("Vault Health", systemImage: "heart.text.square")
+                    }
+                    .disabled(appLock.isLocked || notesStore.isOfflineMode)
+
+                    Button {
+                        guard !appLock.isLocked else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        showingVaultSettingsSheet = true
+                    } label: {
+                        Label("Vault Settings", systemImage: "gearshape")
+                    }
+                    .disabled(appLock.isLocked || notesStore.isOfflineMode)
+
+                    Divider()
+
+                    Button {
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        onOpenFullWebView(currentWebRoute)
+                    } label: {
+                        Label("Open Full Web Editor", systemImage: "safari")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .accessibilityLabel("Vault Tools and Settings")
+                .accessibilityIdentifier("nativeNotes.toolbarVaultMenuButton")
             }
         }
         .preferredColorScheme(isEmbeddedInWideFrame ? nil : .light)
@@ -315,18 +417,27 @@ public struct NativeNotesBrowserView: View {
                 notesStore.handleNetworkRecovery(profile: profile, isOnline: online)
             }
             .onChange(of: appLock.isLocked) { _, locked in
+                tier2Store.setLocked(locked)
+                translateStore.setLocked(locked)
+                vaultChatStore.setLocked(locked)
+                vaultChatUsageStore.setLocked(locked)
                 if locked {
-                    clearTransientBrowserState()
+                    clearTransientBrowserState(reason: .locked)
                 }
             }
             .onChange(of: profile.id) { _, _ in
-                clearTransientBrowserState()
+                clearTransientBrowserState(reason: .dismissed)
             }
             .onChange(of: profile.urlString) { _, _ in
-                clearTransientBrowserState()
+                clearTransientBrowserState(reason: .dismissed)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .pocketAgentNativeNotesSecurityWipe)) { _ in
+                clearTransientBrowserState(reason: .dismissed)
             }
             .onDisappear {
                 notesStore.stopVaultEvents()
+                activeDirectPdfInkHandle?.cancelAndDismiss(notifyReason: .dismissed)
+                activeDirectPdfInkHandle = nil
             }
     }
 
@@ -468,6 +579,77 @@ public struct NativeNotesBrowserView: View {
                     onDismiss: { showingGitSyncSheet = false }
                 )
                 .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: Binding(
+                get: { showingVaultHealthSheet && !appLock.isLocked },
+                set: { showingVaultHealthSheet = appLock.isLocked ? false : $0 }
+            )) {
+                SharedNotesVaultHealthSheet(
+                    tier2Store: tier2Store,
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: notesStore.activeVault?.name ?? vaultName,
+                    hostID: hostID,
+                    isLocked: appLock.isLocked,
+                    onOpenNote: { path in
+                        showingVaultHealthSheet = false
+                        openFile(path: path)
+                    },
+                    onDismiss: { showingVaultHealthSheet = false }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: Binding(
+                get: { showingVaultSettingsSheet && !appLock.isLocked },
+                set: {
+                    showingVaultSettingsSheet = appLock.isLocked ? false : $0
+                    if !$0 {
+                        tier2Store.clearSettingsCache()
+                    }
+                }
+            )) {
+                SharedNotesVaultSettingsSheet(
+                    tier2Store: tier2Store,
+                    notesStore: notesStore,
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: notesStore.activeVault?.name ?? vaultName,
+                    hostID: hostID,
+                    isLocked: appLock.isLocked,
+                    onDismiss: {
+                        showingVaultSettingsSheet = false
+                        tier2Store.clearSettingsCache()
+                    }
+                )
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: Binding(
+                get: { showingPdfTranslateSheet && !appLock.isLocked },
+                set: {
+                    showingPdfTranslateSheet = appLock.isLocked ? false : $0
+                    if !$0 {
+                        translateStore.clearAll()
+                    }
+                }
+            )) {
+                SharedNotesTranslateSheet(
+                    translateStore: translateStore,
+                    annotationsStore: annotationsStore,
+                    profile: profile,
+                    document: notesStore.activeDocument,
+                    initialText: pdfTranslateInitialText,
+                    initialContext: nil,
+                    isLocked: appLock.isLocked,
+                    isOnline: networkObserver.isOnline,
+                    onDismiss: {
+                        showingPdfTranslateSheet = false
+                        translateStore.clearAll()
+                    }
+                )
+                .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
             }
     }
@@ -678,6 +860,8 @@ public struct NativeNotesBrowserView: View {
                 notesStore: notesStore,
                 editorStore: editorStore,
                 annotationsStore: annotationsStore,
+                tier2Store: tier2Store,
+                translateStore: translateStore,
                 appLock: appLock,
                 profile: profile,
                 isOnline: networkObserver.isOnline,
@@ -698,7 +882,12 @@ public struct NativeNotesBrowserView: View {
                         await notesStore.jumpToTagFilter(tag, profile: profile, isOnline: networkObserver.isOnline)
                     }
                 },
-                onAskVaultAI: onAskVaultAI,
+                onAskVaultAI: { _, promptText, _ in
+                    openVaultChatWithContext(prompt: promptText, selection: nil)
+                },
+                onAskVaultAIWithContext: { promptText, selection in
+                    openVaultChatWithContext(prompt: promptText, selection: selection)
+                },
                 onSelectBreadcrumbFolder: { folderPath in
                     notesStore.setSidebarMode(.files)
                     notesStore.clearTagFilter()
@@ -1119,7 +1308,69 @@ public struct NativeNotesBrowserView: View {
         performOpenFile(path: path)
     }
 
+    private var vaultChatDrawerContent: some View {
+        SharedNotesVaultChatDrawer(
+            tier2Store: tier2Store,
+            vaultChatStore: vaultChatStore,
+            usageStore: vaultChatUsageStore,
+            profile: profile,
+            vaultID: vaultID,
+            vaultName: notesStore.activeVault?.name ?? vaultName,
+            hostID: hostID,
+            activeNotePath: notesStore.activeDocument?.path,
+            includeNoteChip: $vaultChatIncludeNoteChip,
+            attachedSelection: $vaultChatAttachedSelection,
+            prefillPrompt: vaultChatPrefillPrompt,
+            prefillNonce: vaultChatPrefillNonce,
+            isLocked: appLock.isLocked,
+            cookieProvider: chatCookieProvider,
+            onOpenFullWebView: onOpenFullWebView,
+            onOpenChangedNote: { changedPath in
+                if let clean = NativeNotesPathPolicy.normalizeSafeVaultPath(changedPath) {
+                    openFile(path: clean)
+                }
+            },
+            onClose: {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showingVaultChatDrawer = false
+                }
+            }
+        )
+    }
+
+    private func openVaultChatWithContext(prompt: String?, selection: NativeNoteSelectionContext?) {
+        guard !appLock.isLocked,
+              AppLockPolicy.allowsNativeNotesVaultChat(isLocked: appLock.isLocked) else { return }
+        vaultChatIncludeNoteChip = notesStore.activeDocument != nil
+        if let selection {
+            vaultChatAttachedSelection = selection
+        }
+        if let prompt, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            vaultChatPrefillPrompt = prompt
+            vaultChatPrefillNonce &+= 1
+        }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            showingVaultChatDrawer = true
+        }
+    }
+
     private func performOpenFile(path: String) {
+        // Direct iPad .pdf and PDF-backed .ink.md launch into 120 Hz NativePdfInkView (no WebView bounce).
+        if NativePdfInkPresenter.isSupportedOnCurrentDevice
+            && !appLock.isLocked
+            && networkObserver.isOnline
+            && !notesStore.isOfflineMode
+            && presenterViewController != nil {
+            if NativeNotesPathPolicy.isPdfPath(path) {
+                launchDirectPdfInk(pdfPath: path, notebookPath: nil, title: nil)
+                return
+            }
+            if NativeNotesPathPolicy.isInkNotebookPath(path) {
+                launchDirectInkNotebookIfPdfBacked(notebookPath: path)
+                return
+            }
+        }
+
         if NativeNotesPathPolicy.prefersFullWebEditor(path) {
             let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
                 vaultID: vaultID,
@@ -1139,6 +1390,129 @@ public struct NativeNotesBrowserView: View {
                 pushHistory: true,
                 isOnline: networkObserver.isOnline
             )
+        }
+    }
+
+    private func launchDirectInkNotebookIfPdfBacked(notebookPath: String) {
+        guard !appLock.isLocked else { return }
+        isOpeningDirectPdfInk = true
+        directPdfInkBanner = "Opening PDF notebook…"
+        Task { @MainActor in
+            let notesClient = NativeNotesClient(cookieProvider: ZeroLoadSessionCookieProvider())
+            do {
+                let doc = try await notesClient.readNote(
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: notesStore.activeVault?.name ?? vaultName,
+                    path: notebookPath,
+                    hostID: hostID
+                )
+                guard !appLock.isLocked else {
+                    isOpeningDirectPdfInk = false
+                    directPdfInkBanner = nil
+                    return
+                }
+                if let manifest = NativeInkNotebookManifestParser.parsePdfManifest(
+                    markdown: doc.content,
+                    notebookPath: notebookPath
+                ) {
+                    isOpeningDirectPdfInk = false
+                    directPdfInkBanner = nil
+                    launchDirectPdfInk(
+                        pdfPath: manifest.pdfRelPath,
+                        notebookPath: manifest.notebookPath,
+                        title: manifest.title
+                    )
+                    return
+                }
+            } catch {
+                // Non-PDF or unreadable ink notebook falls back cleanly to Full WebView.
+            }
+            isOpeningDirectPdfInk = false
+            directPdfInkBanner = nil
+            guard !appLock.isLocked else { return }
+            let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
+                vaultID: vaultID,
+                notePath: notebookPath,
+                hostID: hostID
+            )
+            onOpenFullWebView(route)
+        }
+    }
+
+    private func launchDirectPdfInk(
+        pdfPath: String,
+        notebookPath: String?,
+        title: String?
+    ) {
+        guard !appLock.isLocked,
+              let originGuard = OriginGuard(allowedURLString: profile.urlString),
+              let hostVC = presenterViewController,
+              let request = NativeInkNotebookManifestParser.buildDirectPdfInkRequest(
+                  baseURLString: profile.urlString,
+                  vaultID: vaultID,
+                  hostID: hostID,
+                  pdfPath: pdfPath,
+                  notebookPath: notebookPath,
+                  title: title,
+                  originGuard: originGuard
+              ) else {
+            let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
+                vaultID: vaultID,
+                notePath: notebookPath ?? pdfPath,
+                hostID: hostID
+            )
+            onOpenFullWebView(route)
+            return
+        }
+
+        activeDirectPdfInkHandle?.cancelAndDismiss(notifyReason: .dismissed)
+        var topVC: UIViewController = hostVC
+        while let presented = topVC.presentedViewController {
+            topVC = presented
+        }
+        let lockedProvider: @MainActor () -> Bool = { [appLock] in appLock.isLocked }
+        activeDirectPdfInkHandle = NativePdfInkPresenter.present(
+            request: request,
+            originGuard: originGuard,
+            isLockedProvider: lockedProvider,
+            from: topVC
+        ) { result in
+            activeDirectPdfInkHandle = nil
+            guard !appLock.isLocked else { return }
+
+            if result.status == "done", !result.pages.isEmpty, let nbPath = notebookPath {
+                Task { @MainActor in
+                    let saved = await tier2Store.saveDirectPdfNotebookPages(
+                        profile: profile,
+                        vaultID: vaultID,
+                        hostID: hostID,
+                        notebookPath: nbPath,
+                        pages: result.pages
+                    )
+                    if saved > 0 {
+                        directPdfInkBanner = "Saved \(saved) annotated PDF page\(saved == 1 ? "" : "s")."
+                    }
+                }
+            }
+
+            if let action = result.action {
+                switch action.kind {
+                case .fastTranslate:
+                    if let selected = action.selectedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !selected.isEmpty {
+                        pdfTranslateInitialText = selected
+                        showingPdfTranslateSheet = true
+                    }
+                case .askAiRegion:
+                    let prompt = action.selectedText.map { "Page \(action.page) excerpt:\n> \($0)\n\n" }
+                        ?? "Ask about \(notebookPath ?? pdfPath) (page \(action.page)):\n"
+                    let sel = action.selectedText.map { NativeNoteSelectionContext(text: $0) }
+                    openVaultChatWithContext(prompt: prompt, selection: sel)
+                case .highlightAnnotate, .toolPicker:
+                    break
+                }
+            }
         }
     }
 
@@ -1370,8 +1744,15 @@ public struct NativeNotesBrowserView: View {
         }
     }
 
-    private func clearTransientBrowserState() {
+    private func clearTransientBrowserState(reason: NativePdfInkCancelReason = .dismissed) {
         notesStore.stopVaultEvents()
+        activeDirectPdfInkHandle?.cancelAndDismiss(notifyReason: reason)
+        activeDirectPdfInkHandle = nil
+        NativePdfInkPresenter.removeAllStagedFiles()
+        tier2Store.clearAll()
+        translateStore.clearAll()
+        vaultChatStore.clearAll()
+        vaultChatUsageStore.clearAll()
         expandedFolderPaths.removeAll()
         lastObservedActiveDocPath = nil
         showingReaderInSinglePane = false
@@ -1384,6 +1765,15 @@ public struct NativeNotesBrowserView: View {
         undoConflictRetryCount = 0
         showingQuickSwitcher = false
         showingGitSyncSheet = false
+        showingVaultHealthSheet = false
+        showingVaultSettingsSheet = false
+        showingVaultChatDrawer = false
+        vaultChatAttachedSelection = nil
+        vaultChatPrefillPrompt = nil
+        isOpeningDirectPdfInk = false
+        directPdfInkBanner = nil
+        showingPdfTranslateSheet = false
+        pdfTranslateInitialText = ""
     }
 
     private var emptyVaultState: some View {
@@ -1394,6 +1784,26 @@ public struct NativeNotesBrowserView: View {
                 onOpenFullWebView(currentWebRoute)
             }
         )
+    }
+}
+
+private struct NativeNotesPresenterBridge: UIViewControllerRepresentable {
+    let onResolve: (UIViewController) -> Void
+
+    func makeUIViewController(context: Context) -> UIViewController {
+        let controller = UIViewController()
+        controller.view.backgroundColor = .clear
+        controller.view.isUserInteractionEnabled = false
+        Task { @MainActor in
+            onResolve(controller)
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+        Task { @MainActor in
+            onResolve(uiViewController)
+        }
     }
 }
 #endif
