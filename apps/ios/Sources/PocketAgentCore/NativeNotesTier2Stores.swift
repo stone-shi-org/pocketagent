@@ -384,13 +384,15 @@ public final class NativeNotesTier2Store: ObservableObject {
         serverID: UUID,
         hostID: String?,
         vaultID: String,
-        pdfPath: String
+        pdfPath: String,
+        notebookPath: String? = nil
     ) -> NativePendingPdfUnsavedSession? {
         pendingPdfStore.session(
             serverID: serverID,
             hostID: hostID,
             vaultID: vaultID,
-            pdfPath: pdfPath
+            pdfPath: pdfPath,
+            notebookPath: notebookPath
         )
     }
 
@@ -1136,15 +1138,16 @@ public final class NativeNotesTier2Store: ObservableObject {
     /// Persists exported iPad PencilKit strokes AND/OR a Pencil Pro **Highlight → Annotate**
     /// action for a PDF-backed `.ink.md` notebook or standalone vault `.pdf`.
     ///
-    /// - Keeps pending unsaved sessions keyed per `(serverID, hostID, vaultID, pdfPath)`
-    ///   in the window-lived `pendingPdfStore`, so saving PDF B never clears PDF A, and
-    ///   failures occurring after leaving the Notes view remain recorded when returning.
-    /// - Always merges still-pending pages & highlight actions for this PDF with incoming
-    ///   edits before saving, removes ONLY pages/highlights that actually succeed, and
-    ///   retains failed pages/highlights for the next retry/reopen.
-    /// - Fetches each page's authoritative `version` (`baseVersion`), existing strokes, and
-    ///   preserved extras before saving; retries once on HTTP `409` after merging with the
-    ///   latest remote page; refuses to overwrite `state == "invalid"` pages.
+    /// - Keeps pending unsaved sessions keyed per `(serverID, hostID, vaultID, pdfPath, notebookPath)`
+    ///   in the window-lived `pendingPdfStore`, so saving PDF B never clears PDF A, two notebooks
+    ///   backed by the same PDF never cross-contaminate, and failures occurring after leaving the
+    ///   Notes view remain recorded when returning.
+    /// - Snapshots per-page revisions at save start and reconciles against that snapshot (never
+    ///   against the merged upload payload), so re-editing a pending page cleanly removes it on
+    ///   success or retains the newest edit on failure while still preserving genuine concurrent writes.
+    /// - When a standalone `.pdf` previously failed before its companion notebook existed (`notebookPath == nil`),
+    ///   adopts that unresolved standalone session once the verified companion resolves (only for
+    ///   standalone launches or `notebookPath == nil`, never into an unrelated notebook).
     @discardableResult
     public func saveDirectPdfSessionResult(
         profile: ServerProfile?,
@@ -1154,7 +1157,8 @@ public final class NativeNotesTier2Store: ObservableObject {
         notebookPath: String?,
         entries: [NativeVaultTreeEntry],
         pages: [NativePdfInkPageResult],
-        highlightAction: NativePdfInkActionPayload? = nil
+        highlightAction: NativePdfInkActionPayload? = nil,
+        adoptUnresolvedStandalone: Bool = false
     ) async -> NativeDirectPdfSaveReport {
         let actionableHighlight = (highlightAction?.kind == .highlightAnnotate) ? highlightAction : nil
         guard AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked: isEffectivelyLocked),
@@ -1171,25 +1175,54 @@ public final class NativeNotesTier2Store: ObservableObject {
             )
         }
 
-        let key = NativePendingPdfSessionKey(
+        let initialKey = NativePendingPdfSessionKey(
             serverID: profile.id,
             hostID: hostID,
             vaultID: vaultID,
-            pdfPath: pdfPath
+            pdfPath: pdfPath,
+            notebookPath: notebookPath
         )
-        let existingPending = pendingPdfStore.session(for: key)
-        let mergedPages = NativePendingPdfUnsavedSession.mergePages(
-            existing: existingPending?.unsavedPages ?? [],
+        let nilStandaloneKey = NativePendingPdfSessionKey(
+            serverID: profile.id,
+            hostID: hostID,
+            vaultID: vaultID,
+            pdfPath: pdfPath,
+            notebookPath: nil
+        )
+        let shouldAdoptNil = (initialKey.notebookPath == nil) || adoptUnresolvedStandalone
+
+        // Snapshot retained state AT SAVE START (before any network call) so reconciliation
+        // distinguishes our own re-edit from a genuine concurrent write while in flight.
+        let initialBaseline = pendingPdfStore.snapshot(for: initialKey)
+        let adoptedNilBaseline: NativePendingPdfSessionSnapshot? =
+            (shouldAdoptNil && initialKey != nilStandaloneKey && pendingPdfStore.session(for: nilStandaloneKey) != nil)
+            ? pendingPdfStore.snapshot(for: nilStandaloneKey)
+            : nil
+
+        var preMergedPages = Array(initialBaseline.pagesByNumber.values)
+        var preMergedHighlights = initialBaseline.highlightActions
+        if let nilSnap = adoptedNilBaseline {
+            preMergedPages = NativePendingPdfUnsavedSession.mergePages(
+                existing: preMergedPages,
+                incoming: Array(nilSnap.pagesByNumber.values)
+            )
+            preMergedHighlights = NativePendingPdfUnsavedSession.mergeHighlightActions(
+                existing: preMergedHighlights,
+                incoming: nilSnap.highlightActions
+            )
+        }
+        var mergedPages = NativePendingPdfUnsavedSession.mergePages(
+            existing: preMergedPages,
             incoming: pages
         )
-        let mergedHighlights = NativePendingPdfUnsavedSession.mergeHighlightActions(
-            existing: existingPending?.unsavedHighlightActions ?? [],
+        var mergedHighlights = NativePendingPdfUnsavedSession.mergeHighlightActions(
+            existing: preMergedHighlights,
             incoming: actionableHighlight.map { [$0] } ?? []
         )
 
         guard !mergedPages.isEmpty || !mergedHighlights.isEmpty else {
             return NativeDirectPdfSaveReport(
-                notebookPath: notebookPath ?? existingPending?.notebookPath,
+                notebookPath: initialKey.notebookPath,
                 createdCompanion: false,
                 savedPages: [],
                 failedPages: [],
@@ -1198,9 +1231,9 @@ public final class NativeNotesTier2Store: ObservableObject {
             )
         }
 
-        guard let startSecurityGen = pendingPdfStore.beginSaving(key: key) else {
+        guard let startSecurityGen = pendingPdfStore.beginSaving(key: initialKey) else {
             return NativeDirectPdfSaveReport(
-                notebookPath: notebookPath ?? existingPending?.notebookPath,
+                notebookPath: initialKey.notebookPath,
                 createdCompanion: false,
                 savedPages: [],
                 failedPages: mergedPages.map {
@@ -1210,13 +1243,14 @@ public final class NativeNotesTier2Store: ObservableObject {
                 highlightError: !mergedHighlights.isEmpty ? "Unlock PocketAgent to save annotation." : nil
             )
         }
+        var activeSavingKeys: [NativePendingPdfSessionKey] = [initialKey]
         defer {
-            pendingPdfStore.endSaving(key: key, securityGeneration: startSecurityGen)
+            for k in activeSavingKeys {
+                pendingPdfStore.endSaving(key: k, securityGeneration: startSecurityGen)
+            }
         }
 
-        let attemptedPagesByNumber = Dictionary(uniqueKeysWithValues: mergedPages.map { ($0.page, $0) })
-
-        var resolvedNotebookPath = notebookPath ?? existingPending?.notebookPath
+        var resolvedNotebookPath = initialKey.notebookPath
         var createdCompanion = false
         if resolvedNotebookPath == nil {
             do {
@@ -1224,7 +1258,7 @@ public final class NativeNotesTier2Store: ObservableObject {
                     profile: profile,
                     vaultID: vaultID,
                     hostID: hostID,
-                    pdfPath: key.pdfPath,
+                    pdfPath: initialKey.pdfPath,
                     entries: entries
                 )
                 guard !isEffectivelyLocked, pendingPdfStore.securityGeneration == startSecurityGen else {
@@ -1269,10 +1303,10 @@ public final class NativeNotesTier2Store: ObservableObject {
                 }
                 let failedHighlights = mergedHighlights.map { ($0, msg) }
                 pendingPdfStore.recordSaveOutcome(
-                    key: key,
-                    notebookPath: nil,
+                    key: initialKey,
+                    baseline: initialBaseline,
+                    adoptedNilBaseline: nil,
                     savedPages: [],
-                    attemptedPagesByNumber: attemptedPagesByNumber,
                     failedPages: failures,
                     savedHighlights: [],
                     failedHighlights: failedHighlights,
@@ -1298,6 +1332,41 @@ public final class NativeNotesTier2Store: ObservableObject {
                 savedHighlightAnnotation: false,
                 highlightError: nil
             )
+        }
+
+        let targetKey = NativePendingPdfSessionKey(
+            serverID: profile.id,
+            hostID: hostID,
+            vaultID: vaultID,
+            pdfPath: pdfPath,
+            notebookPath: targetNotebook
+        )
+        let targetBaseline: NativePendingPdfSessionSnapshot
+        let effectiveAdoptedNilBaseline: NativePendingPdfSessionSnapshot?
+        if targetKey == initialKey {
+            targetBaseline = initialBaseline
+            effectiveAdoptedNilBaseline = adoptedNilBaseline
+        } else {
+            // Standalone `nil` session resolved to `targetKey` (`targetNotebook`).
+            // Snapshot `targetKey` (in case it already had retained pages for that exact notebook)
+            // and merge so neither `targetKey`'s nor `nilStandaloneKey`'s pages are lost.
+            if pendingPdfStore.beginSaving(key: targetKey) != nil {
+                activeSavingKeys.append(targetKey)
+            }
+            targetBaseline = pendingPdfStore.snapshot(for: targetKey)
+            effectiveAdoptedNilBaseline = initialBaseline
+            if !targetBaseline.pagesByNumber.isEmpty {
+                mergedPages = NativePendingPdfUnsavedSession.mergePages(
+                    existing: Array(targetBaseline.pagesByNumber.values),
+                    incoming: mergedPages
+                )
+            }
+            if !targetBaseline.highlightActions.isEmpty {
+                mergedHighlights = NativePendingPdfUnsavedSession.mergeHighlightActions(
+                    existing: targetBaseline.highlightActions,
+                    incoming: mergedHighlights
+                )
+            }
         }
 
         var savedPages: [Int] = []
@@ -1419,10 +1488,10 @@ public final class NativeNotesTier2Store: ObservableObject {
         }
 
         pendingPdfStore.recordSaveOutcome(
-            key: key,
-            notebookPath: targetNotebook,
+            key: targetKey,
+            baseline: targetBaseline,
+            adoptedNilBaseline: effectiveAdoptedNilBaseline,
             savedPages: Set(savedPages),
-            attemptedPagesByNumber: attemptedPagesByNumber,
             failedPages: failedPages,
             savedHighlights: savedHighlights,
             failedHighlights: failedHighlights,
@@ -1458,7 +1527,8 @@ public final class NativeNotesTier2Store: ObservableObject {
             notebookPath: pending.notebookPath,
             entries: entries,
             pages: [],
-            highlightAction: nil
+            highlightAction: nil,
+            adoptUnresolvedStandalone: pending.notebookPath == nil
         )
     }
 
@@ -1476,12 +1546,16 @@ public struct NativePendingPdfSessionKey: Hashable, Equatable, Sendable {
     public let hostID: String?
     public let vaultID: String
     public let pdfPath: String
+    /// Normalized companion `.ink.md` path, or `nil` ONLY when a standalone `.pdf` save
+    /// failed before its companion notebook could be resolved/created.
+    public let notebookPath: String?
 
     public init(
         serverID: UUID,
         hostID: String?,
         vaultID: String,
-        pdfPath: String
+        pdfPath: String,
+        notebookPath: String? = nil
     ) {
         self.serverID = serverID
         let trimmedHost = hostID?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1489,6 +1563,34 @@ public struct NativePendingPdfSessionKey: Hashable, Equatable, Sendable {
         self.vaultID = vaultID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.pdfPath = NativeNotesPathPolicy.normalizeSafeVaultPath(pdfPath)
             ?? pdfPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawNotebook = notebookPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawNotebook.isEmpty {
+            self.notebookPath = NativeNotesPathPolicy.normalizeSafeVaultPath(rawNotebook) ?? rawNotebook
+        } else {
+            self.notebookPath = nil
+        }
+    }
+}
+
+public struct NativePendingPdfSessionSnapshot: Equatable, Sendable {
+    public let key: NativePendingPdfSessionKey
+    public let pagesByNumber: [Int: NativePdfInkPageResult]
+    public let pageRevisions: [Int: UInt64]
+    public let highlightActions: [NativePdfInkActionPayload]
+    public let discardGeneration: UInt64
+
+    public init(
+        key: NativePendingPdfSessionKey,
+        pagesByNumber: [Int: NativePdfInkPageResult],
+        pageRevisions: [Int: UInt64],
+        highlightActions: [NativePdfInkActionPayload],
+        discardGeneration: UInt64
+    ) {
+        self.key = key
+        self.pagesByNumber = pagesByNumber
+        self.pageRevisions = pageRevisions
+        self.highlightActions = highlightActions
+        self.discardGeneration = discardGeneration
     }
 }
 
@@ -1511,7 +1613,7 @@ public struct NativePendingPdfUnsavedSession: Identifiable, Equatable, Sendable 
     public var vaultID: String { key.vaultID }
     public var hostID: String? { key.hostID }
     public var pdfPath: String { key.pdfPath }
-    public let notebookPath: String?
+    public var notebookPath: String? { key.notebookPath }
     public let unsavedPages: [NativePdfInkPageResult]
     public let unsavedHighlightActions: [NativePdfInkActionPayload]
     public var unsavedHighlightAction: NativePdfInkActionPayload? { unsavedHighlightActions.first }
@@ -1520,14 +1622,12 @@ public struct NativePendingPdfUnsavedSession: Identifiable, Equatable, Sendable 
 
     public init(
         key: NativePendingPdfSessionKey,
-        notebookPath: String?,
         unsavedPages: [NativePdfInkPageResult],
         unsavedHighlightActions: [NativePdfInkActionPayload],
         errorSummary: String,
         updatedAt: Date = Date()
     ) {
         self.key = key
-        self.notebookPath = notebookPath
         self.unsavedPages = unsavedPages.sorted { $0.page < $1.page }
         self.unsavedHighlightActions = unsavedHighlightActions
         self.errorSummary = errorSummary
@@ -1569,7 +1669,7 @@ public struct NativePendingPdfUnsavedSession: Identifiable, Equatable, Sendable 
         )
     }
 
-    /// Merges previously-retained unsaved pages with newly exported pages for the same PDF,
+    /// Merges previously-retained unsaved pages with newly exported pages for the same notebook,
     /// preserving untouched pending pages and merging same-page edits conservatively.
     public static func mergePages(
         existing: [NativePdfInkPageResult],
@@ -1611,7 +1711,8 @@ public struct NativePendingPdfUnsavedSession: Identifiable, Equatable, Sendable 
 }
 
 /// Strictly memory-only window-lived store retaining unsaved direct iPad PDF ink pages
-/// and Pencil Pro **Highlight → Annotate** actions keyed by `(serverID, hostID, vaultID, pdfPath)`.
+/// and Pencil Pro **Highlight → Annotate** actions keyed by
+/// `(serverID, hostID, vaultID, pdfPath, notebookPath)`.
 ///
 /// Owned by `MacSessionTabStore` (mirroring `NativePromptQueueStore`) so retained unsaved
 /// ink and in-flight failures survive `NativeNotesBrowserView` destruction/recreation when
@@ -1625,6 +1726,10 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
 
     public private(set) var securityGeneration: UInt64 = 0
     public var onUnauthorized: (@MainActor () -> Void)?
+
+    private var nextPageRevision: UInt64 = 0
+    private var pageRevisionsByKey: [NativePendingPdfSessionKey: [Int: UInt64]] = [:]
+    private var discardGenerationByKey: [NativePendingPdfSessionKey: UInt64] = [:]
 
     public init() {}
 
@@ -1642,7 +1747,10 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
             if lhs.updatedAt != rhs.updatedAt {
                 return lhs.updatedAt > rhs.updatedAt
             }
-            return lhs.pdfPath < rhs.pdfPath
+            if lhs.pdfPath != rhs.pdfPath {
+                return lhs.pdfPath < rhs.pdfPath
+            }
+            return (lhs.notebookPath ?? "") < (rhs.notebookPath ?? "")
         }
     }
 
@@ -1668,15 +1776,98 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
         serverID: UUID,
         hostID: String?,
         vaultID: String,
-        pdfPath: String
+        pdfPath: String,
+        notebookPath: String? = nil
     ) -> NativePendingPdfUnsavedSession? {
         let key = NativePendingPdfSessionKey(
             serverID: serverID,
             hostID: hostID,
             vaultID: vaultID,
-            pdfPath: pdfPath
+            pdfPath: pdfPath,
+            notebookPath: notebookPath
         )
         return session(for: key)
+    }
+
+    /// Returns merged reopen seed pages for opening a PDF target:
+    /// - For an explicit `.ink.md` notebook (`adoptUnresolvedStandalone == false`), ONLY
+    ///   returns seeds from that exact `notebookPath` (never from another notebook backed by
+    ///   the same PDF and never from an unresolved standalone `nil` session).
+    /// - For a standalone `.pdf` launch (`adoptUnresolvedStandalone == true`), returns seeds
+    ///   from `notebookPath` (if resolved) plus any unresolved standalone (`notebookPath == nil`)
+    ///   session for that PDF, never crossing into any other notebook.
+    public func seedPagesForOpen(
+        serverID: UUID,
+        hostID: String?,
+        vaultID: String,
+        pdfPath: String,
+        notebookPath: String?,
+        adoptUnresolvedStandalone: Bool
+    ) -> [NativePdfInkPageSeed] {
+        guard !isLocked else { return [] }
+        let exactKey = NativePendingPdfSessionKey(
+            serverID: serverID,
+            hostID: hostID,
+            vaultID: vaultID,
+            pdfPath: pdfPath,
+            notebookPath: notebookPath
+        )
+        var pages = sessionsByKey[exactKey]?.unsavedPages ?? []
+        if adoptUnresolvedStandalone && exactKey.notebookPath != nil {
+            let nilKey = NativePendingPdfSessionKey(
+                serverID: serverID,
+                hostID: hostID,
+                vaultID: vaultID,
+                pdfPath: pdfPath,
+                notebookPath: nil
+            )
+            if let nilSession = sessionsByKey[nilKey] {
+                pages = NativePendingPdfUnsavedSession.mergePages(
+                    existing: pages,
+                    incoming: nilSession.unsavedPages
+                )
+            }
+        }
+        return pages.map {
+            NativePdfInkPageSeed(
+                page: $0.page,
+                widthPt: $0.widthPt,
+                heightPt: $0.heightPt,
+                strokes: $0.strokes
+            )
+        }
+    }
+
+    public func hasPendingSessionForOpen(
+        serverID: UUID,
+        hostID: String?,
+        vaultID: String,
+        pdfPath: String,
+        notebookPath: String?,
+        adoptUnresolvedStandalone: Bool
+    ) -> Bool {
+        guard !isLocked else { return false }
+        let exactKey = NativePendingPdfSessionKey(
+            serverID: serverID,
+            hostID: hostID,
+            vaultID: vaultID,
+            pdfPath: pdfPath,
+            notebookPath: notebookPath
+        )
+        if sessionsByKey[exactKey] != nil {
+            return true
+        }
+        if adoptUnresolvedStandalone && exactKey.notebookPath != nil {
+            let nilKey = NativePendingPdfSessionKey(
+                serverID: serverID,
+                hostID: hostID,
+                vaultID: vaultID,
+                pdfPath: pdfPath,
+                notebookPath: nil
+            )
+            return sessionsByKey[nilKey] != nil
+        }
+        return false
     }
 
     public func sessions(
@@ -1692,6 +1883,28 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
         }
     }
 
+    public func snapshot(for key: NativePendingPdfSessionKey) -> NativePendingPdfSessionSnapshot {
+        guard !isLocked else {
+            return NativePendingPdfSessionSnapshot(
+                key: key,
+                pagesByNumber: [:],
+                pageRevisions: [:],
+                highlightActions: [],
+                discardGeneration: discardGenerationByKey[key] ?? 0
+            )
+        }
+        let existing = sessionsByKey[key]
+        let pages = Dictionary(uniqueKeysWithValues: (existing?.unsavedPages ?? []).map { ($0.page, $0) })
+        let revs = pageRevisionsByKey[key] ?? [:]
+        return NativePendingPdfSessionSnapshot(
+            key: key,
+            pagesByNumber: pages,
+            pageRevisions: revs,
+            highlightActions: existing?.unsavedHighlightActions ?? [],
+            discardGeneration: discardGenerationByKey[key] ?? 0
+        )
+    }
+
     public func beginSaving(key: NativePendingPdfSessionKey) -> UInt64? {
         guard !isLocked else { return nil }
         savingKeys.insert(key)
@@ -1705,9 +1918,9 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
 
     public func recordSaveOutcome(
         key: NativePendingPdfSessionKey,
-        notebookPath: String?,
+        baseline: NativePendingPdfSessionSnapshot,
+        adoptedNilBaseline: NativePendingPdfSessionSnapshot? = nil,
         savedPages: Set<Int>,
-        attemptedPagesByNumber: [Int: NativePdfInkPageResult],
         failedPages: [NativeDirectPdfPageFailure],
         savedHighlights: [NativePdfInkActionPayload],
         failedHighlights: [(action: NativePdfInkActionPayload, message: String)],
@@ -1715,33 +1928,49 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
     ) {
         guard !isLocked, securityGeneration == startSecurityGen else { return }
 
-        let current = sessionsByKey[key]
+        let currentDiscardGen = discardGenerationByKey[key] ?? 0
+        let wasDiscardedDuringSave = currentDiscardGen != baseline.discardGeneration
 
+        if let nilSnap = adoptedNilBaseline, nilSnap.key != key {
+            reconcileAdoptedNilKey(nilSnap: nilSnap)
+        }
+
+        guard !wasDiscardedDuringSave else { return }
+
+        let current = sessionsByKey[key]
         var pageMap: [Int: NativePdfInkPageResult] = [:]
         if let current {
             for p in current.unsavedPages {
                 pageMap[p.page] = p
             }
         }
+        var revMap: [Int: UInt64] = pageRevisionsByKey[key] ?? [:]
+
+        // Compare current store revision against `baseline.pageRevisions` (NOT against the
+        // merged upload payload!) so re-editing a pending page is never mistaken for a
+        // concurrent write:
+        // - Unchanged since save start (`revMap[page] == baseline.pageRevisions[page]`):
+        //   remove on success; store `failure.pageResult` (newest edit) on failure.
+        // - Changed concurrently while save was in flight: preserve the concurrent newer edit.
         for savedPageNum in savedPages {
-            if let existing = pageMap[savedPageNum],
-               let attempted = attemptedPagesByNumber[savedPageNum],
-               existing != attempted {
-                continue
+            if revMap[savedPageNum] == baseline.pageRevisions[savedPageNum] {
+                pageMap.removeValue(forKey: savedPageNum)
+                revMap.removeValue(forKey: savedPageNum)
             }
-            pageMap.removeValue(forKey: savedPageNum)
         }
         for failure in failedPages {
-            if let existing = pageMap[failure.page],
-               let attempted = attemptedPagesByNumber[failure.page],
-               existing != attempted {
+            if revMap[failure.page] == baseline.pageRevisions[failure.page] {
+                pageMap[failure.page] = failure.pageResult
+            } else if let concurrentNewer = pageMap[failure.page] {
                 pageMap[failure.page] = NativePendingPdfUnsavedSession.mergePageResult(
                     existing: failure.pageResult,
-                    incoming: existing
+                    incoming: concurrentNewer
                 )
             } else {
                 pageMap[failure.page] = failure.pageResult
             }
+            nextPageRevision &+= 1
+            revMap[failure.page] = nextPageRevision
         }
 
         var remainingHighlights = current?.unsavedHighlightActions ?? []
@@ -1759,6 +1988,7 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
         let remainingPages = pageMap.values.sorted { $0.page < $1.page }
         if remainingPages.isEmpty && remainingHighlights.isEmpty {
             sessionsByKey.removeValue(forKey: key)
+            pageRevisionsByKey.removeValue(forKey: key)
             return
         }
 
@@ -1779,9 +2009,9 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
             ? (current?.errorSummary ?? "Unsaved PDF annotations remain.")
             : parts.joined(separator: " ")
 
+        pageRevisionsByKey[key] = revMap
         sessionsByKey[key] = NativePendingPdfUnsavedSession(
             key: key,
-            notebookPath: notebookPath ?? current?.notebookPath,
             unsavedPages: remainingPages,
             unsavedHighlightActions: remainingHighlights,
             errorSummary: summary,
@@ -1789,8 +2019,43 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
         )
     }
 
+    private func reconcileAdoptedNilKey(nilSnap: NativePendingPdfSessionSnapshot) {
+        let nilKey = nilSnap.key
+        guard let currentNil = sessionsByKey[nilKey] else { return }
+        var nilPageMap = Dictionary(uniqueKeysWithValues: currentNil.unsavedPages.map { ($0.page, $0) })
+        var nilRevMap = pageRevisionsByKey[nilKey] ?? [:]
+        for (pageNum, baseRev) in nilSnap.pageRevisions {
+            if nilRevMap[pageNum] == baseRev {
+                nilPageMap.removeValue(forKey: pageNum)
+                nilRevMap.removeValue(forKey: pageNum)
+            }
+        }
+        var nilHighlights = currentNil.unsavedHighlightActions
+        for adopted in nilSnap.highlightActions {
+            if let idx = nilHighlights.firstIndex(of: adopted) {
+                nilHighlights.remove(at: idx)
+            }
+        }
+        let remaining = nilPageMap.values.sorted { $0.page < $1.page }
+        if remaining.isEmpty && nilHighlights.isEmpty {
+            sessionsByKey.removeValue(forKey: nilKey)
+            pageRevisionsByKey.removeValue(forKey: nilKey)
+        } else {
+            pageRevisionsByKey[nilKey] = nilRevMap
+            sessionsByKey[nilKey] = NativePendingPdfUnsavedSession(
+                key: nilKey,
+                unsavedPages: remaining,
+                unsavedHighlightActions: nilHighlights,
+                errorSummary: currentNil.errorSummary,
+                updatedAt: Date()
+            )
+        }
+    }
+
     public func discard(key: NativePendingPdfSessionKey) {
         sessionsByKey.removeValue(forKey: key)
+        pageRevisionsByKey.removeValue(forKey: key)
+        discardGenerationByKey[key, default: 0] &+= 1
     }
 
     // MARK: - Fail-Closed Security Boundaries
@@ -1828,6 +2093,8 @@ public final class NativePendingPdfInkSessionStore: ObservableObject {
         securityGeneration &+= 1
         sessionsByKey.removeAll()
         savingKeys.removeAll()
+        pageRevisionsByKey.removeAll()
+        discardGenerationByKey.removeAll()
     }
 
     private func normalizeHostID(_ hostID: String?) -> String? {

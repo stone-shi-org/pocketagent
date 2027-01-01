@@ -1384,13 +1384,13 @@ public struct NativeNotesBrowserView: View {
 
     private func pendingUnsavedPdfBanner(_ pending: NativePendingPdfUnsavedSession) -> some View {
         let isSavingThisPdf = pendingPdfInkStore.isSaving(key: pending.key)
-        let pdfFileName = URL(fileURLWithPath: pending.pdfPath).lastPathComponent
+        let targetDisplayName = URL(fileURLWithPath: pending.notebookPath ?? pending.pdfPath).lastPathComponent
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(PocketTheme.warn)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(pdfFileName)
+                    Text(targetDisplayName)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(PocketTheme.text)
                         .lineLimit(1)
@@ -1433,7 +1433,8 @@ public struct NativeNotesBrowserView: View {
                             pdfPath: pending.pdfPath,
                             notebookPath: pending.notebookPath,
                             title: nil,
-                            seedPages: pending.seedPagesForReopen
+                            seedPages: pending.seedPagesForReopen,
+                            adoptUnresolvedStandalone: pending.notebookPath == nil
                         )
                     } label: {
                         Text("Reopen PDF")
@@ -1551,17 +1552,20 @@ public struct NativeNotesBrowserView: View {
             isOpeningDirectPdfInk = false
             directPdfInkBanner = nil
             guard !appLock.isLocked else { return }
-            let pending = pendingPdfInkStore.session(
+            let seedPages = pendingPdfInkStore.seedPagesForOpen(
                 serverID: profile.id,
                 hostID: hostID,
                 vaultID: vaultID,
-                pdfPath: pdfPath
+                pdfPath: pdfPath,
+                notebookPath: lookup.verifiedNotebookPath,
+                adoptUnresolvedStandalone: true
             )
             launchDirectPdfInk(
                 pdfPath: pdfPath,
-                notebookPath: lookup.verifiedNotebookPath ?? pending?.notebookPath,
+                notebookPath: lookup.verifiedNotebookPath,
                 title: nil,
-                seedPages: pending?.seedPagesForReopen ?? []
+                seedPages: seedPages,
+                adoptUnresolvedStandalone: true
             )
         }
     }
@@ -1591,17 +1595,20 @@ public struct NativeNotesBrowserView: View {
                 ) {
                     isOpeningDirectPdfInk = false
                     directPdfInkBanner = nil
-                    let pending = pendingPdfInkStore.session(
+                    let seedPages = pendingPdfInkStore.seedPagesForOpen(
                         serverID: profile.id,
                         hostID: hostID,
                         vaultID: vaultID,
-                        pdfPath: manifest.pdfRelPath
+                        pdfPath: manifest.pdfRelPath,
+                        notebookPath: manifest.notebookPath,
+                        adoptUnresolvedStandalone: false
                     )
                     launchDirectPdfInk(
                         pdfPath: manifest.pdfRelPath,
                         notebookPath: manifest.notebookPath,
                         title: manifest.title,
-                        seedPages: pending?.seedPagesForReopen ?? []
+                        seedPages: seedPages,
+                        adoptUnresolvedStandalone: false
                     )
                     return
                 }
@@ -1624,7 +1631,8 @@ public struct NativeNotesBrowserView: View {
         pdfPath: String,
         notebookPath: String?,
         title: String?,
-        seedPages: [NativePdfInkPageSeed] = []
+        seedPages: [NativePdfInkPageSeed] = [],
+        adoptUnresolvedStandalone: Bool = false
     ) {
         guard !appLock.isLocked,
               let originGuard = OriginGuard(allowedURLString: profile.urlString),
@@ -1664,13 +1672,15 @@ public struct NativeNotesBrowserView: View {
             guard !appLock.isLocked else { return }
 
             let highlightAction = (result.action?.kind == .highlightAnnotate) ? result.action : nil
-            let hasPendingForPdf = pendingPdfInkStore.session(
+            let hasPendingForTarget = pendingPdfInkStore.hasPendingSessionForOpen(
                 serverID: profile.id,
                 hostID: hostID,
                 vaultID: vaultID,
-                pdfPath: pdfPath
-            ) != nil
-            if result.status == "done" && (!result.pages.isEmpty || highlightAction != nil || hasPendingForPdf) {
+                pdfPath: pdfPath,
+                notebookPath: notebookPath,
+                adoptUnresolvedStandalone: adoptUnresolvedStandalone
+            )
+            if result.status == "done" && (!result.pages.isEmpty || highlightAction != nil || hasPendingForTarget) {
                 directPdfInkBanner = "Saving PDF annotations…"
                 let saveTier2Store = tier2Store
                 let saveProfile = profile
@@ -1686,7 +1696,8 @@ public struct NativeNotesBrowserView: View {
                         notebookPath: notebookPath,
                         entries: saveEntries,
                         pages: result.pages,
-                        highlightAction: highlightAction
+                        highlightAction: highlightAction,
+                        adoptUnresolvedStandalone: adoptUnresolvedStandalone
                     )
                     handleDirectPdfSaveReport(report)
                 }
