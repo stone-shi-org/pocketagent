@@ -11,9 +11,11 @@ import android.view.WindowManager
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.appcompat.app.AppCompatActivity
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -24,14 +26,19 @@ import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.DeepLinkAction
 import com.shifamily.pocketagent.core.DeepLinkRouter
 import com.shifamily.pocketagent.core.DeferredUnlockEvent
+import com.shifamily.pocketagent.core.DesktopChromePolicy
+import com.shifamily.pocketagent.core.DisplayEnvironmentKind
 import com.shifamily.pocketagent.core.HomeQuickAction
 import com.shifamily.pocketagent.core.NativeNotificationKind
 import com.shifamily.pocketagent.core.NativePushRoutingPayload
 import com.shifamily.pocketagent.core.PocketAgentDeepLink
+import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.WindowTitlePayload
 import com.shifamily.pocketagent.input.HardwareKeyRouter
 import com.shifamily.pocketagent.notifications.LocalNotificationManager
 import com.shifamily.pocketagent.shortcuts.AppShortcutsManager
+import com.shifamily.pocketagent.ui.layout.rememberDeviceLayoutProfile
+import com.shifamily.pocketagent.ui.layout.rememberExternalDisplayMetrics
 import com.shifamily.pocketagent.ui.screens.RootShellScreen
 import com.shifamily.pocketagent.ui.screens.ShellActivityHooks
 import com.shifamily.pocketagent.ui.theme.PocketAgentTheme
@@ -113,7 +120,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContent {
-            PocketAgentTheme {
+            val layoutProfile = rememberDeviceLayoutProfile()
+            val externalMetrics = rememberExternalDisplayMetrics(layoutProfile)
+            val desktopChromeMode = remember(layoutProfile, externalMetrics) {
+                DesktopChromePolicy.resolveChromeMode(layoutProfile, externalMetrics)
+            }
+            val isDesktopOrFreeform = externalMetrics.environment ==
+                DisplayEnvironmentKind.EXTERNAL_OR_DESKTOP_DISPLAY
+            val useAdaptiveDarkTheme = isSystemInDarkTheme() &&
+                TabletWideLayoutPolicy.supportsAdaptiveDarkTheme(
+                    layoutProfile = layoutProfile,
+                    desktopChromeMode = desktopChromeMode,
+                    isDesktopOrFreeform = isDesktopOrFreeform,
+                )
+            PocketAgentTheme(darkTheme = useAdaptiveDarkTheme) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -176,6 +196,7 @@ class MainActivity : AppCompatActivity() {
                     nativeUsageStore = app.nativeUsageStore,
                     workspaceInspectorRegistry = app.workspaceInspectorRegistry,
                     nativeWorktreeManagerStore = app.nativeWorktreeManagerStore,
+                    tabletChatScrollMemory = app.tabletChatScrollMemory,
                     pdfAnnotationService = app.pdfAnnotationService,
                     pdfAnnotationStoreRegistry = app.pdfAnnotationStoreRegistry,
                     onDeviceSummaryManager = app.onDeviceSummaryManager,

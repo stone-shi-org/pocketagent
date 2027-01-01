@@ -115,6 +115,7 @@ import com.shifamily.pocketagent.core.StudyCardRating
 import com.shifamily.pocketagent.core.StudyFlashcard
 import com.shifamily.pocketagent.core.StudyLearningStatusSnapshot
 import com.shifamily.pocketagent.core.StudyMasterySyncOutcome
+import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -518,6 +519,10 @@ class PocketAgentLogoutWipeTest {
         globalSearchStore.setAgentFilter(NativeGlobalSearchAgentFilter.CLAUDE)
         globalSearchStore.setDateWindow(NativeGlobalSearchDateWindow.DAYS_7)
 
+        val chatScrollMemory = TabletChatScrollMemory()
+        chatScrollMemory.save("coding:s-secret", firstVisibleItemIndex = 12, firstVisibleItemScrollOffset = 48)
+        assertEquals(1, chatScrollMemory.count)
+
         val notesTreePrefs = NativeNotesTreePreferences(InMemoryNativeNotesTreePreferenceStore())
         notesTreePrefs.setExpandedFolderPaths(setOf("secret-dir"), profile.id, null, "v1", isLocked = false)
         notesTreePrefs.setLastOpenedNotePath("secret-dir/secret.md", profile.id, null, "v1", isLocked = false)
@@ -580,8 +585,12 @@ class PocketAgentLogoutWipeTest {
             nativeUsageStore = usageStore,
             workspaceInspectorRegistry = workspaceInspectorRegistry,
             nativeWorktreeManagerStore = worktreeStore,
+            tabletChatScrollMemory = chatScrollMemory,
             onDeviceSummaryManager = null,
         )
+
+        assertEquals(0, chatScrollMemory.count)
+        assertNull(chatScrollMemory.position("coding:s-secret"))
 
         assertFalse(notesStore.currentState.isAuthenticated)
         assertNull(notesStore.currentState.activeDocument)

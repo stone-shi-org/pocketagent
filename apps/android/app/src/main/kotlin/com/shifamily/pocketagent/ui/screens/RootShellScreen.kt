@@ -18,6 +18,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -252,6 +253,8 @@ import com.shifamily.pocketagent.core.SessionDiffApiClient
 import com.shifamily.pocketagent.core.SessionRouteExtractor
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
 import com.shifamily.pocketagent.core.SpokenCuePolicy
+import com.shifamily.pocketagent.core.TabletChatScrollMemory
+import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.TerminalPinchEligibilityPolicy
 import com.shifamily.pocketagent.core.TerminalTrackpadEligibilityPolicy
@@ -713,6 +716,7 @@ fun RootShellScreen(
             initialLocked = appLockManager.isLocked,
         )
     },
+    tabletChatScrollMemory: TabletChatScrollMemory = remember { TabletChatScrollMemory() },
     onDeviceSummaryManager: OnDeviceSummaryManager? = null,
     isInPictureInPictureMode: Boolean = false,
     lastRouteStore: LastRouteStore,
@@ -809,6 +813,7 @@ fun RootShellScreen(
     val activeDiffViewerRequestState = remember { mutableStateOf<DiffViewerOpenRequest?>(null) }
     var activeDiffViewerRequest by activeDiffViewerRequestState
     val codeOpsState = remember { RootShellCodeOpsState() }
+    val chatScrollMemory = tabletChatScrollMemory
     val activeFlashcardStudyRequestState = remember { mutableStateOf<FlashcardStudyRequest?>(null) }
     var activeFlashcardStudyRequest by activeFlashcardStudyRequestState
     val activeRouteHandoffPayloadState = remember { mutableStateOf<RouteHandoffQRPayload?>(null) }
@@ -2150,10 +2155,12 @@ fun RootShellScreen(
                                 nativeUsageStore = nativeUsageStore,
                                 workspaceInspectorRegistry = workspaceInspectorRegistry,
                                 nativeWorktreeManagerStore = nativeWorktreeManagerStore,
+                                tabletChatScrollMemory = chatScrollMemory,
                                 onDeviceSummaryManager = onDeviceSummaryManager,
                             )
                             activeDiffViewerRequest = null
                             codeOpsState.clearAll()
+                            chatScrollMemory.clearAll()
                             activeFlashcardStudyRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false
@@ -2908,6 +2915,7 @@ fun RootShellScreen(
             }
             activeDiffViewerRequest = null
             codeOpsState.clearAll()
+            chatScrollMemory.clearAll()
             pdfAnnotationStoreRegistry.handleServerSwitched()
             activeFlashcardStudyRequest = null
             activeRouteHandoffPayload = null
@@ -3074,6 +3082,7 @@ fun RootShellScreen(
             showingMacroEditor = false
             isTrackpadEnabled = false
             diffViewerStoreRegistry.setLocked(true)
+            chatScrollMemory.clearAll()
             fastPathRouter.setLocked(true)
             nativeHomeStore.setLocked(true)
             nativeChatStore.setLocked(true)
@@ -3205,6 +3214,34 @@ fun RootShellScreen(
         onProgressChange = { predictiveBackProgress = it },
     )
 
+    val isDesktopOrFreeform = externalDisplayMetrics.environment ==
+        com.shifamily.pocketagent.core.DisplayEnvironmentKind.EXTERNAL_OR_DESKTOP_DISPLAY
+    val useAdaptiveDarkTheme = isSystemInDarkTheme() &&
+        TabletWideLayoutPolicy.supportsAdaptiveDarkTheme(
+            layoutProfile = layoutProfile,
+            desktopChromeMode = desktopChromeMode,
+            isDesktopOrFreeform = isDesktopOrFreeform,
+        )
+    val usesWideTabletLayout = remember(
+        layoutProfile,
+        desktopChromeMode,
+        isDesktopOrFreeform,
+        fastPathState.isFastPathEnabled,
+        activeProfile,
+        appLockState.isLocked,
+        fastPathState.activeSurface,
+    ) {
+        TabletWideLayoutPolicy.usesWideTabletLayout(
+            layoutProfile = layoutProfile,
+            desktopChromeMode = desktopChromeMode,
+            isDesktopOrFreeform = isDesktopOrFreeform,
+            isFastPathEnabled = fastPathState.isFastPathEnabled,
+            hasActiveProfile = activeProfile != null,
+            isLocked = appLockState.isLocked,
+            activeSurface = fastPathState.activeSurface,
+        )
+    }
+
     val effectiveSurface = remember(
         activeProfile,
         appLockState.isLocked,
@@ -3213,6 +3250,8 @@ fun RootShellScreen(
         chromeStore.isVoiceModePresented,
         fastPathState,
         layoutProfile,
+        useAdaptiveDarkTheme,
+        usesWideTabletLayout,
     ) {
         if (chromeStore.isVoiceModePresented && !appLockState.isLocked) {
             ThemeSurfacePayload(
@@ -3220,18 +3259,24 @@ fun RootShellScreen(
                 backgroundHex = "#0a0f1c",
                 rgb = ThemeSurfaceRgb(10, 15, 28),
             )
-        } else if (isNativeTerminalFullScreen(fastPathState, layoutProfile)) {
+        } else if (isNativeTerminalFullScreen(fastPathState, layoutProfile) && !usesWideTabletLayout) {
             ThemeSurfacePayload.DEFAULT_TERMINAL
-        } else if (fastPathState.shouldShowNativeSurface) {
-            ThemeSurfacePayload(
-                surface = NativeThemeSurfaceKind.LIGHT,
-                backgroundHex = "#ffffff",
-                rgb = ThemeSurfaceRgb(255, 255, 255),
-            )
+        } else if (fastPathState.shouldShowNativeSurface || usesWideTabletLayout) {
+            if (useAdaptiveDarkTheme) {
+                ThemeSurfacePayload.DEFAULT_DARK
+            } else {
+                ThemeSurfacePayload.DEFAULT_LIGHT
+            }
+        } else if (appLockState.isLocked || activeProfile == null) {
+            if (useAdaptiveDarkTheme) {
+                ThemeSurfacePayload.DEFAULT_DARK
+            } else {
+                ThemeSurfacePayload.DEFAULT_LIGHT
+            }
         } else {
             ShellSurfacePolicy.effectiveThemeSurface(
-                hasActiveProfile = activeProfile != null,
-                isLocked = appLockState.isLocked,
+                hasActiveProfile = true,
+                isLocked = false,
                 hasLoadError = shellState.loadError != null,
                 requested = shellState.themeSurface,
             )
@@ -3303,6 +3348,7 @@ fun RootShellScreen(
         nativeUsageStore,
         workspaceInspectorRegistry,
         nativeWorktreeManagerStore,
+        chatScrollMemory,
         terminalMacroStore,
         keepAwakeManager,
         toastPresenter,
@@ -3358,6 +3404,7 @@ fun RootShellScreen(
             nativeUsageStore = nativeUsageStore,
             workspaceInspectorRegistry = workspaceInspectorRegistry,
             nativeWorktreeManagerStore = nativeWorktreeManagerStore,
+            chatScrollMemory = chatScrollMemory,
             terminalMacroStore = terminalMacroStore,
             keepAwakeManager = keepAwakeManager,
             toastPresenter = toastPresenter,
@@ -3431,6 +3478,7 @@ fun RootShellScreen(
         latestLayoutProfile = latestLayoutProfile,
         externalDisplayMetrics = externalDisplayMetrics,
         desktopChromeMode = desktopChromeMode,
+        usesWideTabletLayout = usesWideTabletLayout,
         effectiveSurface = effectiveSurface,
         backgroundColor = backgroundColor,
         postureLabel = postureLabel,

@@ -155,6 +155,9 @@ fun NativeNotesBrowserScreen(
     onOpenPdfAnnotator: ((PdfAnnotatorOpenRequest) -> Unit)? = null,
     onAskVaultAI: ((vaultId: String, promptText: String, hostId: String?) -> Unit)? = null,
     onResumeDraftTarget: ((vaultId: String, vaultName: String, hostId: String?, notePath: String) -> Unit)? = null,
+    embeddedInWideShell: Boolean = false,
+    toggleTreeSidebarToken: Int = 0,
+    refreshToken: Int = 0,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -680,6 +683,24 @@ fun NativeNotesBrowserScreen(
         FastPathRouteBuilder.notesVaultHash(vaultId = vaultId, hostId = hostId)
     }
 
+    LaunchedEffect(toggleTreeSidebarToken) {
+        if (toggleTreeSidebarToken > 0 && !isLocked) {
+            toggleTreeSidebar()
+        }
+    }
+
+    LaunchedEffect(refreshToken) {
+        if (refreshToken > 0 && !isLocked) {
+            notesStore.openVault(
+                profile = profile,
+                vaultId = vaultId,
+                vaultName = vaultName,
+                hostId = hostId,
+                isOnline = isOnline,
+            )
+        }
+    }
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
@@ -789,6 +810,7 @@ fun NativeNotesBrowserScreen(
                     selectedPath = activeDoc?.path,
                     showBackButton = showBackButton,
                     showCollapseSidebarButton = isDualPane,
+                    embeddedInWideShell = embeddedInWideShell,
                     isLocked = isLocked,
                     showBottomQuickAppend = !isDualPane || activeDoc == null,
                     audioFocusManager = audioFocusManager,
@@ -1091,6 +1113,7 @@ private fun NotesTreeSidebarPane(
     selectedPath: String?,
     showBackButton: Boolean,
     showCollapseSidebarButton: Boolean = false,
+    embeddedInWideShell: Boolean = false,
     isLocked: Boolean,
     showBottomQuickAppend: Boolean,
     audioFocusManager: AudioFocusManager?,
@@ -1133,100 +1156,102 @@ private fun NotesTreeSidebarPane(
             .background(LocalPocketColors.current.Elevated)
             .testTag("notesBrowser.treePane"),
     ) {
-        // ---- Header ----
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .background(LocalPocketColors.current.Background)
-                .padding(horizontal = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            if (showBackButton && onBack != null) {
-                IconButton(
-                    onClick = onBack,
-                    modifier = Modifier.testTag("notesBrowser.backButton"),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Back to Home",
-                        tint = LocalPocketColors.current.Text,
-                    )
-                }
-            }
-            if (showCollapseSidebarButton && onToggleSidebar != null) {
-                IconButton(
-                    onClick = onToggleSidebar,
-                    modifier = Modifier.testTag("notesBrowser.toggleSidebarButton"),
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.MenuOpen,
-                        contentDescription = "Hide folder tree",
-                        tint = LocalPocketColors.current.Text,
-                    )
-                }
-            }
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.MenuBook,
-                contentDescription = null,
-                tint = LocalPocketColors.current.Accent,
-                modifier = Modifier.padding(start = 4.dp).size(18.dp),
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = vaultName,
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = LocalPocketColors.current.Text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (onOpenImportTriage != null) {
-                IconButton(
-                    onClick = onOpenImportTriage,
-                    modifier = Modifier.testTag("notesBrowser.importTriageButton"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Inbox,
-                        contentDescription = "Import Triage Queue",
-                        tint = LocalPocketColors.current.Text,
-                    )
-                }
-            }
-            IconButton(
-                onClick = onStartFlashcardStudy,
-                modifier = Modifier.testTag("notesBrowser.studyButton"),
+        // ---- Header (hidden inside wide tablet shell unified toolbar) ----
+        if (!embeddedInWideShell) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .background(LocalPocketColors.current.Background)
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
             ) {
+                if (showBackButton && onBack != null) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.testTag("notesBrowser.backButton"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back to Home",
+                            tint = LocalPocketColors.current.Text,
+                        )
+                    }
+                }
+                if (showCollapseSidebarButton && onToggleSidebar != null) {
+                    IconButton(
+                        onClick = onToggleSidebar,
+                        modifier = Modifier.testTag("notesBrowser.toggleSidebarButton"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.MenuOpen,
+                            contentDescription = "Hide folder tree",
+                            tint = LocalPocketColors.current.Text,
+                        )
+                    }
+                }
                 Icon(
-                    imageVector = Icons.Rounded.Style,
-                    contentDescription = "Flashcard Study Mode",
+                    imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                    contentDescription = null,
                     tint = LocalPocketColors.current.Accent,
+                    modifier = Modifier.padding(start = 4.dp).size(18.dp),
                 )
-            }
-            IconButton(
-                onClick = onOpenFullWeb,
-                modifier = Modifier.testTag("notesBrowser.openFullWebButton"),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.EditNote,
-                    contentDescription = "Open Full Editor / Ink",
-                    tint = LocalPocketColors.current.Text,
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = vaultName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = LocalPocketColors.current.Text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                if (onOpenImportTriage != null) {
+                    IconButton(
+                        onClick = onOpenImportTriage,
+                        modifier = Modifier.testTag("notesBrowser.importTriageButton"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Inbox,
+                            contentDescription = "Import Triage Queue",
+                            tint = LocalPocketColors.current.Text,
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onStartFlashcardStudy,
+                    modifier = Modifier.testTag("notesBrowser.studyButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Style,
+                        contentDescription = "Flashcard Study Mode",
+                        tint = LocalPocketColors.current.Accent,
+                    )
+                }
+                IconButton(
+                    onClick = onOpenFullWeb,
+                    modifier = Modifier.testTag("notesBrowser.openFullWebButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.EditNote,
+                        contentDescription = "Open Full Editor / Ink",
+                        tint = LocalPocketColors.current.Text,
+                    )
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    modifier = Modifier.testTag("notesBrowser.refreshButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Refresh vault",
+                        tint = LocalPocketColors.current.TextDim,
+                    )
+                }
             }
-            IconButton(
-                onClick = onRefresh,
-                modifier = Modifier.testTag("notesBrowser.refreshButton"),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "Refresh vault",
-                    tint = LocalPocketColors.current.TextDim,
-                )
-            }
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         }
-        HorizontalDivider(color = LocalPocketColors.current.Border)
 
         if (outsideDraftEditorState != null && onResumeOutsideDraft != null && onDiscardOutsideDraft != null) {
             NativeUnsavedDraftBanner(

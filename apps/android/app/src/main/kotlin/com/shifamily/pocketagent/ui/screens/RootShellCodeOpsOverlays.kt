@@ -110,6 +110,7 @@ import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.ServerStore
 import com.shifamily.pocketagent.core.SessionRouteExtractor
+import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.core.TerminalKeyEncoder
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
@@ -278,6 +279,7 @@ internal class RootShellOverlayServices(
     val nativeUsageStore: NativeUsageStore,
     val workspaceInspectorRegistry: WorkspaceInspectorStoreRegistry,
     val nativeWorktreeManagerStore: NativeWorktreeManagerStore,
+    val chatScrollMemory: TabletChatScrollMemory,
     val terminalMacroStore: TerminalMacroStore,
     val keepAwakeManager: KeepAwakeManager,
     val toastPresenter: ToastPresenter,
@@ -491,6 +493,7 @@ internal fun deliverAskAgentPayload(
 
 internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServices) {
     ChatImageCache.wipeAll()
+    services.chatScrollMemory.clearAll()
     services.attentionInboxStore.handleServerDeleted()
     services.diffViewerStoreRegistry.handleServerDeleted()
     services.nativeChatStore.handleServerDeleted()
@@ -2276,7 +2279,7 @@ internal fun RootShellFleetAdminOverlays(
     }
 }
 
-private fun handleAskVaultAIFromNotes(
+internal fun handleAskVaultAIFromNotes(
     activity: FragmentActivity,
     services: RootShellOverlayServices,
     activeProfile: ServerProfile,

@@ -134,6 +134,8 @@ fun NativeDocWorkspacesScreen(
     quickLookTempStaging: QuickLookTempStaging,
     cookieHeaderProvider: (Origin) -> String?,
     onBack: (() -> Unit)? = null,
+    embeddedInWideShell: Boolean = false,
+    refreshToken: Int = 0,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -160,6 +162,17 @@ fun NativeDocWorkspacesScreen(
 
     LaunchedEffect(profile.id, workspaceId, hostId, isLocked) {
         if (!isLocked) {
+            store.openWorkspace(
+                profile = profile,
+                workspaceId = workspaceId,
+                workspaceName = workspaceName,
+                hostId = hostId,
+            )
+        }
+    }
+
+    LaunchedEffect(refreshToken) {
+        if (refreshToken > 0 && !isLocked) {
             store.openWorkspace(
                 profile = profile,
                 workspaceId = workspaceId,
@@ -230,58 +243,60 @@ fun NativeDocWorkspacesScreen(
             .testTag("docWorkspaces.screen"),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // ---- Top Bar ----
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .background(LocalPocketColors.current.Background)
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (showBackButton || uiState.currentFolderPath.isNotEmpty()) {
+            // ---- Top Bar (hidden inside wide tablet shell unified toolbar) ----
+            if (!embeddedInWideShell) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .background(LocalPocketColors.current.Background)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (showBackButton || uiState.currentFolderPath.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                if (uiState.currentFolderPath.isNotEmpty()) store.navigateUp() else onBack?.invoke()
+                            },
+                            modifier = Modifier.testTag("docWorkspaces.backButton"),
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = LocalPocketColors.current.Text)
+                        }
+                    }
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = LocalPocketColors.current.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (!hostId.isNullOrBlank()) {
+                            Text(
+                                text = hostId,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = LocalPocketColors.current.TextDim,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = {
-                            if (uiState.currentFolderPath.isNotEmpty()) store.navigateUp() else onBack?.invoke()
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            scope.launch { store.openWorkspace(profile, workspaceId, workspaceName, hostId) }
                         },
-                        modifier = Modifier.testTag("docWorkspaces.backButton"),
+                        enabled = !uiState.isLoadingFiles,
+                        modifier = Modifier.testTag("docWorkspaces.refreshButton"),
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = LocalPocketColors.current.Text)
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh files", tint = LocalPocketColors.current.TextDim)
                     }
                 }
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(4.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = LocalPocketColors.current.Text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (!hostId.isNullOrBlank()) {
-                        Text(
-                            text = hostId,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = LocalPocketColors.current.TextDim,
-                            maxLines = 1,
-                        )
-                    }
-                }
-                IconButton(
-                    onClick = {
-                        onHaptic(NativeHapticStyle.LIGHT)
-                        scope.launch { store.openWorkspace(profile, workspaceId, workspaceName, hostId) }
-                    },
-                    enabled = !uiState.isLoadingFiles,
-                    modifier = Modifier.testTag("docWorkspaces.refreshButton"),
-                ) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh files", tint = LocalPocketColors.current.TextDim)
-                }
+                HorizontalDivider(color = LocalPocketColors.current.Border)
             }
-            HorizontalDivider(color = LocalPocketColors.current.Border)
 
             // ---- Search Bar ----
             OutlinedTextField(

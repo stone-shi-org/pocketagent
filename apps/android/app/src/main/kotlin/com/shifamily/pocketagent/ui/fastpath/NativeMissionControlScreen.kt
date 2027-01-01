@@ -150,6 +150,8 @@ fun NativeMissionControlScreen(
     onOpenDiffViewer: (DiffViewerOpenRequest) -> Unit,
     onOpenNewSession: (NativeSessionLaunchKind, String?) -> Unit,
     onOpenBrowser: ((NativeBrowserOpenRequest) -> Unit)? = null,
+    embeddedInWideShell: Boolean = false,
+    refreshToken: Int = 0,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -192,6 +194,12 @@ fun NativeMissionControlScreen(
             delay(5_000L)
             if (isLocked) break
             missionStore.refresh(profile = profile, knownHosts = knownHosts, silent = true)
+        }
+    }
+
+    LaunchedEffect(refreshToken) {
+        if (refreshToken > 0 && !isLocked && AppLockPolicy.allowsMissionControlPresentation(isLocked = false)) {
+            missionStore.refresh(profile = profile, knownHosts = knownHosts)
         }
     }
 
@@ -245,150 +253,152 @@ fun NativeMissionControlScreen(
             .background(LocalPocketColors.current.Elevated)
             .testTag("missionControl.root"),
     ) {
-        // Top toolbar
-        Surface(
-            color = LocalPocketColors.current.Background,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("missionControl.toolbar"),
-        ) {
-            Row(
+        // Top toolbar (hidden inside wide tablet shell unified toolbar)
+        if (!embeddedInWideShell) {
+            Surface(
+                color = LocalPocketColors.current.Background,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    .testTag("missionControl.toolbar"),
             ) {
-                IconButton(
-                    onClick = {
-                        onHaptic(NativeHapticStyle.LIGHT)
-                        onBackToHome()
-                    },
+                Row(
                     modifier = Modifier
-                        .size(38.dp)
-                        .testTag("missionControl.backHomeButton"),
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Back to Home",
-                        tint = LocalPocketColors.current.Text,
-                    )
-                }
-
-                Text(
-                    text = if (isWideBoard) "Mission Control" else "Agents",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = LocalPocketColors.current.Text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-
-                IconButton(
-                    onClick = {
-                        showSearchBar = !showSearchBar
-                        if (!showSearchBar) missionStore.setSearchQuery("")
-                    },
-                    modifier = Modifier
-                        .size(36.dp)
-                        .testTag("missionControl.searchToggleButton"),
-                ) {
-                    Icon(
-                        imageVector = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
-                        contentDescription = "Filter agents",
-                        tint = LocalPocketColors.current.Text,
-                    )
-                }
-
-                Box {
                     IconButton(
-                        onClick = { showNewMenu = true },
-                        enabled = !isLocked,
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onBackToHome()
+                        },
                         modifier = Modifier
-                            .size(36.dp)
-                            .testTag("missionControl.newSessionMenu")
-                            .semantics { contentDescription = "New Session or Chat" },
+                            .size(38.dp)
+                            .testTag("missionControl.backHomeButton"),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "New Session or Chat",
-                            tint = LocalPocketColors.current.Accent,
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back to Home",
+                            tint = LocalPocketColors.current.Text,
                         )
                     }
-                    DropdownMenu(
-                        expanded = showNewMenu,
-                        onDismissRequest = { showNewMenu = false },
-                    ) {
-                        DropdownMenuItem(
-                            leadingIcon = { Icon(Icons.Rounded.Terminal, contentDescription = null) },
-                            text = { Text("New Coding Session") },
-                            onClick = {
-                                showNewMenu = false
-                                onOpenNewSession(NativeSessionLaunchKind.CODING_SESSION, state.selectedHostFilterId)
-                            },
-                            modifier = Modifier.testTag("missionControl.menu.newSession"),
-                        )
-                        DropdownMenuItem(
-                            leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
-                            text = { Text("New Pocket Agent Chat") },
-                            onClick = {
-                                showNewMenu = false
-                                onOpenNewSession(NativeSessionLaunchKind.POCKET_AGENT, state.selectedHostFilterId)
-                            },
-                            modifier = Modifier.testTag("missionControl.menu.newChat"),
-                        )
-                    }
-                }
 
-                IconButton(
-                    onClick = {
-                        onHaptic(NativeHapticStyle.LIGHT)
-                        scope.launch { missionStore.refresh(profile = profile, knownHosts = knownHosts) }
-                    },
-                    enabled = !state.isLoading && !isLocked,
-                    modifier = Modifier
-                        .size(36.dp)
-                        .testTag("missionControl.refreshButton"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Refresh,
-                        contentDescription = "Refresh Mission Control",
-                        tint = LocalPocketColors.current.Text,
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        onHaptic(NativeHapticStyle.LIGHT)
-                        onOpenWebRoute(fullWebAgentsRoute, WebViewHandoffReason.FULL_WEB_VIEW)
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier
-                        .height(34.dp)
-                        .testTag("missionControl.fullWebButton")
-                        .semantics { contentDescription = "Open Full Web Agents View" },
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Language,
-                        contentDescription = null,
-                        tint = LocalPocketColors.current.Accent,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
                     Text(
-                        text = if (isWideBoard) "Full Web" else "Web",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = if (isWideBoard) "Mission Control" else "Agents",
+                        style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = LocalPocketColors.current.Accent,
+                        color = LocalPocketColors.current.Text,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+
+                    IconButton(
+                        onClick = {
+                            showSearchBar = !showSearchBar
+                            if (!showSearchBar) missionStore.setSearchQuery("")
+                        },
+                        modifier = Modifier
+                            .size(36.dp)
+                            .testTag("missionControl.searchToggleButton"),
+                    ) {
+                        Icon(
+                            imageVector = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
+                            contentDescription = "Filter agents",
+                            tint = LocalPocketColors.current.Text,
+                        )
+                    }
+
+                    Box {
+                        IconButton(
+                            onClick = { showNewMenu = true },
+                            enabled = !isLocked,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .testTag("missionControl.newSessionMenu")
+                                .semantics { contentDescription = "New Session or Chat" },
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "New Session or Chat",
+                                tint = LocalPocketColors.current.Accent,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showNewMenu,
+                            onDismissRequest = { showNewMenu = false },
+                        ) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.Terminal, contentDescription = null) },
+                                text = { Text("New Coding Session") },
+                                onClick = {
+                                    showNewMenu = false
+                                    onOpenNewSession(NativeSessionLaunchKind.CODING_SESSION, state.selectedHostFilterId)
+                                },
+                                modifier = Modifier.testTag("missionControl.menu.newSession"),
+                            )
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                                text = { Text("New Pocket Agent Chat") },
+                                onClick = {
+                                    showNewMenu = false
+                                    onOpenNewSession(NativeSessionLaunchKind.POCKET_AGENT, state.selectedHostFilterId)
+                                },
+                                modifier = Modifier.testTag("missionControl.menu.newChat"),
+                            )
+                        }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            scope.launch { missionStore.refresh(profile = profile, knownHosts = knownHosts) }
+                        },
+                        enabled = !state.isLoading && !isLocked,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .testTag("missionControl.refreshButton"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Refresh Mission Control",
+                            tint = LocalPocketColors.current.Text,
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onOpenWebRoute(fullWebAgentsRoute, WebViewHandoffReason.FULL_WEB_VIEW)
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .height(34.dp)
+                            .testTag("missionControl.fullWebButton")
+                            .semantics { contentDescription = "Open Full Web Agents View" },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Language,
+                            contentDescription = null,
+                            tint = LocalPocketColors.current.Accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = if (isWideBoard) "Full Web" else "Web",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = LocalPocketColors.current.Accent,
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         }
-        HorizontalDivider(color = LocalPocketColors.current.Border)
 
         if (showSearchBar) {
             Surface(color = LocalPocketColors.current.Background, modifier = Modifier.fillMaxWidth()) {

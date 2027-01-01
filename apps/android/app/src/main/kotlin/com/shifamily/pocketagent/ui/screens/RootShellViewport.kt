@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -51,6 +53,7 @@ import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -134,6 +137,7 @@ import com.shifamily.pocketagent.core.ServerStoreMergeDiff
 import com.shifamily.pocketagent.core.ServerStoreSnapshot
 import com.shifamily.pocketagent.core.SessionRouteExtractor
 import com.shifamily.pocketagent.core.ShellSurfacePolicy
+import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.TerminalTrackpadEligibilityPolicy
 import com.shifamily.pocketagent.core.TerminalTrackpadScrollMode
 import com.shifamily.pocketagent.core.ThemeSurfacePayload
@@ -243,6 +247,7 @@ internal class RootShellViewportSnapshots(
     val latestLayoutProfile: DeviceLayoutProfile,
     val externalDisplayMetrics: ExternalDisplayScalingMetrics,
     val desktopChromeMode: DesktopChromeMode,
+    val usesWideTabletLayout: Boolean,
     val effectiveSurface: ThemeSurfacePayload,
     val backgroundColor: Color,
     val postureLabel: String,
@@ -641,6 +646,14 @@ private fun RootShellActiveServerContent(
         }
     }
 
+    val usesWideTabletLayout = snapshots.usesWideTabletLayout
+    var wideDockedLeadingInsetDp by remember { mutableIntStateOf(0) }
+    LaunchedEffect(usesWideTabletLayout) {
+        if (!usesWideTabletLayout) {
+            wideDockedLeadingInsetDp = 0
+        }
+    }
+
     val isTabletopSplitActive = layoutProfile.isTabletopPosture &&
         !uiState.tabletopExpandedFullScreen &&
         !appLockState.isLocked &&
@@ -649,7 +662,8 @@ private fun RootShellActiveServerContent(
     val isBottomDockEffectivelyVisible = chromeStore.dock.isBottomDockVisible &&
         !hasNativeModal &&
         !isTabletopSplitActive &&
-        !fastPathState.shouldShowNativeSurface
+        !fastPathState.shouldShowNativeSurface &&
+        !usesWideTabletLayout
     LaunchedEffect(isBottomDockEffectivelyVisible, controller) {
         controller.syncNativeDockVisibilityAttribute(isBottomDockEffectivelyVisible)
     }
@@ -811,11 +825,13 @@ private fun RootShellActiveServerContent(
             ),
     ) {
         // Expanded screens (tablet / unfolded fold / DeX / ChromeOS): persistent collapsible desktop sidebar
+        // Suppressed when PA-452 TabletWideShellScreen provides the unified Mac-style wide sidebar.
         AnimatedVisibility(
             visible = chromeStore.dock.isNavigationRailVisible &&
                 !hasNativeModal &&
                 !isTabletopSplitActive &&
-                !fastPathState.shouldShowNativeSurface,
+                !fastPathState.shouldShowNativeSurface &&
+                !usesWideTabletLayout,
             enter = if (services.reducedMotion) EnterTransition.None else expandHorizontally() + fadeIn(),
             exit = if (services.reducedMotion) ExitTransition.None else shrinkHorizontally() + fadeOut(),
         ) {
@@ -929,6 +945,8 @@ private fun RootShellActiveServerContent(
                     isTabletopSplitActive = isTabletopSplitActive,
                     isBottomDockEffectivelyVisible = isBottomDockEffectivelyVisible,
                     isTerminalControlsEligibleNow = isTerminalControlsEligibleNow,
+                    wideDockedLeadingInsetDp = wideDockedLeadingInsetDp,
+                    onWideDockedLeadingInsetChanged = { wideDockedLeadingInsetDp = it },
                     sharedTabletopNav = sharedTabletopNav,
                     deps = deps,
                     snapshots = snapshots,
@@ -1022,6 +1040,12 @@ private fun RootShellTopHeaderBars(
     val barFg = if (isDarkChrome) PocketColors.ConsoleText else PocketColors.Text
     val barSubFg = if (isDarkChrome) PocketColors.ConsoleText.copy(alpha = 0.72f) else PocketColors.TextDim
     val barBorder = if (isDarkChrome) Color.White.copy(alpha = 0.12f) else PocketColors.Border
+
+    if (snapshots.usesWideTabletLayout) {
+        // Unified TabletWideToolbar replaces DesktopWindowHeaderBar, compact server bar,
+        // and NativeHomeReturnBar across Native Fast-Path and Full Web handoffs (PA-452).
+        return
+    }
 
     if (snapshots.desktopChromeMode != DesktopChromeMode.COMPACT &&
         !isTabletopSplitActive &&
@@ -1284,6 +1308,8 @@ private fun BoxScope.RootShellMainWorkspaceStage(
     isTabletopSplitActive: Boolean,
     isBottomDockEffectivelyVisible: Boolean,
     isTerminalControlsEligibleNow: Boolean,
+    wideDockedLeadingInsetDp: Int,
+    onWideDockedLeadingInsetChanged: (Int) -> Unit,
     sharedTabletopNav: NativeTerminalTabletopNav,
     deps: RootShellViewportDeps,
     snapshots: RootShellViewportSnapshots,
@@ -1308,6 +1334,22 @@ private fun BoxScope.RootShellMainWorkspaceStage(
     val layoutProfile = snapshots.layoutProfile
     val hasNativeModal = snapshots.hasNativeModal
 
+    val usesWideTabletLayout = snapshots.usesWideTabletLayout
+    val animatedWideWebStartInset by animateDpAsState(
+        targetValue = if (usesWideTabletLayout && !fastPathState.shouldShowNativeSurface) {
+            wideDockedLeadingInsetDp.dp
+        } else {
+            0.dp
+        },
+        animationSpec = tween(durationMillis = if (services.reducedMotion) 0 else 220),
+        label = "wideWebStartInset",
+    )
+    val wideWebTopInset = if (usesWideTabletLayout && !fastPathState.shouldShowNativeSurface) {
+        TabletWideLayoutPolicy.TOOLBAR_HEIGHT_DP.dp
+    } else {
+        0.dp
+    }
+
     if (fastPathState.shouldMountWebView) {
         PocketWebViewHost(
             controller = controller,
@@ -1317,6 +1359,7 @@ private fun BoxScope.RootShellMainWorkspaceStage(
             supportsNativeInk = services.supportsNativeInk,
             modifier = Modifier
                 .fillMaxSize()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset)
                 .then(
                     if (fastPathState.isPrewarmingOffscreen) {
                         Modifier
@@ -1329,7 +1372,98 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         )
     }
 
-    if (fastPathState.shouldShowNativeSurface) {
+    if (usesWideTabletLayout) {
+        RootShellTabletWideSlot(
+            activity = deps.activity,
+            windowInstanceId = deps.windowInstanceId,
+            services = services,
+            activeProfile = activeProfile,
+            fastPathState = fastPathState,
+            layoutProfile = layoutProfile,
+            isDesktopOrFreeform = snapshots.externalDisplayMetrics.environment ==
+                DisplayEnvironmentKind.EXTERNAL_OR_DESKTOP_DISPLAY,
+            controller = controller,
+            offlineNotesState = snapshots.offlineNotesState,
+            meetingRecorderState = snapshots.meetingRecorderState,
+            onDeviceSummaryState = snapshots.onDeviceSummaryState,
+            webWindowTitle = uiState.windowTitleMachine.effective,
+            currentWebUrl = snapshots.webControllerRef?.currentLiveUrl ?: shellState.currentUrl,
+            isKeepAwakeActive = snapshots.keepAwakeState.isUserToggleEnabled,
+            canEnableKeepAwake = snapshots.keepAwakeState.canEnable,
+            isOnline = snapshots.connectivityState.isOnline,
+            isLocked = appLockState.isLocked,
+            hasModalOverlay = hasNativeModal,
+            isLockedLiveProvider = { appLockManager.isLocked },
+            originGuardProvider = { snapshots.webControllerRef?.currentOriginGuard },
+            onDockedLeadingInsetChanged = onWideDockedLeadingInsetChanged,
+            onReloadWebView = {
+                if (!appLockManager.isLocked) {
+                    uiState.reloadToken += 1
+                }
+            },
+            onOpenServerSwitcher = {
+                if (!appLockManager.isLocked) uiState.showingSwitcher = true
+            },
+            onOpenInbox = { section ->
+                actions.openAttentionInboxIfUnlocked(section, activeProfile)
+            },
+            onOpenCommandPalette = {
+                if (!appLockManager.isLocked) {
+                    uiState.showingSwitcher = false
+                    uiState.showingShortcutHud = false
+                    uiState.showingCommandPalette = true
+                }
+            },
+            onOpenQuickCapture = { hostId ->
+                if (!appLockManager.isLocked) {
+                    uiState.quickCaptureInitialHostId = hostId
+                    uiState.showingQuickCapture = true
+                }
+            },
+            onOpenOfflineReader = {
+                if (!appLockManager.isLocked) {
+                    uiState.showingOfflineReader = true
+                }
+            },
+            onOpenFleetAdmin = actions.openFleetAdminIfUnlocked,
+            onOpenWebRoute = { hashRoute, prof ->
+                actions.dispatchResolvedRoute(hashRoute, null, false, null, prof)
+            },
+            onOpenDiffViewer = { uiState.activeDiffViewerRequest = it },
+            onOpenFileBrowser = actions.openFileBrowserIfUnlocked,
+            onOpenOpsConsole = actions.openOpsConsoleIfUnlocked,
+            onOpenVoiceMode = {
+                actions.openVoiceModeOverlay(
+                    activeProfile,
+                    null,
+                    null,
+                    null,
+                    !chromeStore.voice.voice.active,
+                )
+            },
+            onOpenMeetingRecorder = { hostId ->
+                if (!appLockManager.isLocked) {
+                    uiState.meetingRecorderInitialHostId = hostId
+                    uiState.meetingRecorderInitialVaultId = null
+                    uiState.showingMeetingRecorder = true
+                }
+            },
+            onStartLiveTextForComposer = { req ->
+                uiState.liveTextForFastPathComposer = true
+                uiState.activeLiveTextRequest = req
+            },
+            onStartFlashcardStudy = actions.openFlashcardStudyIfUnlocked,
+            onShareRouteQrResult = presentRouteHandoffResult,
+            onShowOnDeviceSummary = { uiState.showingOnDeviceSummary = true },
+            onOpenMacroEditor = { if (!appLockManager.isLocked) uiState.showingMacroEditor = true },
+            onToggleKeepAwake = {
+                if (!appLockManager.isLocked) {
+                    services.keepAwakeManager.setUserToggle(!snapshots.keepAwakeState.isUserToggleEnabled)
+                }
+            },
+            onHaptic = triggerChromeHaptic,
+        )
+    } else if (fastPathState.shouldShowNativeSurface) {
         RootShellNativeHomeSlot(
             activity = deps.activity,
             windowInstanceId = deps.windowInstanceId,
@@ -1421,7 +1555,9 @@ private fun BoxScope.RootShellMainWorkspaceStage(
                 hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
             ),
             isSplitLayout = layoutProfile.supportsMultiWindow,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset),
         )
     }
 
@@ -1436,6 +1572,7 @@ private fun BoxScope.RootShellMainWorkspaceStage(
             trackColor = Color.Transparent,
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset)
                 .height(2.dp)
                 .align(Alignment.TopCenter),
         )
@@ -1511,7 +1648,13 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         Column(
             modifier = Modifier
                 .align(Alignment.TopCenter)
-                .padding(top = 8.dp),
+                .padding(
+                    top = if (usesWideTabletLayout) {
+                        (TabletWideLayoutPolicy.TOOLBAR_HEIGHT_DP + 8).dp
+                    } else {
+                        8.dp
+                    },
+                ),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -1585,8 +1728,8 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         }
     }
 
-    // Tablet / Foldable Breakout LiveStatusPill
-    if (chromeStore.livePill.isVisible && !hasNativeModal) {
+    // Tablet / Foldable Breakout LiveStatusPill (suppressed under unified wide tablet shell)
+    if (chromeStore.livePill.isVisible && !hasNativeModal && !usesWideTabletLayout) {
         LiveStatusPill(
             state = chromeStore.livePill,
             isDarkSurface = isDarkChrome,

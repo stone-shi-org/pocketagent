@@ -108,7 +108,9 @@ import com.shifamily.pocketagent.core.NativeTurnChangedFileEntry
 import com.shifamily.pocketagent.core.NativeUsageProviderSnapshot
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.OriginGuard
+import androidx.compose.runtime.snapshotFlow
 import com.shifamily.pocketagent.core.QuickLookRequest
+import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.SharePayloadExtractor
@@ -170,6 +172,10 @@ fun NativeChatScreen(
     quickLookTempStaging: QuickLookTempStaging? = null,
     usageProviders: List<NativeUsageProviderSnapshot> = emptyList(),
     isPhone: Boolean? = null,
+    embeddedInWideShell: Boolean = false,
+    scrollMemory: TabletChatScrollMemory? = null,
+    copyTranscriptToken: Int = 0,
+    exportTranscriptToken: Int = 0,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -178,7 +184,20 @@ fun NativeChatScreen(
     val configuration = LocalConfiguration.current
     val resolvedIsPhone = isPhone ?: (configuration.smallestScreenWidthDp < 600)
     val uiState by chatStore.state.collectAsState()
-    val listState = rememberLazyListState()
+    val initialScroll = remember(target.id, scrollMemory) { scrollMemory?.position(target.id) }
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialScroll?.firstVisibleItemIndex ?: 0,
+        initialFirstVisibleItemScrollOffset = initialScroll?.firstVisibleItemScrollOffset ?: 0,
+    )
+    LaunchedEffect(target.id, scrollMemory, isLocked) {
+        if (scrollMemory == null || isLocked) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .collect { (idx, offset) ->
+                if (!isLocked) {
+                    scrollMemory.save(target.id, idx, offset)
+                }
+            }
+    }
     val dropOverlayState = remember { NativeDropOverlayState() }
 
     val originGuard = remember(profile.urlString) {
@@ -888,6 +907,46 @@ fun NativeChatScreen(
         )
     }
 
+    LaunchedEffect(copyTranscriptToken) {
+        if (copyTranscriptToken > 0 && !isLocked) {
+            val md = chatStore.exportTranscriptMarkdown(titleOverride = target.displayTitle)
+            if (md.isNotBlank()) {
+                copyToClipboard(context, "Transcript (Markdown)", md)
+                onHaptic(NativeHapticStyle.SUCCESS)
+            } else {
+                chatStore.reportTransientError("Nothing to copy yet.")
+            }
+        }
+    }
+    LaunchedEffect(exportTranscriptToken) {
+        if (exportTranscriptToken > 0 && !isLocked) {
+            triggerTranscriptExport()
+        }
+    }
+
+    val bannerDisclosures = remember(disclosures, embeddedInWideShell, uiState.showsComposer) {
+        if (!embeddedInWideShell) {
+            disclosures
+        } else {
+            // In wide shell, Desktop control & Provider notice stay always-visible in TabletWideToolbar,
+            // and Auto-approve / Edits auto-approved stay always-visible in ChatComposerBar while shown.
+            val coveredIds = buildSet {
+                add("desktop-mcp")
+                add("provider-disclosure")
+                if (uiState.showsComposer) {
+                    add("auto-approve")
+                    add("approval-disclosure")
+                    add("skip-tool-approvals")
+                    add("workspace-auto-approve-edits")
+                }
+            }
+            disclosures.filterNot { it.id in coveredIds }
+        }
+    }
+    val bannerDisclosureSummary = remember(bannerDisclosures) {
+        NativeDisclosureBuilder.pillSummary(bannerDisclosures)
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -902,37 +961,39 @@ fun NativeChatScreen(
             .testTag("fastpath.chatScreen"),
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            ChatScreenHeader(
-                target = target,
-                uiState = uiState,
-                colorBadge = colorBadge,
-                disclosureSummary = disclosureSummary,
-                showBackButton = showBackButton,
-                isLocked = isLocked,
-                isInspectorOpen = isInspectorOpen,
-                onBack = onBack,
-                onOpenFileBrowser = onOpenFileBrowser,
-                onOpenDiffViewer = onOpenDiffViewer,
-                onToggleInspector = onToggleInspector,
-                onShareRouteQr = onShareRouteQr,
-                onOpenFullWebView = { onOpenFullWebView(target.fullWebHashRoute) },
-                onCopyTranscriptMarkdown = {
-                    val md = chatStore.exportTranscriptMarkdown(titleOverride = target.displayTitle)
-                    if (md.isNotBlank()) {
-                        copyToClipboard(context, "Transcript (Markdown)", md)
-                        onHaptic(NativeHapticStyle.SUCCESS)
-                    } else {
-                        chatStore.reportTransientError("Nothing to copy yet.")
-                    }
-                },
-                onExportTranscriptMarkdown = { triggerTranscriptExport() },
-                onHaptic = onHaptic,
-            )
-            HorizontalDivider(color = LocalPocketColors.current.Border)
+            if (!embeddedInWideShell) {
+                ChatScreenHeader(
+                    target = target,
+                    uiState = uiState,
+                    colorBadge = colorBadge,
+                    disclosureSummary = disclosureSummary,
+                    showBackButton = showBackButton,
+                    isLocked = isLocked,
+                    isInspectorOpen = isInspectorOpen,
+                    onBack = onBack,
+                    onOpenFileBrowser = onOpenFileBrowser,
+                    onOpenDiffViewer = onOpenDiffViewer,
+                    onToggleInspector = onToggleInspector,
+                    onShareRouteQr = onShareRouteQr,
+                    onOpenFullWebView = { onOpenFullWebView(target.fullWebHashRoute) },
+                    onCopyTranscriptMarkdown = {
+                        val md = chatStore.exportTranscriptMarkdown(titleOverride = target.displayTitle)
+                        if (md.isNotBlank()) {
+                            copyToClipboard(context, "Transcript (Markdown)", md)
+                            onHaptic(NativeHapticStyle.SUCCESS)
+                        } else {
+                            chatStore.reportTransientError("Nothing to copy yet.")
+                        }
+                    },
+                    onExportTranscriptMarkdown = { triggerTranscriptExport() },
+                    onHaptic = onHaptic,
+                )
+                HorizontalDivider(color = LocalPocketColors.current.Border)
+            }
 
-            // Standing safety/policy disclosure bar (always visible when active, e.g. Auto-approve).
-            if (disclosureSummary != null && !isLocked) {
-                ChatStandingDisclosureBanner(summary = disclosureSummary)
+            // Standing safety/policy disclosure bar (always visible when active).
+            if (bannerDisclosureSummary != null && !isLocked) {
+                ChatStandingDisclosureBanner(summary = bannerDisclosureSummary)
             }
 
             // 120 Hz Decomposed Streaming Transcript

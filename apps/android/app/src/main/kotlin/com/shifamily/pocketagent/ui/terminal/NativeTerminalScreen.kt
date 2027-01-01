@@ -177,6 +177,12 @@ fun NativeTerminalScreen(
     onShowToast: (NativeToastPayload) -> Unit,
     onSessionStopped: () -> Unit = {},
     isEmbeddedInInspector: Boolean = false,
+    embeddedInWideShell: Boolean = false,
+    toggleSelectToken: Int = 0,
+    toggleTrackpadToken: Int = 0,
+    summarizeToken: Int = 0,
+    onTrackpadEnabledChanged: ((Boolean) -> Unit)? = null,
+    onSelectionModeChanged: ((Boolean) -> Unit)? = null,
     isInspectorOpen: Boolean = false,
     onToggleInspector: (() -> Unit)? = null,
     requestFocusToken: Int = 0,
@@ -369,6 +375,38 @@ fun NativeTerminalScreen(
         latestOnTerminalFocusChanged?.invoke(focused)
     }
 
+    LaunchedEffect(toggleSelectToken) {
+        if (toggleSelectToken > 0 && !isLocked) {
+            if (uiState.isSelectionModeActive) {
+                onHaptic(NativeHapticStyle.SELECTION)
+                terminalStore.exitSelectionMode()
+            } else {
+                enterSelectionMode()
+            }
+        }
+    }
+
+    LaunchedEffect(toggleTrackpadToken) {
+        if (toggleTrackpadToken > 0 && AppLockPolicy.allowsTerminalTrackpad(isLocked = isLocked)) {
+            onHaptic(NativeHapticStyle.SELECTION)
+            isTrackpadEnabled = !isTrackpadEnabled
+        }
+    }
+
+    LaunchedEffect(summarizeToken) {
+        if (summarizeToken > 0 && !isLocked) {
+            triggerSummarize()
+        }
+    }
+
+    LaunchedEffect(isTrackpadEnabled) {
+        onTrackpadEnabledChanged?.invoke(isTrackpadEnabled)
+    }
+
+    LaunchedEffect(uiState.isSelectionModeActive) {
+        onSelectionModeChanged?.invoke(uiState.isSelectionModeActive)
+    }
+
     LaunchedEffect(requestFocusToken, canvasViewRef, isLocked) {
         if (requestFocusToken > 0 && !isLocked && !uiState.isSelectionModeActive) {
             canvasViewRef?.requestFocus()
@@ -439,99 +477,101 @@ fun NativeTerminalScreen(
                 },
                 ),
         ) {
-            NativeTerminalTopToolbar(
-                uiState = uiState,
-                fontSizePt = fontSizePt,
-                colorBadge = colorBadge,
-                showBackButton = !isEmbeddedInInspector && showBackButton && onBack != null,
-                isLocked = isLocked,
-                isTrackpadEnabled = isTrackpadEnabled,
-                isWakeLeaseActive = isWakeLeaseActive,
-                canRestoreTabletop = !isEmbeddedInInspector && layoutProfile.isTabletopPosture && tabletopExpandedFullScreen && tabletopNav != null,
-                hasDiff = !isEmbeddedInInspector && diffViewerRequest != null,
-                hasFiles = !isEmbeddedInInspector && onOpenFileBrowser != null && fileBrowserRequest != null,
-                hasShareQr = !isEmbeddedInInspector && onShareRouteQr != null,
-                hasSummarize = !isEmbeddedInInspector && showSummarizeAction && onSummarizeTerminalLog != null,
-                isEmbeddedInInspector = isEmbeddedInInspector,
-                hasInspectorToggle = !isEmbeddedInInspector && onToggleInspector != null,
-                isInspectorOpen = isInspectorOpen,
-                onBack = {
-                    onHaptic(NativeHapticStyle.LIGHT)
-                    canvasViewRef?.hideSoftKeyboard()
-                    onBack?.invoke()
-                },
-                onToggleSelect = {
-                    if (uiState.isSelectionModeActive) {
-                        onHaptic(NativeHapticStyle.SELECTION)
-                        terminalStore.exitSelectionMode()
-                    } else {
-                        enterSelectionMode()
-                    }
-                },
-                onTogglePad = {
-                    if (AppLockPolicy.allowsTerminalTrackpad(isLocked = isLocked)) {
-                        onHaptic(NativeHapticStyle.SELECTION)
-                        isTrackpadEnabled = !isTrackpadEnabled
-                    }
-                },
-                onOpenFiles = {
-                    val req = fileBrowserRequest ?: return@NativeTerminalTopToolbar
-                    if (AppLockPolicy.allowsFileBrowserPresentation(isLocked = isLocked)) {
-                        onHaptic(NativeHapticStyle.LIGHT)
-                        onOpenFileBrowser?.invoke(req)
-                    }
-                },
-                onOpenDiff = {
-                    val req = diffViewerRequest ?: return@NativeTerminalTopToolbar
-                    if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = isLocked)) {
-                        onHaptic(NativeHapticStyle.LIGHT)
-                        onOpenDiffViewer(req)
-                    }
-                },
-                onToggleWake = {
-                    if (!isLocked) {
-                        onHaptic(NativeHapticStyle.SELECTION)
-                        isWakeLeaseActive = !isWakeLeaseActive
-                        keepAwakeManager.setNativeLease(isWakeLeaseActive, wakeLeaseOwnerId)
-                        onShowToast(
-                            NativeToastPayload(
-                                kind = NativeToastKind.INFO,
-                                message = if (isWakeLeaseActive) "Screen will stay awake" else "Keep Awake off",
-                            ),
-                        )
-                    }
-                },
-                onRestoreTabletop = {
-                    onHaptic(NativeHapticStyle.SELECTION)
-                    tabletopExpandedFullScreen = false
-                },
-                onOpenWebFallback = {
-                    if (!isLocked) {
+            if (!embeddedInWideShell) {
+                NativeTerminalTopToolbar(
+                    uiState = uiState,
+                    fontSizePt = fontSizePt,
+                    colorBadge = colorBadge,
+                    showBackButton = !isEmbeddedInInspector && showBackButton && onBack != null,
+                    isLocked = isLocked,
+                    isTrackpadEnabled = isTrackpadEnabled,
+                    isWakeLeaseActive = isWakeLeaseActive,
+                    canRestoreTabletop = !isEmbeddedInInspector && layoutProfile.isTabletopPosture && tabletopExpandedFullScreen && tabletopNav != null,
+                    hasDiff = !isEmbeddedInInspector && diffViewerRequest != null,
+                    hasFiles = !isEmbeddedInInspector && onOpenFileBrowser != null && fileBrowserRequest != null,
+                    hasShareQr = !isEmbeddedInInspector && onShareRouteQr != null,
+                    hasSummarize = !isEmbeddedInInspector && showSummarizeAction && onSummarizeTerminalLog != null,
+                    isEmbeddedInInspector = isEmbeddedInInspector,
+                    hasInspectorToggle = !isEmbeddedInInspector && onToggleInspector != null,
+                    isInspectorOpen = isInspectorOpen,
+                    onBack = {
                         onHaptic(NativeHapticStyle.LIGHT)
                         canvasViewRef?.hideSoftKeyboard()
-                        onOpenWebFallback(sessionHashRoute)
-                    }
-                },
-                onRequestStop = {
-                    if (!isLocked) {
-                        onHaptic(NativeHapticStyle.WARNING)
-                        confirmingStop = true
-                    }
-                },
-                onShareQr = {
-                    if (AppLockPolicy.allowsRouteHandoffQR(isLocked = isLocked)) {
-                        onHaptic(NativeHapticStyle.LIGHT)
-                        onShareRouteQr?.invoke(sessionHashRoute)
-                    }
-                },
-                onSummarize = triggerSummarize,
-                onToggleInspector = {
-                    if (!isLocked) {
+                        onBack?.invoke()
+                    },
+                    onToggleSelect = {
+                        if (uiState.isSelectionModeActive) {
+                            onHaptic(NativeHapticStyle.SELECTION)
+                            terminalStore.exitSelectionMode()
+                        } else {
+                            enterSelectionMode()
+                        }
+                    },
+                    onTogglePad = {
+                        if (AppLockPolicy.allowsTerminalTrackpad(isLocked = isLocked)) {
+                            onHaptic(NativeHapticStyle.SELECTION)
+                            isTrackpadEnabled = !isTrackpadEnabled
+                        }
+                    },
+                    onOpenFiles = {
+                        val req = fileBrowserRequest ?: return@NativeTerminalTopToolbar
+                        if (AppLockPolicy.allowsFileBrowserPresentation(isLocked = isLocked)) {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onOpenFileBrowser?.invoke(req)
+                        }
+                    },
+                    onOpenDiff = {
+                        val req = diffViewerRequest ?: return@NativeTerminalTopToolbar
+                        if (AppLockPolicy.allowsDiffViewerPresentation(isLocked = isLocked)) {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onOpenDiffViewer(req)
+                        }
+                    },
+                    onToggleWake = {
+                        if (!isLocked) {
+                            onHaptic(NativeHapticStyle.SELECTION)
+                            isWakeLeaseActive = !isWakeLeaseActive
+                            keepAwakeManager.setNativeLease(isWakeLeaseActive, wakeLeaseOwnerId)
+                            onShowToast(
+                                NativeToastPayload(
+                                    kind = NativeToastKind.INFO,
+                                    message = if (isWakeLeaseActive) "Screen will stay awake" else "Keep Awake off",
+                                ),
+                            )
+                        }
+                    },
+                    onRestoreTabletop = {
                         onHaptic(NativeHapticStyle.SELECTION)
-                        onToggleInspector?.invoke()
-                    }
-                },
-            )
+                        tabletopExpandedFullScreen = false
+                    },
+                    onOpenWebFallback = {
+                        if (!isLocked) {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            canvasViewRef?.hideSoftKeyboard()
+                            onOpenWebFallback(sessionHashRoute)
+                        }
+                    },
+                    onRequestStop = {
+                        if (!isLocked) {
+                            onHaptic(NativeHapticStyle.WARNING)
+                            confirmingStop = true
+                        }
+                    },
+                    onShareQr = {
+                        if (AppLockPolicy.allowsRouteHandoffQR(isLocked = isLocked)) {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            onShareRouteQr?.invoke(sessionHashRoute)
+                        }
+                    },
+                    onSummarize = triggerSummarize,
+                    onToggleInspector = {
+                        if (!isLocked) {
+                            onHaptic(NativeHapticStyle.SELECTION)
+                            onToggleInspector?.invoke()
+                        }
+                    },
+                )
+            }
 
             if (uiState.skipPermissionsEnabled && !isLocked) {
                 Row(

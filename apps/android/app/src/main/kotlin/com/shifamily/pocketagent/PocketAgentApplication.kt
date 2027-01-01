@@ -97,6 +97,7 @@ import com.shifamily.pocketagent.search.AppSearchIndexManager
 import com.shifamily.pocketagent.security.AndroidClientIdentityBackend
 import com.shifamily.pocketagent.security.AppLockManager
 import com.shifamily.pocketagent.security.EncryptedPushStatePersistence
+import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.security.EncryptedServerStorePersistence
 import com.shifamily.pocketagent.security.EncryptedSessionCookieMirror
 import com.shifamily.pocketagent.security.ExternalAutomationManager
@@ -290,6 +291,8 @@ class PocketAgentApplication : Application() {
 
     lateinit var nativeUsageStore: NativeUsageStore
         private set
+
+    val tabletChatScrollMemory: TabletChatScrollMemory = TabletChatScrollMemory()
 
     lateinit var profileBackupManager: ProfileBackupManager
         private set
@@ -860,6 +863,9 @@ class PocketAgentApplication : Application() {
                     nativeUsageStore.setLocked(state.isLocked)
                     workspaceInspectorRegistry.setLocked(state.isLocked)
                     nativeWorktreeManagerStore.setLocked(state.isLocked)
+                    if (state.isLocked) {
+                        tabletChatScrollMemory.clearAll()
+                    }
                     onDeviceSummaryManager.setLocked(state.isLocked)
                     if (state.isLocked) {
                         appScope.launch(Dispatchers.IO) {
@@ -909,6 +915,7 @@ class PocketAgentApplication : Application() {
             nativeUsageStore = nativeUsageStore,
             workspaceInspectorRegistry = workspaceInspectorRegistry,
             nativeWorktreeManagerStore = nativeWorktreeManagerStore,
+            tabletChatScrollMemory = tabletChatScrollMemory,
             onDeviceSummaryManager = onDeviceSummaryManager,
         )
 
@@ -974,6 +981,7 @@ class PocketAgentApplication : Application() {
                         nativeUsageStore.handleServerSwitched()
                         workspaceInspectorRegistry.handleServerSwitched()
                         nativeWorktreeManagerStore.handleServerSwitched()
+                        tabletChatScrollMemory.clearAll()
                         onDeviceSummaryManager.clearAll()
                     }
                     if (deleted) {
@@ -1002,6 +1010,7 @@ class PocketAgentApplication : Application() {
                         nativeUsageStore.handleServerDeleted()
                         workspaceInspectorRegistry.handleServerDeleted()
                         nativeWorktreeManagerStore.handleServerDeleted()
+                        tabletChatScrollMemory.clearAll()
                         onDeviceSummaryManager.clearAll()
                     }
                 }
@@ -1039,6 +1048,7 @@ class PocketAgentApplication : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         ChatImageCache.wipeAll()
+        tabletChatScrollMemory.clearAll()
     }
 
     /**
@@ -1076,6 +1086,7 @@ class PocketAgentApplication : Application() {
             nativeUsageStore = nativeUsageStore,
             workspaceInspectorRegistry = workspaceInspectorRegistry,
             nativeWorktreeManagerStore = nativeWorktreeManagerStore,
+            tabletChatScrollMemory = tabletChatScrollMemory,
             onDeviceSummaryManager = onDeviceSummaryManager,
         )
         appScope.launch(Dispatchers.IO) { quickLookTempStaging.cleanupAll() }
@@ -1117,10 +1128,12 @@ class PocketAgentApplication : Application() {
             nativeUsageStore: NativeUsageStore,
             workspaceInspectorRegistry: WorkspaceInspectorStoreRegistry,
             nativeWorktreeManagerStore: NativeWorktreeManagerStore,
+            tabletChatScrollMemory: TabletChatScrollMemory? = null,
             onDeviceSummaryManager: OnDeviceSummaryManager?,
         ) {
             attentionInboxStore.setAuthenticated(false)
             ChatImageCache.wipeAll()
+            tabletChatScrollMemory?.clearAll()
             diffViewerStoreRegistry.handleLogout()
             fastPathRouter.handleAuthenticatedChanged(false)
             nativeHomeStore.setAuthenticated(false)
@@ -1194,11 +1207,13 @@ class PocketAgentApplication : Application() {
             nativeUsageStore: NativeUsageStore? = null,
             workspaceInspectorRegistry: WorkspaceInspectorStoreRegistry? = null,
             nativeWorktreeManagerStore: NativeWorktreeManagerStore? = null,
+            tabletChatScrollMemory: TabletChatScrollMemory? = null,
             onDeviceSummaryManager: OnDeviceSummaryManager? = null,
         ): Job = scope.launch {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
                 if (effectivelyLocked) {
                     ChatImageCache.wipeAll()
+                    tabletChatScrollMemory?.clearAll()
                     liveUpdateManager?.clearAll()
                     diffViewerStoreRegistry?.setLocked(true)
                     fastPathRouter?.setLocked(true)
