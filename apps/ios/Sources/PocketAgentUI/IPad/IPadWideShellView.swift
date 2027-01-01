@@ -1300,15 +1300,17 @@ public struct IPadWideShellView: View {
 
             case .plannerChat, .codingSession, .conversation:
                 let tabID = target.id
-                IPadSharedChatHostView(
+                IOSSharedChatHostView(
                     chatStore: tabStore.chatStore(for: tabID),
                     usageStore: usageStore,
                     appLock: appLock,
                     scrollMemory: chatScrollMemory,
                     profile: profile,
                     target: target,
+                    projects: homeStore.projects,
                     isManagedByTabPool: true,
                     isTabBarVisible: tabStore.state.shouldShowTabBar && !appLock.isLocked,
+                    showsCompactNavigationChrome: false,
                     initialScrollState: tabStore.scrollState(for: tabID),
                     onScrollStateChanged: { nextScroll in
                         tabStore.updateScrollState(nextScroll, for: tabID)

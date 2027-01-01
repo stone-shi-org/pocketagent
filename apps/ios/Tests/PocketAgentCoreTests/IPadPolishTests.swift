@@ -806,19 +806,28 @@ final class IPadPolishTests: XCTestCase {
 
     private struct HostedNativeChatHarnessView: View {
         @ObservedObject var state: HostedChatHarnessState
+        let usageStore: NativeUsageStore
         let appLock: AppLockManager
+        let scrollMemory: NativeChatScrollMemory
         let profile: ServerProfile
 
         var body: some View {
-            NativeChatView(
-                chatStore: state.chatStore,
-                appLock: appLock,
-                profile: profile,
-                target: state.target,
-                onOpenFullWebView: { _ in },
-                onOpenDiffViewer: { _ in },
-                onOpenVoiceMode: {}
-            )
+            NavigationStack {
+                IOSSharedChatHostView(
+                    chatStore: state.chatStore,
+                    usageStore: usageStore,
+                    appLock: appLock,
+                    scrollMemory: scrollMemory,
+                    profile: profile,
+                    target: state.target,
+                    isManagedByTabPool: false,
+                    showsCompactNavigationChrome: true,
+                    shouldKeepStreamOnDisappear: { false },
+                    onOpenFullWebView: { _ in },
+                    onOpenVoiceMode: {},
+                    onToast: { _ in }
+                )
+            }
         }
     }
 
@@ -830,7 +839,7 @@ final class IPadPolishTests: XCTestCase {
         let profile: ServerProfile
 
         var body: some View {
-            IPadSharedChatHostView(
+            IOSSharedChatHostView(
                 chatStore: state.chatStore,
                 usageStore: usageStore,
                 appLock: appLock,
@@ -838,6 +847,7 @@ final class IPadPolishTests: XCTestCase {
                 profile: profile,
                 target: state.target,
                 isManagedByTabPool: true,
+                showsCompactNavigationChrome: false,
                 shouldKeepStreamOnDisappear: { true },
                 onOpenFullWebView: { _ in },
                 onOpenVoiceMode: {},
@@ -883,13 +893,21 @@ final class IPadPolishTests: XCTestCase {
         let lockDefaults = UserDefaults(suiteName: lockSuite)!
         defer { lockDefaults.removePersistentDomain(forName: lockSuite) }
         let appLock = AppLockManager(defaults: lockDefaults)
+        let usageStore = NativeUsageStore(service: NativeUsageClient(cookieProvider: StubCookieProvider()))
+        let scrollMemory = NativeChatScrollMemory()
 
         let harness = HostedChatHarnessState(
             target: chatA,
             chatStore: tabStore.resolveChatStore(for: chatA, useTabPool: false)
         )
         let host = UIHostingController(
-            rootView: HostedNativeChatHarnessView(state: harness, appLock: appLock, profile: profile)
+            rootView: HostedNativeChatHarnessView(
+                state: harness,
+                usageStore: usageStore,
+                appLock: appLock,
+                scrollMemory: scrollMemory,
+                profile: profile
+            )
         )
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
         window.rootViewController = host
@@ -901,7 +919,7 @@ final class IPadPolishTests: XCTestCase {
             self.transcriptTexts(in: harness.chatStore).contains("UI transcript A")
                 && harness.chatStore.isConnectedStream
         }
-        XCTAssertTrue(loadedA, "NativeChatView first open must load transcript A")
+        XCTAssertTrue(loadedA, "IOSSharedChatHostView first open must load transcript A")
         harness.chatStore.draftText = "Send from UI A"
         XCTAssertTrue(harness.chatStore.canSendCurrentDraft)
 

@@ -93,7 +93,7 @@ apps/ios/
 │   │   │                         #   QuickLookPresenter, CommandPaletteStore, CommandPaletteView,
 │   │   │                         #   DropTargetController, OfflineNotesStore, OfflineReaderView,
 │   │   │                         #   TerminalMacroBarView, NativeDiffViewerView,
-│   │   │                         #   NativeHomeView, NativeChatView, ICloudProfileSyncManager,
+│   │   │                         #   NativeHomeView, IOSSharedChatHostView, SharedChat/, ICloudProfileSyncManager,
 │   │   │                         #   HostColorBadgeView, RouteHandoffQRView, OnDeviceSummaryService,
 │   │   │                         #   NativeNotesBrowserView, NativeNoteReaderView, NativeFlashcardStudyView,
 │   │   │                         #   NativeCodeReaderView, NativeCiLogView, NativeCronWebhooksView,

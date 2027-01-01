@@ -31,11 +31,12 @@ public struct RootShellView: View {
     )
     @StateObject private var fastPathRouter: FastPathRouter
     @StateObject private var nativeHomeStore: NativeHomeStore
-    /// Per-window session tab coordinator shared with macOS (PA-445).
+    /// Per-window session tab coordinator shared with macOS (PA-445, PA-449).
     /// Owns bounded LRU pools for chats, PTY terminals, Notes vaults, annotations,
-    /// and document workspaces, plus idle fallback stores used on iPhone / compact iPad.
-    /// `enablesMacNativeChatOptIns` is `false` so iPhone and compact iPad (`NativeChatView`)
-    /// never opt into in-place resume; regular-width iPad (`MacNativeChatView`) opts in explicitly.
+    /// and document workspaces, plus idle fallback stores used on iPhone.
+    /// `IOSSharedChatHostView` (`MacNativeChatView`) enables shared chat opt-ins when
+    /// mounted, scoping `preservesStagedAttachmentsInMemory` strictly to `isManagedByTabPool`
+    /// so single-store iPhone chat switching never leaks staged attachments.
     @StateObject private var sessionTabStore = MacSessionTabStore(
         cookieProvider: ZeroLoadSessionCookieProvider(),
         offlineNotesCache: OfflineNotesStore.shared.cache,
@@ -1269,7 +1270,8 @@ public struct RootShellView: View {
                             profile: activeProfile,
                             launcherService: workspaceLauncherService,
                             isMultiWindowSupported: isMultiWindowSupported,
-                            scrollMemory: UIDevice.current.userInterfaceIdiom == .pad ? chatScrollMemory : nil,
+                            isManagedByTabPool: usesSessionTabPool,
+                            scrollMemory: chatScrollMemory,
                             shouldKeepChatStreamOnDisappear: { targetID in
                                 let stillSelected = fastPathRouter.selectedTarget?.id == targetID
                                 let stillConnectedTab = usesSessionTabPool && sessionTabStore.state.isConnected(targetID)
@@ -1284,6 +1286,27 @@ public struct RootShellView: View {
                                     && !appLock.isLocked
                                     && fastPathRouter.shouldShowNativeSurface
                             },
+                            onDraftDidBecomeNonEmpty: usesSessionTabPool ? { tabID in
+                                _ = sessionTabStore.pinPreviewTab(id: tabID)
+                            } : nil,
+                            onSessionResumed: usesSessionTabPool ? { oldTargetID, newTarget, prompt, attachmentIDs in
+                                guard !appLock.isLocked else { return }
+                                chatScrollMemory.clear(targetID: oldTargetID)
+                                _ = sessionTabStore.replaceTabWithResumedSession(
+                                    oldTabID: oldTargetID,
+                                    newTarget: newTarget,
+                                    initialPrompt: prompt,
+                                    initialAttachmentIDs: attachmentIDs,
+                                    profileID: activeProfile.id,
+                                    profile: activeProfile
+                                )
+                                if let activeTarget = sessionTabStore.activeTarget {
+                                    fastPathRouter.selectNativeTarget(activeTarget)
+                                }
+                                Task { @MainActor in
+                                    await nativeHomeStore.refresh(for: activeProfile)
+                                }
+                            } : nil,
                             onOpenWebRoute: { hashRoute, reason in
                                 handoffFromFastPathToWebView(
                                     hashRoute: hashRoute,
@@ -1362,6 +1385,9 @@ public struct RootShellView: View {
                             },
                             onOpenVoiceMode: {
                                 openVoiceModeOverlay(for: activeProfile, triggerWebStart: !chromeStore.voice.voice.active)
+                            },
+                            onOpenMeetingRecorder: { hostID in
+                                openMeetingRecorderIfUnlocked(hostID: hostID)
                             },
                             onStartFlashcardStudy: { vaultID, vaultName, hostID, focusPath in
                                 openFlashcardStudyIfUnlocked(
@@ -2260,11 +2286,18 @@ public struct RootShellView: View {
                 NavigationStack {
                     switch target {
                     case .plannerChat, .codingSession, .conversation:
-                        NativeChatView(
+                        IOSSharedChatHostView(
                             chatStore: sessionTabStore.fallbackChatStore,
+                            usageStore: usageStore,
                             appLock: appLock,
+                            scrollMemory: chatScrollMemory,
                             profile: profile,
                             target: target,
+                            projects: nativeHomeStore.projects,
+                            isManagedByTabPool: false,
+                            isTabBarVisible: false,
+                            showsCompactNavigationChrome: true,
+                            shouldKeepStreamOnDisappear: { false },
                             onOpenFullWebView: { hashRoute in
                                 activeGlobalSearchTarget = nil
                                 handoffFromFastPathToWebView(
@@ -2282,11 +2315,67 @@ public struct RootShellView: View {
                             onOpenBrowser: { browserReq in
                                 openNativeBrowserIfUnlocked(browserReq)
                             },
+                            onOpenParentChat: { parentChatID in
+                                activeGlobalSearchTarget = .plannerChat(
+                                    chatID: parentChatID,
+                                    hostID: target.hostID,
+                                    title: "Parent Chat",
+                                    workspaceName: sessionTabStore.fallbackChatStore.plannerMetadata?.workspaceName
+                                )
+                            },
+                            onSessionStopped: {
+                                Task { @MainActor in
+                                    await nativeHomeStore.refresh(for: profile)
+                                }
+                            },
+                            onRequestNewSession: { hostID, cwd in
+                                activeGlobalSearchTarget = nil
+                                openNewSessionLauncherIfUnlocked(
+                                    kind: .codingSession,
+                                    hostID: hostID ?? nativeHomeStore.selectedHostID,
+                                    prefillCwd: cwd
+                                )
+                            },
+                            onSessionResumed: { oldTargetID, newTarget, prompt, attachmentIDs in
+                                guard !appLock.isLocked else { return }
+                                chatScrollMemory.clear(targetID: oldTargetID)
+                                sessionTabStore.fallbackChatStore.queueInitialPromptForLaunch(
+                                    prompt,
+                                    profileID: profile.id,
+                                    targetID: newTarget.id,
+                                    attachmentIDs: attachmentIDs
+                                )
+                                activeGlobalSearchTarget = newTarget
+                                Task { @MainActor in
+                                    await nativeHomeStore.refresh(for: profile)
+                                }
+                            },
                             onOpenVoiceMode: {
                                 activeGlobalSearchTarget = nil
                                 openVoiceModeOverlay(for: profile, triggerWebStart: !chromeStore.voice.voice.active)
+                            },
+                            onOpenMeetingRecorder: { hostID in
+                                activeGlobalSearchTarget = nil
+                                openMeetingRecorderIfUnlocked(hostID: hostID)
+                            },
+                            onShareRouteQR: { payload, serverName, badge in
+                                activeGlobalSearchTarget = nil
+                                openRouteHandoffQRIfUnlocked(
+                                    payload: payload,
+                                    serverName: serverName,
+                                    colorBadge: badge
+                                )
+                            },
+                            onToast: { toast in
+                                toastPresenter.show(toast, isLocked: appLock.isLocked)
+                            },
+                            onApprovalResolved: { _ in
+                                Task { @MainActor in
+                                    await nativeHomeStore.refresh(for: profile)
+                                }
                             }
                         )
+                        .id(target.id)
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
                                 Button("Done") {

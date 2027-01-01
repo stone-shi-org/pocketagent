@@ -20,6 +20,7 @@ struct MacToolbarAttentionButton: View {
     let onOpenInspectorInfo: () -> Void
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.chatIsCompactWidth) private var isCompactWidth
     @State private var showingNoticePopover = false
 
     private var tint: Color {
@@ -66,10 +67,18 @@ struct MacToolbarAttentionButton: View {
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
-        .popover(isPresented: $showingNoticePopover, arrowEdge: .bottom) {
+        .chatPlatformPopoverOrCompactSheet(
+            isPresented: $showingNoticePopover,
+            isCompactWidth: isCompactWidth,
+            arrowEdge: .bottom
+        ) {
             MacToolbarDisclosuresPopover(
                 primaryItem: item,
                 allNotices: standingNotices,
+                isCompactSheet: isCompactWidth,
+                onDismiss: {
+                    showingNoticePopover = false
+                },
                 onOpenInspectorInfo: {
                     showingNoticePopover = false
                     onOpenInspectorInfo()
@@ -91,50 +100,90 @@ struct MacToolbarAttentionButton: View {
 struct MacToolbarDisclosuresPopover: View {
     let primaryItem: MacToolbarAttentionItem
     let allNotices: [NativeDisclosureItem]
+    var isCompactSheet: Bool = false
+    var onDismiss: (() -> Void)? = nil
     let onOpenInspectorInfo: () -> Void
 
     var body: some View {
         let notices = NativeDisclosureBuilder.sort(allNotices)
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(notices.count > 1 ? "Active Notices (\(notices.count))" : "Active Notice")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    onOpenInspectorInfo()
-                } label: {
-                    Text("Open Info")
-                        .chatPlatformTouchTarget()
-                }
-                .chatPlatformLinkButtonStyle()
-                .font(.caption)
-                .accessibilityIdentifier("macShell.disclosuresPopover.openInfo")
-            }
-
-            if notices.isEmpty {
-                noticeRow(
-                    icon: primaryItem.systemImage,
-                    label: primaryItem.label,
-                    detail: primaryItem.detail,
-                    tint: primaryItem.tone == .red ? ChatPlatformColors.systemRed : ChatPlatformColors.systemOrange
-                )
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(notices) { notice in
-                        noticeRow(
-                            icon: notice.icon.sfSymbolName,
-                            label: notice.label,
-                            detail: notice.detail,
-                            tint: notice.variant == .info ? .secondary : ChatPlatformColors.systemOrange
-                        )
+        Group {
+            if isCompactSheet {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        Text(notices.count > 1 ? "Active Notices (\(notices.count))" : "Active Notice")
+                            .font(.headline)
+                        Spacer(minLength: 8)
+                        Button("Open Info", action: onOpenInspectorInfo)
+                            .chatPlatformLinkButtonStyle()
+                            .font(.callout)
+                            .chatPlatformTouchTarget()
+                            .accessibilityIdentifier("macShell.disclosuresPopover.openInfo")
+                        if let onDismiss {
+                            Button("Done", action: onDismiss)
+                                .font(.body.weight(.semibold))
+                                .chatPlatformTouchTarget()
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 10)
+
+                    Divider()
+
+                    ScrollView(.vertical) {
+                        noticesListContent(notices: notices)
+                            .padding(16)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text(notices.count > 1 ? "Active Notices (\(notices.count))" : "Active Notice")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            onOpenInspectorInfo()
+                        } label: {
+                            Text("Open Info")
+                                .chatPlatformTouchTarget()
+                        }
+                        .chatPlatformLinkButtonStyle()
+                        .font(.caption)
+                        .accessibilityIdentifier("macShell.disclosuresPopover.openInfo")
+                    }
+
+                    noticesListContent(notices: notices)
+                }
+                .padding(12)
+                .frame(width: 340, alignment: .leading)
+            }
+        }
+        .accessibilityIdentifier("macShell.disclosuresPopover")
+    }
+
+    @ViewBuilder
+    private func noticesListContent(notices: [NativeDisclosureItem]) -> some View {
+        if notices.isEmpty {
+            noticeRow(
+                icon: primaryItem.systemImage,
+                label: primaryItem.label,
+                detail: primaryItem.detail,
+                tint: primaryItem.tone == .red ? ChatPlatformColors.systemRed : ChatPlatformColors.systemOrange
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(notices) { notice in
+                    noticeRow(
+                        icon: notice.icon.sfSymbolName,
+                        label: notice.label,
+                        detail: notice.detail,
+                        tint: notice.variant == .info ? .secondary : ChatPlatformColors.systemOrange
+                    )
                 }
             }
         }
-        .padding(12)
-        .frame(width: 340, alignment: .leading)
-        .accessibilityIdentifier("macShell.disclosuresPopover")
     }
 
     private func noticeRow(icon: String, label: String, detail: String, tint: Color) -> some View {
@@ -178,6 +227,8 @@ struct MacComposerStatusLineView: View {
     let onOpenInspectorInfo: (() -> Void)?
     let onClearRecoveredDraft: (() -> Void)?
     let onDismissRecoveredDraft: (() -> Void)?
+
+    @Environment(\.chatIsCompactWidth) private var isCompactWidth
 
     init(
         status: MacComposerStatusLine,
@@ -233,7 +284,7 @@ struct MacComposerStatusLineView: View {
             Text(status.text)
                 .font(.caption)
                 .foregroundStyle(textColor)
-                .lineLimit(1)
+                .lineLimit(isCompactWidth ? 2 : 1)
                 .truncationMode(.tail)
                 .help(status.text)
 
@@ -244,15 +295,18 @@ struct MacComposerStatusLineView: View {
                     Label("Scheduled", systemImage: "checkmark")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
                 } else {
                     Button {
                         onScheduleContinue()
                     } label: {
-                        Text(isSchedulingContinue ? "Scheduling…" : "Continue after reset")
+                        Text(isSchedulingContinue ? "Scheduling…" : (isCompactWidth ? "Auto-continue" : "Continue after reset"))
                             .chatPlatformTouchTarget()
                     }
                     .chatPlatformLinkButtonStyle()
                     .font(.caption)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                     .disabled(isDisabled || isSchedulingContinue)
                     .accessibilityIdentifier("macNativeChat.rateLimit.scheduleButton")
                 }
@@ -266,6 +320,8 @@ struct MacComposerStatusLineView: View {
                 .buttonStyle(.borderless)
                 .font(.caption)
                 .foregroundStyle(ChatPlatformColors.systemRed)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .disabled(isDisabled)
                 .accessibilityIdentifier("macNativeChat.statusLine.stopButton")
             }
@@ -277,6 +333,8 @@ struct MacComposerStatusLineView: View {
                 }
                 .chatPlatformLinkButtonStyle()
                 .font(.caption)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .disabled(isDisabled)
                 .accessibilityIdentifier("macNativeChat.statusLine.infoButton")
             }
@@ -289,6 +347,8 @@ struct MacComposerStatusLineView: View {
                 .buttonStyle(.borderless)
                 .font(.caption)
                 .foregroundStyle(ChatPlatformColors.systemRed)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .disabled(isDisabled)
                 .accessibilityIdentifier("macNativeChat.draftRecovered.clearButton")
             }
@@ -303,6 +363,8 @@ struct MacComposerStatusLineView: View {
                         .chatPlatformTouchTarget()
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .disabled(isDisabled)
                 .help("Dismiss notice")
                 .accessibilityLabel("Dismiss recovered draft notice")
@@ -317,16 +379,20 @@ struct MacComposerStatusLineView: View {
                 .buttonStyle(.borderless)
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .accessibilityIdentifier("macNativeChat.statusLine.dismissButton")
             }
 
             if status.showsOpenFullWebAction {
                 Button(action: onOpenFullWeb) {
-                    Text("Open Full Web")
+                    Text(isCompactWidth ? "Full Web" : "Open Full Web")
                         .chatPlatformTouchTarget()
                 }
                 .chatPlatformLinkButtonStyle()
                 .font(.caption)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 .disabled(isDisabled)
                 .accessibilityIdentifier("macNativeChat.statusLine.fullWebButton")
             }
@@ -356,6 +422,7 @@ struct MacComposerApprovalModeButton: View {
     let onOpenInspectorInfo: (() -> Void)?
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.chatIsCompactWidth) private var isCompactWidth
     @State private var showingPopover = false
     @State private var isHovered = false
 
@@ -389,11 +456,12 @@ struct MacComposerApprovalModeButton: View {
                 Image(systemName: presentation.systemImage)
                     .font(.caption.weight(presentation.isWarning ? .semibold : .regular))
                 Text(presentation.label)
-                    .font(.callout.weight(presentation.isWarning ? .medium : .regular))
+                    .font((isCompactWidth ? Font.subheadline : Font.callout).weight(presentation.isWarning ? .medium : .regular))
                     .lineLimit(1)
+                    .fixedSize(horizontal: presentation.isWarning, vertical: false)
             }
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, ChatPlatformCapabilities.isTouchPlatform ? 10 : 6)
+            .padding(.horizontal, ChatPlatformCapabilities.isTouchPlatform ? (isCompactWidth ? 8 : 10) : 6)
             .padding(.vertical, ChatPlatformCapabilities.isTouchPlatform ? 8 : 3)
             .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil)
             .background(
@@ -413,10 +481,18 @@ struct MacComposerApprovalModeButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .popover(isPresented: $showingPopover, arrowEdge: .top) {
+        .chatPlatformPopoverOrCompactSheet(
+            isPresented: $showingPopover,
+            isCompactWidth: isCompactWidth,
+            arrowEdge: .top
+        ) {
             MacComposerApprovalModePopover(
                 presentation: presentation,
                 availableModes: availableModes,
+                isCompactSheet: isCompactWidth,
+                onDismiss: {
+                    showingPopover = false
+                },
                 onPickAgentMode: { modeID in
                     showingPopover = false
                     onPickAgentMode?(modeID)
@@ -448,6 +524,8 @@ struct MacComposerApprovalModeButton: View {
 struct MacComposerApprovalModePopover: View {
     let presentation: MacComposerApprovalModePresentation
     let availableModes: [NativeAgentModeInfo]
+    var isCompactSheet: Bool = false
+    var onDismiss: (() -> Void)? = nil
     let onPickAgentMode: ((String) -> Void)?
     let onOpenInspectorInfo: (() -> Void)?
 
@@ -456,103 +534,154 @@ struct MacComposerApprovalModePopover: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 6) {
-                Image(systemName: presentation.systemImage)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(presentation.isWarning ? ChatPlatformColors.systemOrange : Color.secondary)
-                Text(presentation.headline)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(accentTint)
-                Spacer(minLength: 8)
-                if let onOpenInspectorInfo {
-                    Button(action: onOpenInspectorInfo) {
-                        Text("Open Info")
-                            .chatPlatformTouchTarget()
-                    }
-                    .chatPlatformLinkButtonStyle()
-                    .font(.caption)
-                    .accessibilityIdentifier("macNativeChat.approvalPopover.openInfo")
-                }
-            }
-
-            Text(presentation.explanation)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-
-            if !presentation.additionalDetails.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(presentation.additionalDetails.enumerated()), id: \.offset) { _, detail in
-                        Text(detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-
-            if presentation.supportsModeSelection,
-               !availableModes.isEmpty,
-               let onPickAgentMode {
-                Divider()
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Agent Mode")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-
-                    ForEach(availableModes) { mode in
-                        let isCurrent = mode.id == presentation.currentModeID
-                        Button {
-                            onPickAgentMode(mode.id)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(mode.name)
-                                        .font(.callout.weight(isCurrent ? .semibold : .regular))
-                                        .foregroundStyle(.primary)
-                                    if mode.isAutoApproving {
-                                        Text("Auto-approves")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(ChatPlatformColors.systemOrange)
-                                    }
-                                    Spacer(minLength: 8)
-                                    if isCurrent {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                                if !mode.description.isEmpty {
-                                    Text(mode.description)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                        .multilineTextAlignment(.leading)
-                                }
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .chatPlatformTouchTarget()
-                            .background(
-                                isCurrent ? Color.primary.opacity(0.06) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            )
-                            .contentShape(Rectangle())
+        Group {
+            if isCompactSheet {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Image(systemName: presentation.systemImage)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(presentation.isWarning ? ChatPlatformColors.systemOrange : Color.secondary)
+                        Text(presentation.headline)
+                            .font(.headline)
+                            .foregroundStyle(accentTint)
+                        Spacer(minLength: 8)
+                        if let onDismiss {
+                            Button("Done", action: onDismiss)
+                                .font(.body.weight(.semibold))
+                                .chatPlatformTouchTarget()
+                                .accessibilityIdentifier("macNativeChat.approvalPopover.doneButton")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("macNativeChat.approvalPopover.mode.\(mode.id)")
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 10)
+
+                    Divider()
+
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            approvalDetailsBody
+                            if let onOpenInspectorInfo {
+                                Divider()
+                                Button(action: onOpenInspectorInfo) {
+                                    Label("Open Session Info", systemImage: "info.circle")
+                                        .font(.callout.weight(.medium))
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .chatPlatformTouchTarget()
+                                }
+                                .chatPlatformLinkButtonStyle()
+                                .accessibilityIdentifier("macNativeChat.approvalPopover.openInfo")
+                            }
+                        }
+                        .padding(16)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 6) {
+                        Image(systemName: presentation.systemImage)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(presentation.isWarning ? ChatPlatformColors.systemOrange : Color.secondary)
+                        Text(presentation.headline)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(accentTint)
+                        Spacer(minLength: 8)
+                        if let onOpenInspectorInfo {
+                            Button(action: onOpenInspectorInfo) {
+                                Text("Open Info")
+                                    .chatPlatformTouchTarget()
+                            }
+                            .chatPlatformLinkButtonStyle()
+                            .font(.caption)
+                            .accessibilityIdentifier("macNativeChat.approvalPopover.openInfo")
+                        }
+                    }
+
+                    approvalDetailsBody
+                }
+                .padding(12)
+                .frame(width: 320, alignment: .leading)
+            }
+        }
+        .accessibilityIdentifier("macNativeChat.approvalModePopover")
+    }
+
+    @ViewBuilder
+    private var approvalDetailsBody: some View {
+        Text(presentation.explanation)
+            .font(isCompactSheet ? .callout : .caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+
+        if !presentation.additionalDetails.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(presentation.additionalDetails.enumerated()), id: \.offset) { _, detail in
+                    Text(detail)
+                        .font(isCompactSheet ? .callout : .caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
         }
-        .padding(12)
-        .frame(width: 320, alignment: .leading)
-        .accessibilityIdentifier("macNativeChat.approvalModePopover")
+
+        if presentation.supportsModeSelection,
+           !availableModes.isEmpty,
+           let onPickAgentMode {
+            Divider()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Agent Mode")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                ForEach(availableModes) { mode in
+                    let isCurrent = mode.id == presentation.currentModeID
+                    Button {
+                        onPickAgentMode(mode.id)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(mode.name)
+                                    .font(.callout.weight(isCurrent ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                if mode.isAutoApproving {
+                                    Text("Auto-approves")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(ChatPlatformColors.systemOrange)
+                                }
+                                Spacer(minLength: 8)
+                                if isCurrent {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            if !mode.description.isEmpty {
+                                Text(mode.description)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .multilineTextAlignment(.leading)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .chatPlatformTouchTarget()
+                        .background(
+                            isCurrent ? Color.primary.opacity(0.06) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("macNativeChat.approvalPopover.mode.\(mode.id)")
+                }
+            }
+        }
     }
 }
 
@@ -563,6 +692,8 @@ struct MacAgentModePopover: View {
     let currentModeID: String?
     let skipPermissionsEnabled: Bool
     let onPick: (String) -> Void
+
+    @Environment(\.chatIsCompactWidth) private var isCompactWidth
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -630,6 +761,7 @@ struct MacAgentModePopover: View {
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .chatPlatformTouchTarget()
                         .background(
                             isCurrent ? Color.accentColor.opacity(0.10) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -642,7 +774,8 @@ struct MacAgentModePopover: View {
             }
         }
         .padding(10)
-        .frame(width: 310)
+        .frame(width: isCompactWidth ? nil : 310, alignment: .leading)
+        .frame(maxWidth: isCompactWidth ? .infinity : 310, alignment: .leading)
     }
 }
 
@@ -654,6 +787,7 @@ struct MacDocWorkspaceFolderPickerSheet: View {
     let onPick: (String, Bool) -> Void
     let onCancel: () -> Void
 
+    @Environment(\.chatIsCompactWidth) private var isCompactWidth
     @State private var current: NativeBrowseDirectoryResponse?
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -767,7 +901,15 @@ struct MacDocWorkspaceFolderPickerSheet: View {
             }
         }
         .padding(16)
-        .frame(width: 500, height: 420)
+        .frame(
+            width: isCompactWidth ? nil : 500,
+            height: isCompactWidth ? nil : 420
+        )
+        .frame(
+            maxWidth: isCompactWidth ? .infinity : nil,
+            maxHeight: isCompactWidth ? .infinity : nil
+        )
+        .chatPlatformAdaptiveSheetDetents()
         .task {
             await loadDirectory(nil)
         }

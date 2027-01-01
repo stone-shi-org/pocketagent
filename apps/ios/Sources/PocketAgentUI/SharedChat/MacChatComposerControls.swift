@@ -29,6 +29,7 @@ struct MacComposerModelButton: View {
     let onToggleThinking: () -> Void
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.chatIsCompactWidth) private var isCompactWidth
     @State private var showingPopover = false
     @State private var isHovered = false
 
@@ -60,7 +61,7 @@ struct MacComposerModelButton: View {
         } label: {
             HStack(spacing: 4) {
                 Text(buttonLabel)
-                    .font(.callout)
+                    .font(isCompactWidth ? .subheadline : .callout)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if hasAnyChoices {
@@ -70,7 +71,7 @@ struct MacComposerModelButton: View {
                 }
             }
             .foregroundStyle(isHovered ? .primary : .secondary)
-            .padding(.horizontal, ChatPlatformCapabilities.isTouchPlatform ? 10 : 6)
+            .padding(.horizontal, ChatPlatformCapabilities.isTouchPlatform ? (isCompactWidth ? 8 : 10) : 6)
             .padding(.vertical, ChatPlatformCapabilities.isTouchPlatform ? 8 : 3)
             .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil)
             .background(
@@ -90,7 +91,11 @@ struct MacComposerModelButton: View {
         .onHover { hovering in
             isHovered = hovering
         }
-        .popover(isPresented: $showingPopover, arrowEdge: .top) {
+        .chatPlatformPopoverOrCompactSheet(
+            isPresented: $showingPopover,
+            isCompactWidth: isCompactWidth,
+            arrowEdge: .top
+        ) {
             MacComposerModelPopover(
                 models: models,
                 currentModel: currentModel,
@@ -100,6 +105,10 @@ struct MacComposerModelButton: View {
                 thinkingEnabled: thinkingEnabled,
                 isPlannerChat: isPlannerChat,
                 isCodingSessionOrConversation: isCodingSessionOrConversation,
+                isCompactSheet: isCompactWidth,
+                onDismiss: {
+                    showingPopover = false
+                },
                 onSelectModel: { modelValue in
                     onSelectModel(modelValue)
                     if !supportsEffort {
@@ -142,6 +151,8 @@ private struct MacComposerModelPopover: View {
     let thinkingEnabled: Bool
     let isPlannerChat: Bool
     let isCodingSessionOrConversation: Bool
+    var isCompactSheet: Bool = false
+    var onDismiss: (() -> Void)? = nil
     let onSelectModel: (String) -> Void
     let onSelectEffort: (String?) -> Void
     let onToggleThinking: () -> Void
@@ -175,86 +186,150 @@ private struct MacComposerModelPopover: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Model")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                if isCodingSessionOrConversation {
-                    Text("Changes apply to the next prompt.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if !models.isEmpty {
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(groupedSections) { section in
-                            VStack(alignment: .leading, spacing: 2) {
-                                if let title = section.title {
-                                    Text(title)
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 8)
-                                        .padding(.top, 2)
-                                }
-                                ForEach(section.items) { model in
-                                    modelRow(model)
-                                }
-                            }
-                        }
-                    }
-                }
-                .frame(maxHeight: 240)
-            }
-
-            if supportsEffort {
-                Divider()
-
-                VStack(alignment: .leading, spacing: 8) {
-                    if isPlannerChat || effortLevels.contains(where: { $0.lowercased() == "off" }) {
-                        Toggle(
-                            "Thinking",
-                            isOn: Binding(
-                                get: { thinkingEnabled },
-                                set: { _ in onToggleThinking() }
-                            )
-                        )
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .font(.callout)
-                        .accessibilityIdentifier("macNativeChat.modelPopover.thinkingToggle")
-                    }
-
-                    if !effortLevels.isEmpty {
+        Group {
+            if isCompactSheet {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .center, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("Effort")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 8)
-
-                            effortRow(
-                                label: "Default",
-                                levelValue: nil,
-                                isSelected: currentEffort == nil && thinkingEnabled
-                            )
-
-                            ForEach(effortLevels.filter { $0.lowercased() != "off" }, id: \.self) { level in
-                                effortRow(
-                                    label: NativeChatHeaderFormatter.effortLabel(level),
-                                    levelValue: level,
-                                    isSelected: thinkingEnabled && currentEffort == level
-                                )
+                            Text("Model & Effort")
+                                .font(.headline)
+                            if isCodingSessionOrConversation {
+                                Text("Changes apply to the next prompt.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
+                        Spacer(minLength: 8)
+                        if let onDismiss {
+                            Button("Done", action: onDismiss)
+                                .font(.body.weight(.semibold))
+                                .chatPlatformTouchTarget()
+                                .accessibilityIdentifier("macNativeChat.modelPopover.doneButton")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 10)
+
+                    Divider()
+
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            if !models.isEmpty {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(groupedSections) { section in
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            if let title = section.title {
+                                                Text(title)
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.top, 2)
+                                            }
+                                            ForEach(section.items) { model in
+                                                modelRow(model)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if supportsEffort {
+                                effortAndThinkingControls
+                            }
+                        }
+                        .padding(16)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Model")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        if isCodingSessionOrConversation {
+                            Text("Changes apply to the next prompt.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !models.isEmpty {
+                        ScrollView(.vertical) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(groupedSections) { section in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        if let title = section.title {
+                                            Text(title)
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 8)
+                                                .padding(.top, 2)
+                                        }
+                                        ForEach(section.items) { model in
+                                            modelRow(model)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 240)
+                    }
+
+                    if supportsEffort {
+                        effortAndThinkingControls
+                    }
+                }
+                .padding(12)
+                .frame(width: 320, alignment: .leading)
+            }
+        }
+        .accessibilityIdentifier("macNativeChat.modelPopover")
+    }
+
+    @ViewBuilder
+    private var effortAndThinkingControls: some View {
+        Divider()
+
+        VStack(alignment: .leading, spacing: 8) {
+            if isPlannerChat || effortLevels.contains(where: { $0.lowercased() == "off" }) {
+                Toggle(
+                    "Thinking",
+                    isOn: Binding(
+                        get: { thinkingEnabled },
+                        set: { _ in onToggleThinking() }
+                    )
+                )
+                .toggleStyle(.switch)
+                .controlSize(isCompactSheet ? .regular : .small)
+                .font(.callout)
+                .accessibilityIdentifier("macNativeChat.modelPopover.thinkingToggle")
+            }
+
+            if !effortLevels.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Effort")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+
+                    effortRow(
+                        label: "Default",
+                        levelValue: nil,
+                        isSelected: currentEffort == nil && thinkingEnabled
+                    )
+
+                    ForEach(effortLevels.filter { $0.lowercased() != "off" }, id: \.self) { level in
+                        effortRow(
+                            label: NativeChatHeaderFormatter.effortLabel(level),
+                            levelValue: level,
+                            isSelected: thinkingEnabled && currentEffort == level
+                        )
                     }
                 }
             }
         }
-        .padding(12)
-        .frame(width: 320, alignment: .leading)
-        .accessibilityIdentifier("macNativeChat.modelPopover")
     }
 
     private func modelRow(_ model: NativeChatModelInfo) -> some View {
@@ -344,6 +419,7 @@ struct MacSlashCommandPickerView: View {
     let staleNotice: String?
     let agentID: String?
     let isPlannerChat: Bool
+    var maxListHeight: CGFloat = 240
     let onSelectIndex: (Int) -> Void
     let onPickCommand: (NativeSlashCommandInfo) -> Void
 
@@ -384,7 +460,7 @@ struct MacSlashCommandPickerView: View {
                     }
                     .padding(6)
                 }
-                .frame(maxHeight: 240)
+                .frame(maxHeight: maxListHeight)
                 .onChange(of: selectedIndex) { _, newIdx in
                     guard newIdx >= 0, newIdx < commands.count else { return }
                     proxy.scrollTo(commands[newIdx].id)

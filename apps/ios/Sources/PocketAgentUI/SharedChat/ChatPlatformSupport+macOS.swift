@@ -56,9 +56,35 @@ enum ChatPlatformCapabilities {
     static let isTouchPlatform = false
     static let hoverHidesCopyButton = true
     static let minControlSize: CGFloat = 26
+
+    @MainActor
+    static let isPhone = false
 }
 
 extension View {
+    func chatPlatformSyncCompactWidth() -> some View {
+        self
+    }
+
+    func chatPlatformPopoverOrCompactSheet<Content: View>(
+        isPresented: Binding<Bool>,
+        isCompactWidth: Bool,
+        arrowEdge: Edge = .top,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        self.popover(isPresented: isPresented, arrowEdge: arrowEdge) {
+            content()
+        }
+    }
+
+    func chatPlatformAdaptiveSheetDetents() -> some View {
+        self
+    }
+
+    func chatPlatformScrollDismissesKeyboardInteractively() -> some View {
+        self
+    }
+
     func chatPlatformLinkButtonStyle() -> some View {
         buttonStyle(.link)
     }
@@ -766,13 +792,13 @@ public struct MacScrollViewPositionTracker: NSViewRepresentable {
 
 typealias ChatPlatformScrollTracker = MacScrollViewPositionTracker
 
-// MARK: - macOS Window Height Observer (PA-430)
+// MARK: - macOS Window Size Observer (PA-430, PA-449)
 
 struct ChatPlatformWindowHeightReader: NSViewRepresentable {
-    let onHeightChange: (Double) -> Void
+    let onSizeChange: (CGSize) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onHeightChange: onHeightChange)
+        Coordinator(onSizeChange: onSizeChange)
     }
 
     func makeNSView(context: Context) -> ObserverView {
@@ -782,7 +808,7 @@ struct ChatPlatformWindowHeightReader: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: ObserverView, context: Context) {
-        context.coordinator.onHeightChange = onHeightChange
+        context.coordinator.onSizeChange = onSizeChange
         context.coordinator.attach(to: nsView.window)
     }
 
@@ -792,12 +818,12 @@ struct ChatPlatformWindowHeightReader: NSViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject {
-        var onHeightChange: (Double) -> Void
+        var onSizeChange: (CGSize) -> Void
         private weak var observedWindow: NSWindow?
-        private var lastReportedHeight: Double = 0
+        private var lastReportedSize: CGSize = .zero
 
-        init(onHeightChange: @escaping (Double) -> Void) {
-            self.onHeightChange = onHeightChange
+        init(onSizeChange: @escaping (CGSize) -> Void) {
+            self.onSizeChange = onSizeChange
         }
 
         func attach(to window: NSWindow?) {
@@ -834,14 +860,16 @@ struct ChatPlatformWindowHeightReader: NSViewRepresentable {
 
         private func reportIfNeeded() {
             guard let window = observedWindow else { return }
-            let rawHeight = window.contentLayoutRect.height > 0
-                ? window.contentLayoutRect.height
-                : window.frame.height
-            let height = Double(rawHeight)
-            guard height.isFinite, height > 0, abs(height - lastReportedHeight) > 0.5 else { return }
-            lastReportedHeight = height
+            let rawSize = (window.contentLayoutRect.width > 0 && window.contentLayoutRect.height > 0)
+                ? window.contentLayoutRect.size
+                : window.frame.size
+            guard rawSize.width.isFinite, rawSize.height.isFinite,
+                  rawSize.width > 0, rawSize.height > 0,
+                  abs(rawSize.width - lastReportedSize.width) > 0.5
+                    || abs(rawSize.height - lastReportedSize.height) > 0.5 else { return }
+            lastReportedSize = rawSize
             Task { @MainActor [weak self] in
-                self?.onHeightChange(height)
+                self?.onSizeChange(rawSize)
             }
         }
     }

@@ -60,9 +60,80 @@ enum ChatPlatformCapabilities {
     static let isTouchPlatform = true
     static let hoverHidesCopyButton = false
     static let minControlSize: CGFloat = 44
+
+    @MainActor
+    static var isPhone: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone
+    }
+}
+
+private struct ChatIOSCompactWidthSyncModifier: ViewModifier {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    func body(content: Content) -> some View {
+        content.environment(\.chatIsCompactWidth, horizontalSizeClass == .compact)
+    }
+}
+
+private struct ChatIOSAdaptivePopoverModifier<PopoverContent: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    let isCompactWidth: Bool
+    let arrowEdge: Edge
+    @ViewBuilder let popoverContent: () -> PopoverContent
+
+    func body(content: Content) -> some View {
+        content
+            .popover(
+                isPresented: Binding(
+                    get: { isPresented && !isCompactWidth },
+                    set: { next in if !next { isPresented = false } }
+                ),
+                arrowEdge: arrowEdge
+            ) {
+                popoverContent()
+            }
+            .sheet(
+                isPresented: Binding(
+                    get: { isPresented && isCompactWidth },
+                    set: { next in if !next { isPresented = false } }
+                )
+            ) {
+                popoverContent()
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
+    }
 }
 
 extension View {
+    func chatPlatformSyncCompactWidth() -> some View {
+        modifier(ChatIOSCompactWidthSyncModifier())
+    }
+
+    func chatPlatformPopoverOrCompactSheet<Content: View>(
+        isPresented: Binding<Bool>,
+        isCompactWidth: Bool,
+        arrowEdge: Edge = .top,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        modifier(ChatIOSAdaptivePopoverModifier(
+            isPresented: isPresented,
+            isCompactWidth: isCompactWidth,
+            arrowEdge: arrowEdge,
+            popoverContent: content
+        ))
+    }
+
+    func chatPlatformAdaptiveSheetDetents() -> some View {
+        self
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+    }
+
+    func chatPlatformScrollDismissesKeyboardInteractively() -> some View {
+        self.scrollDismissesKeyboard(.interactively)
+    }
+
     func chatPlatformLinkButtonStyle() -> some View {
         buttonStyle(.borderless)
             .foregroundStyle(Color.accentColor)
@@ -1418,26 +1489,26 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
     }
 }
 
-// MARK: - iOS/iPadOS Window Height Observer
+// MARK: - iOS/iPadOS Window Size Observer
 
 struct ChatPlatformWindowHeightReader: View {
-    let onHeightChange: (Double) -> Void
+    let onSizeChange: (CGSize) -> Void
 
     var body: some View {
         GeometryReader { geo in
             Color.clear
                 .onAppear {
-                    report(Double(geo.size.height))
+                    report(geo.size)
                 }
-                .onChange(of: Double(geo.size.height)) { _, newHeight in
-                    report(newHeight)
+                .onChange(of: geo.size) { _, newSize in
+                    report(newSize)
                 }
         }
     }
 
-    private func report(_ height: Double) {
-        guard height.isFinite, height > 0 else { return }
-        onHeightChange(height)
+    private func report(_ size: CGSize) {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return }
+        onSizeChange(size)
     }
 }
 

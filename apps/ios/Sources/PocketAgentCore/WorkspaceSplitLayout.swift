@@ -313,9 +313,11 @@ public enum WorkspaceSplitLayoutCalculator {
         hasGitDiff: Bool,
         hasWorkspaceFiles: Bool,
         hasPairedTerminalCwd: Bool,
-        hasArtifacts: Bool
+        hasArtifacts: Bool,
+        hasInfo: Bool = false
     ) -> [WorkspaceInspectorTab] {
         var tabs: [WorkspaceInspectorTab] = []
+        if hasInfo { tabs.append(.info) }
         if hasGitDiff { tabs.append(.diff) }
         if hasWorkspaceFiles { tabs.append(.code) }
         if hasPairedTerminalCwd { tabs.append(.terminal) }
@@ -362,10 +364,7 @@ public final class WorkspaceSplitPreferencesStore: @unchecked Sendable {
     public func loadTab(for deviceClass: WorkspaceDeviceClass) -> WorkspaceInspectorTab {
         guard let raw = defaults.string(forKey: tabKey(for: deviceClass)),
               let parsed = WorkspaceInspectorTab(rawValue: raw) else {
-            return deviceClass == .iphone ? .diff : .info
-        }
-        if deviceClass == .iphone && parsed == .info {
-            return .diff
+            return .info
         }
         return parsed
     }

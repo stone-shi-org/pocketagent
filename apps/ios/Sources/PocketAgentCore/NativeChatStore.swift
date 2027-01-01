@@ -609,15 +609,21 @@ public final class NativeChatStore: ObservableObject {
     /// (PA-441 Part 4). Defaults to `false` so iPhone/iPad (`PocketAgentUI`) stay unchanged.
     public var capturesPageDeltaEvents: Bool = false
 
-    /// Configures the Mac / wide-iPad native chat opt-in capabilities on this store.
-    /// - macOS (`MacSessionTabStore` with `enablesMacNativeChatOptIns: true` and `MacNativeChatView`)
-    ///   and regular-width iPad (`MacNativeChatView`) opt in (`enabled == true`).
-    /// - iPhone and compact iPad (`NativeChatView`) MUST opt out (`enabled == false`), including
-    ///   when reusing a pooled store after transitioning wide → compact, so ended sessions stay
-    ///   read-only with Send disabled and "Finished — tap Full View to resume".
-    public func setMacNativeChatOptIns(_ enabled: Bool) {
+    /// Configures the shared native chat opt-in capabilities on this store.
+    /// - `enabled`: toggles in-place resume, queued slash-command validation, per-turn
+    ///   changed files, `@` file mentions, and Page Watch `page_delta` events.
+    /// - `preservesStagedAttachmentsInMemory`: when `nil`, defaults to `enabled`. Pass
+    ///   `false` on single-store surfaces (iPhone / Global Search sheet where
+    ///   `usesSessionTabPool == false`) so normal chat switching never leaks staged
+    ///   attachments across chats via `promptQueueStore`, while pooled iPad and macOS
+    ///   tabs keep `true`.
+    public func setMacNativeChatOptIns(
+        _ enabled: Bool,
+        preservesStagedAttachmentsInMemory preserveAttachments: Bool? = nil
+    ) {
+        let resolvedPreserveAttachments = preserveAttachments ?? enabled
         let changed = supportsInPlaceResume != enabled
-            || preservesStagedAttachmentsInMemory != enabled
+            || preservesStagedAttachmentsInMemory != resolvedPreserveAttachments
             || validatesSlashCommandsOnQueuedEdit != enabled
             || tracksTurnChangedFiles != enabled
             || supportsFileMentions != enabled
@@ -625,7 +631,7 @@ public final class NativeChatStore: ObservableObject {
         guard changed else { return }
         objectWillChange.send()
         supportsInPlaceResume = enabled
-        preservesStagedAttachmentsInMemory = enabled
+        preservesStagedAttachmentsInMemory = resolvedPreserveAttachments
         validatesSlashCommandsOnQueuedEdit = enabled
         tracksTurnChangedFiles = enabled
         supportsFileMentions = enabled

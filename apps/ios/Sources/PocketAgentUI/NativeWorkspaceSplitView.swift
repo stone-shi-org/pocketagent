@@ -246,7 +246,11 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
         if isWideStyle {
             return WorkspaceInspectorTab.macTabs
         }
-        return context.availableTabs
+        var tabs = context.availableTabs
+        if infoTabContent != nil && !tabs.contains(.info) {
+            tabs.insert(.info, at: 0)
+        }
+        return tabs
     }
 
     private var effectiveTab: WorkspaceInspectorTab {
@@ -652,7 +656,7 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
             Group {
                 switch effectiveTab {
                 case .info:
-                    if isWideStyle, let infoTabContent {
+                    if let infoTabContent {
                         infoTabContent(isSheet)
                             .background(
                                 InspectorScrollOffsetTracker(
@@ -868,73 +872,134 @@ public struct NativeWorkspaceSplitView<PrimaryContent: View>: View {
         .background(Color(.systemBackground))
     }
 
-    // MARK: - Legacy Inspector Header (PA-401 Compact / iPhone)
+    // MARK: - Compact / iPhone Inspector Header (PA-401, PA-449 Info Tab Parity)
 
     private func legacyInspectorHeaderBar(isSheet: Bool) -> some View {
-        VStack(spacing: 6) {
+        let trackFill: Color = isIncreaseContrast
+            ? Color(.secondarySystemBackground)
+            : Color(.secondarySystemFill).opacity(reduceTransparency ? 0.85 : 0.65)
+
+        return VStack(spacing: 6) {
             HStack(spacing: 8) {
-                Label("Inspector", systemImage: "sidebar.right")
-                    .font(.caption.weight(.semibold))
+                Text("Inspector")
+                    .font(.headline)
                     .foregroundStyle(PocketTheme.text)
                     .lineLimit(1)
 
                 Spacer(minLength: 4)
 
-                Button {
-                    guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) else { return }
-                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    performOrQueueInspectorAction(
-                        .openWorktreeManager(hostID: context.hostID, cwd: context.cwd),
-                        fromSheet: isSheet
-                    )
-                } label: {
-                    Label("Worktrees", systemImage: "arrow.triangle.branch")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(PocketTheme.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(PocketTheme.accent.opacity(0.12), in: Capsule())
+                if let cwd = context.cwd, !cwd.isEmpty {
+                    Button {
+                        guard AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked) else { return }
+                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                        performOrQueueInspectorAction(
+                            .openWorktreeManager(hostID: context.hostID, cwd: cwd),
+                            fromSheet: isSheet
+                        )
+                    } label: {
+                        Label("Worktrees", systemImage: "arrow.triangle.branch")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: IPadWideLayoutPolicy.minTapTargetSize)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked))
+                    .accessibilityLabel("Manage Git Worktrees")
+                    .accessibilityIdentifier("workspaceSplit.worktreesButton")
                 }
-                .buttonStyle(.plain)
-                .disabled(!AppLockPolicy.allowsWorktreeManagerPresentation(isLocked: appLock.isLocked))
-                .accessibilityLabel("Manage Git Worktrees")
-                .accessibilityIdentifier("workspaceSplit.worktreesButton")
 
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                     inspectorStore.closeInspector()
                 } label: {
-                    Image(systemName: isSheet ? "xmark.circle.fill" : "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(PocketTheme.textDim)
-                        .padding(6)
-                        .background(PocketTheme.elevated, in: Circle())
+                    if isSheet {
+                        Text("Done")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                            .frame(
+                                minWidth: IPadWideLayoutPolicy.minTapTargetSize,
+                                minHeight: IPadWideLayoutPolicy.minTapTargetSize
+                            )
+                            .contentShape(Rectangle())
+                    } else {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(PocketTheme.textDim)
+                            .frame(
+                                width: IPadWideLayoutPolicy.minTapTargetSize,
+                                height: IPadWideLayoutPolicy.minTapTargetSize
+                            )
+                            .contentShape(Rectangle())
+                    }
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close Inspector")
                 .accessibilityIdentifier("workspaceSplit.closeButton")
             }
 
-            Picker(
-                "Inspector Tab",
-                selection: Binding(
-                    get: { effectiveTab },
-                    set: { newTab in
-                        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-                        inspectorStore.selectTab(newTab)
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(availableTabs) { tab in
+                            let isSelected = tab == effectiveTab
+                            Button {
+                                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                                inspectorStore.selectTab(tab)
+                            } label: {
+                                Text(tab.macTitle)
+                                    .font(.subheadline)
+                                    .fontWeight(isSelected ? .semibold : .regular)
+                                    .foregroundStyle(isSelected ? PocketTheme.text : PocketTheme.textDim)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12)
+                                    .frame(minHeight: 38)
+                                    .background {
+                                        Capsule(style: .continuous)
+                                            .fill(isSelected ? Color(.systemBackground) : Color.clear)
+                                            .shadow(
+                                                color: isSelected ? Color.black.opacity(0.06) : .clear,
+                                                radius: 2,
+                                                x: 0,
+                                                y: 1
+                                            )
+                                    }
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(
+                                                isSelected && isIncreaseContrast ? Color(.separator) : Color.clear,
+                                                lineWidth: 1
+                                            )
+                                    )
+                                    .frame(minHeight: IPadWideLayoutPolicy.minTapTargetSize)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .id(tab)
+                            .accessibilityLabel(tab.macTitle)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            .accessibilityIdentifier("workspaceSplit.tab.\(tab.rawValue)")
+                        }
                     }
-                )
-            ) {
-                ForEach(availableTabs) { tab in
-                    Label(tab.title, systemImage: tab.systemImage)
-                        .tag(tab)
+                    .padding(3)
+                }
+                .background(trackFill, in: Capsule(style: .continuous))
+                .onChange(of: effectiveTab) { _, nextTab in
+                    if reduceMotion {
+                        proxy.scrollTo(nextTab, anchor: .center)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo(nextTab, anchor: .center)
+                        }
+                    }
                 }
             }
-            .pickerStyle(.segmented)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("workspaceSplit.tabPicker")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .background(PocketTheme.background)
         .overlay(alignment: .bottom) {
             Rectangle().fill(PocketTheme.border).frame(height: 0.75)

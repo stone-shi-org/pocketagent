@@ -17,37 +17,48 @@ final class WorkspaceInspectorInfoTests: XCTestCase {
             WorkspaceInspectorTab.macTabs.map(\.macTitle),
             ["Info", "Changes", "Files", "Artifacts", "Terminal"]
         )
-        // iOS tab titles and availability remain unchanged.
+        // Default availableTabs preserves backward compatibility when hasInfo is omitted;
+        // passing hasInfo: true prepends .info for iPhone/compact iPad modal sheets (PA-449).
         XCTAssertEqual(WorkspaceInspectorTab.diff.title, "Diff")
-        let iosTabs = WorkspaceSplitLayoutCalculator.availableTabs(
+        let iosTabsWithoutInfo = WorkspaceSplitLayoutCalculator.availableTabs(
             hasGitDiff: true,
             hasWorkspaceFiles: true,
             hasPairedTerminalCwd: true,
             hasArtifacts: true
         )
-        XCTAssertFalse(iosTabs.contains(.info))
-        XCTAssertEqual(iosTabs, [.diff, .code, .terminal, .artifacts])
+        XCTAssertFalse(iosTabsWithoutInfo.contains(.info))
+        XCTAssertEqual(iosTabsWithoutInfo, [.diff, .code, .terminal, .artifacts])
+
+        let iosTabsWithInfo = WorkspaceSplitLayoutCalculator.availableTabs(
+            hasGitDiff: true,
+            hasWorkspaceFiles: true,
+            hasPairedTerminalCwd: true,
+            hasArtifacts: true,
+            hasInfo: true
+        )
+        XCTAssertEqual(iosTabsWithInfo, [.info, .diff, .code, .terminal, .artifacts])
 
         let suiteName = "com.shifamily.pocketagent.tests.infoTab.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let prefs = WorkspaceSplitPreferencesStore(defaults: defaults)
-        // macOS and iPadOS (PA-445) default to Info; iPhone continues to default to Diff.
+        // macOS, iPadOS (PA-445), and iPhone (PA-449) all support and default to Info.
         XCTAssertEqual(prefs.loadTab(for: .mac), .info)
-        XCTAssertEqual(prefs.loadTab(for: .iphone), .diff)
+        XCTAssertEqual(prefs.loadTab(for: .iphone), .info)
         XCTAssertEqual(prefs.loadTab(for: .ipadPortrait), .info)
         XCTAssertEqual(prefs.loadTab(for: .ipadLandscape), .info)
 
-        // Remembers last tab on macOS.
+        // Remembers last tab on macOS and iPhone (including .info).
         prefs.saveTab(.artifacts, for: .mac)
         XCTAssertEqual(prefs.loadTab(for: .mac), .artifacts)
         prefs.saveTab(.info, for: .mac)
         XCTAssertEqual(prefs.loadTab(for: .mac), .info)
 
-        // Guard: iPhone falls back to Diff if .info was somehow stored.
-        prefs.saveTab(.info, for: .iphone)
+        prefs.saveTab(.diff, for: .iphone)
         XCTAssertEqual(prefs.loadTab(for: .iphone), .diff)
+        prefs.saveTab(.info, for: .iphone)
+        XCTAssertEqual(prefs.loadTab(for: .iphone), .info)
     }
 
     func testMacWindowPresentationModeDockedVsSheetForNarrowWindows() {
