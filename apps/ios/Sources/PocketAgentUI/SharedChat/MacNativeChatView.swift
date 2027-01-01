@@ -60,6 +60,7 @@ public struct MacNativeChatView: View {
     public let onOpenArtifacts: (() -> Void)?
     public let onRequestNewSession: ((String?, String?) -> Void)?
     public let onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)?
+    public let onSummarizeToolOutput: ((NativeChatToolCallItem, String) -> Void)?
     public let onToast: (NativeToastPayload) -> Void
     public let onApprovalResolved: ((String) -> Void)?
     public let onTurnCompleted: (() -> Void)?
@@ -153,6 +154,7 @@ public struct MacNativeChatView: View {
         onOpenArtifacts: (() -> Void)? = nil,
         onRequestNewSession: ((String?, String?) -> Void)? = nil,
         onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)? = nil,
+        onSummarizeToolOutput: ((NativeChatToolCallItem, String) -> Void)? = nil,
         onToast: @escaping (NativeToastPayload) -> Void,
         onApprovalResolved: ((String) -> Void)? = nil,
         onTurnCompleted: (() -> Void)? = nil
@@ -182,6 +184,7 @@ public struct MacNativeChatView: View {
         self.onOpenArtifacts = onOpenArtifacts
         self.onRequestNewSession = onRequestNewSession
         self.onSessionResumed = onSessionResumed
+        self.onSummarizeToolOutput = onSummarizeToolOutput
         self.onToast = onToast
         self.onApprovalResolved = onApprovalResolved
         self.onTurnCompleted = onTurnCompleted
@@ -1476,6 +1479,7 @@ public struct MacNativeChatView: View {
                 onToggleTool: { toolID in
                     toggleTool(toolID)
                 },
+                onSummarizeToolOutput: onSummarizeToolOutput,
                 onToast: onToast
             )
 
@@ -1533,6 +1537,7 @@ public struct MacNativeChatView: View {
                 onToggle: {
                     toggleTool(tool.id)
                 },
+                onSummarizeToolOutput: onSummarizeToolOutput,
                 onToast: onToast
             )
 
@@ -3182,6 +3187,7 @@ private struct MacToolGroupActivityRow: View {
     let isLocked: Bool
     let onToggleGroup: () -> Void
     let onToggleTool: (String) -> Void
+    var onSummarizeToolOutput: ((NativeChatToolCallItem, String) -> Void)? = nil
     let onToast: (NativeToastPayload) -> Void
 
     private var accessibilityText: String {
@@ -3224,6 +3230,7 @@ private struct MacToolGroupActivityRow: View {
                             isExpanded: expandedToolIDs.contains(tool.id),
                             isLocked: isLocked,
                             onToggle: { onToggleTool(tool.id) },
+                            onSummarizeToolOutput: onSummarizeToolOutput,
                             onToast: onToast
                         )
                         .padding(.horizontal, isHighlighted ? 6 : 0)
@@ -3255,6 +3262,7 @@ private struct MacSingleToolActivityRow: View {
     let isExpanded: Bool
     let isLocked: Bool
     let onToggle: () -> Void
+    var onSummarizeToolOutput: ((NativeChatToolCallItem, String) -> Void)? = nil
     let onToast: (NativeToastPayload) -> Void
 
     @State private var isHovered = false
@@ -3360,6 +3368,24 @@ private struct MacSingleToolActivityRow: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .frame(maxHeight: 220)
+
+                            if let onSummarizeToolOutput,
+                               !isLocked,
+                               OnDeviceSummaryPolicy.isToolOutputEligibleForSummary(
+                                   status: tool.status,
+                                   outputPreview: output
+                               ) {
+                                Button {
+                                    onSummarizeToolOutput(tool, output)
+                                } label: {
+                                    Label("Summarize Error Log On Device", systemImage: "sparkles")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .chatPlatformTouchTarget()
+                                .accessibilityIdentifier("macNativeChat.toolSummarize.\(tool.id)")
+                            }
                         }
                         if let resultImage = tool.resultImage {
                             MacChatInlineBase64ImageView(

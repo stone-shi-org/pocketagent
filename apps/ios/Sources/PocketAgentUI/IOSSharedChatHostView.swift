@@ -34,11 +34,12 @@ public struct IOSSharedChatHostView: View {
     @ObservedObject private var audioSession = AudioSessionManager.shared
     @ObservedObject private var meetingRecorder = LongFormAudioRecorder.shared
 
-    @StateObject private var speechRecognizer = OnDeviceSpeechRecognizer()
+    @StateObject private var speechRecognizer: OnDeviceSpeechRecognizer
     @StateObject private var dictationBridge = ChatDictationBridge(
         isSupported: OnDeviceSpeechRecognizer.isFrameworkSupported
     )
     @State private var dictationCancellables: Set<AnyCancellable> = []
+    private let approvalHapticHandler: (@MainActor (NativeHapticStyle, Bool) -> Void)?
 
     public let profile: ServerProfile
     public let target: FastPathTargetSelection
@@ -84,6 +85,7 @@ public struct IOSSharedChatHostView: View {
     @State private var showingLocalSummarySheet = false
     @State private var confirmingStopSession = false
     @State private var memoryWipeSequence: UInt64 = 0
+    @State private var authLogoutSequence: UInt64 = 0
     @State private var fileAttachmentTask: Task<Void, Never>?
 
     private let cookieProvider: SessionCookieProvider = ZeroLoadSessionCookieProvider()
@@ -131,6 +133,8 @@ public struct IOSSharedChatHostView: View {
         self.usageStore = usageStore
         self.appLock = appLock
         self.scrollMemory = scrollMemory
+        _speechRecognizer = StateObject(wrappedValue: OnDeviceSpeechRecognizer())
+        self.approvalHapticHandler = nil
         self.profile = profile
         self.target = target
         self.projects = projects
@@ -165,6 +169,90 @@ public struct IOSSharedChatHostView: View {
         self.onApprovalResolved = onApprovalResolved
         self.onTurnCompleted = onTurnCompleted
     }
+
+    #if DEBUG
+    init(
+        chatStore: NativeChatStore,
+        usageStore: NativeUsageStore,
+        appLock: AppLockManager,
+        scrollMemory: NativeChatScrollMemory,
+        speechRecognizer: OnDeviceSpeechRecognizer,
+        approvalHapticHandler: (@MainActor (NativeHapticStyle, Bool) -> Void)? = nil,
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        projects: [FleetProjectItem] = [],
+        isManagedByTabPool: Bool = false,
+        isTabBarVisible: Bool = false,
+        showsCompactNavigationChrome: Bool = false,
+        isInspectorOpen: Bool = false,
+        initialScrollState: MacTabScrollState? = nil,
+        onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
+        onDraftDidBecomeNonEmpty: (() -> Void)? = nil,
+        shouldKeepStreamOnDisappear: @escaping () -> Bool,
+        externalCopyTranscriptToken: Int = 0,
+        externalExportTranscriptToken: Int = 0,
+        externalSummarizeToken: Int = 0,
+        onOpenFullWebView: @escaping (String) -> Void,
+        onOpenDiffViewer: ((DiffViewerOpenRequest) -> Void)? = nil,
+        onOpenFileBrowser: ((FileBrowserOpenRequest) -> Void)? = nil,
+        onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
+        onOpenParentChat: ((String) -> Void)? = nil,
+        onRequestStopSession: (() -> Void)? = nil,
+        onSessionStopped: (() -> Void)? = nil,
+        onToggleInspector: (() -> Void)? = nil,
+        onOpenInspectorInfo: (() -> Void)? = nil,
+        onOpenChangedFileInInspector: ((NativeTurnChangedFileEntry) -> Void)? = nil,
+        onOpenArtifacts: (() -> Void)? = nil,
+        onRequestNewSession: ((String?, String?) -> Void)? = nil,
+        onSessionResumed: ((String, FastPathTargetSelection, String, [String]) -> Void)? = nil,
+        onOpenVoiceMode: @escaping () -> Void,
+        onOpenMeetingRecorder: ((String?) -> Void)? = nil,
+        onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
+        onToast: @escaping (NativeToastPayload) -> Void,
+        onApprovalResolved: ((String) -> Void)? = nil,
+        onTurnCompleted: (() -> Void)? = nil
+    ) {
+        self.chatStore = chatStore
+        self.usageStore = usageStore
+        self.appLock = appLock
+        self.scrollMemory = scrollMemory
+        _speechRecognizer = StateObject(wrappedValue: speechRecognizer)
+        self.approvalHapticHandler = approvalHapticHandler
+        self.profile = profile
+        self.target = target
+        self.projects = projects
+        self.isManagedByTabPool = isManagedByTabPool
+        self.isTabBarVisible = isTabBarVisible
+        self.showsCompactNavigationChrome = showsCompactNavigationChrome
+        self.isInspectorOpen = isInspectorOpen
+        self.initialScrollState = initialScrollState
+        self.onScrollStateChanged = onScrollStateChanged
+        self.onDraftDidBecomeNonEmpty = onDraftDidBecomeNonEmpty
+        self.shouldKeepStreamOnDisappear = shouldKeepStreamOnDisappear
+        self.externalCopyTranscriptToken = externalCopyTranscriptToken
+        self.externalExportTranscriptToken = externalExportTranscriptToken
+        self.externalSummarizeToken = externalSummarizeToken
+        self.onOpenFullWebView = onOpenFullWebView
+        self.onOpenDiffViewer = onOpenDiffViewer
+        self.onOpenFileBrowser = onOpenFileBrowser
+        self.onOpenBrowser = onOpenBrowser
+        self.onOpenParentChat = onOpenParentChat
+        self.onRequestStopSession = onRequestStopSession
+        self.onSessionStopped = onSessionStopped
+        self.onToggleInspector = onToggleInspector
+        self.onOpenInspectorInfo = onOpenInspectorInfo
+        self.onOpenChangedFileInInspector = onOpenChangedFileInInspector
+        self.onOpenArtifacts = onOpenArtifacts
+        self.onRequestNewSession = onRequestNewSession
+        self.onSessionResumed = onSessionResumed
+        self.onOpenVoiceMode = onOpenVoiceMode
+        self.onOpenMeetingRecorder = onOpenMeetingRecorder
+        self.onShareRouteQR = onShareRouteQR
+        self.onToast = onToast
+        self.onApprovalResolved = onApprovalResolved
+        self.onTurnCompleted = onTurnCompleted
+    }
+    #endif
 
     // MARK: - Compact Chrome Derived State
 
@@ -330,6 +418,19 @@ public struct IOSSharedChatHostView: View {
         }
     }
 
+    /// Per-tool "Summarize Error Log On Device" callback (PA-397 / PA-449).
+    /// Supplied strictly for compact iPhone / compact iPad hosts when Apple Intelligence
+    /// summaries are enabled and unlocked, leaving wide iPad and macOS unchanged (`nil`).
+    private var resolvedToolOutputSummarizer: ((NativeChatToolCallItem, String) -> Void)? {
+        guard showsCompactNavigationChrome,
+              summaryManager.shouldShowAction(isLocked: appLock.isLocked) else {
+            return nil
+        }
+        return { tool, output in
+            triggerToolOutputSummary(tool: tool, output: output)
+        }
+    }
+
     // MARK: - Body
 
     public var body: some View {
@@ -346,7 +447,7 @@ public struct IOSSharedChatHostView: View {
                 target: target,
                 isLocked: appLock.isLocked,
                 memoryWipeSequence: memoryWipeSequence,
-                authLogoutSequence: 0,
+                authLogoutSequence: authLogoutSequence,
                 cookieProvider: cookieProvider,
                 isManagedByTabPool: isManagedByTabPool,
                 preservesStagedAttachmentsInMemory: isManagedByTabPool,
@@ -371,6 +472,7 @@ public struct IOSSharedChatHostView: View {
                 },
                 onRequestNewSession: onRequestNewSession,
                 onSessionResumed: onSessionResumed,
+                onSummarizeToolOutput: resolvedToolOutputSummarizer,
                 onToast: onToast,
                 onApprovalResolved: onApprovalResolved,
                 onTurnCompleted: onTurnCompleted
@@ -381,22 +483,38 @@ public struct IOSSharedChatHostView: View {
         applyCompactNavigationChrome(to: baseContent)
             .onAppear {
                 bindDictationIfNeeded()
+                bindApprovalHaptics()
+            }
+            .onChange(of: ObjectIdentifier(chatStore)) { _, _ in
+                bindApprovalHaptics()
+            }
+            .onChange(of: target.id) { _, _ in
+                speechRecognizer.cancel()
             }
             .onDisappear {
                 fileAttachmentTask?.cancel()
                 fileAttachmentTask = nil
-                speechRecognizer.stop()
+                speechRecognizer.cancel()
+                if !isManagedByTabPool && !shouldKeepStreamOnDisappear() {
+                    chatStore.onApprovalHaptic = nil
+                }
             }
             .onChange(of: appLock.isLocked) { _, locked in
                 if locked {
-                    cancelAllCaptureSheetsAndWipe()
+                    cancelAllCaptureSheetsAndWipe(isAppLock: true)
+                }
+            }
+            .onChange(of: chatStore.requiresWebLogin) { _, needsLogin in
+                if needsLogin {
+                    authLogoutSequence &+= 1
+                    cancelAllCaptureSheetsAndWipe(isAppLock: false)
                 }
             }
             .onChange(of: profile.id) { _, _ in
-                cancelAllCaptureSheetsAndWipe()
+                cancelAllCaptureSheetsAndWipe(isAppLock: false)
             }
             .onChange(of: profile.urlString) { _, _ in
-                cancelAllCaptureSheetsAndWipe()
+                cancelAllCaptureSheetsAndWipe(isAppLock: false)
             }
             .onChange(of: externalCopyTranscriptToken) { _, newValue in
                 guard newValue > 0, !appLock.isLocked else { return }
@@ -908,7 +1026,7 @@ public struct IOSSharedChatHostView: View {
                 speechRecognizer?.stop()
             },
             cancel: { [weak speechRecognizer] in
-                speechRecognizer?.stop()
+                speechRecognizer?.cancel()
             },
             dismissCloudDisclosure: { [weak speechRecognizer] in
                 speechRecognizer?.dismissCloudDisclosure()
@@ -929,6 +1047,19 @@ public struct IOSSharedChatHostView: View {
                 dictationBridge?.errorMessage = value
             }
             .store(in: &dictationCancellables)
+    }
+
+    private func bindApprovalHaptics() {
+        let handler = approvalHapticHandler
+        chatStore.onApprovalHaptic = { [weak appLock] style in
+            let locked = appLock?.isLocked ?? true
+            guard !locked else { return }
+            if let handler {
+                handler(style, locked)
+            } else {
+                HapticsManager.shared.trigger(style, isLocked: locked)
+            }
+        }
     }
 
     // MARK: - Toolbar Actions (Copy/Export Markdown & On-Device Summary)
@@ -1010,12 +1141,40 @@ public struct IOSSharedChatHostView: View {
         showingLocalSummarySheet = true
     }
 
+    private func triggerToolOutputSummary(tool: NativeChatToolCallItem, output: String) {
+        guard summaryManager.shouldShowAction(isLocked: appLock.isLocked),
+              OnDeviceSummaryPolicy.isToolOutputEligibleForSummary(
+                  status: tool.status,
+                  outputPreview: output
+              ) else {
+            return
+        }
+        guard summaryManager.summarize(
+            rawText: output,
+            kind: .terminalErrorLog,
+            sourceTitle: "\(tool.name) output",
+            isLocked: appLock.isLocked
+        ) else {
+            if let err = summaryManager.errorMessage {
+                onToast(NativeToastPayload(kind: .info, message: err))
+            }
+            return
+        }
+        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+        showingLocalSummarySheet = true
+    }
+
     // MARK: - Media & File Attachment Helpers (Strictly In Memory)
 
-    private func cancelAllCaptureSheetsAndWipe() {
+    private func cancelAllCaptureSheetsAndWipe(isAppLock: Bool) {
         fileAttachmentTask?.cancel()
         fileAttachmentTask = nil
-        speechRecognizer.stop()
+        if isAppLock {
+            speechRecognizer.handleAppLock()
+        } else {
+            speechRecognizer.cancel()
+        }
+        summaryManager.clearAll()
         showingPhotoPicker = false
         showingCameraPicker = false
         showingDocumentScanner = false

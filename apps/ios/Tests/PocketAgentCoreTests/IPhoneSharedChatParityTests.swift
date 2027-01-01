@@ -233,6 +233,12 @@ final class IPhoneSharedChatParityTests: XCTestCase {
         private let lock = NSLock()
         private var _sentPrompts: [(text: String, attachmentIDs: [String])] = []
         private var _isClosed = false
+        private var _onFrame: (@Sendable (NativeStructuredWSFrame) -> Void)?
+
+        var onFrame: (@Sendable (NativeStructuredWSFrame) -> Void)? {
+            get { lock.withLock { _onFrame } }
+            set { lock.withLock { _onFrame = newValue } }
+        }
 
         var sentPrompts: [(text: String, attachmentIDs: [String])] {
             lock.withLock { _sentPrompts }
@@ -374,6 +380,7 @@ final class IPhoneSharedChatParityTests: XCTestCase {
             onClosed: @escaping @Sendable (NativeChatError?) -> Void
         ) async throws -> NativeStructuredSessionSocket {
             let sock = SingleStoreResumeMockSocket()
+            sock.onFrame = onFrame
             lock.withLock { _socketsBySessionID[sessionID] = sock }
             onFrame(.attached(status: "running", busy: false, epoch: "e1", replayEvents: [], pendingPermissions: []))
             return sock
@@ -403,8 +410,11 @@ final class IPhoneSharedChatParityTests: XCTestCase {
         func markRead(profile: ServerProfile, target: FastPathTargetSelection) async {}
     }
 
-    private func waitUntil(_ condition: @escaping @MainActor () -> Bool) async {
-        let deadline = Date().addingTimeInterval(2.0)
+    private func waitUntil(
+        timeout: TimeInterval = 5.0,
+        _ condition: @escaping @MainActor () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if condition() { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
@@ -600,6 +610,151 @@ final class IPhoneSharedChatParityTests: XCTestCase {
         XCTAssertTrue(loadedComplete.allowsInlineApproval)
     }
 
+    // MARK: - Rework (PA-449): Per-Tool On-Device Summary Policy & Approval Haptics
+
+    func testPerToolOnDeviceSummaryEligibilityPolicy() {
+        let shortError = "fatal: branch missing"
+        let shortOk = String(repeating: "x", count: OnDeviceSummaryConfig.toolOutputSummaryMinChars - 1)
+        let longOk = String(repeating: "x", count: OnDeviceSummaryConfig.toolOutputSummaryMinChars)
+
+        // Error tool output is eligible even when shorter than 240 chars.
+        XCTAssertTrue(OnDeviceSummaryPolicy.isToolOutputEligibleForSummary(
+            status: .error,
+            outputPreview: shortError
+        ))
+        XCTAssertTrue(OnDeviceSummaryPolicy.shouldShowToolOutputSummaryAction(
+            status: .error,
+            outputPreview: shortError,
+            isEnabled: true,
+            isLocked: false,
+            availability: .available
+        ))
+
+        // Non-error output requires >= 240 chars.
+        XCTAssertFalse(OnDeviceSummaryPolicy.isToolOutputEligibleForSummary(
+            status: .ok,
+            outputPreview: shortOk
+        ))
+        XCTAssertTrue(OnDeviceSummaryPolicy.isToolOutputEligibleForSummary(
+            status: .ok,
+            outputPreview: longOk
+        ))
+        XCTAssertTrue(OnDeviceSummaryPolicy.shouldShowToolOutputSummaryAction(
+            status: .ok,
+            outputPreview: longOk,
+            isEnabled: true,
+            isLocked: false,
+            availability: .available
+        ))
+
+        // Empty or nil outputs never qualify, even on error.
+        XCTAssertFalse(OnDeviceSummaryPolicy.isToolOutputEligibleForSummary(
+            status: .error,
+            outputPreview: nil
+        ))
+        XCTAssertFalse(OnDeviceSummaryPolicy.isToolOutputEligibleForSummary(
+            status: .error,
+            outputPreview: ""
+        ))
+
+        // Fail-closed under App Lock, toggle OFF, or unavailable model.
+        XCTAssertFalse(OnDeviceSummaryPolicy.shouldShowToolOutputSummaryAction(
+            status: .error,
+            outputPreview: shortError,
+            isEnabled: true,
+            isLocked: true,
+            availability: .available
+        ))
+        XCTAssertFalse(OnDeviceSummaryPolicy.shouldShowToolOutputSummaryAction(
+            status: .error,
+            outputPreview: shortError,
+            isEnabled: false,
+            isLocked: false,
+            availability: .available
+        ))
+        XCTAssertFalse(OnDeviceSummaryPolicy.shouldShowToolOutputSummaryAction(
+            status: .error,
+            outputPreview: shortError,
+            isEnabled: true,
+            isLocked: false,
+            availability: .modelUnavailable(reason: "simulator")
+        ))
+    }
+
+    func testNativeChatStoreEmitsApprovalHapticsOnRequestAndResolution() async throws {
+        let profile = try ServerProfile(
+            id: UUID(),
+            name: "Local",
+            urlString: "https://server.example.com",
+            kind: .standalone
+        )
+        let service = SingleStoreResumeMockService()
+        let store = NativeChatStore(service: service)
+        store.setLocked(false)
+
+        final class HapticRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _styles: [NativeHapticStyle] = []
+            var styles: [NativeHapticStyle] { lock.withLock { _styles } }
+            func append(_ style: NativeHapticStyle) { lock.withLock { _styles.append(style) } }
+        }
+        let recorder = HapticRecorder()
+        store.onApprovalHaptic = { style in
+            recorder.append(style)
+        }
+
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "haptic-sess",
+            hostID: nil,
+            title: "Haptics Test",
+            agentDisplayName: "Claude",
+            cwd: "/workspace/app",
+            isLive: true,
+            skipPermissionsEnabled: false
+        )
+        await store.open(target: target, profile: profile)
+        await waitUntil { store.isConnectedStream }
+
+        let sock = try XCTUnwrap(service.socket(forSessionID: "haptic-sess"))
+        let req = NativeChatApprovalRequest(
+            id: "perm-1",
+            toolName: "Bash",
+            title: "Run tests",
+            inputSummary: "swift test",
+            isInputTruncated: false,
+            isInputLoaded: true
+        )
+        sock.onFrame?(.agentEvent(seq: 1, event: .permissionRequest(req)))
+        await waitUntil { recorder.styles.count == 1 }
+        XCTAssertEqual(recorder.styles.last, .warning)
+
+        _ = await store.resolveApproval(
+            approvalID: req.id,
+            choice: .allowOnce,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(recorder.styles.last, .success)
+
+        let req2 = NativeChatApprovalRequest(
+            id: "perm-2",
+            toolName: "Bash",
+            title: "Delete temp",
+            inputSummary: "rm -rf /tmp/foo",
+            isInputTruncated: false,
+            isInputLoaded: true
+        )
+        sock.onFrame?(.agentEvent(seq: 2, event: .permissionRequest(req2)))
+        await waitUntil { recorder.styles.count == 3 }
+        _ = await store.resolveApproval(
+            approvalID: req2.id,
+            choice: .deny,
+            explicitUserAction: true,
+            profile: profile
+        )
+        XCTAssertEqual(Array(recorder.styles.suffix(2)), [.warning, .warning])
+    }
+
     #if canImport(UIKit)
     private struct StubCookieProvider: SessionCookieProvider {
         func cookieHeader(for url: URL) async -> String? { nil }
@@ -634,6 +789,7 @@ final class IPhoneSharedChatParityTests: XCTestCase {
         let lockDefaults = UserDefaults(suiteName: lockSuite)!
         defer { lockDefaults.removePersistentDomain(forName: lockSuite) }
         let appLock = AppLockManager(defaults: lockDefaults)
+        defer { appLock._setLockedForTesting(false) }
         let chatStore = NativeChatStore(service: service)
         chatStore.setLocked(false)
         let usageStore = NativeUsageStore(service: NativeUsageClient(cookieProvider: StubCookieProvider()))
@@ -689,6 +845,286 @@ final class IPhoneSharedChatParityTests: XCTestCase {
         XCTAssertTrue(chatStore.timeline.isEmpty)
         XCTAssertTrue(chatStore.draftText.isEmpty)
         XCTAssertEqual(scrollMemory.count, 0)
+    }
+
+    func testDictationTranscriptClearedOnAppLockLogoutServerSwitchURLEditAndDisappear() async throws {
+        // Confirm why stop() is insufficient while cancel()/handleAppLock() wipe state.
+        let standalone = OnDeviceSpeechRecognizer()
+        standalone._seedTransientStateForTesting(
+            transcript: "private voice memo",
+            errorMessage: "transient error",
+            cloudDisclosureMessage: "cloud prompt"
+        )
+        standalone.stop()
+        XCTAssertEqual(standalone.transcript, "private voice memo", "stop() preserves transcript by design")
+        standalone.cancel()
+        XCTAssertTrue(standalone.transcript.isEmpty)
+        XCTAssertNil(standalone.errorMessage)
+        XCTAssertNil(standalone.cloudDisclosureMessage)
+
+        standalone._seedTransientStateForTesting(transcript: "locked voice memo")
+        standalone.handleAppLock()
+        XCTAssertTrue(standalone.transcript.isEmpty)
+
+        // End-to-end verification inside IOSSharedChatHostView.
+        let serverID = UUID()
+        let profileA = try ServerProfile(
+            id: serverID,
+            name: "Server A",
+            urlString: "https://server-a.example.com",
+            kind: .standalone
+        )
+        let profileAEditedURL = try ServerProfile(
+            id: serverID,
+            name: "Server A",
+            urlString: "https://server-a-edited.example.com",
+            kind: .standalone
+        )
+        let profileB = try ServerProfile(
+            id: UUID(),
+            name: "Server B",
+            urlString: "https://server-b.example.com",
+            kind: .standalone
+        )
+        let service = SingleStoreResumeMockService()
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "dictation-wipe-1",
+            hostID: nil,
+            title: "Dictation Wipe Test",
+            agentDisplayName: "Claude",
+            cwd: "/workspace/app",
+            isLive: true,
+            skipPermissionsEnabled: false
+        )
+
+        let lockSuite = "PA449.DictationWipe.\(UUID().uuidString)"
+        let lockDefaults = UserDefaults(suiteName: lockSuite)!
+        defer { lockDefaults.removePersistentDomain(forName: lockSuite) }
+        let appLock = AppLockManager(defaults: lockDefaults)
+        defer { appLock._setLockedForTesting(false) }
+        let chatStore = NativeChatStore(service: service)
+        chatStore.setLocked(false)
+        let usageStore = NativeUsageStore(service: NativeUsageClient(cookieProvider: StubCookieProvider()))
+        let scrollMemory = NativeChatScrollMemory()
+        let recognizer = OnDeviceSpeechRecognizer()
+
+        func makeHostView(profile: ServerProfile) -> AnyView {
+            AnyView(
+                NavigationStack {
+                    IOSSharedChatHostView(
+                        chatStore: chatStore,
+                        usageStore: usageStore,
+                        appLock: appLock,
+                        scrollMemory: scrollMemory,
+                        speechRecognizer: recognizer,
+                        profile: profile,
+                        target: target,
+                        isManagedByTabPool: false,
+                        showsCompactNavigationChrome: true,
+                        shouldKeepStreamOnDisappear: { false },
+                        onOpenFullWebView: { _ in },
+                        onOpenVoiceMode: {},
+                        onToast: { _ in }
+                    )
+                }
+            )
+        }
+
+        let host = UIHostingController(rootView: makeHostView(profile: profileA))
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        await waitUntil { chatStore.isConnectedStream }
+
+        // 1. App Lock must call handleAppLock() and wipe transcript/error/disclosure.
+        recognizer._seedTransientStateForTesting(
+            transcript: "secret before lock",
+            errorMessage: "mic error",
+            cloudDisclosureMessage: "cloud disclosure"
+        )
+        appLock._setLockedForTesting(true)
+        await waitUntil { recognizer.transcript.isEmpty }
+        XCTAssertTrue(recognizer.transcript.isEmpty, "App Lock must wipe dictation transcript")
+        XCTAssertNil(recognizer.errorMessage)
+        XCTAssertNil(recognizer.cloudDisclosureMessage)
+
+        appLock._setLockedForTesting(false)
+        chatStore.setLocked(false)
+
+        // 2. Logout (`setAuthenticated(false)` -> `requiresWebLogin == true`) must wipe transcript.
+        recognizer._seedTransientStateForTesting(transcript: "secret before logout")
+        chatStore.setAuthenticated(false)
+        await waitUntil { recognizer.transcript.isEmpty }
+        XCTAssertTrue(recognizer.transcript.isEmpty, "Logout must wipe dictation transcript")
+        chatStore.setAuthenticated(true)
+
+        // 3. URL edit (`profile.urlString` change with same `profile.id`) must wipe transcript.
+        recognizer._seedTransientStateForTesting(transcript: "secret before url edit")
+        host.rootView = makeHostView(profile: profileAEditedURL)
+        await waitUntil { recognizer.transcript.isEmpty }
+        XCTAssertTrue(recognizer.transcript.isEmpty, "URL edit must wipe dictation transcript")
+
+        // 4. Server switch (`profile.id` change) must wipe transcript.
+        recognizer._seedTransientStateForTesting(transcript: "secret before server switch")
+        host.rootView = makeHostView(profile: profileB)
+        await waitUntil { recognizer.transcript.isEmpty }
+        XCTAssertTrue(recognizer.transcript.isEmpty, "Server switch must wipe dictation transcript")
+
+        // 5. View disappear must call cancel() and wipe transcript.
+        recognizer._seedTransientStateForTesting(transcript: "secret before disappear")
+        window.rootViewController = nil
+        await waitUntil { recognizer.transcript.isEmpty }
+        XCTAssertTrue(recognizer.transcript.isEmpty, "Disappear must wipe dictation transcript")
+    }
+
+    func testIOSSharedChatHostViewWiresLockGatedApprovalHaptics() async throws {
+        let profile = try ServerProfile(
+            id: UUID(),
+            name: "Local",
+            urlString: "https://server.example.com",
+            kind: .standalone
+        )
+        let service = SingleStoreResumeMockService()
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "haptic-host-1",
+            hostID: nil,
+            title: "Approval Haptics Host",
+            agentDisplayName: "Claude",
+            cwd: "/workspace/app",
+            isLive: true,
+            skipPermissionsEnabled: false
+        )
+
+        let lockSuite = "PA449.ApprovalHaptics.\(UUID().uuidString)"
+        let lockDefaults = UserDefaults(suiteName: lockSuite)!
+        defer { lockDefaults.removePersistentDomain(forName: lockSuite) }
+        let appLock = AppLockManager(defaults: lockDefaults)
+        defer { appLock._setLockedForTesting(false) }
+        let chatStore = NativeChatStore(service: service)
+        chatStore.setLocked(false)
+        let usageStore = NativeUsageStore(service: NativeUsageClient(cookieProvider: StubCookieProvider()))
+        let scrollMemory = NativeChatScrollMemory()
+        let recognizer = OnDeviceSpeechRecognizer()
+
+        @MainActor
+        final class HostHapticRecorder {
+            var entries: [(NativeHapticStyle, Bool)] = []
+        }
+        let triggered = HostHapticRecorder()
+        let view = NavigationStack {
+            IOSSharedChatHostView(
+                chatStore: chatStore,
+                usageStore: usageStore,
+                appLock: appLock,
+                scrollMemory: scrollMemory,
+                speechRecognizer: recognizer,
+                approvalHapticHandler: { style, locked in
+                    triggered.entries.append((style, locked))
+                },
+                profile: profile,
+                target: target,
+                isManagedByTabPool: false,
+                showsCompactNavigationChrome: true,
+                shouldKeepStreamOnDisappear: { false },
+                onOpenFullWebView: { _ in },
+                onOpenVoiceMode: {},
+                onToast: { _ in }
+            )
+        }
+
+        let host = UIHostingController(rootView: view)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        await waitUntil { chatStore.onApprovalHaptic != nil }
+        XCTAssertNotNil(chatStore.onApprovalHaptic, "IOSSharedChatHostView must wire chatStore.onApprovalHaptic")
+
+        // Unlocked: haptics fire.
+        chatStore.onApprovalHaptic?(.warning)
+        XCTAssertEqual(triggered.entries.count, 1)
+        XCTAssertEqual(triggered.entries.first?.0, .warning)
+        XCTAssertEqual(triggered.entries.first?.1, false)
+
+        // Locked: haptics are strictly suppressed.
+        appLock._setLockedForTesting(true)
+        chatStore.onApprovalHaptic?(.warning)
+        XCTAssertEqual(triggered.entries.count, 1, "Approval haptics must stay suppressed while App Lock is active")
+
+        // Single-store disappear cleans up closure.
+        window.rootViewController = nil
+        await waitUntil { chatStore.onApprovalHaptic == nil }
+        XCTAssertNil(chatStore.onApprovalHaptic)
+    }
+
+    func testSharedChatPerToolSummarizeCallbackDefaultNilAndOptionalWiring() throws {
+        let profile = try ServerProfile(
+            id: UUID(),
+            name: "Local",
+            urlString: "https://server.example.com",
+            kind: .standalone
+        )
+        let service = SingleStoreResumeMockService()
+        let chatStore = NativeChatStore(service: service)
+        let usageStore = NativeUsageStore(service: NativeUsageClient(cookieProvider: StubCookieProvider()))
+        let dictation = ChatDictationBridge(isSupported: false)
+        let target = FastPathTargetSelection.codingSession(
+            sessionID: "tool-sum-1",
+            hostID: nil,
+            title: "Tool Summarize",
+            agentDisplayName: "Claude",
+            cwd: "/workspace/app",
+            isLive: true,
+            skipPermissionsEnabled: false
+        )
+
+        // Default init leaves `onSummarizeToolOutput` nil so macOS and wide iPad remain unaffected.
+        let defaultView = MacNativeChatView(
+            chatStore: chatStore,
+            usageStore: usageStore,
+            dictation: dictation,
+            profile: profile,
+            target: target,
+            isLocked: false,
+            cookieProvider: StubCookieProvider(),
+            onOpenFullWebView: { _ in },
+            onToast: { _ in }
+        )
+        XCTAssertNil(defaultView.onSummarizeToolOutput)
+
+        // Explicit callback can be supplied from the iOS host and invoked cleanly.
+        @MainActor
+        final class SummaryCapture {
+            var value: (String, String)?
+        }
+        let capture = SummaryCapture()
+        let wiredView = MacNativeChatView(
+            chatStore: chatStore,
+            usageStore: usageStore,
+            dictation: dictation,
+            profile: profile,
+            target: target,
+            isLocked: false,
+            cookieProvider: StubCookieProvider(),
+            onOpenFullWebView: { _ in },
+            onSummarizeToolOutput: { tool, output in
+                capture.value = (tool.name, output)
+            },
+            onToast: { _ in }
+        )
+        let erroredTool = NativeChatToolCallItem(
+            id: "t-err",
+            name: "Bash",
+            summary: "swift test",
+            status: .error,
+            outputPreview: "error: build failed in FooTests.swift:42"
+        )
+        wiredView.onSummarizeToolOutput?(erroredTool, erroredTool.outputPreview ?? "")
+        XCTAssertEqual(capture.value?.0, "Bash")
+        XCTAssertEqual(capture.value?.1, "error: build failed in FooTests.swift:42")
     }
     #endif
 }

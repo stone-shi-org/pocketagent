@@ -123,6 +123,15 @@ public final class AppLockManager: ObservableObject {
         lastErrorMessage = nil
     }
 
+    #if DEBUG
+    func _setLockedForTesting(_ locked: Bool) {
+        if locked {
+            isEnabled = true
+        }
+        isLocked = locked
+    }
+    #endif
+
     public func unlock() async {
         guard isLocked, !isAuthenticating else { return }
         let context = LAContext()
