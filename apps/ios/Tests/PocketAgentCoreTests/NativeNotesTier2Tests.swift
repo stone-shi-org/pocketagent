@@ -2596,4 +2596,141 @@ final class NativeNotesTier2Tests: XCTestCase {
             ).seedPages.isEmpty
         )
     }
+
+    // MARK: - 11. Round-5 Rework Regression Tests (Deferred PDF Launch Supersession Guard)
+
+    func testPdfLaunchGuardSupersessionAndValidity() {
+        let serverA = UUID()
+        let serverB = UUID()
+        let token = NativePdfLaunchToken(
+            launchGeneration: 7,
+            securityGeneration: 3,
+            profileID: serverA,
+            profileURLString: "https://server-a.example.com",
+            vaultID: "v1",
+            hostID: "h1"
+        )
+
+        // 1. Not superseded when nothing changed
+        XCTAssertEqual(
+            NativePdfLaunchGuard.evaluate(
+                captured: token,
+                currentLaunchGeneration: 7,
+                currentSecurityGeneration: 3,
+                currentProfileID: serverA,
+                currentProfileURLString: "https://server-a.example.com",
+                currentVaultID: "v1",
+                currentHostID: "h1",
+                isLocked: false,
+                hasActiveCanvas: false
+            ),
+            .proceed
+        )
+
+        // 2. Superseded by a newer file open / Reopen PDF / onDisappear
+        XCTAssertEqual(
+            NativePdfLaunchGuard.evaluate(
+                captured: token,
+                currentLaunchGeneration: 8,
+                currentSecurityGeneration: 3,
+                currentProfileID: serverA,
+                currentProfileURLString: "https://server-a.example.com",
+                currentVaultID: "v1",
+                currentHostID: "h1",
+                isLocked: false,
+                hasActiveCanvas: false
+            ),
+            .supersededByNewerAction
+        )
+
+        // 3. Superseded by security wipe (App Lock / logout / server switch / URL edit / server delete)
+        XCTAssertEqual(
+            NativePdfLaunchGuard.evaluate(
+                captured: token,
+                currentLaunchGeneration: 7,
+                currentSecurityGeneration: 4,
+                currentProfileID: serverA,
+                currentProfileURLString: "https://server-a.example.com",
+                currentVaultID: "v1",
+                currentHostID: "h1",
+                isLocked: false,
+                hasActiveCanvas: false
+            ),
+            .supersededBySecurityWipe
+        )
+
+        // 4. Superseded by profile ID change (server switch) or URL edit or vault/host change
+        XCTAssertEqual(
+            NativePdfLaunchGuard.evaluate(
+                captured: token,
+                currentLaunchGeneration: 7,
+                currentSecurityGeneration: 3,
+                currentProfileID: serverB,
+                currentProfileURLString: "https://server-a.example.com",
+                currentVaultID: "v1",
+                currentHostID: "h1",
+                isLocked: false,
+                hasActiveCanvas: false
+            ),
+            .supersededByProfileOrScopeChange
+        )
+        XCTAssertEqual(
+            NativePdfLaunchGuard.evaluate(
+                captured: token,
+                currentLaunchGeneration: 7,
+                currentSecurityGeneration: 3,
+                currentProfileID: serverA,
+                currentProfileURLString: "https://server-a-edited.example.com",
+                currentVaultID: "v1",
+                currentHostID: "h1",
+                isLocked: false,
+                hasActiveCanvas: false
+            ),
+            .supersededByProfileOrScopeChange
+        )
+        XCTAssertEqual(
+            NativePdfLaunchGuard.evaluate(
+                captured: token,
+                currentLaunchGeneration: 7,
+                currentSecurityGeneration: 3,
+                currentProfileID: serverA,
+                currentProfileURLString: "https://server-a.example.com",
+                currentVaultID: "v2",
+                currentHostID: "h1",
+                isLocked: false,
+                hasActiveCanvas: false
+            ),
+            .supersededByProfileOrScopeChange
+        )
+
+        // 5. Blocked by App Lock and never cancels an already-open PDF canvas
+        XCTAssertEqual(
+            NativePdfLaunchGuard.evaluate(
+                captured: token,
+                currentLaunchGeneration: 7,
+                currentSecurityGeneration: 3,
+                currentProfileID: serverA,
+                currentProfileURLString: "https://server-a.example.com",
+                currentVaultID: "v1",
+                currentHostID: "h1",
+                isLocked: true,
+                hasActiveCanvas: false
+            ),
+            .blockedByAppLock
+        )
+        XCTAssertEqual(
+            NativePdfLaunchGuard.evaluate(
+                captured: token,
+                currentLaunchGeneration: 7,
+                currentSecurityGeneration: 3,
+                currentProfileID: serverA,
+                currentProfileURLString: "https://server-a.example.com",
+                currentVaultID: "v1",
+                currentHostID: "h1",
+                isLocked: false,
+                hasActiveCanvas: true
+            ),
+            .blockedByActiveCanvas
+        )
+    }
 }

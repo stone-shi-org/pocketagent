@@ -2489,3 +2489,76 @@ public struct NativeDirectPdfSaveReport: Equatable, Sendable {
         !failedPages.isEmpty || highlightError != nil
     }
 }
+
+/// Snapshot captured before any `await` in a deferred iPad PDF launch path (`PA-459`).
+public struct NativePdfLaunchToken: Equatable, Sendable {
+    public let launchGeneration: UInt64
+    public let securityGeneration: UInt64
+    public let profileID: UUID
+    public let profileURLString: String
+    public let vaultID: String
+    public let hostID: String?
+
+    public init(
+        launchGeneration: UInt64,
+        securityGeneration: UInt64,
+        profileID: UUID,
+        profileURLString: String,
+        vaultID: String,
+        hostID: String?
+    ) {
+        self.launchGeneration = launchGeneration
+        self.securityGeneration = securityGeneration
+        self.profileID = profileID
+        self.profileURLString = profileURLString
+        self.vaultID = vaultID
+        self.hostID = hostID
+    }
+}
+
+/// Pure supersession guard ensuring a deferred iPad PDF launch (waiting on `waitForIdle`,
+/// companion lookup, or notebook manifest read) never dismisses an already-open PDF canvas,
+/// never runs a stale Full WebView fallback, and never presents a PDF from a previous
+/// server/profile or pre-wipe context (`PA-459`).
+public enum NativePdfLaunchGuard {
+    public enum Decision: Equatable, Sendable {
+        case proceed
+        case blockedByAppLock
+        case supersededBySecurityWipe
+        case supersededByProfileOrScopeChange
+        case supersededByNewerAction
+        case blockedByActiveCanvas
+    }
+
+    public static func evaluate(
+        captured: NativePdfLaunchToken,
+        currentLaunchGeneration: UInt64,
+        currentSecurityGeneration: UInt64,
+        currentProfileID: UUID,
+        currentProfileURLString: String,
+        currentVaultID: String,
+        currentHostID: String?,
+        isLocked: Bool,
+        hasActiveCanvas: Bool
+    ) -> Decision {
+        if isLocked {
+            return .blockedByAppLock
+        }
+        if currentSecurityGeneration != captured.securityGeneration {
+            return .supersededBySecurityWipe
+        }
+        if currentProfileID != captured.profileID
+            || currentProfileURLString != captured.profileURLString
+            || currentVaultID != captured.vaultID
+            || currentHostID != captured.hostID {
+            return .supersededByProfileOrScopeChange
+        }
+        if currentLaunchGeneration != captured.launchGeneration {
+            return .supersededByNewerAction
+        }
+        if hasActiveCanvas {
+            return .blockedByActiveCanvas
+        }
+        return .proceed
+    }
+}
