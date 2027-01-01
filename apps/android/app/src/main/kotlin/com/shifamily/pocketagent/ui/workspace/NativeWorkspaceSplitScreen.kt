@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -54,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -84,6 +86,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.DiffViewerAskAgentDeliveryOutcome
@@ -92,6 +95,7 @@ import com.shifamily.pocketagent.core.DiffViewerOpenRequest
 import com.shifamily.pocketagent.core.DiffViewerStore
 import com.shifamily.pocketagent.core.DiffViewerTab
 import com.shifamily.pocketagent.core.DiffViewerTargetKind
+import com.shifamily.pocketagent.core.FastPathRouteBuilder
 import com.shifamily.pocketagent.core.FileBrowserOpenRequest
 import com.shifamily.pocketagent.core.FleetSessionItem
 import com.shifamily.pocketagent.core.NativeHapticStyle
@@ -101,13 +105,17 @@ import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.core.WorkspaceDeviceClass
+import com.shifamily.pocketagent.core.WorkspaceInspectorDeferredAction
+import com.shifamily.pocketagent.core.WorkspaceInspectorScrollPosition
 import com.shifamily.pocketagent.core.WorkspaceInspectorTab
 import com.shifamily.pocketagent.core.WorkspaceInspectorWindowHandle
 import com.shifamily.pocketagent.core.WorkspacePairedTerminalBinding
 import com.shifamily.pocketagent.core.WorkspaceSplitLayoutCalculator
+import com.shifamily.pocketagent.core.WorkspaceSplitLayoutCalculator.InspectorWidthAdjustmentDirection
 import com.shifamily.pocketagent.core.WorkspaceSplitPresentationMode
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.ui.code.NativeCodeReaderScreen
@@ -118,10 +126,26 @@ import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 /**
- * Context describing the primary coding session / planner chat / terminal wrapped by
- * [NativeWorkspaceSplitScreen] (`PA-413`, mirroring iOS PA-401).
+ * Presentation style for [NativeWorkspaceSplitScreen]:
+ * - [LEGACY_COMPACT]: Original PA-413 split behavior used by phones and narrow layouts.
+ * - [WIDE_TABLET]: Redesigned 5-tab Mac/iPad-parity wide tablet inspector (`PA-453`) with
+ *   `Info`, `Changes`, `Files`, `Artifacts`, `Terminal`, `1 dp` hairline seam + `48 dp`
+ *   drag hit target, full-bounds drag shield over WebView/Terminal/Chat, double-tap width
+ *   reset, TalkBack width actions, sheet-action queuing, and in-RAM scroll preservation.
+ */
+enum class WorkspaceSplitStyle {
+    LEGACY_COMPACT,
+    WIDE_TABLET,
+}
+
+/**
+ * Context describing the primary coding session / planner chat / terminal / Full Web route
+ * wrapped by [NativeWorkspaceSplitScreen] (`PA-413`, extended in `PA-453`).
  */
 data class WorkspaceSplitContext(
     val primaryKind: PrimaryKind,
@@ -136,15 +160,28 @@ data class WorkspaceSplitContext(
     enum class PrimaryKind {
         CHAT,
         TERMINAL,
+        WEB,
     }
 
     val availableTabs: List<WorkspaceInspectorTab>
         get() = WorkspaceSplitLayoutCalculator.availableTabs(
+            hasInfo = false,
             hasGitDiff = diffRequest?.kind == DiffViewerTargetKind.SESSION,
             hasWorkspaceFiles = fileBrowserRequest != null,
             hasPairedTerminalCwd = !cwd.isNullOrBlank(),
             hasArtifacts = supportsArtifacts && diffRequest != null,
         )
+
+    /** Stable in-memory scope identifier for per-tab scroll restoration across rotation. */
+    val scrollScopeId: String
+        get() {
+            val kindTag = when (primaryKind) {
+                PrimaryKind.CHAT -> "chat"
+                PrimaryKind.TERMINAL -> "term"
+                PrimaryKind.WEB -> "web"
+            }
+            return "$kindTag:${hostId ?: "local"}:${sessionId ?: title}"
+        }
 }
 
 /**
@@ -176,6 +213,15 @@ fun NativeWorkspaceSplitScreen(
     layoutProfile: DeviceLayoutProfile,
     isDesktopOrFreeform: Boolean,
     isLocked: Boolean,
+    style: WorkspaceSplitStyle = WorkspaceSplitStyle.LEGACY_COMPACT,
+    isWideTabletLandscape: Boolean = false,
+    widePresentationModeOverride: WorkspaceSplitPresentationMode? = null,
+    isInspectorSupported: Boolean = true,
+    reducedMotion: Boolean = false,
+    infoTabContent: (@Composable (isSheet: Boolean, initialScrollPx: Int, onScrollPxChanged: (Int) -> Unit) -> Unit)? = null,
+    onDockedInspectorInsetChanged: ((Int) -> Unit)? = null,
+    onDockedPresentationChanged: ((Boolean) -> Unit)? = null,
+    onPerformDeferredInspectorAction: ((WorkspaceInspectorDeferredAction) -> Unit)? = null,
     onAskAgent: (DiffViewerAskAgentPayload) -> DiffViewerAskAgentDeliveryOutcome,
     onOpenWorktreeManager: (hostId: String?, focusedCwd: String?) -> Unit,
     onOpenWebRoute: (hashRoute: String, reason: WebViewHandoffReason) -> Unit,
@@ -195,17 +241,98 @@ fun NativeWorkspaceSplitScreen(
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
 
+    val isWideStyle = style == WorkspaceSplitStyle.WIDE_TABLET
+    val dividerLayoutWidthDp = if (isWideStyle) {
+        WorkspaceSplitLayoutCalculator.WIDE_DIVIDER_WIDTH_DP
+    } else {
+        WorkspaceSplitLayoutCalculator.DEFAULT_DIVIDER_WIDTH_DP
+    }
+
     var containerLeftInWindowDp by remember { mutableDoubleStateOf(0.0) }
     var lastContainerWidthDp by remember { mutableDoubleStateOf(0.0) }
     var awaitingSidebarCollapseForDock by remember { mutableStateOf(false) }
+    var isDraggingDivider by remember { mutableStateOf(false) }
     var pairedTerminalFocusRequestToken by remember { mutableIntStateOf(0) }
 
-    val availableTabs = remember(context) { context.availableTabs }
+    val availableTabs = remember(context, isWideStyle, infoTabContent != null) {
+        if (isWideStyle) {
+            WorkspaceInspectorTab.WIDE_TABS
+        } else {
+            val base = context.availableTabs
+            if (infoTabContent != null && WorkspaceInspectorTab.INFO !in base) {
+                listOf(WorkspaceInspectorTab.INFO) + base
+            } else {
+                base
+            }
+        }
+    }
     val effectiveTab = remember(inspectorState.selectedTab, availableTabs) {
         WorkspaceSplitLayoutCalculator.resolveTab(
             preferred = inspectorState.selectedTab,
             available = availableTabs,
         )
+    }
+
+    fun executeInspectorAction(action: WorkspaceInspectorDeferredAction) {
+        if (isLocked) return
+        if (onPerformDeferredInspectorAction != null) {
+            onPerformDeferredInspectorAction(action)
+            return
+        }
+        when (action) {
+            is WorkspaceInspectorDeferredAction.OpenWorktreeManager -> {
+                if (AppLockPolicy.allowsWorktreeManagerPresentation(isLocked = isLocked)) {
+                    onOpenWorktreeManager(action.hostId, action.cwd)
+                }
+            }
+
+            is WorkspaceInspectorDeferredAction.OpenRouteInWindow -> {
+                val reason = FastPathRouteBuilder.classifyWebHandoffReason(action.hashRoute)
+                onOpenWebRoute(action.hashRoute, reason)
+            }
+
+            WorkspaceInspectorDeferredAction.OpenMacroEditor -> onOpenMacroEditor()
+            else -> Unit
+        }
+    }
+
+    fun performOrQueueInspectorAction(action: WorkspaceInspectorDeferredAction, fromSheet: Boolean) {
+        if (isLocked || !AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = isLocked)) {
+            inspectorStore.clearPendingAction()
+            return
+        }
+        if (fromSheet) {
+            inspectorStore.requestDeferredActionFromSheet(
+                action = action,
+                profileId = profile.id,
+                isLockedOverride = isLocked,
+                isAuthenticatedOverride = inspectorState.isAuthenticated,
+            )
+        } else {
+            executeInspectorAction(action)
+        }
+    }
+
+    fun consumeAndRunDeferredActionIfNeeded() {
+        val ticket = inspectorStore.takePendingActionOnSheetDismiss(
+            activeProfileId = profile.id,
+            isLockedOverride = isLocked,
+            isAuthenticatedOverride = inspectorState.isAuthenticated,
+        ) ?: return
+        val expectedProfileId = profile.id
+        scope.launch {
+            yield()
+            if (profile.id == expectedProfileId &&
+                inspectorStore.shouldExecuteDeferredAction(
+                    ticket = ticket,
+                    activeProfileId = expectedProfileId,
+                    isLockedOverride = isLocked,
+                    isAuthenticatedOverride = inspectorStore.currentState.isAuthenticated,
+                )
+            ) {
+                executeInspectorAction(ticket.action)
+            }
+        }
     }
 
     val matchingWorkspaceShells = remember(homeState.shells, context.cwd, context.hostId, context.sessionId) {
@@ -259,6 +386,7 @@ fun NativeWorkspaceSplitScreen(
         )
         if (didReset) {
             diffStore.clearAll()
+            fileBrowserStore.clearAll()
         }
         if (inspectorStore.currentState.isInspectorOpen && effectiveTab == WorkspaceInspectorTab.TERMINAL) {
             autoBindExistingShellIfNeeded()
@@ -268,6 +396,7 @@ fun NativeWorkspaceSplitScreen(
     LaunchedEffect(isLocked) {
         if (isLocked) {
             awaitingSidebarCollapseForDock = false
+            isDraggingDivider = false
             pairedTerminalStore.disconnectAndWipe()
             diffStore.clearAll()
             fileBrowserStore.clearAll()
@@ -277,13 +406,17 @@ fun NativeWorkspaceSplitScreen(
         }
     }
 
-    LaunchedEffect(inspectorState.isInspectorOpen, isLocked, layoutProfile, isDesktopOrFreeform) {
-        val allowed = AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = isLocked)
+    LaunchedEffect(inspectorState.isInspectorOpen, isLocked, layoutProfile, isDesktopOrFreeform, isWideStyle) {
+        val allowed = isInspectorSupported &&
+            AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = isLocked)
         if (!inspectorState.isInspectorOpen || !allowed) {
             awaitingSidebarCollapseForDock = false
             return@LaunchedEffect
         }
-        if (WorkspaceSplitLayoutCalculator.shouldAutoCollapseOuterSidebarForDocking(
+        // In wide tablet mode, shrinking yields inspector to sheet first (< 660 dp detail)
+        // before the outer sidebar collapses (< 760 dp window). Only legacy mode auto-collapses.
+        if (!isWideStyle &&
+            WorkspaceSplitLayoutCalculator.shouldAutoCollapseOuterSidebarForDocking(
                 layoutProfile = layoutProfile,
                 isDesktopOrFreeform = isDesktopOrFreeform,
                 currentDetailWidthDp = lastContainerWidthDp,
@@ -309,7 +442,8 @@ fun NativeWorkspaceSplitScreen(
         }
     }
 
-    val isInspectorAllowed = AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = isLocked) &&
+    val isInspectorAllowed = isInspectorSupported &&
+        AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = isLocked) &&
         inspectorState.isAuthenticated
 
     BoxWithConstraints(
@@ -324,7 +458,7 @@ fun NativeWorkspaceSplitScreen(
         val containerWidthDp = maxWidth.value.toDouble()
         val containerHeightDp = maxHeight.value.toDouble()
 
-        LaunchedEffect(containerWidthDp, containerHeightDp, layoutProfile, isDesktopOrFreeform) {
+        LaunchedEffect(containerWidthDp, containerHeightDp, layoutProfile, isDesktopOrFreeform, isWideTabletLandscape) {
             lastContainerWidthDp = containerWidthDp
             if (awaitingSidebarCollapseForDock &&
                 containerWidthDp >= WorkspaceSplitLayoutCalculator.MIN_DOCKED_CONTAINER_WIDTH_DP
@@ -340,11 +474,28 @@ fun NativeWorkspaceSplitScreen(
             inspectorStore.updateDeviceClass(deviceClass)
         }
 
-        val presentationMode = WorkspaceSplitLayoutCalculator.presentationMode(
-            layoutProfile = layoutProfile,
-            containerWidthDp = containerWidthDp,
-            isDesktopOrFreeform = isDesktopOrFreeform,
-        )
+        val hasSeparatingVerticalHinge = layoutProfile.foldingFeature?.let {
+            it.isSeparating && it.hasValidVerticalHingeBounds
+        } == true
+        val presentationMode = if (isWideStyle) {
+            widePresentationModeOverride
+                ?: if (hasSeparatingVerticalHinge &&
+                    containerWidthDp >= WorkspaceSplitLayoutCalculator.MIN_DOCKED_CONTAINER_WIDTH_DP
+                ) {
+                    WorkspaceSplitPresentationMode.DOCKED_SIDE_BY_SIDE
+                } else {
+                    WorkspaceSplitLayoutCalculator.wideTabletPresentationMode(
+                        isLandscape = isWideTabletLandscape,
+                        detailWidthDp = containerWidthDp,
+                    )
+                }
+        } else {
+            WorkspaceSplitLayoutCalculator.presentationMode(
+                layoutProfile = layoutProfile,
+                containerWidthDp = containerWidthDp,
+                isDesktopOrFreeform = isDesktopOrFreeform,
+            )
+        }
         val isDockedVisible = isInspectorAllowed &&
             inspectorState.isInspectorOpen &&
             presentationMode == WorkspaceSplitPresentationMode.DOCKED_SIDE_BY_SIDE
@@ -356,132 +507,245 @@ fun NativeWorkspaceSplitScreen(
         val widths = WorkspaceSplitLayoutCalculator.resolvePaneWidths(
             totalWidthDp = containerWidthDp,
             primaryRatio = inspectorState.primaryRatio,
+            dividerWidthDp = dividerLayoutWidthDp,
             foldingFeature = layoutProfile.foldingFeature,
             containerLeftInWindowDp = containerLeftInWindowDp,
         )
+        val dockedInsetDp = if (isDockedVisible) {
+            (widths.dividerWidthDp + widths.inspectorWidthDp).roundToInt()
+        } else {
+            0
+        }
 
-        Row(modifier = Modifier.fillMaxSize()) {
-            Box(
-                modifier = Modifier
-                    .then(
-                        if (isDockedVisible) {
-                            Modifier.width(widths.primaryWidthDp.dp)
-                        } else {
-                            Modifier.fillMaxWidth()
-                        },
-                    )
-                    .fillMaxHeight()
-                    .clipToBounds()
-                    .testTag("workspaceSplit.primaryPane"),
-            ) {
-                primaryContent()
+        LaunchedEffect(isDockedVisible, dockedInsetDp) {
+            if (!isDockedVisible) {
+                isDraggingDivider = false
+            }
+            onDockedPresentationChanged?.invoke(isDockedVisible)
+            onDockedInspectorInsetChanged?.invoke(dockedInsetDp)
+        }
+        DisposableEffect(Unit) {
+            onDispose {
+                isDraggingDivider = false
+                onDockedPresentationChanged?.invoke(false)
+                onDockedInspectorInsetChanged?.invoke(0)
+            }
+        }
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .then(
+                            if (isDockedVisible) {
+                                Modifier.width(widths.primaryWidthDp.dp)
+                            } else {
+                                Modifier.fillMaxWidth()
+                            },
+                        )
+                        .fillMaxHeight()
+                        .clipToBounds()
+                        .testTag("workspaceSplit.primaryPane"),
+                ) {
+                    primaryContent()
+                }
+
+                if (isDockedVisible) {
+                    if (isWideStyle) {
+                        Spacer(
+                            modifier = Modifier
+                                .width(widths.dividerWidthDp.dp)
+                                .fillMaxHeight(),
+                        )
+                    } else {
+                        SplitDividerHandle(
+                            totalWidthDp = containerWidthDp,
+                            dividerWidthDp = widths.dividerWidthDp,
+                            hingeAligned = widths.hingeAligned,
+                            currentRatioProvider = { inspectorStore.currentState.primaryRatio },
+                            onRatioChanged = { ratio, persist ->
+                                inspectorStore.setPrimaryRatio(ratio, persist = persist)
+                                if (persist) onHaptic(NativeHapticStyle.SELECTION)
+                            },
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .width(widths.inspectorWidthDp.dp)
+                            .fillMaxHeight()
+                            .clipToBounds()
+                            .testTag("workspaceSplit.dockedInspector"),
+                    ) {
+                        WorkspaceInspectorPaneContent(
+                            isSheet = false,
+                            isWideStyle = isWideStyle,
+                            reducedMotion = reducedMotion,
+                            inspectorWidthDp = widths.inspectorWidthDp,
+                            effectiveTab = effectiveTab,
+                            availableTabs = availableTabs,
+                            inspectorStore = inspectorStore,
+                            inspectorState = inspectorState,
+                            context = context,
+                            profile = profile,
+                            layoutProfile = layoutProfile,
+                            isLocked = isLocked,
+                            diffStore = diffStore,
+                            fileBrowserStore = fileBrowserStore,
+                            pairedTerminalStore = pairedTerminalStore,
+                            macroStore = macroStore,
+                            keepAwakeManager = keepAwakeManager,
+                            quickLookTempStaging = quickLookTempStaging,
+                            cookieHeaderProvider = cookieHeaderProvider,
+                            matchingWorkspaceShells = matchingWorkspaceShells,
+                            infoTabContent = infoTabContent,
+                            onSelectTab = { tab ->
+                                onHaptic(NativeHapticStyle.SELECTION)
+                                inspectorStore.selectTab(tab)
+                            },
+                            onClose = {
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                inspectorStore.closeInspector()
+                            },
+                            onOpenWorktrees = {
+                                if (AppLockPolicy.allowsWorktreeManagerPresentation(isLocked = isLocked)) {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    performOrQueueInspectorAction(
+                                        WorkspaceInspectorDeferredAction.OpenWorktreeManager(
+                                            hostId = context.hostId,
+                                            cwd = context.cwd,
+                                        ),
+                                        fromSheet = false,
+                                    )
+                                }
+                            },
+                            onAskAgent = onAskAgent,
+                            onBindShell = { shell ->
+                                bindShell(shell)
+                                pairedTerminalFocusRequestToken += 1
+                            },
+                            onDetachTerminal = {
+                                pairedTerminalStore.disconnectAndWipe()
+                                inspectorStore.clearPairedTerminal()
+                            },
+                            onStartPairedShell = { cwd ->
+                                onHaptic(NativeHapticStyle.MEDIUM)
+                                scope.launch {
+                                    val launched = inspectorStore.launchPairedShell(
+                                        profile = profile,
+                                        hostId = context.hostId,
+                                        cwd = cwd,
+                                        launcher = launcherService,
+                                        onCancelOrphanedSession = { p, hId, sId ->
+                                            pairedTerminalStore.stopOrphanedSession(p, hId, sId)
+                                        },
+                                    )
+                                    if (launched != null) {
+                                        pairedTerminalFocusRequestToken += 1
+                                    }
+                                    homeStore.refresh(profile = profile)
+                                }
+                            },
+                            onOpenWebRoute = { hashRoute, reason ->
+                                performOrQueueInspectorAction(
+                                    WorkspaceInspectorDeferredAction.OpenRouteInWindow(hashRoute),
+                                    fromSheet = false,
+                                )
+                            },
+                            onOpenMacroEditor = {
+                                performOrQueueInspectorAction(
+                                    WorkspaceInspectorDeferredAction.OpenMacroEditor,
+                                    fromSheet = false,
+                                )
+                            },
+                            onShowToast = onShowToast,
+                            onPairedTerminalStopped = {
+                                pairedTerminalStore.disconnectAndWipe()
+                                inspectorStore.clearPairedTerminal()
+                                scope.launch { homeStore.refresh(profile = profile) }
+                            },
+                            pairedTerminalFocusRequestToken = pairedTerminalFocusRequestToken,
+                            onCodeSearchFocusChanged = { focused ->
+                                inspectorStore.setInspectorTextInputFocused(focused)
+                            },
+                            onPairedTerminalFocusChanged = { focused ->
+                                inspectorStore.setPairedTerminalFocused(focused)
+                            },
+                            onHaptic = onHaptic,
+                        )
+                    }
+                }
             }
 
-            if (isDockedVisible) {
-                SplitDividerHandle(
+            // Full-bounds transparent drag shield while resizing so WebView, terminal, and chat
+            // scrollables never steal pointer events mid-drag.
+            if (isWideStyle && isDraggingDivider) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(35f)
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    event.changes.forEach { it.consume() }
+                                }
+                            }
+                        },
+                )
+            }
+
+            if (isWideStyle && isDockedVisible) {
+                val overlayOffsetDp = max(
+                    0.0,
+                    widths.primaryWidthDp +
+                        widths.dividerWidthDp / 2.0 -
+                        TabletWideLayoutPolicy.INSPECTOR_DIVIDER_HIT_WIDTH_DP / 2.0,
+                )
+                WideTabletSplitDividerOverlay(
                     totalWidthDp = containerWidthDp,
-                    dividerWidthDp = widths.dividerWidthDp,
+                    dividerLayoutWidthDp = widths.dividerWidthDp,
+                    inspectorWidthDp = widths.inspectorWidthDp,
                     hingeAligned = widths.hingeAligned,
+                    isLocked = isLocked,
                     currentRatioProvider = { inspectorStore.currentState.primaryRatio },
+                    onDraggingChanged = { dragging -> isDraggingDivider = dragging },
                     onRatioChanged = { ratio, persist ->
                         inspectorStore.setPrimaryRatio(ratio, persist = persist)
                         if (persist) onHaptic(NativeHapticStyle.SELECTION)
                     },
-                )
-
-                Box(
+                    onResetRatio = {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        inspectorStore.resetPrimaryRatio(persist = true)
+                    },
+                    onAdjustWidth = { dir: InspectorWidthAdjustmentDirection ->
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        inspectorStore.adjustInspectorWidth(
+                            direction = dir,
+                            totalWidthDp = containerWidthDp,
+                            dividerWidthDp = widths.dividerWidthDp,
+                            persist = true,
+                        )
+                    },
                     modifier = Modifier
-                        .width(widths.inspectorWidthDp.dp)
-                        .fillMaxHeight()
-                        .clipToBounds()
-                        .testTag("workspaceSplit.dockedInspector"),
-                ) {
-                    WorkspaceInspectorPaneContent(
-                        isSheet = false,
-                        inspectorWidthDp = widths.inspectorWidthDp,
-                        effectiveTab = effectiveTab,
-                        availableTabs = availableTabs,
-                        inspectorState = inspectorState,
-                        context = context,
-                        profile = profile,
-                        layoutProfile = layoutProfile,
-                        isLocked = isLocked,
-                        diffStore = diffStore,
-                        fileBrowserStore = fileBrowserStore,
-                        pairedTerminalStore = pairedTerminalStore,
-                        macroStore = macroStore,
-                        keepAwakeManager = keepAwakeManager,
-                        quickLookTempStaging = quickLookTempStaging,
-                        cookieHeaderProvider = cookieHeaderProvider,
-                        matchingWorkspaceShells = matchingWorkspaceShells,
-                        onSelectTab = { tab ->
-                            onHaptic(NativeHapticStyle.SELECTION)
-                            inspectorStore.selectTab(tab)
-                        },
-                        onClose = {
-                            onHaptic(NativeHapticStyle.LIGHT)
-                            inspectorStore.closeInspector()
-                        },
-                        onOpenWorktrees = {
-                            if (AppLockPolicy.allowsWorktreeManagerPresentation(isLocked = isLocked)) {
-                                onHaptic(NativeHapticStyle.LIGHT)
-                                onOpenWorktreeManager(context.hostId, context.cwd)
-                            }
-                        },
-                        onAskAgent = onAskAgent,
-                        onBindShell = { shell ->
-                            bindShell(shell)
-                            pairedTerminalFocusRequestToken += 1
-                        },
-                        onDetachTerminal = {
-                            pairedTerminalStore.disconnectAndWipe()
-                            inspectorStore.clearPairedTerminal()
-                        },
-                        onStartPairedShell = { cwd ->
-                            onHaptic(NativeHapticStyle.MEDIUM)
-                            scope.launch {
-                                val launched = inspectorStore.launchPairedShell(
-                                    profile = profile,
-                                    hostId = context.hostId,
-                                    cwd = cwd,
-                                    launcher = launcherService,
-                                    onCancelOrphanedSession = { p, hId, sId ->
-                                        pairedTerminalStore.stopOrphanedSession(p, hId, sId)
-                                    },
-                                )
-                                if (launched != null) {
-                                    pairedTerminalFocusRequestToken += 1
-                                }
-                                homeStore.refresh(profile = profile)
-                            }
-                        },
-                        onOpenWebRoute = onOpenWebRoute,
-                        onOpenMacroEditor = onOpenMacroEditor,
-                        onShowToast = onShowToast,
-                        onPairedTerminalStopped = {
-                            pairedTerminalStore.disconnectAndWipe()
-                            inspectorStore.clearPairedTerminal()
-                            scope.launch { homeStore.refresh(profile = profile) }
-                        },
-                        pairedTerminalFocusRequestToken = pairedTerminalFocusRequestToken,
-                        onCodeSearchFocusChanged = { focused ->
-                            inspectorStore.setInspectorTextInputFocused(focused)
-                        },
-                        onPairedTerminalFocusChanged = { focused ->
-                            inspectorStore.setPairedTerminalFocused(focused)
-                        },
-                        onHaptic = onHaptic,
-                    )
-                }
+                        .align(Alignment.TopStart)
+                        .offset(x = overlayOffsetDp.dp)
+                        .zIndex(40f),
+                )
             }
         }
 
         if (showSheet) {
+            DisposableEffect(Unit) {
+                onDispose {
+                    consumeAndRunDeferredActionIfNeeded()
+                }
+            }
             val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
             ModalBottomSheet(
                 onDismissRequest = { inspectorStore.closeInspector() },
                 sheetState = sheetState,
-                containerColor = LocalPocketColors.current.Elevated,
+                containerColor = if (isWideStyle) LocalPocketColors.current.Background else LocalPocketColors.current.Elevated,
                 dragHandle = null,
             ) {
                 Box(
@@ -494,9 +758,12 @@ fun NativeWorkspaceSplitScreen(
                 ) {
                     WorkspaceInspectorPaneContent(
                         isSheet = true,
+                        isWideStyle = isWideStyle,
+                        reducedMotion = reducedMotion,
                         inspectorWidthDp = containerWidthDp,
                         effectiveTab = effectiveTab,
                         availableTabs = availableTabs,
+                        inspectorStore = inspectorStore,
                         inspectorState = inspectorState,
                         context = context,
                         profile = profile,
@@ -510,6 +777,7 @@ fun NativeWorkspaceSplitScreen(
                         quickLookTempStaging = quickLookTempStaging,
                         cookieHeaderProvider = cookieHeaderProvider,
                         matchingWorkspaceShells = matchingWorkspaceShells,
+                        infoTabContent = infoTabContent,
                         onSelectTab = { tab ->
                             onHaptic(NativeHapticStyle.SELECTION)
                             inspectorStore.selectTab(tab)
@@ -521,7 +789,13 @@ fun NativeWorkspaceSplitScreen(
                         onOpenWorktrees = {
                             if (AppLockPolicy.allowsWorktreeManagerPresentation(isLocked = isLocked)) {
                                 onHaptic(NativeHapticStyle.LIGHT)
-                                onOpenWorktreeManager(context.hostId, context.cwd)
+                                performOrQueueInspectorAction(
+                                    WorkspaceInspectorDeferredAction.OpenWorktreeManager(
+                                        hostId = context.hostId,
+                                        cwd = context.cwd,
+                                    ),
+                                    fromSheet = true,
+                                )
                             }
                         },
                         onAskAgent = { payload ->
@@ -559,8 +833,18 @@ fun NativeWorkspaceSplitScreen(
                                 homeStore.refresh(profile = profile)
                             }
                         },
-                        onOpenWebRoute = onOpenWebRoute,
-                        onOpenMacroEditor = onOpenMacroEditor,
+                        onOpenWebRoute = { hashRoute, _ ->
+                            performOrQueueInspectorAction(
+                                WorkspaceInspectorDeferredAction.OpenRouteInWindow(hashRoute),
+                                fromSheet = true,
+                            )
+                        },
+                        onOpenMacroEditor = {
+                            performOrQueueInspectorAction(
+                                WorkspaceInspectorDeferredAction.OpenMacroEditor,
+                                fromSheet = true,
+                            )
+                        },
                         onShowToast = onShowToast,
                         onPairedTerminalStopped = {
                             pairedTerminalStore.disconnectAndWipe()
@@ -673,9 +957,12 @@ private fun SplitDividerHandle(
 @Composable
 private fun WorkspaceInspectorPaneContent(
     isSheet: Boolean,
+    isWideStyle: Boolean,
+    reducedMotion: Boolean,
     inspectorWidthDp: Double,
     effectiveTab: WorkspaceInspectorTab,
     availableTabs: List<WorkspaceInspectorTab>,
+    inspectorStore: com.shifamily.pocketagent.core.WorkspaceInspectorStore,
     inspectorState: com.shifamily.pocketagent.core.WorkspaceInspectorUiState,
     context: WorkspaceSplitContext,
     profile: ServerProfile,
@@ -689,6 +976,7 @@ private fun WorkspaceInspectorPaneContent(
     quickLookTempStaging: QuickLookTempStaging,
     cookieHeaderProvider: (Origin) -> String?,
     matchingWorkspaceShells: List<FleetSessionItem>,
+    infoTabContent: (@Composable (isSheet: Boolean, initialScrollPx: Int, onScrollPxChanged: (Int) -> Unit) -> Unit)?,
     onSelectTab: (WorkspaceInspectorTab) -> Unit,
     onClose: () -> Unit,
     onOpenWorktrees: () -> Unit,
@@ -709,7 +997,7 @@ private fun WorkspaceInspectorPaneContent(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(LocalPocketColors.current.Elevated),
+                .background(if (isWideStyle) LocalPocketColors.current.Background else LocalPocketColors.current.Elevated),
             contentAlignment = Alignment.Center,
         ) {
             Column(
@@ -723,138 +1011,155 @@ private fun WorkspaceInspectorPaneContent(
         return
     }
 
+    val scrollScopeId = context.scrollScopeId
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(LocalPocketColors.current.Elevated),
+            .background(if (isWideStyle) LocalPocketColors.current.Background else LocalPocketColors.current.Elevated),
     ) {
-        // Header Bar + Tab Switcher
-        Surface(color = LocalPocketColors.current.Background) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+        if (isWideStyle) {
+            WideTabletInspectorHeaderBar(
+                isSheet = isSheet,
+                cwd = context.cwd,
+                availableTabs = availableTabs,
+                effectiveTab = effectiveTab,
+                isLocked = isLocked,
+                reducedMotion = reducedMotion,
+                onSelectTab = onSelectTab,
+                onOpenWorktrees = onOpenWorktrees,
+                onClose = onClose,
+                onHaptic = onHaptic,
+            )
+        } else {
+            // Header Bar + Tab Switcher (legacy PA-413 compact style)
+            Surface(color = LocalPocketColors.current.Background) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
-                            contentDescription = null,
-                            tint = LocalPocketColors.current.Accent,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "Inspector",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = LocalPocketColors.current.Text,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = LocalPocketColors.current.Accent.copy(alpha = 0.12f),
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable(enabled = AppLockPolicy.allowsWorktreeManagerPresentation(isLocked)) {
-                                    onOpenWorktrees()
-                                }
-                                .testTag("workspaceSplit.worktreesButton")
-                                .semantics { contentDescription = "Manage Git Worktrees" },
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
+                                contentDescription = null,
+                                tint = LocalPocketColors.current.Accent,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Inspector",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = LocalPocketColors.current.Text,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = LocalPocketColors.current.Accent.copy(alpha = 0.12f),
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(enabled = AppLockPolicy.allowsWorktreeManagerPresentation(isLocked)) {
+                                        onOpenWorktrees()
+                                    }
+                                    .testTag("workspaceSplit.worktreesButton")
+                                    .semantics { contentDescription = "Manage Git Worktrees" },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AccountTree,
+                                        contentDescription = null,
+                                        tint = LocalPocketColors.current.Accent,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                    Text(
+                                        text = "Worktrees",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = LocalPocketColors.current.Accent,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+
+                            IconButton(
+                                onClick = onClose,
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .testTag("workspaceSplit.closeButton")
+                                    .semantics { contentDescription = if (isSheet) "Close Inspector sheet" else "Close Inspector" },
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.AccountTree,
-                                    contentDescription = null,
-                                    tint = LocalPocketColors.current.Accent,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                                Text(
-                                    text = "Worktrees",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = LocalPocketColors.current.Accent,
-                                    maxLines = 1,
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Close Inspector",
+                                    tint = LocalPocketColors.current.TextDim,
+                                    modifier = Modifier.size(16.dp),
                                 )
                             }
                         }
-
-                        IconButton(
-                            onClick = onClose,
-                            modifier = Modifier
-                                .size(30.dp)
-                                .testTag("workspaceSplit.closeButton")
-                                .semantics { contentDescription = if (isSheet) "Close Inspector sheet" else "Close Inspector" },
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Close Inspector",
-                                tint = LocalPocketColors.current.TextDim,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
                     }
-                }
 
-                if (availableTabs.size > 1) {
-                    SingleChoiceSegmentedButtonRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("workspaceSplit.tabPicker"),
-                    ) {
-                        val compactLabels = inspectorWidthDp < 360.0
-                        availableTabs.forEachIndexed { idx, tab ->
-                            SegmentedButton(
-                                selected = effectiveTab == tab,
-                                onClick = { onSelectTab(tab) },
-                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = availableTabs.size),
-                                colors = SegmentedButtonDefaults.colors(
-                                    activeContainerColor = LocalPocketColors.current.Accent.copy(alpha = 0.14f),
-                                    activeContentColor = LocalPocketColors.current.Accent,
-                                    inactiveContainerColor = LocalPocketColors.current.Elevated,
-                                    inactiveContentColor = LocalPocketColors.current.Text,
-                                    activeBorderColor = LocalPocketColors.current.Accent.copy(alpha = 0.4f),
-                                    inactiveBorderColor = LocalPocketColors.current.Border,
-                                ),
-                                icon = {},
-                                modifier = Modifier.testTag("workspaceSplit.tab.${tab.wireValue}"),
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    if (availableTabs.size > 1) {
+                        SingleChoiceSegmentedButtonRow(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("workspaceSplit.tabPicker"),
+                        ) {
+                            val compactLabels = inspectorWidthDp < 360.0
+                            availableTabs.forEachIndexed { idx, tab ->
+                                SegmentedButton(
+                                    selected = effectiveTab == tab,
+                                    onClick = { onSelectTab(tab) },
+                                    shape = SegmentedButtonDefaults.itemShape(index = idx, count = availableTabs.size),
+                                    colors = SegmentedButtonDefaults.colors(
+                                        activeContainerColor = LocalPocketColors.current.Accent.copy(alpha = 0.14f),
+                                        activeContentColor = LocalPocketColors.current.Accent,
+                                        inactiveContainerColor = LocalPocketColors.current.Elevated,
+                                        inactiveContentColor = LocalPocketColors.current.Text,
+                                        activeBorderColor = LocalPocketColors.current.Accent.copy(alpha = 0.4f),
+                                        inactiveBorderColor = LocalPocketColors.current.Border,
+                                    ),
+                                    icon = {},
+                                    modifier = Modifier.testTag("workspaceSplit.tab.${tab.wireValue}"),
                                 ) {
-                                    Icon(
-                                        imageVector = tab.icon(),
-                                        contentDescription = if (compactLabels) tab.title else null,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    if (!compactLabels) {
-                                        Text(
-                                            text = tab.title,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                    ) {
+                                        Icon(
+                                            imageVector = tab.icon(),
+                                            contentDescription = if (compactLabels) tab.title else null,
+                                            modifier = Modifier.size(14.dp),
                                         )
+                                        if (!compactLabels) {
+                                            Text(
+                                                text = tab.title,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -862,8 +1167,8 @@ private fun WorkspaceInspectorPaneContent(
                     }
                 }
             }
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         }
-        HorizontalDivider(color = LocalPocketColors.current.Border)
 
         // Active Tab Body
         Box(
@@ -873,16 +1178,39 @@ private fun WorkspaceInspectorPaneContent(
         ) {
             when (effectiveTab) {
                 WorkspaceInspectorTab.INFO -> {
-                    InspectorEmptyPlaceholder(
-                        icon = Icons.Rounded.Info,
-                        title = "Session Info",
-                        detail = "Session details, usage meters, and changed files appear here.",
-                    )
+                    val savedInfoScroll = inspectorStore.scrollPosition(
+                        tab = WorkspaceInspectorTab.INFO,
+                        scopeId = scrollScopeId,
+                    )?.safeScrollValuePx ?: 0
+                    if (infoTabContent != null) {
+                        key("inspector-info-${profile.id}-$scrollScopeId") {
+                            infoTabContent(
+                                isSheet,
+                                savedInfoScroll,
+                            ) { px ->
+                                inspectorStore.saveScrollPosition(
+                                    tab = WorkspaceInspectorTab.INFO,
+                                    scopeId = scrollScopeId,
+                                    position = WorkspaceInspectorScrollPosition(scrollValuePx = px),
+                                )
+                            }
+                        }
+                    } else {
+                        InspectorEmptyPlaceholder(
+                            icon = Icons.Rounded.Info,
+                            title = "Session Info",
+                            detail = "Session details, usage meters, and changed files appear here.",
+                        )
+                    }
                 }
 
                 WorkspaceInspectorTab.DIFF -> {
                     val diffReq = context.diffRequest
                     if (diffReq != null && diffReq.kind == DiffViewerTargetKind.SESSION) {
+                        val savedDiffScroll = inspectorStore.scrollPosition(
+                            tab = WorkspaceInspectorTab.DIFF,
+                            scopeId = scrollScopeId,
+                        )
                         key("inspector-diff-${profile.id}-${diffReq.id}") {
                             NativeDiffViewerScreen(
                                 diffStore = diffStore,
@@ -892,12 +1220,33 @@ private fun WorkspaceInspectorPaneContent(
                                 supportsSplitDiff = inspectorWidthDp >= 560.0,
                                 quickLookTempStaging = quickLookTempStaging,
                                 cookieHeaderProvider = cookieHeaderProvider,
-                                onOpenFileBrowser = { onSelectTab(WorkspaceInspectorTab.CODE) },
+                                onOpenFileBrowser = { req ->
+                                    val path = req.initialPath?.trim()
+                                    if (!path.isNullOrEmpty()) {
+                                        inspectorStore.openCodeFile(path)
+                                    } else {
+                                        onSelectTab(WorkspaceInspectorTab.CODE)
+                                    }
+                                },
                                 onAskAgent = onAskAgent,
                                 onHaptic = onHaptic,
                                 isEmbeddedInInspector = true,
                                 lockedTab = DiffViewerTab.DIFF,
                                 externalRefreshToken = inspectorState.diffAutoRefreshToken,
+                                externalSelectedFilePath = inspectorState.pendingDiffFilePath,
+                                externalSelectionToken = inspectorState.pendingDiffFileSelectionToken,
+                                initialScrollIndex = savedDiffScroll?.safeIndex ?: 0,
+                                initialScrollOffset = savedDiffScroll?.safeOffset ?: 0,
+                                onScrollPositionChanged = { idx, off ->
+                                    inspectorStore.saveScrollPosition(
+                                        tab = WorkspaceInspectorTab.DIFF,
+                                        scopeId = scrollScopeId,
+                                        position = WorkspaceInspectorScrollPosition(
+                                            firstVisibleItemIndex = idx,
+                                            firstVisibleItemScrollOffset = off,
+                                        ),
+                                    )
+                                },
                                 onDismiss = onClose,
                                 modifier = Modifier.fillMaxSize(),
                             )
@@ -914,6 +1263,10 @@ private fun WorkspaceInspectorPaneContent(
                 WorkspaceInspectorTab.CODE -> {
                     val fileReq = context.fileBrowserRequest
                     if (fileReq != null) {
+                        val savedCodeScroll = inspectorStore.scrollPosition(
+                            tab = WorkspaceInspectorTab.CODE,
+                            scopeId = scrollScopeId,
+                        )
                         key("inspector-files-${profile.id}-${fileReq.id}") {
                             NativeCodeReaderScreen(
                                 fileBrowserStore = fileBrowserStore,
@@ -924,6 +1277,20 @@ private fun WorkspaceInspectorPaneContent(
                                 onAskAgent = onAskAgent,
                                 onHaptic = onHaptic,
                                 isEmbeddedInInspector = true,
+                                externalSelectedFilePath = inspectorState.pendingCodeFilePath,
+                                externalSelectionToken = inspectorState.pendingCodeFileSelectionToken,
+                                initialScrollIndex = savedCodeScroll?.safeIndex ?: 0,
+                                initialScrollOffset = savedCodeScroll?.safeOffset ?: 0,
+                                onScrollPositionChanged = { idx, off ->
+                                    inspectorStore.saveScrollPosition(
+                                        tab = WorkspaceInspectorTab.CODE,
+                                        scopeId = scrollScopeId,
+                                        position = WorkspaceInspectorScrollPosition(
+                                            firstVisibleItemIndex = idx,
+                                            firstVisibleItemScrollOffset = off,
+                                        ),
+                                    )
+                                },
                                 onSearchFocusChanged = onCodeSearchFocusChanged,
                                 onDismiss = onClose,
                                 modifier = Modifier.fillMaxSize(),
@@ -1034,6 +1401,12 @@ private fun WorkspaceInspectorPaneContent(
                                     isEmbeddedInInspector = true,
                                     requestFocusToken = pairedTerminalFocusRequestToken,
                                     onTerminalFocusChanged = onPairedTerminalFocusChanged,
+                                    shouldKeepConnectionOnDisappear = {
+                                        val cur = inspectorStore.currentState
+                                        cur.isInspectorOpen &&
+                                            cur.pairedTerminal?.sessionId == binding.sessionId &&
+                                            !isLocked
+                                    },
                                     onHaptic = onHaptic,
                                     modifier = Modifier
                                         .weight(1f)
@@ -1070,6 +1443,10 @@ private fun WorkspaceInspectorPaneContent(
                                 transport = diffReq.transport,
                             )
                         }
+                        val savedArtifactsScroll = inspectorStore.scrollPosition(
+                            tab = WorkspaceInspectorTab.ARTIFACTS,
+                            scopeId = scrollScopeId,
+                        )
                         key("inspector-artifacts-${profile.id}-${artifactsReq.id}") {
                             NativeDiffViewerScreen(
                                 diffStore = diffStore,
@@ -1084,6 +1461,18 @@ private fun WorkspaceInspectorPaneContent(
                                 isEmbeddedInInspector = true,
                                 lockedTab = DiffViewerTab.ARTIFACTS,
                                 externalRefreshToken = inspectorState.diffAutoRefreshToken,
+                                initialScrollIndex = savedArtifactsScroll?.safeIndex ?: 0,
+                                initialScrollOffset = savedArtifactsScroll?.safeOffset ?: 0,
+                                onScrollPositionChanged = { idx, off ->
+                                    inspectorStore.saveScrollPosition(
+                                        tab = WorkspaceInspectorTab.ARTIFACTS,
+                                        scopeId = scrollScopeId,
+                                        position = WorkspaceInspectorScrollPosition(
+                                            firstVisibleItemIndex = idx,
+                                            firstVisibleItemScrollOffset = off,
+                                        ),
+                                    )
+                                },
                                 onDismiss = onClose,
                                 modifier = Modifier.fillMaxSize(),
                             )

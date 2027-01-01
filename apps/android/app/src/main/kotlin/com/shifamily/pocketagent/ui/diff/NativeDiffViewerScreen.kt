@@ -75,6 +75,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -117,6 +118,7 @@ import com.shifamily.pocketagent.ui.code.FileBrowserToolbarButton
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.UUID
@@ -156,13 +158,28 @@ fun NativeDiffViewerScreen(
     isEmbeddedInInspector: Boolean = false,
     lockedTab: DiffViewerTab? = null,
     externalRefreshToken: Int = 0,
+    externalSelectedFilePath: String? = null,
+    externalSelectionToken: Long = 0L,
+    initialScrollIndex: Int = 0,
+    initialScrollOffset: Int = 0,
+    onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uiState by diffStore.state.collectAsState()
-    val listState = rememberLazyListState()
+    val listState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialScrollIndex.coerceAtLeast(0),
+        initialFirstVisibleItemScrollOffset = initialScrollOffset.coerceAtLeast(0),
+    )
+
+    LaunchedEffect(listState, onScrollPositionChanged) {
+        if (onScrollPositionChanged == null) return@LaunchedEffect
+        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (idx, off) -> onScrollPositionChanged(idx, off) }
+    }
 
     var activeTab by remember(request.id, lockedTab) { mutableStateOf(lockedTab ?: request.initialTab) }
     var useSideBySide by remember(request.id, supportsSplitDiff) { mutableStateOf(false) }
@@ -271,20 +288,29 @@ fun NativeDiffViewerScreen(
             cleanupAndDismiss()
             return@LaunchedEffect
         }
+        val alreadyWarm = isEmbeddedInInspector && diffStore.state.value.matchesRequest(profile?.id, request)
         diffStore.load(
             profile = profile,
             request = request,
             isLockedOverride = isLocked,
-            forceRefresh = true,
+            forceRefresh = !alreadyWarm,
         )
     }
 
-    // Jump to initialPath when provided.
-    LaunchedEffect(request.initialPath, displayedDocument.files) {
-        val wanted = request.initialPath?.trim()
+    // Jump to initialPath or externalSelectedFilePath (from Inspector Info Changed Files) when provided.
+    LaunchedEffect(request.initialPath, externalSelectedFilePath, externalSelectionToken, displayedDocument.files, activeTab) {
+        val wanted = if (externalSelectionToken > 0L && !externalSelectedFilePath.isNullOrBlank()) {
+            externalSelectedFilePath.trim()
+        } else {
+            request.initialPath?.trim()
+        }
         if (!wanted.isNullOrEmpty() && activeTab == DiffViewerTab.DIFF) {
+            val normalizedWanted = wanted.removePrefix("./")
             val match = displayedDocument.files.firstOrNull {
-                it.newPath == wanted || it.oldPath == wanted || it.newPath.endsWith("/$wanted")
+                it.newPath == normalizedWanted ||
+                    it.oldPath == normalizedWanted ||
+                    it.newPath.endsWith("/$normalizedWanted") ||
+                    it.oldPath?.endsWith("/$normalizedWanted") == true
             }
             val targetIdx = match?.let { indexByKey[it.id] }
             if (targetIdx != null) {
@@ -293,10 +319,12 @@ fun NativeDiffViewerScreen(
         }
     }
 
-    DisposableEffect(request.id) {
+    DisposableEffect(request.id, isEmbeddedInInspector) {
         onDispose {
             activeArtifactPreview = null
-            diffStore.clearAll()
+            if (!isEmbeddedInInspector) {
+                diffStore.clearAll()
+            }
         }
     }
 
@@ -885,6 +913,7 @@ fun NativeDiffViewerScreen(
                                 isLoading = uiState.isLoadingArtifacts,
                                 errorMessage = artifactViewerError ?: displayedArtifactsError,
                                 onOpenArtifact = { item -> openArtifactInViewer(item) },
+                                listState = if (lockedTab == DiffViewerTab.ARTIFACTS) listState else rememberLazyListState(),
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth(),
@@ -1445,9 +1474,11 @@ private fun ArtifactsTabContent(
     isLoading: Boolean,
     errorMessage: String?,
     onOpenArtifact: (DiffViewerArtifactItem) -> Unit,
+    listState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
+        state = listState,
         modifier = modifier.testTag("diffViewer.artifactsList"),
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),

@@ -72,6 +72,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -110,6 +111,7 @@ import com.shifamily.pocketagent.core.WorkspaceFilePreviewResponseDto
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 private val CodeKeywordColor = Color(0xFFFF7B72)
@@ -226,6 +228,11 @@ fun NativeCodeReaderScreen(
     onRequestSignIn: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     isEmbeddedInInspector: Boolean = false,
+    externalSelectedFilePath: String? = null,
+    externalSelectionToken: Long = 0L,
+    initialScrollIndex: Int = 0,
+    initialScrollOffset: Int = 0,
+    onScrollPositionChanged: ((Int, Int) -> Unit)? = null,
     onSearchFocusChanged: ((Boolean) -> Unit)? = null,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
@@ -240,7 +247,17 @@ fun NativeCodeReaderScreen(
     var feedback by remember(request.id) { mutableStateOf<CodeReaderFeedback?>(null) }
     var didScrollToInitialLine by remember(request.id) { mutableStateOf(false) }
 
-    val codeListState = rememberLazyListState()
+    val codeListState = rememberLazyListState(
+        initialFirstVisibleItemIndex = initialScrollIndex.coerceAtLeast(0),
+        initialFirstVisibleItemScrollOffset = initialScrollOffset.coerceAtLeast(0),
+    )
+
+    LaunchedEffect(codeListState, onScrollPositionChanged) {
+        if (onScrollPositionChanged == null) return@LaunchedEffect
+        snapshotFlow { codeListState.firstVisibleItemIndex to codeListState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .collect { (idx, off) -> onScrollPositionChanged(idx, off) }
+    }
     val isShowingCodePaneOnCompact = !supportsDualPane && uiState.activeFilePath != null
 
     fun cleanupAndDismiss() {
@@ -292,20 +309,49 @@ fun NativeCodeReaderScreen(
             cleanupAndDismiss()
             return@LaunchedEffect
         }
-        val initialPath = request.initialPath?.trim()?.ifEmpty { null }
-        val initialDir = initialPath?.substringBeforeLast('/', missingDelimiterValue = "") ?: ""
-        fileBrowserStore.loadDirectory(
-            profile = profile,
-            source = request.source,
-            dirPath = initialDir,
-            forceRefresh = true,
-        )
-        if (initialPath != null) {
+        val currentState = fileBrowserStore.currentState
+        val alreadyWarm = isEmbeddedInInspector &&
+            (currentState.entries.isNotEmpty() || currentState.activeFilePath != null)
+        if (!alreadyWarm) {
+            val initialPath = request.initialPath?.trim()?.ifEmpty { null }
+            val initialDir = initialPath?.substringBeforeLast('/', missingDelimiterValue = "") ?: ""
+            fileBrowserStore.loadDirectory(
+                profile = profile,
+                source = request.source,
+                dirPath = initialDir,
+                forceRefresh = true,
+            )
+            if (initialPath != null) {
+                fileBrowserStore.openFile(
+                    profile = profile,
+                    source = request.source,
+                    filePath = initialPath,
+                    forceRefresh = true,
+                )
+            }
+        }
+    }
+
+    // Open externally requested file (e.g. clicking a Changed File in Inspector Info tab).
+    LaunchedEffect(externalSelectedFilePath, externalSelectionToken, request.id, profile?.id, isLocked) {
+        val targetPath = externalSelectedFilePath?.trim()?.removePrefix("./")
+        if (externalSelectionToken > 0L &&
+            !targetPath.isNullOrEmpty() &&
+            !isLocked &&
+            AppLockPolicy.allowsFileBrowserPresentation(isLocked = isLocked)
+        ) {
+            val dir = targetPath.substringBeforeLast('/', missingDelimiterValue = "")
+            fileBrowserStore.loadDirectory(
+                profile = profile,
+                source = request.source,
+                dirPath = dir,
+                forceRefresh = false,
+            )
             fileBrowserStore.openFile(
                 profile = profile,
                 source = request.source,
-                filePath = initialPath,
-                forceRefresh = true,
+                filePath = targetPath,
+                forceRefresh = false,
             )
         }
     }
@@ -329,10 +375,12 @@ fun NativeCodeReaderScreen(
         }
     }
 
-    DisposableEffect(request.id) {
+    DisposableEffect(request.id, isEmbeddedInInspector) {
         onDispose {
             onSearchFocusChanged?.invoke(false)
-            fileBrowserStore.clearAll()
+            if (!isEmbeddedInInspector) {
+                fileBrowserStore.clearAll()
+            }
         }
     }
 

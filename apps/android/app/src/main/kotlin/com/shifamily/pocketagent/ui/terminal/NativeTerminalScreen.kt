@@ -187,6 +187,7 @@ fun NativeTerminalScreen(
     onToggleInspector: (() -> Unit)? = null,
     requestFocusToken: Int = 0,
     onTerminalFocusChanged: ((Boolean) -> Unit)? = null,
+    shouldKeepConnectionOnDisappear: (() -> Boolean)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -211,6 +212,7 @@ fun NativeTerminalScreen(
     val latestSelectionMode by rememberUpdatedState(uiState.isSelectionModeActive)
     val latestIsLocked by rememberUpdatedState(isLocked)
     val latestOnTerminalFocusChanged by rememberUpdatedState(onTerminalFocusChanged)
+    val latestShouldKeepConnectionOnDisappear by rememberUpdatedState(shouldKeepConnectionOnDisappear)
 
     val sessionHashRoute = remember(sessionId, hostId) {
         FastPathRouteBuilder.sessionHash(sessionId = sessionId, hostId = hostId)
@@ -424,11 +426,13 @@ fun NativeTerminalScreen(
             ) {
                 terminalStore.onOsc52ClipboardWrite = null
             }
-            terminalStore.disconnectAndWipeIfMatching(
-                profileId = profile.id,
-                sessionId = sessionId,
-                hostId = hostId,
-            )
+            if (latestShouldKeepConnectionOnDisappear?.invoke() != true) {
+                terminalStore.disconnectAndWipeIfMatching(
+                    profileId = profile.id,
+                    sessionId = sessionId,
+                    hostId = hostId,
+                )
+            }
         }
     }
 
