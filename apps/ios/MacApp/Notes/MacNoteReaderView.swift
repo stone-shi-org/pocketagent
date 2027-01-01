@@ -1261,7 +1261,7 @@ public struct MacNoteReaderView: View {
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.bordered)
-            .tint(showFindBar ? .accentColor : nil)
+            .tint(showFindBar ? Color.accentColor : nil)
             .controlSize(.small)
             .keyboardShortcut("f", modifiers: [.command])
             .help("Find in note (⌘F)")
@@ -1403,7 +1403,7 @@ public struct MacNoteReaderView: View {
                 }
             }
             .buttonStyle(.bordered)
-            .tint(showAnnotationsPanel ? .accentColor : nil)
+            .tint(showAnnotationsPanel ? Color.accentColor : nil)
             .controlSize(.small)
             .keyboardShortcut("a", modifiers: [.command, .shift])
             .help("Toggle Annotations panel (⌘⇧A)")

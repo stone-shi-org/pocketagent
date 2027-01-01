@@ -904,7 +904,7 @@ public struct MacNotesBrowserView: View {
                     .font(.caption.weight(.medium))
             }
             .buttonStyle(.bordered)
-            .tint(showingVaultChatDrawer ? .accentColor : nil)
+            .tint(showingVaultChatDrawer ? Color.accentColor : nil)
             .controlSize(.small)
             .disabled(appState.isLocked || notesStore.isOfflineMode)
             .help("Toggle Vault AI Chat side-panel")
@@ -1011,336 +1011,381 @@ public struct MacNotesBrowserView: View {
 
     private var treeSidebarPane: some View {
         VStack(spacing: 0) {
-            // Segmented Files | Tags switcher + Today Daily Note (⌘J) + Quick Switcher (⌘O)
-            HStack(spacing: 6) {
-                SharedNotesSidebarModePicker(
-                    selection: Binding(
-                        get: { notesStore.sidebarMode },
-                        set: { next in
-                            notesStore.setSidebarMode(next)
-                            if next == .tags && notesStore.vaultTags.isEmpty {
-                                Task { @MainActor in
-                                    await notesStore.loadVaultTags(profile: profile, isOnline: isOnline)
-                                }
-                            }
-                        }
-                    ),
-                    tagCount: notesStore.vaultTags.count,
-                    isLocked: appState.isLocked
-                )
-
-                Button {
-                    openTodayDailyNoteFromUI()
-                } label: {
-                    if notesStore.isOpeningDailyNote {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        Image(systemName: "calendar")
-                            .font(.caption.weight(.semibold))
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .keyboardShortcut("j", modifiers: [.command])
-                .disabled(appState.isLocked || notesStore.isOpeningDailyNote || notesStore.isOfflineMode)
-                .help("Open or create Today's Daily Note (⌘J)")
-                .accessibilityLabel("Today's Daily Note")
-                .accessibilityIdentifier("macNotes.sidebarDailyNoteButton")
-
-                Button {
-                    openQuickSwitcher()
-                } label: {
-                    Image(systemName: "sparkle.magnifyingglass")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .keyboardShortcut("o", modifiers: [.command])
-                .disabled(appState.isLocked)
-                .help("Vault Quick Switcher (⌘O)")
-                .accessibilityLabel("Vault Quick Switcher")
-                .accessibilityIdentifier("macNotes.sidebarQuickSwitcherButton")
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
-
-            // Vault AI Chat, Vault Health & Vault Settings quick row (always accessible in embedded shell too)
-            HStack(spacing: 6) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showingVaultChatDrawer.toggle()
-                    }
-                } label: {
-                    Label("Vault AI", systemImage: showingVaultChatDrawer ? "bubble.left.and.text.bubble.right.fill" : "bubble.left.and.text.bubble.right")
-                        .font(.caption2.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
-                .tint(showingVaultChatDrawer ? .accentColor : nil)
-                .controlSize(.small)
-                .disabled(appState.isLocked || notesStore.isOfflineMode)
-                .help("Toggle Vault AI Chat side-panel")
-                .accessibilityIdentifier("macNotes.sidebarVaultChatButton")
-
-                Button {
-                    showingVaultHealthSheet = true
-                } label: {
-                    Image(systemName: "heart.text.square")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(appState.isLocked || notesStore.isOfflineMode)
-                .help("Vault Health diagnostics")
-                .accessibilityLabel("Vault Health")
-                .accessibilityIdentifier("macNotes.sidebarVaultHealthButton")
-
-                Button {
-                    showingVaultSettingsSheet = true
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(appState.isLocked || notesStore.isOfflineMode)
-                .help("Vault Settings")
-                .accessibilityLabel("Vault Settings")
-                .accessibilityIdentifier("macNotes.sidebarVaultSettingsButton")
-            }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 6)
-
-            if !isPresentedAsSheet && notesStore.activeVault?.isGitRepo == true {
-                SharedNotesGitSyncPill(
-                    vault: notesStore.activeVault,
-                    syncStatus: notesStore.syncStatus,
-                    isSyncing: notesStore.isSyncingVault,
-                    isOnline: isOnline && !notesStore.isOfflineMode,
-                    isLocked: appState.isLocked,
-                    onTapPill: {
-                        showingGitSyncPopover = true
-                        Task { @MainActor in
-                            await notesStore.refreshSyncStatus(profile: profile, isOnline: isOnline)
-                        }
-                    },
-                    onSyncNow: {
-                        Task { @MainActor in
-                            _ = await notesStore.triggerSyncNow(profile: profile, isOnline: isOnline)
-                        }
-                    }
-                )
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
-                .popover(
-                    isPresented: Binding(
-                        get: { showingGitSyncPopover && !appState.isLocked },
-                        set: { showingGitSyncPopover = appState.isLocked ? false : $0 }
-                    ),
-                    arrowEdge: .bottom
-                ) {
-                    macGitSyncDetailPopover
-                }
-            }
-
+            sidebarModeHeader
+            sidebarVaultToolsRow
+            sidebarGitSyncSection
             if notesStore.sidebarMode == .tags {
-                SharedNotesTagsTreeView(
-                    nodes: notesStore.filteredTagTree,
-                    totalTagCount: notesStore.vaultTags.count,
-                    filterQuery: $notesStore.tagFilterQuery,
-                    sortMode: notesStore.tagSortMode,
-                    selectedTag: notesStore.selectedTagFilter,
-                    matchingPaths: notesStore.selectedTagMatchingPaths,
-                    activeDocumentPath: notesStore.activeDocument?.path,
-                    isLoadingTags: notesStore.isLoadingTags,
-                    isLoadingMatches: notesStore.isLoadingTagMatches,
-                    errorMessage: notesStore.tagsErrorMessage,
-                    isLocked: appState.isLocked,
-                    onToggleSortMode: {
-                        notesStore.setTagSortMode(notesStore.tagSortMode == .count ? .name : .count)
-                    },
-                    onSelectTag: { tag in
-                        Task { @MainActor in
-                            await notesStore.selectTagFilter(tag, profile: profile, isOnline: isOnline)
-                        }
-                    },
-                    onClearTag: {
-                        notesStore.clearTagFilter()
-                    },
-                    onOpenNotePath: openFile(path:)
-                )
+                sidebarTagsContent
             } else {
-            SharedNotesSearchField(
-                query: $notesStore.searchQuery,
-                placeholder: "Search vault notes…",
-                isSearchingOnline: notesStore.isSearchingOnline
-            )
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
-
-            SharedNotesBrowserActionBar(
-                selectedFilter: notesStore.treeFilter,
-                starredCount: notesStore.starredCount,
-                pinnedCount: notesStore.pinnedCount,
-                sseState: notesStore.sseState,
-                isOfflineMode: notesStore.isOfflineMode,
-                isMutating: notesStore.isMutatingVault,
-                isLocked: appState.isLocked,
-                onSelectFilter: { filter in
-                    notesStore.setTreeFilter(filter)
-                },
-                onNewNote: {
-                    createEntryRequest = SharedNotesCreateEntryRequest(kind: .note, parentFolder: nil)
-                },
-                onNewFolder: {
-                    createEntryRequest = SharedNotesCreateEntryRequest(kind: .folder, parentFolder: nil)
-                },
-                onOpenTrash: {
-                    showingTrashSheet = true
-                }
-            )
-            .padding(.horizontal, 10)
-            .padding(.bottom, 8)
-
-            if notesStore.isOfflineMode {
-                HStack(spacing: 6) {
-                    Image(systemName: "wifi.slash")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                    Text(
-                        appState.offlineNotesCache.isEnabled
-                            ? "Offline · showing cached notes"
-                            : "Offline · offline cache is off"
-                    )
-                    .font(.caption2.weight(.medium))
-                    Spacer()
-                    if appState.offlineNotesCache.isEnabled, let onOpenOfflineReader {
-                        Button("Offline Reader") {
-                            onOpenOfflineReader()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.orange.opacity(0.12))
-            }
-
-            Divider()
-
-            if notesStore.isLoadingTree && notesStore.treeNodes.isEmpty {
-                VStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading vault tree…")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !notesStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                SharedNotesSearchResultsList(
-                    query: notesStore.searchQuery,
-                    results: notesStore.mergedSearchResults,
-                    activeDocumentPath: notesStore.activeDocument?.path,
-                    onSelectPath: openFile(path:)
-                )
-            } else if notesStore.filteredTreeNodes.isEmpty {
-                if notesStore.treeFilter != .all && !notesStore.treeNodes.isEmpty {
-                    SharedNotesEmptyVaultView(
-                        isOfflineMode: notesStore.isOfflineMode,
-                        title: "No \(notesStore.treeFilter.label.lowercased()) notes",
-                        message: "Right-click any note to \(notesStore.treeFilter == .starred ? "star" : "pin") it.",
-                        openWebLabel: "Show All Notes",
-                        onOpenFullWeb: {
-                            notesStore.setTreeFilter(.all)
-                        }
-                    )
-                } else {
-                    emptyVaultState
-                }
-            } else {
-                SharedNotesTreeListView(
-                    nodes: notesStore.filteredTreeNodes,
-                    expandedFolderPaths: expandedFolderPaths,
-                    activeDocumentPath: notesStore.activeDocument?.path,
-                    dirtyDocumentPath: (editorStore.hasUnsavedChanges
-                        && editorStore.vaultID == vaultID
-                        && editorStore.hostID == hostID) ? editorStore.notePath : nil,
-                    isLocked: appState.isLocked,
-                    hasFolderContextMenu: true,
-                    hasFileContextMenu: true,
-                    onToggleFolder: { folderPath in
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            if expandedFolderPaths.contains(folderPath) {
-                                expandedFolderPaths.remove(folderPath)
-                            } else {
-                                expandedFolderPaths.insert(folderPath)
-                            }
-                        }
-                        appState.notesTreePreferences.setExpandedFolderPaths(
-                            expandedFolderPaths,
-                            serverID: profile.id,
-                            hostID: hostID,
-                            vaultID: vaultID,
-                            isLocked: appState.isLocked
-                        )
-                    },
-                    onSelectFile: openFile(path:),
-                    folderContextMenu: { node in
-                        SharedNotesContextMenus.folderMenu(
-                            node: node,
-                            isOfflineMode: notesStore.isOfflineMode,
-                            onNewNoteInFolder: { folder in
-                                createEntryRequest = SharedNotesCreateEntryRequest(kind: .note, parentFolder: folder)
-                            },
-                            onNewSubfolder: { folder in
-                                createEntryRequest = SharedNotesCreateEntryRequest(kind: .folder, parentFolder: folder)
-                            },
-                            onRenameFolder: { folderNode in
-                                renameRequest = SharedNotesRenameRequest(fromPath: folderNode.path, isDir: true)
-                            },
-                            onDeleteFolder: { folderNode in
-                                pendingDeleteNode = folderNode
-                            }
-                        )
-                    },
-                    fileContextMenu: { node in
-                        let route = MacNotesPolicy.resolveHandoffWebRoute(
-                            vaultID: vaultID,
-                            hostID: hostID,
-                            notePath: node.path
-                        )
-                        SharedNotesContextMenus.fileMenu(
-                            node: node,
-                            isOfflineMode: notesStore.isOfflineMode,
-                            onOpenNative: { path in openFile(path: path) },
-                            onTogglePin: { path in
-                                Task { @MainActor in _ = await notesStore.togglePin(profile: profile, path: path) }
-                            },
-                            onToggleStar: { path in
-                                Task { @MainActor in _ = await notesStore.toggleStar(profile: profile, path: path) }
-                            },
-                            onRenameFile: { fileNode in
-                                renameRequest = SharedNotesRenameRequest(fromPath: fileNode.path, isDir: false)
-                            },
-                            onDeleteFile: { fileNode in
-                                pendingDeleteNode = fileNode
-                            },
-                            onOpenFullWeb: { _ in
-                                onOpenFullWebView(route)
-                            },
-                            onOpenInNewWindow: onOpenInNewWindow == nil ? nil : { _ in
-                                onOpenInNewWindow?(route)
-                            }
-                        )
-                    }
-                )
-            }
+                sidebarFilesContent
             }
         }
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private var sidebarModeHeader: some View {
+        HStack(spacing: 6) {
+            SharedNotesSidebarModePicker(
+                selection: Binding(
+                    get: { notesStore.sidebarMode },
+                    set: { next in
+                        notesStore.setSidebarMode(next)
+                        if next == .tags && notesStore.vaultTags.isEmpty {
+                            Task { @MainActor in
+                                await notesStore.loadVaultTags(profile: profile, isOnline: isOnline)
+                            }
+                        }
+                    }
+                ),
+                tagCount: notesStore.vaultTags.count,
+                isLocked: appState.isLocked
+            )
+
+            Button {
+                openTodayDailyNoteFromUI()
+            } label: {
+                if notesStore.isOpeningDailyNote {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "calendar")
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .keyboardShortcut("j", modifiers: [.command])
+            .disabled(appState.isLocked || notesStore.isOpeningDailyNote || notesStore.isOfflineMode)
+            .help("Open or create Today's Daily Note (⌘J)")
+            .accessibilityLabel("Today's Daily Note")
+            .accessibilityIdentifier("macNotes.sidebarDailyNoteButton")
+
+            Button {
+                openQuickSwitcher()
+            } label: {
+                Image(systemName: "sparkle.magnifyingglass")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .keyboardShortcut("o", modifiers: [.command])
+            .disabled(appState.isLocked)
+            .help("Vault Quick Switcher (⌘O)")
+            .accessibilityLabel("Vault Quick Switcher")
+            .accessibilityIdentifier("macNotes.sidebarQuickSwitcherButton")
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+    }
+
+    private var sidebarVaultToolsRow: some View {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showingVaultChatDrawer.toggle()
+                }
+            } label: {
+                Label("Vault AI", systemImage: showingVaultChatDrawer ? "bubble.left.and.text.bubble.right.fill" : "bubble.left.and.text.bubble.right")
+                    .font(.caption2.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .tint(showingVaultChatDrawer ? Color.accentColor : nil)
+            .controlSize(.small)
+            .disabled(appState.isLocked || notesStore.isOfflineMode)
+            .help("Toggle Vault AI Chat side-panel")
+            .accessibilityIdentifier("macNotes.sidebarVaultChatButton")
+
+            Button {
+                showingVaultHealthSheet = true
+            } label: {
+                Image(systemName: "heart.text.square")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(appState.isLocked || notesStore.isOfflineMode)
+            .help("Vault Health diagnostics")
+            .accessibilityLabel("Vault Health")
+            .accessibilityIdentifier("macNotes.sidebarVaultHealthButton")
+
+            Button {
+                showingVaultSettingsSheet = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(appState.isLocked || notesStore.isOfflineMode)
+            .help("Vault Settings")
+            .accessibilityLabel("Vault Settings")
+            .accessibilityIdentifier("macNotes.sidebarVaultSettingsButton")
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 6)
+    }
+
+    @ViewBuilder
+    private var sidebarGitSyncSection: some View {
+        if !isPresentedAsSheet && notesStore.activeVault?.isGitRepo == true {
+            SharedNotesGitSyncPill(
+                vault: notesStore.activeVault,
+                syncStatus: notesStore.syncStatus,
+                isSyncing: notesStore.isSyncingVault,
+                isOnline: isOnline && !notesStore.isOfflineMode,
+                isLocked: appState.isLocked,
+                onTapPill: {
+                    showingGitSyncPopover = true
+                    Task { @MainActor in
+                        await notesStore.refreshSyncStatus(profile: profile, isOnline: isOnline)
+                    }
+                },
+                onSyncNow: {
+                    Task { @MainActor in
+                        _ = await notesStore.triggerSyncNow(profile: profile, isOnline: isOnline)
+                    }
+                }
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
+            .popover(
+                isPresented: Binding(
+                    get: { showingGitSyncPopover && !appState.isLocked },
+                    set: { showingGitSyncPopover = appState.isLocked ? false : $0 }
+                ),
+                arrowEdge: .bottom
+            ) {
+                macGitSyncDetailPopover
+            }
+        }
+    }
+
+    private var sidebarTagsContent: some View {
+        SharedNotesTagsTreeView(
+            nodes: notesStore.filteredTagTree,
+            totalTagCount: notesStore.vaultTags.count,
+            filterQuery: $notesStore.tagFilterQuery,
+            sortMode: notesStore.tagSortMode,
+            selectedTag: notesStore.selectedTagFilter,
+            matchingPaths: notesStore.selectedTagMatchingPaths,
+            activeDocumentPath: notesStore.activeDocument?.path,
+            isLoadingTags: notesStore.isLoadingTags,
+            isLoadingMatches: notesStore.isLoadingTagMatches,
+            errorMessage: notesStore.tagsErrorMessage,
+            isLocked: appState.isLocked,
+            onToggleSortMode: {
+                notesStore.setTagSortMode(notesStore.tagSortMode == .count ? .name : .count)
+            },
+            onSelectTag: { tag in
+                Task { @MainActor in
+                    await notesStore.selectTagFilter(tag, profile: profile, isOnline: isOnline)
+                }
+            },
+            onClearTag: {
+                notesStore.clearTagFilter()
+            },
+            onOpenNotePath: openFile(path:)
+        )
+    }
+
+    @ViewBuilder
+    private var sidebarFilesContent: some View {
+        SharedNotesSearchField(
+            query: $notesStore.searchQuery,
+            placeholder: "Search vault notes…",
+            isSearchingOnline: notesStore.isSearchingOnline
+        )
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+
+        SharedNotesBrowserActionBar(
+            selectedFilter: notesStore.treeFilter,
+            starredCount: notesStore.starredCount,
+            pinnedCount: notesStore.pinnedCount,
+            sseState: notesStore.sseState,
+            isOfflineMode: notesStore.isOfflineMode,
+            isMutating: notesStore.isMutatingVault,
+            isLocked: appState.isLocked,
+            onSelectFilter: { filter in
+                notesStore.setTreeFilter(filter)
+            },
+            onNewNote: {
+                createEntryRequest = SharedNotesCreateEntryRequest(kind: .note, parentFolder: nil)
+            },
+            onNewFolder: {
+                createEntryRequest = SharedNotesCreateEntryRequest(kind: .folder, parentFolder: nil)
+            },
+            onOpenTrash: {
+                showingTrashSheet = true
+            }
+        )
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+
+        sidebarOfflineBanner
+
+        Divider()
+
+        sidebarFilesBody
+    }
+
+    @ViewBuilder
+    private var sidebarOfflineBanner: some View {
+        if notesStore.isOfflineMode {
+            HStack(spacing: 6) {
+                Image(systemName: "wifi.slash")
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                Text(
+                    appState.offlineNotesCache.isEnabled
+                        ? "Offline · showing cached notes"
+                        : "Offline · offline cache is off"
+                )
+                .font(.caption2.weight(.medium))
+                Spacer()
+                if appState.offlineNotesCache.isEnabled, let onOpenOfflineReader {
+                    Button("Offline Reader") {
+                        onOpenOfflineReader()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.orange.opacity(0.12))
+        }
+    }
+
+    @ViewBuilder
+    private var sidebarFilesBody: some View {
+        if notesStore.isLoadingTree && notesStore.treeNodes.isEmpty {
+            VStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Loading vault tree…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !notesStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            SharedNotesSearchResultsList(
+                query: notesStore.searchQuery,
+                results: notesStore.mergedSearchResults,
+                activeDocumentPath: notesStore.activeDocument?.path,
+                onSelectPath: openFile(path:)
+            )
+        } else if notesStore.filteredTreeNodes.isEmpty {
+            if notesStore.treeFilter != .all && !notesStore.treeNodes.isEmpty {
+                SharedNotesEmptyVaultView(
+                    isOfflineMode: notesStore.isOfflineMode,
+                    title: "No \(notesStore.treeFilter.label.lowercased()) notes",
+                    message: "Right-click any note to \(notesStore.treeFilter == .starred ? "star" : "pin") it.",
+                    openWebLabel: "Show All Notes",
+                    onOpenFullWeb: {
+                        notesStore.setTreeFilter(.all)
+                    }
+                )
+            } else {
+                emptyVaultState
+            }
+        } else {
+            sidebarTreeList
+        }
+    }
+
+    private var sidebarTreeList: some View {
+        let dirtyPath: String? = (editorStore.hasUnsavedChanges
+            && editorStore.vaultID == vaultID
+            && editorStore.hostID == hostID) ? editorStore.notePath : nil
+        return SharedNotesTreeListView(
+            nodes: notesStore.filteredTreeNodes,
+            expandedFolderPaths: expandedFolderPaths,
+            activeDocumentPath: notesStore.activeDocument?.path,
+            dirtyDocumentPath: dirtyPath,
+            isLocked: appState.isLocked,
+            hasFolderContextMenu: true,
+            hasFileContextMenu: true,
+            onToggleFolder: { folderPath in
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    if expandedFolderPaths.contains(folderPath) {
+                        expandedFolderPaths.remove(folderPath)
+                    } else {
+                        expandedFolderPaths.insert(folderPath)
+                    }
+                }
+                appState.notesTreePreferences.setExpandedFolderPaths(
+                    expandedFolderPaths,
+                    serverID: profile.id,
+                    hostID: hostID,
+                    vaultID: vaultID,
+                    isLocked: appState.isLocked
+                )
+            },
+            onSelectFile: openFile(path:),
+            folderContextMenu: { node in
+                sidebarFolderContextMenu(for: node)
+            },
+            fileContextMenu: { node in
+                sidebarFileContextMenu(for: node)
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func sidebarFolderContextMenu(for node: NativeVaultTreeNode) -> some View {
+        SharedNotesContextMenus.folderMenu(
+            node: node,
+            isOfflineMode: notesStore.isOfflineMode,
+            onNewNoteInFolder: { folder in
+                createEntryRequest = SharedNotesCreateEntryRequest(kind: .note, parentFolder: folder)
+            },
+            onNewSubfolder: { folder in
+                createEntryRequest = SharedNotesCreateEntryRequest(kind: .folder, parentFolder: folder)
+            },
+            onRenameFolder: { folderNode in
+                renameRequest = SharedNotesRenameRequest(fromPath: folderNode.path, isDir: true)
+            },
+            onDeleteFolder: { folderNode in
+                pendingDeleteNode = folderNode
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func sidebarFileContextMenu(for node: NativeVaultTreeNode) -> some View {
+        let route = MacNotesPolicy.resolveHandoffWebRoute(
+            vaultID: vaultID,
+            hostID: hostID,
+            notePath: node.path
+        )
+        let openInNewWindowHandler: (@MainActor (String) -> Void)? = onOpenInNewWindow.map { handler in
+            { @MainActor _ in
+                handler(route)
+            }
+        }
+        SharedNotesContextMenus.fileMenu(
+            node: node,
+            isOfflineMode: notesStore.isOfflineMode,
+            onOpenNative: { path in openFile(path: path) },
+            onTogglePin: { path in
+                Task { @MainActor in _ = await notesStore.togglePin(profile: profile, path: path) }
+            },
+            onToggleStar: { path in
+                Task { @MainActor in _ = await notesStore.toggleStar(profile: profile, path: path) }
+            },
+            onRenameFile: { fileNode in
+                renameRequest = SharedNotesRenameRequest(fromPath: fileNode.path, isDir: false)
+            },
+            onDeleteFile: { fileNode in
+                pendingDeleteNode = fileNode
+            },
+            onOpenFullWeb: { _ in
+                onOpenFullWebView(route)
+            },
+            onOpenInNewWindow: openInNewWindowHandler
+        )
     }
 
     private var macGitSyncDetailPopover: some View {

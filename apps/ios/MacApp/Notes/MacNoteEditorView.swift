@@ -910,7 +910,7 @@ public struct MacNoteEditorView: View {
                     .font(.caption.weight(.semibold))
             }
             .buttonStyle(.bordered)
-            .tint(showFindBar ? .accentColor : nil)
+            .tint(showFindBar ? Color.accentColor : nil)
             .controlSize(.small)
             .keyboardShortcut("f", modifiers: [.command])
             .help("Find in note (⌘F)")
