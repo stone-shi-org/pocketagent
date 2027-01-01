@@ -84,14 +84,20 @@ data class NativeChatApprovalRequest(
     val inputTotalChars: Int? = null,
     val canAllowForSession: Boolean = false,
     val hasQuestions: Boolean = false,
+    val questions: List<NativeChatQuestionItem> = emptyList(),
     val rememberScopes: List<String> = emptyList(),
+    val isInputLoaded: Boolean = true,
 ) {
+    /** True when this prompt is an interactive `AskUserQuestion` with parsed questions. */
+    val effectiveHasQuestions: Boolean
+        get() = hasQuestions || questions.isNotEmpty()
+
     /**
-     * True ONLY when the complete tool input is inspectable inline (not truncated and
-     * not an interactive multi-question prompt). Never auto-approves.
+     * True ONLY when the complete tool input is loaded and inspectable inline (not truncated
+     * and not an interactive multi-question prompt). Fail-closed; never auto-approves.
      */
     val allowsInlineApproval: Boolean
-        get() = !hasQuestions && !isInputTruncated
+        get() = isInputLoaded && !effectiveHasQuestions && !isInputTruncated
 }
 
 /** Explicit human approval choice for an inline Approval Card. */
@@ -122,6 +128,7 @@ sealed class NativeChatEvent {
         val id: String,
         val text: String,
         val attachmentNames: List<String> = emptyList(),
+        val image: NativeInlineImageData? = null,
     ) : NativeChatEvent()
 
     data class Text(
@@ -151,6 +158,7 @@ sealed class NativeChatEvent {
         val summary: String,
         val filePath: String? = null,
         val inputPreview: String? = null,
+        val fileMutations: List<NativeToolFileMutation> = emptyList(),
     ) : NativeChatEvent()
 
     data class ToolResult(
@@ -159,6 +167,7 @@ sealed class NativeChatEvent {
         val content: String,
         val truncated: Boolean = false,
         val isError: Boolean = false,
+        val image: NativeInlineImageData? = null,
     ) : NativeChatEvent()
 
     data class PermissionRequest(val request: NativeChatApprovalRequest) : NativeChatEvent()
@@ -176,8 +185,18 @@ sealed class NativeChatEvent {
         val outputTokens: Int? = null,
         val costUsd: Double? = null,
         val completedAtMs: Long? = null,
+        val turnId: String? = null,
+        val suggestions: List<String> = emptyList(),
+        val changedFiles: List<NativeDocTurnChangedFile> = emptyList(),
+        val undone: Boolean = false,
     ) : NativeChatEvent()
 
+    data class TurnSuggestions(
+        val turnId: String,
+        val suggestions: List<String>,
+    ) : NativeChatEvent()
+
+    data class PromptSuggestion(val suggestion: String) : NativeChatEvent()
     data class Notice(val level: String, val text: String) : NativeChatEvent()
     data class CommandOutput(val id: String, val text: String) : NativeChatEvent()
     data class ContextCompaction(
@@ -185,6 +204,7 @@ sealed class NativeChatEvent {
         val summary: String,
         val tokensBefore: Int,
         val tokensAfter: Int,
+        val reason: String = "threshold",
     ) : NativeChatEvent()
 
     data class BrowserHelpRequest(val id: String, val browserId: String, val reason: String) : NativeChatEvent()
@@ -192,6 +212,17 @@ sealed class NativeChatEvent {
     data class PromptQueue(val prompts: List<NativeQueuedPromptSummary>) : NativeChatEvent() {
         val count: Int get() = prompts.size
     }
+
+    data class CommandsAvailable(val commands: List<NativeSlashCommandInfo>) : NativeChatEvent()
+    data class ModelsAvailable(val models: List<NativeChatModelInfo>) : NativeChatEvent()
+    data class ModelChanged(val model: String) : NativeChatEvent()
+    data class EffortChanged(val effort: String?) : NativeChatEvent()
+    data class ModesAvailable(val modes: List<NativeAgentModeInfo>) : NativeChatEvent()
+    data class ModeChanged(val mode: String) : NativeChatEvent()
+    data class ContextUsage(val usedTokens: Int, val contextWindow: Int) : NativeChatEvent()
+    data class RateLimit(val limit: NativeRateLimitInfo) : NativeChatEvent()
+    data class ConversationReset(val newConversationId: String) : NativeChatEvent()
+    data class PageDelta(val item: NativeChatPageDeltaItem) : NativeChatEvent()
     data class Unknown(val kind: String) : NativeChatEvent()
 
     /** Deduplication key shared across `GET /events` observer and `POST /messages` active turn. */
@@ -208,7 +239,25 @@ sealed class NativeChatEvent {
             is ContextCompaction -> "context_compaction:$id"
             is BrowserHelpRequest -> "browser_help_request:$id"
             is BrowserHelpResolved -> "browser_help_resolved:$id"
-            is TextDelta, is ThinkingDelta, is TurnComplete, is Notice, is PromptQueue, is Unknown -> null
+            is PageDelta -> "page_delta:${item.id}"
+            is TextDelta,
+            is ThinkingDelta,
+            is TurnComplete,
+            is TurnSuggestions,
+            is PromptSuggestion,
+            is Notice,
+            is PromptQueue,
+            is CommandsAvailable,
+            is ModelsAvailable,
+            is ModelChanged,
+            is EffortChanged,
+            is ModesAvailable,
+            is ModeChanged,
+            is ContextUsage,
+            is RateLimit,
+            is ConversationReset,
+            is Unknown,
+            -> null
         }
 
     val isStreamingDelta: Boolean
@@ -236,16 +285,30 @@ object NativeChatEventParser {
         return parse(obj)
     }
 
-    fun parseHistoryResponse(rawJson: String): List<NativeChatEvent> {
+    fun parseHistoryResponse(rawJson: String): List<NativeChatEvent> =
+        parseHistoryResponseWithMetadata(rawJson).events
+
+    fun parseHistoryResponseWithMetadata(rawJson: String): ParsedHistoryResponse {
         val root = try {
             json.parseToJsonElement(rawJson) as? JsonObject
         } catch (_: Exception) {
             null
         } ?: throw NativeChatError.ServerError(200, "Invalid history JSON payload.")
-        val eventsArr = root["events"] as? JsonArray ?: return emptyList()
-        return eventsArr.mapNotNull { entry ->
+        val eventsArr = root["events"] as? JsonArray
+        val events = eventsArr?.mapNotNull { entry ->
             (entry as? JsonObject)?.let { parse(it) }
+        }.orEmpty()
+        val conversation = (root["conversation"] as? JsonObject)?.let {
+            NativeChatConversationMetadata.parse(it)
         }
+        val agentSessionId = root.str("agentSessionId")?.takeIf { it.isNotEmpty() }
+        val cwd = root.str("cwd")?.takeIf { it.isNotEmpty() } ?: conversation?.cwd
+        return ParsedHistoryResponse(
+            events = events,
+            conversation = conversation,
+            agentSessionId = agentSessionId,
+            cwd = cwd,
+        )
     }
 
     /** Parses `GET [/h/<hostId>]/api/sessions/:id/permissions` (`SessionPendingPermissionsResponse`). */
@@ -272,7 +335,8 @@ object NativeChatEventParser {
                 val attNames = (obj["attachments"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonObject)?.str("name") }
                     .orEmpty()
-                NativeChatEvent.UserPrompt(id = id, text = text, attachmentNames = attNames)
+                val image = NativeInlineImageData.parse(obj["image"] as? JsonObject)
+                NativeChatEvent.UserPrompt(id = id, text = text, attachmentNames = attNames, image = image)
             }
 
             "text" -> NativeChatEvent.Text(
@@ -296,13 +360,26 @@ object NativeChatEventParser {
                 text = obj.str("text").orEmpty(),
             )
 
-            "tool_use" -> NativeChatEvent.ToolUse(
-                id = obj.str("id") ?: UUID.randomUUID().toString(),
-                name = obj.str("name") ?: "tool",
-                summary = obj.str("summary") ?: obj.str("name") ?: "tool",
-                filePath = obj.str("filePath"),
-                inputPreview = formatCompactJson(obj["input"], NativeChatProtocolConstants.MAX_INPUT_PREVIEW_CHARS),
-            )
+            "tool_use" -> {
+                val id = obj.str("id") ?: UUID.randomUUID().toString()
+                val name = obj.str("name") ?: "tool"
+                val summary = obj.str("summary") ?: name
+                val filePath = obj.str("filePath")
+                val rawInputObj = obj["input"] as? JsonObject
+                val fileMutations = NativeTurnChangedFilesExtractor.extractToolMutations(
+                    toolName = name,
+                    filePath = filePath,
+                    rawInput = rawInputObj,
+                )
+                NativeChatEvent.ToolUse(
+                    id = id,
+                    name = name,
+                    summary = summary,
+                    filePath = filePath,
+                    inputPreview = formatCompactJson(obj["input"], NativeChatProtocolConstants.MAX_INPUT_PREVIEW_CHARS),
+                    fileMutations = fileMutations,
+                )
+            }
 
             "tool_result" -> NativeChatEvent.ToolResult(
                 id = obj.str("id") ?: UUID.randomUUID().toString(),
@@ -313,6 +390,7 @@ object NativeChatEventParser {
                 ),
                 truncated = obj.bool("truncated") ?: false,
                 isError = obj.bool("isError") ?: false,
+                image = NativeInlineImageData.parse(obj["image"] as? JsonObject),
             )
 
             "permission_request" -> {
@@ -323,15 +401,24 @@ object NativeChatEventParser {
                 val filePath = obj.str("filePath")
                 val reason = obj.str("reason")
                 val canAllowForSession = obj.bool("canAllowForSession") ?: false
-                val questions = obj["questions"] as? JsonArray
-                val hasQuestions = questions != null && questions.isNotEmpty()
+                val questionsArr = obj["questions"] as? JsonArray
+                val parsedQuestions = NativeChatQuestionItem.parseList(questionsArr)
+                val hasQuestions = (questionsArr != null && questionsArr.isNotEmpty()) || parsedQuestions.isNotEmpty()
                 val rememberScopes = (obj["rememberScopes"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
                     ?: listOf("workspace", "global")
+                val rawInput = obj["input"]
                 val formatted = formatApprovalInput(
-                    obj["input"],
+                    rawInput,
                     NativeChatProtocolConstants.MAX_APPROVAL_INPUT_CHARS,
                 )
+                val serverMarkedUnloaded = obj.bool("inputLoaded") == false
+                val inputLoaded = when {
+                    serverMarkedUnloaded -> false
+                    rawInput == null || rawInput is JsonNull -> false
+                    rawInput is JsonObject && rawInput.isEmpty() -> true
+                    else -> formatted.text != null
+                }
                 val serverMarkedTruncated = (obj.bool("inputTruncated") == true) ||
                     (obj.bool("truncated") == true)
                 NativeChatEvent.PermissionRequest(
@@ -347,7 +434,9 @@ object NativeChatEventParser {
                         inputTotalChars = formatted.totalChars,
                         canAllowForSession = canAllowForSession,
                         hasQuestions = hasQuestions,
+                        questions = parsedQuestions,
                         rememberScopes = rememberScopes,
+                        isInputLoaded = inputLoaded,
                     ),
                 )
             }
@@ -361,14 +450,41 @@ object NativeChatEventParser {
                 )
             }
 
-            "turn_complete" -> NativeChatEvent.TurnComplete(
-                isError = obj.bool("isError") ?: false,
-                durationMs = obj.intVal("durationMs"),
-                inputTokens = obj.intVal("inputTokens"),
-                outputTokens = obj.intVal("outputTokens"),
-                costUsd = obj.doubleVal("costUsd"),
-                completedAtMs = obj.longVal("completedAt"),
-            )
+            "turn_complete" -> {
+                val turnId = obj.str("turnId")?.takeIf { it.isNotEmpty() }
+                val suggestions = (obj["suggestions"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    .orEmpty()
+                val changedFiles = (obj["changedFiles"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.let { cf -> NativeDocTurnChangedFile.parse(cf) } }
+                    .orEmpty()
+                NativeChatEvent.TurnComplete(
+                    isError = obj.bool("isError") ?: false,
+                    durationMs = obj.intVal("durationMs"),
+                    inputTokens = obj.intVal("inputTokens"),
+                    outputTokens = obj.intVal("outputTokens"),
+                    costUsd = obj.doubleVal("costUsd"),
+                    completedAtMs = obj.longVal("completedAt"),
+                    turnId = turnId,
+                    suggestions = suggestions,
+                    changedFiles = changedFiles,
+                    undone = obj.bool("undone") ?: false,
+                )
+            }
+
+            "turn_suggestions" -> {
+                val turnId = obj.str("turnId").orEmpty()
+                val suggestions = (obj["suggestions"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.contentOrNull?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                    .orEmpty()
+                NativeChatEvent.TurnSuggestions(turnId = turnId, suggestions = suggestions)
+            }
+
+            "prompt_suggestion" -> {
+                val suggestion = obj.str("suggestion")?.trim().orEmpty()
+                if (suggestion.isEmpty()) return null
+                NativeChatEvent.PromptSuggestion(suggestion = suggestion)
+            }
 
             "notice" -> NativeChatEvent.Notice(
                 level = obj.str("level") ?: "info",
@@ -385,6 +501,7 @@ object NativeChatEventParser {
                 summary = obj.str("summary").orEmpty(),
                 tokensBefore = obj.intVal("tokensBefore") ?: 0,
                 tokensAfter = obj.intVal("tokensAfter") ?: 0,
+                reason = obj.str("reason") ?: "threshold",
             )
 
             "browser_help_request" -> NativeChatEvent.BrowserHelpRequest(
@@ -404,6 +521,62 @@ object NativeChatEventParser {
                     ?.mapNotNull { (it as? JsonObject)?.let { itemObj -> NativeQueuedPromptSummary.parse(itemObj) } }
                     .orEmpty()
                 NativeChatEvent.PromptQueue(prompts = parsed)
+            }
+
+            "commands_available" -> {
+                val cmds = (obj["commands"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.let { c -> NativeSlashCommandInfo.parse(c) } }
+                    .orEmpty()
+                NativeChatEvent.CommandsAvailable(commands = cmds)
+            }
+
+            "models_available" -> {
+                val models = (obj["models"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.let { m -> NativeChatModelInfo.parse(m) } }
+                    .orEmpty()
+                NativeChatEvent.ModelsAvailable(models = models)
+            }
+
+            "model_changed" -> {
+                val model = obj.str("model")?.takeIf { it.isNotEmpty() } ?: return null
+                NativeChatEvent.ModelChanged(model = model)
+            }
+
+            "effort_changed" -> {
+                val effort = obj.str("effort")?.trim()?.takeIf { it.isNotEmpty() }
+                NativeChatEvent.EffortChanged(effort = effort)
+            }
+
+            "modes_available" -> {
+                val modes = (obj["modes"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.let { m -> NativeAgentModeInfo.parse(m) } }
+                    .orEmpty()
+                NativeChatEvent.ModesAvailable(modes = modes)
+            }
+
+            "mode_changed" -> {
+                val mode = obj.str("mode")?.takeIf { it.isNotEmpty() } ?: return null
+                NativeChatEvent.ModeChanged(mode = mode)
+            }
+
+            "context_usage" -> {
+                val used = obj.intVal("usedTokens") ?: return null
+                val window = obj.intVal("contextWindow")?.takeIf { it > 0 } ?: return null
+                NativeChatEvent.ContextUsage(usedTokens = maxOf(0, used), contextWindow = window)
+            }
+
+            "rate_limit" -> {
+                val limit = NativeRateLimitInfo.parse(obj) ?: return null
+                NativeChatEvent.RateLimit(limit = limit)
+            }
+
+            "conversation_reset" -> {
+                NativeChatEvent.ConversationReset(newConversationId = obj.str("newConversationId").orEmpty())
+            }
+
+            "page_delta" -> {
+                val item = NativeChatPageDeltaItem.parse(obj) ?: return null
+                NativeChatEvent.PageDelta(item = item)
             }
 
             else -> NativeChatEvent.Unknown(kind = kind)
@@ -566,9 +739,28 @@ data class NativeChatHistoryWindow(
         get() = normalizedEventId != null || normalizedTurnIndex != null
 }
 
+data class ParsedHistoryResponse(
+    val events: List<NativeChatEvent>,
+    val conversation: NativeChatConversationMetadata? = null,
+    val agentSessionId: String? = null,
+    val cwd: String? = null,
+)
+
+data class NativePlannerCompactResult(
+    val compacted: Boolean,
+    val message: String,
+)
+
 /** Server-verified metadata for an opened chat/session target (strictly memory-only). */
 data class NativeChatTargetMetadata(
     val skipApprovalsEnabled: Boolean,
+)
+
+/** Full server-verified metadata for an opened chat/session target (strictly memory-only). */
+data class NativeChatFullTargetMetadata(
+    val skipApprovalsEnabled: Boolean,
+    val sessionMetadata: NativeChatSessionMetadata? = null,
+    val plannerMetadata: NativeChatPlannerMetadata? = null,
 )
 
 /** Decoded `ServerMessage` frames from `GET [/h/<hostId>]/api/ws?v=21` (`packages/protocol/src/ws.ts`). */
@@ -581,10 +773,15 @@ sealed class NativeStructuredWSFrame {
         val pendingPermissions: List<NativeChatApprovalRequest>,
         val replayTruncated: Boolean = false,
         val skipPermissionsEnabled: Boolean? = null,
+        val sessionMetadata: NativeChatSessionMetadata? = null,
     ) : NativeStructuredWSFrame()
 
     data class AgentEvent(val seq: Int, val event: NativeChatEvent) : NativeStructuredWSFrame()
-    data class Status(val status: String, val busy: Boolean?) : NativeStructuredWSFrame()
+    data class Status(
+        val status: String,
+        val busy: Boolean?,
+        val sessionMetadata: NativeChatSessionMetadata? = null,
+    ) : NativeStructuredWSFrame()
     data class Exit(val exitCode: Int?) : NativeStructuredWSFrame()
     data class Error(val code: String, val message: String) : NativeStructuredWSFrame()
     data class PromptQueued(
@@ -651,6 +848,7 @@ sealed class NativeStructuredWSFrame {
                         pendingPermissions = pending,
                         replayTruncated = replayTruncated,
                         skipPermissionsEnabled = skipPermissionsEnabled,
+                        sessionMetadata = session?.let { NativeChatSessionMetadata.parse(it) },
                     )
                 }
 
@@ -665,7 +863,11 @@ sealed class NativeStructuredWSFrame {
                     val status = (raw["status"] as? JsonPrimitive)?.contentOrNull ?: "running"
                     val session = raw["session"] as? JsonObject
                     val busy = (session?.get("busy") as? JsonPrimitive)?.booleanOrNull
-                    Status(status = status, busy = busy)
+                    Status(
+                        status = status,
+                        busy = busy,
+                        sessionMetadata = session?.let { NativeChatSessionMetadata.parse(it) },
+                    )
                 }
 
                 "exit" -> Exit(exitCode = (raw["exitCode"] as? JsonPrimitive)?.intOrNull)
@@ -1016,12 +1218,21 @@ object NativeChatRequestBuilder {
         sessionId: String,
         requestId: String,
         choice: NativeChatApprovalChoice,
+        message: String? = null,
+        answer: NativeChatQuestionAnswer? = null,
     ): String {
         val obj = buildJsonObject {
             put("type", "permission")
             put("sessionId", sessionId)
             put("requestId", requestId)
             put("decision", choice.sessionWireValue())
+            val trimmedMsg = message?.trim()?.takeIf { it.isNotEmpty() }
+            if (trimmedMsg != null) {
+                put("message", trimmedMsg.take(2000))
+            }
+            if (answer != null) {
+                put("answer", answer.toJsonObject())
+            }
         }
         return Json.encodeToString(obj)
     }
@@ -1030,6 +1241,50 @@ object NativeChatRequestBuilder {
         val obj = buildJsonObject {
             put("type", "interrupt")
             put("sessionId", sessionId)
+        }
+        return Json.encodeToString(obj)
+    }
+
+    fun encodeWsModelFrame(sessionId: String, model: String): String? {
+        val trimmed = model.trim()
+        if (trimmed.isEmpty() || trimmed.length > 200) return null
+        val obj = buildJsonObject {
+            put("type", "model")
+            put("sessionId", sessionId)
+            put("model", trimmed)
+        }
+        return Json.encodeToString(obj)
+    }
+
+    fun encodeWsEffortFrame(sessionId: String, effort: String?): String {
+        val trimmed = effort?.trim()?.takeIf { it.isNotEmpty() }
+        val obj = buildJsonObject {
+            put("type", "effort")
+            put("sessionId", sessionId)
+            if (trimmed != null) put("effort", trimmed) else put("effort", JsonNull)
+        }
+        return Json.encodeToString(obj)
+    }
+
+    fun encodeWsModeFrame(sessionId: String, mode: String): String? {
+        val trimmed = mode.trim()
+        if (trimmed.isEmpty() || trimmed.length > 64) return null
+        val obj = buildJsonObject {
+            put("type", "mode")
+            put("sessionId", sessionId)
+            put("mode", trimmed)
+        }
+        return Json.encodeToString(obj)
+    }
+
+    fun encodeWsLocalCommandFrame(sessionId: String, name: String, args: String): String? {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty() || trimmed.length > 128) return null
+        val obj = buildJsonObject {
+            put("type", "local_command")
+            put("sessionId", sessionId)
+            put("name", trimmed)
+            put("args", args)
         }
         return Json.encodeToString(obj)
     }
@@ -1047,6 +1302,296 @@ object NativeChatRequestBuilder {
             put("action", action)
         }
         return Json.encodeToString(obj)
+    }
+
+    fun plannerModelsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/planner/models", "application/json", cookieHeader)
+    }
+
+    fun plannerProvidersRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/planner/providers", "application/json", cookieHeader)
+    }
+
+    fun plannerUpdateSettingsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        patch: NativePlannerChatSettingsPatch,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(chatId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(chatId)
+        return makeJsonPatch(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/planner/chats/$enc",
+            bodyJson = Json.encodeToString(patch.toJsonObject()),
+            accept = "application/json",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun agentCommandsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        agentId: String,
+        cwd: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val trimmedAgent = agentId.trim()
+        if (trimmedAgent.isEmpty() || trimmedAgent.contains('/') || trimmedAgent.contains("..")) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val encAgent = FastPathRouteBuilder.encodeSegment(trimmedAgent)
+        val query = cwd?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            "?cwd=${AttentionInboxRequestBuilder.encodeQueryValue(it)}"
+        }.orEmpty()
+        return makeGet(baseUrlString, "$prefix/api/agents/$encAgent/commands$query", "application/json", cookieHeader)
+    }
+
+    fun agentsListRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/agents", "application/json", cookieHeader)
+    }
+
+    fun resumeSessionRequest(
+        baseUrlString: String,
+        hostId: String?,
+        payload: NativeResumeSessionRequestPayload,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/sessions",
+            bodyJson = Json.encodeToString(payload.toJsonObject()),
+            accept = "application/json",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun sessionContinueAfterLimitRequest(
+        baseUrlString: String,
+        hostId: String?,
+        sessionId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(sessionId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(sessionId)
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/sessions/$enc/continue-after-limit",
+            bodyJson = "{}",
+            accept = "application/json",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun plannerUndoTurnRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        turnId: String,
+        confirm: Boolean = false,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val trimmedTurn = turnId.trim()
+        if (!NativeChromeValidator.isValidOpaqueId(chatId) ||
+            trimmedTurn.isEmpty() ||
+            trimmedTurn.contains('/') ||
+            trimmedTurn.contains("..")
+        ) {
+            return null
+        }
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val encChat = FastPathRouteBuilder.encodeSegment(chatId)
+        val encTurn = FastPathRouteBuilder.encodeSegment(trimmedTurn)
+        val body = buildJsonObject {
+            if (confirm) put("confirm", true)
+        }
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/planner/chats/$encChat/turns/$encTurn/undo",
+            bodyJson = Json.encodeToString(body),
+            accept = "application/json",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun sessionMentionFilesRequest(
+        baseUrlString: String,
+        hostId: String?,
+        sessionId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(sessionId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(sessionId)
+        return makeGet(
+            baseUrlString,
+            "$prefix/api/sessions/$enc/files?recursive=1&limit=${NativeFileMentionLimits.MAX_WORKSPACE_FILES_FETCHED}",
+            "application/json",
+            cookieHeader,
+        )
+    }
+
+    fun workspaceMentionFilesRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cwd: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val trimmed = cwd.trim()
+        if (trimmed.isEmpty()) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val encCwd = AttentionInboxRequestBuilder.encodeQueryValue(trimmed)
+        return makeGet(
+            baseUrlString,
+            "$prefix/api/workspaces/files?cwd=$encCwd&recursive=1&limit=${NativeFileMentionLimits.MAX_WORKSPACE_FILES_FETCHED}",
+            "application/json",
+            cookieHeader,
+        )
+    }
+
+    fun docWorkspaceMentionFilesRequest(
+        baseUrlString: String,
+        hostId: String?,
+        workspaceId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!OfflineNoteRequestValidator.isValidOpaqueId(workspaceId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(workspaceId)
+        return makeGet(baseUrlString, "$prefix/api/doc-workspaces/$enc/files", "application/json", cookieHeader)
+    }
+
+    fun plannerClearHistoryRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(chatId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(chatId)
+        return makeDelete(baseUrlString, "$prefix/api/planner/chats/$enc/history", cookieHeader)
+    }
+
+    fun plannerCompactRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        focus: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(chatId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(chatId)
+        val body = buildJsonObject {
+            val trimmed = focus?.trim()?.takeIf { it.isNotEmpty() }
+            if (trimmed != null) put("focus", trimmed) else put("focus", JsonNull)
+        }
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/planner/chats/$enc/compact",
+            bodyJson = Json.encodeToString(body),
+            accept = "application/json",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun mcpRegistriesRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/mcp-registries", "application/json", cookieHeader)
+    }
+
+    fun stopSessionRequest(
+        baseUrlString: String,
+        hostId: String?,
+        sessionId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(sessionId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(sessionId)
+        return makeDelete(baseUrlString, "$prefix/api/sessions/$enc", cookieHeader)
+    }
+
+    fun docWorkspacesListRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/doc-workspaces", "application/json", cookieHeader)
+    }
+
+    fun sessionArtifactsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        sessionId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(sessionId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(sessionId)
+        return makeGet(baseUrlString, "$prefix/api/sessions/$enc/artifacts", "application/json", cookieHeader)
+    }
+
+    fun plannerArtifactsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        chatId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (!NativeChromeValidator.isValidOpaqueId(chatId)) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        val enc = FastPathRouteBuilder.encodeSegment(chatId)
+        return makeGet(baseUrlString, "$prefix/api/planner/chats/$enc/artifacts", "application/json", cookieHeader)
+    }
+
+    private fun makeJsonPatch(
+        baseUrlString: String,
+        path: String,
+        bodyJson: String,
+        accept: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val normalized = try {
+            ServerURLNormalizer.normalize(baseUrlString)
+        } catch (_: Exception) {
+            return null
+        }
+        val origin = Origin.fromUrlString(normalized) ?: return null
+        return HttpRequest(
+            url = "$normalized$path",
+            method = "PATCH",
+            headers = mapOf(
+                "Content-Type" to "application/json; charset=utf-8",
+                "Accept" to accept,
+                "Origin" to origin.serialized,
+                "Cookie" to cookieHeader,
+            ),
+            body = bodyJson.toByteArray(Charsets.UTF_8),
+        )
     }
 
     private fun makeDelete(
@@ -1124,6 +1669,16 @@ object NativeChatRequestBuilder {
 interface NativeStructuredSessionSocket {
     suspend fun sendPrompt(text: String, attachmentIds: List<String> = emptyList())
     suspend fun sendInterrupt()
+    suspend fun sendModel(model: String) {}
+    suspend fun sendEffort(effort: String?) {}
+    suspend fun sendMode(mode: String) {}
+    suspend fun sendLocalCommand(name: String, args: String) {}
+    suspend fun sendPermission(
+        requestId: String,
+        choice: NativeChatApprovalChoice,
+        message: String? = null,
+        answer: NativeChatQuestionAnswer? = null,
+    ) {}
     suspend fun sendQueuedPromptAction(promptId: String, action: String) {}
     fun close()
 }
@@ -1155,10 +1710,114 @@ interface NativeChatService {
         historyWindow: NativeChatHistoryWindow?,
     ): List<NativeChatEvent> = fetchHistory(profile, target)
 
+    suspend fun fetchHistoryWithMetadata(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        historyWindow: NativeChatHistoryWindow? = null,
+    ): ParsedHistoryResponse = ParsedHistoryResponse(
+        events = fetchHistory(profile, target, historyWindow),
+    )
+
     suspend fun fetchTargetMetadata(
         profile: ServerProfile,
         target: FastPathTargetSelection,
     ): NativeChatTargetMetadata? = null
+
+    suspend fun fetchFullTargetMetadata(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+    ): NativeChatFullTargetMetadata? = fetchTargetMetadata(profile, target)?.let {
+        NativeChatFullTargetMetadata(skipApprovalsEnabled = it.skipApprovalsEnabled)
+    }
+
+    suspend fun fetchPlannerModelsAndProviders(
+        profile: ServerProfile,
+        hostId: String?,
+    ): List<NativeChatModelInfo> = emptyList()
+
+    suspend fun updatePlannerChatSettings(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        patch: NativePlannerChatSettingsPatch,
+    ): NativeChatPlannerMetadata? = null
+
+    suspend fun fetchAgentCommands(
+        profile: ServerProfile,
+        agentId: String,
+        cwd: String?,
+        hostId: String?,
+    ): NativeCachedAgentCommands = NativeCachedAgentCommands.EMPTY
+
+    suspend fun fetchAgentsCatalog(
+        profile: ServerProfile,
+        hostId: String?,
+    ): List<NativeResumeAgentInfo> = emptyList()
+
+    suspend fun resumeSession(
+        profile: ServerProfile,
+        hostId: String?,
+        payload: NativeResumeSessionRequestPayload,
+    ): NativeChatSessionMetadata {
+        throw NativeChatError.NotConfigured
+    }
+
+    suspend fun fetchMentionableWorkspaceFiles(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        cwd: String?,
+        docWorkspaceId: String?,
+    ): List<String> = emptyList()
+
+    suspend fun undoPlannerTurn(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        turnId: String,
+        confirm: Boolean = false,
+    ): NativeTurnUndoResponse {
+        throw NativeChatError.NotConfigured
+    }
+
+    suspend fun scheduleContinueAfterLimit(
+        profile: ServerProfile,
+        sessionId: String,
+        hostId: String?,
+    ) {}
+
+    suspend fun clearPlannerChatHistory(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+    ) {}
+
+    suspend fun compactPlannerChat(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        focus: String?,
+    ): NativePlannerCompactResult = NativePlannerCompactResult(compacted = false, message = "Not supported.")
+
+    suspend fun fetchMcpRegistriesSummary(
+        profile: ServerProfile,
+        hostId: String?,
+    ): String = "No MCP servers configured."
+
+    suspend fun stopSession(
+        profile: ServerProfile,
+        sessionId: String,
+        hostId: String?,
+    ) {}
+
+    suspend fun fetchDocWorkspaces(
+        profile: ServerProfile,
+        hostId: String?,
+    ): List<NativeChatAttachedDocWorkspace> = emptyList()
+
+    suspend fun fetchArtifactsSummary(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+    ): NativeChatSessionArtifactsSummary = NativeChatSessionArtifactsSummary.EMPTY
 
     suspend fun subscribePlannerEvents(
         profile: ServerProfile,
@@ -1297,7 +1956,13 @@ class NativeChatClient(
         profile: ServerProfile,
         target: FastPathTargetSelection,
         historyWindow: NativeChatHistoryWindow?,
-    ): List<NativeChatEvent> {
+    ): List<NativeChatEvent> = fetchHistoryWithMetadata(profile, target, historyWindow).events
+
+    override suspend fun fetchHistoryWithMetadata(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        historyWindow: NativeChatHistoryWindow?,
+    ): ParsedHistoryResponse {
         val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
         val req = when (target) {
             is FastPathTargetSelection.PlannerChat -> NativeChatRequestBuilder.plannerHistoryRequest(
@@ -1330,13 +1995,27 @@ class NativeChatClient(
         } ?: throw NativeChatError.NotConfigured
 
         val resp = performData(req, originGuard)
-        return NativeChatEventParser.parseHistoryResponse(resp.body.toString(Charsets.UTF_8))
+        return NativeChatEventParser.parseHistoryResponseWithMetadata(resp.body.toString(Charsets.UTF_8))
     }
 
     override suspend fun fetchTargetMetadata(
         profile: ServerProfile,
         target: FastPathTargetSelection,
-    ): NativeChatTargetMetadata? {
+    ): NativeChatTargetMetadata? = fetchFullTargetMetadata(profile, target)?.let { full ->
+        val hasExplicitFlag = when (target) {
+            is FastPathTargetSelection.CodingSession ->
+                full.sessionMetadata?.skipPermissionsEnabled != null || full.skipApprovalsEnabled
+            is FastPathTargetSelection.PlannerChat ->
+                full.plannerMetadata?.skipToolApprovalsEnabled != null || full.skipApprovalsEnabled
+            else -> false
+        }
+        if (hasExplicitFlag) NativeChatTargetMetadata(skipApprovalsEnabled = full.skipApprovalsEnabled) else null
+    }
+
+    override suspend fun fetchFullTargetMetadata(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+    ): NativeChatFullTargetMetadata? {
         val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
         val req = when (target) {
             is FastPathTargetSelection.CodingSession -> NativeChatRequestBuilder.sessionDetailsRequest(
@@ -1377,19 +2056,393 @@ class NativeChatClient(
             null
         } ?: return null
 
-        val skipFlag = when (target) {
+        return when (target) {
             is FastPathTargetSelection.CodingSession -> {
                 val sessionObj = (root["session"] as? JsonObject) ?: root
-                (sessionObj["skipPermissionsEnabled"] as? JsonPrimitive)?.booleanOrNull
+                val parsed = NativeChatSessionMetadata.parse(sessionObj)
+                val skipFlag = (sessionObj["skipPermissionsEnabled"] as? JsonPrimitive)?.booleanOrNull
+                    ?: parsed?.skipPermissionsEnabled
+                if (skipFlag == null && parsed == null) {
+                    null
+                } else {
+                    NativeChatFullTargetMetadata(
+                        skipApprovalsEnabled = skipFlag ?: false,
+                        sessionMetadata = parsed,
+                    )
+                }
             }
 
             is FastPathTargetSelection.PlannerChat -> {
                 val chatObj = (root["chat"] as? JsonObject) ?: root
-                (chatObj["skipToolApprovalsEnabled"] as? JsonPrimitive)?.booleanOrNull
+                val parsed = NativeChatPlannerMetadata.parse(chatObj)
+                val skipFlag = (chatObj["skipToolApprovalsEnabled"] as? JsonPrimitive)?.booleanOrNull
+                    ?: parsed?.skipToolApprovalsEnabled
+                if (skipFlag == null && parsed == null) {
+                    null
+                } else {
+                    NativeChatFullTargetMetadata(
+                        skipApprovalsEnabled = skipFlag ?: false,
+                        plannerMetadata = parsed,
+                    )
+                }
             }
-        } ?: return null
+        }
+    }
 
-        return NativeChatTargetMetadata(skipApprovalsEnabled = skipFlag)
+    override suspend fun fetchPlannerModelsAndProviders(
+        profile: ServerProfile,
+        hostId: String?,
+    ): List<NativeChatModelInfo> {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val modelsReq = NativeChatRequestBuilder.plannerModelsRequest(normalized, hostId, cookieHeader)
+            ?: return emptyList()
+        val providersReq = NativeChatRequestBuilder.plannerProvidersRequest(normalized, hostId, cookieHeader)
+
+        val modelsResp = performData(modelsReq, originGuard)
+        val modelsRoot = try {
+            json.parseToJsonElement(modelsResp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        }
+        val modelItems = (modelsRoot?.get("models") as? JsonArray)
+            ?.mapNotNull { (it as? JsonObject)?.let { m -> NativePlannerModelCatalogItem.parse(m) } }
+            .orEmpty()
+
+        val providerItems = if (providersReq != null) {
+            try {
+                val provResp = performData(providersReq, originGuard)
+                val provRoot = json.parseToJsonElement(provResp.body.toString(Charsets.UTF_8)) as? JsonObject
+                (provRoot?.get("providers") as? JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.let { p -> NativePlannerProviderCatalogItem.parse(p) } }
+                    .orEmpty()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        return NativePlannerModelMapper.toModelInfos(models = modelItems, providers = providerItems)
+    }
+
+    override suspend fun updatePlannerChatSettings(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        patch: NativePlannerChatSettingsPatch,
+    ): NativeChatPlannerMetadata? {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.plannerUpdateSettingsRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            chatId = chatId,
+            patch = patch,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        val resp = performData(req, originGuard)
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        val chatObj = (root["chat"] as? JsonObject) ?: root
+        return NativeChatPlannerMetadata.parse(chatObj)
+    }
+
+    override suspend fun fetchAgentCommands(
+        profile: ServerProfile,
+        agentId: String,
+        cwd: String?,
+        hostId: String?,
+    ): NativeCachedAgentCommands {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.agentCommandsRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            agentId = agentId,
+            cwd = cwd,
+            cookieHeader = cookieHeader,
+        ) ?: return NativeCachedAgentCommands.EMPTY
+        val resp = performData(req, originGuard)
+        return NativeCachedAgentCommands.parse(resp.body.toString(Charsets.UTF_8))
+    }
+
+    override suspend fun fetchAgentsCatalog(
+        profile: ServerProfile,
+        hostId: String?,
+    ): List<NativeResumeAgentInfo> {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.agentsListRequest(normalized, hostId, cookieHeader)
+            ?: return emptyList()
+        val resp = performData(req, originGuard)
+        return NativeResumeAgentInfo.parseList(resp.body.toString(Charsets.UTF_8))
+    }
+
+    override suspend fun resumeSession(
+        profile: ServerProfile,
+        hostId: String?,
+        payload: NativeResumeSessionRequestPayload,
+    ): NativeChatSessionMetadata {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.resumeSessionRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            payload = payload,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        val resp = performData(req, originGuard)
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: throw NativeChatError.ServerError(200, "Invalid resume session response.")
+        val sessionObj = (root["session"] as? JsonObject) ?: root
+        return NativeChatSessionMetadata.parse(sessionObj)
+            ?: throw NativeChatError.ServerError(200, "Resume response missing session id.")
+    }
+
+    override suspend fun fetchMentionableWorkspaceFiles(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        cwd: String?,
+        docWorkspaceId: String?,
+    ): List<String> {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        when (target) {
+            is FastPathTargetSelection.PlannerChat -> {
+                val wsId = docWorkspaceId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
+                val req = NativeChatRequestBuilder.docWorkspaceMentionFilesRequest(
+                    baseUrlString = normalized,
+                    hostId = target.hostId,
+                    workspaceId = wsId,
+                    cookieHeader = cookieHeader,
+                ) ?: return emptyList()
+                val resp = performData(req, originGuard)
+                val root = try {
+                    json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+                } catch (_: Exception) {
+                    null
+                }
+                val rawEntries = (root?.get("files") as? JsonArray ?: root?.get("entries") as? JsonArray)
+                    ?.mapNotNull { it as? JsonObject }
+                    .orEmpty()
+                return NativeFileMentionEngine.sanitizeDocWorkspaceFilePaths(rawEntries)
+            }
+
+            is FastPathTargetSelection.CodingSession -> {
+                val req = NativeChatRequestBuilder.sessionMentionFilesRequest(
+                    baseUrlString = normalized,
+                    hostId = target.hostId,
+                    sessionId = target.sessionId,
+                    cookieHeader = cookieHeader,
+                ) ?: return emptyList()
+                val resp = performData(req, originGuard)
+                val dto = try {
+                    json.decodeFromString(
+                        WorkspaceFileListResponseDto.serializer(),
+                        resp.body.toString(Charsets.UTF_8),
+                    )
+                } catch (_: Exception) {
+                    null
+                } ?: return emptyList()
+                return NativeFileMentionEngine.sanitizeWorkspaceFileList(dto.entries)
+            }
+
+            is FastPathTargetSelection.Conversation -> {
+                val dir = cwd?.trim()?.takeIf { it.isNotEmpty() } ?: target.cwd?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return emptyList()
+                val req = NativeChatRequestBuilder.workspaceMentionFilesRequest(
+                    baseUrlString = normalized,
+                    hostId = target.hostId,
+                    cwd = dir,
+                    cookieHeader = cookieHeader,
+                ) ?: return emptyList()
+                val resp = performData(req, originGuard)
+                val dto = try {
+                    json.decodeFromString(
+                        WorkspaceFileListResponseDto.serializer(),
+                        resp.body.toString(Charsets.UTF_8),
+                    )
+                } catch (_: Exception) {
+                    null
+                } ?: return emptyList()
+                return NativeFileMentionEngine.sanitizeWorkspaceFileList(dto.entries)
+            }
+
+            else -> return emptyList()
+        }
+    }
+
+    override suspend fun undoPlannerTurn(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        turnId: String,
+        confirm: Boolean,
+    ): NativeTurnUndoResponse {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.plannerUndoTurnRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            chatId = chatId,
+            turnId = turnId,
+            confirm = confirm,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        val resp = performData(req, originGuard)
+        return NativeTurnUndoResponse.parse(resp.body.toString(Charsets.UTF_8))
+    }
+
+    override suspend fun scheduleContinueAfterLimit(
+        profile: ServerProfile,
+        sessionId: String,
+        hostId: String?,
+    ) {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.sessionContinueAfterLimitRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            sessionId = sessionId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        performData(req, originGuard)
+    }
+
+    override suspend fun clearPlannerChatHistory(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+    ) {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.plannerClearHistoryRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            chatId = chatId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        performData(req, originGuard)
+    }
+
+    override suspend fun compactPlannerChat(
+        profile: ServerProfile,
+        chatId: String,
+        hostId: String?,
+        focus: String?,
+    ): NativePlannerCompactResult {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.plannerCompactRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            chatId = chatId,
+            focus = focus,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        val resp = performData(req, originGuard)
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        }
+        val compacted = (root?.get("compacted") as? JsonPrimitive)?.booleanOrNull ?: true
+        val message = (root?.get("message") as? JsonPrimitive)?.contentOrNull
+            ?: if (compacted) "Conversation compacted." else "Nothing to compact."
+        return NativePlannerCompactResult(compacted = compacted, message = message)
+    }
+
+    override suspend fun fetchMcpRegistriesSummary(
+        profile: ServerProfile,
+        hostId: String?,
+    ): String {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.mcpRegistriesRequest(normalized, hostId, cookieHeader)
+            ?: throw NativeChatError.NotConfigured
+        val resp = performData(req, originGuard)
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return "No MCP servers configured."
+        val registries = (root["registries"] as? JsonArray ?: root["servers"] as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+        if (registries.isEmpty()) return "No MCP servers configured."
+        return registries.joinToString("\n") { reg ->
+            val name = (reg["name"] as? JsonPrimitive)?.contentOrNull
+                ?: (reg["id"] as? JsonPrimitive)?.contentOrNull
+                ?: "MCP"
+            val enabled = (reg["enabled"] as? JsonPrimitive)?.booleanOrNull ?: true
+            val tools = (reg["tools"] as? JsonArray)?.size
+            val suffix = buildString {
+                if (!enabled) append(" (disabled)")
+                if (tools != null) append(" — $tools tools")
+            }
+            "• $name$suffix"
+        }
+    }
+
+    override suspend fun stopSession(
+        profile: ServerProfile,
+        sessionId: String,
+        hostId: String?,
+    ) {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.stopSessionRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            sessionId = sessionId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeChatError.NotConfigured
+        performData(req, originGuard)
+    }
+
+    override suspend fun fetchDocWorkspaces(
+        profile: ServerProfile,
+        hostId: String?,
+    ): List<NativeChatAttachedDocWorkspace> {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.docWorkspacesListRequest(normalized, hostId, cookieHeader)
+            ?: return emptyList()
+        val resp = performData(req, originGuard)
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return emptyList()
+        return (root["workspaces"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonObject)?.let { w -> NativeChatAttachedDocWorkspace.parse(w) } }
+            .orEmpty()
+    }
+
+    override suspend fun fetchArtifactsSummary(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+    ): NativeChatSessionArtifactsSummary {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = when (target) {
+            is FastPathTargetSelection.CodingSession ->
+                NativeChatRequestBuilder.sessionArtifactsRequest(normalized, target.hostId, target.sessionId, cookieHeader)
+            is FastPathTargetSelection.PlannerChat ->
+                NativeChatRequestBuilder.plannerArtifactsRequest(normalized, target.hostId, target.chatId, cookieHeader)
+            else -> null
+        } ?: return NativeChatSessionArtifactsSummary.EMPTY
+        val resp = performData(req, originGuard)
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return NativeChatSessionArtifactsSummary.EMPTY
+        val supported = (root["supported"] as? JsonPrimitive)?.booleanOrNull ?: true
+        val items = (root["artifacts"] as? JsonArray ?: root["items"] as? JsonArray).orEmpty()
+        val primaryCount = items.count { entry ->
+            ((entry as? JsonObject)?.get("primary") as? JsonPrimitive)?.booleanOrNull == true
+        }
+        return NativeChatSessionArtifactsSummary(
+            supported = supported,
+            totalCount = items.size,
+            primaryCount = primaryCount,
+        )
     }
 
     override suspend fun subscribePlannerEvents(

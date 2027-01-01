@@ -416,6 +416,61 @@ private class OkHttpStructuredSessionSocket(
         ws.send(NativeChatRequestBuilder.encodeWsInterruptFrame(sessionId))
     }
 
+    override suspend fun sendModel(model: String) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsModelFrame(sessionId = sessionId, model = model) ?: return
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to update model on session stream.")
+        }
+    }
+
+    override suspend fun sendEffort(effort: String?) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsEffortFrame(sessionId = sessionId, effort = effort)
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to update effort on session stream.")
+        }
+    }
+
+    override suspend fun sendMode(mode: String) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsModeFrame(sessionId = sessionId, mode = mode) ?: return
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to update agent mode on session stream.")
+        }
+    }
+
+    override suspend fun sendLocalCommand(name: String, args: String) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsLocalCommandFrame(
+            sessionId = sessionId,
+            name = name,
+            args = args,
+        ) ?: return
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to run /$name on session stream.")
+        }
+    }
+
+    override suspend fun sendPermission(
+        requestId: String,
+        choice: com.shifamily.pocketagent.core.NativeChatApprovalChoice,
+        message: String?,
+        answer: com.shifamily.pocketagent.core.NativeChatQuestionAnswer?,
+    ) {
+        val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
+        val frame = NativeChatRequestBuilder.encodeWsPermissionFrame(
+            sessionId = sessionId,
+            requestId = requestId,
+            choice = choice,
+            message = message,
+            answer = answer,
+        )
+        if (!ws.send(frame)) {
+            throw NativeChatError.NetworkError("Failed to submit permission decision on session stream.")
+        }
+    }
+
     override suspend fun sendQueuedPromptAction(promptId: String, action: String) {
         val ws = webSocket ?: throw NativeChatError.NetworkError("Session stream is not connected.")
         val frame = NativeChatRequestBuilder.encodeWsQueuedPromptFrame(
