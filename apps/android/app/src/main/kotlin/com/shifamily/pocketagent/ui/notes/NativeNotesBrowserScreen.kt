@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.MenuOpen
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -37,6 +39,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -87,8 +90,13 @@ import com.shifamily.pocketagent.core.NativeNoteEditorUiState
 import com.shifamily.pocketagent.core.NativeNoteSaveOutcome
 import com.shifamily.pocketagent.core.NativeNoteSearchResult
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
+import com.shifamily.pocketagent.core.NativeNotesInitialNoteResolution
+import com.shifamily.pocketagent.core.NativeNotesInitialNoteResolver
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
+import com.shifamily.pocketagent.core.NativeNotesTreePathHelper
+import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeNotesUiState
+import com.shifamily.pocketagent.core.NativeNotesVaultTreeState
 import com.shifamily.pocketagent.core.NativeVaultTreeNode
 import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
 import com.shifamily.pocketagent.core.PdfAnnotatorRequestValidator
@@ -126,6 +134,7 @@ fun NativeNotesBrowserScreen(
     initialNotePath: String? = null,
     isOnline: Boolean,
     isLocked: Boolean,
+    treePreferences: NativeNotesTreePreferences? = null,
     showBackButton: Boolean = false,
     audioFocusManager: AudioFocusManager? = null,
     onBack: (() -> Unit)? = null,
@@ -151,11 +160,70 @@ fun NativeNotesBrowserScreen(
     val annotationsStateState = annotationsStore?.state?.collectAsState()
     val annotationsState = annotationsStateState?.value
     val scope = rememberCoroutineScope()
-    var expandedDirs by remember(vaultId, hostId) { mutableStateOf<Set<String>>(emptySet()) }
+    var expandedDirs by remember(profile.id, vaultId, hostId, isLocked) {
+        mutableStateOf(
+            treePreferences?.load(
+                serverId = profile.id,
+                hostId = hostId,
+                vaultId = vaultId,
+                isLocked = isLocked,
+            )?.expandedFolderPaths ?: emptySet(),
+        )
+    }
+    var showsTreeSidebar by remember(profile.id, vaultId, hostId, isLocked) {
+        mutableStateOf(
+            treePreferences?.load(
+                serverId = profile.id,
+                hostId = hostId,
+                vaultId = vaultId,
+                isLocked = isLocked,
+            )?.showsTreeSidebar ?: true,
+        )
+    }
+    var lastObservedActiveDocPath by remember(profile.id, vaultId, hostId, isLocked) {
+        mutableStateOf<String?>(null)
+    }
     var pendingDiscardAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    fun expandAncestorsAndPersist(path: String) {
+        val ancestors = NativeNotesTreePathHelper.ancestorFolders(path)
+        if (ancestors.isEmpty()) return
+        val next = expandedDirs + ancestors
+        if (next != expandedDirs) {
+            expandedDirs = next
+            treePreferences?.setExpandedFolderPaths(
+                paths = next,
+                serverId = profile.id,
+                hostId = hostId,
+                vaultId = vaultId,
+                isLocked = isLocked,
+            )
+        }
+    }
+
+    fun toggleTreeSidebar() {
+        onHaptic(NativeHapticStyle.LIGHT)
+        val next = !showsTreeSidebar
+        showsTreeSidebar = next
+        treePreferences?.setShowsTreeSidebar(
+            shows = next,
+            serverId = profile.id,
+            hostId = hostId,
+            vaultId = vaultId,
+            isLocked = isLocked,
+        )
+    }
 
     LaunchedEffect(profile.id, vaultId, hostId, initialNotePath, isLocked, uiState.openNoteRequestNonce) {
         if (!isLocked) {
+            val savedPrefs = treePreferences?.load(
+                serverId = profile.id,
+                hostId = hostId,
+                vaultId = vaultId,
+                isLocked = isLocked,
+            ) ?: NativeNotesVaultTreeState.EMPTY
+            expandedDirs = savedPrefs.expandedFolderPaths
+            showsTreeSidebar = savedPrefs.showsTreeSidebar ?: true
             editorStore?.handleVaultScopeChanged(vaultId = vaultId, hostId = hostId)
             notesStore.openVault(
                 profile = profile,
@@ -165,9 +233,84 @@ fun NativeNotesBrowserScreen(
                 initialNotePath = initialNotePath,
                 isOnline = isOnline,
             )
-            if (!initialNotePath.isNullOrBlank()) {
-                expandedDirs = expandedDirs + ancestorDirs(initialNotePath)
+            if (isLocked) return@LaunchedEffect
+            val latest = notesStore.currentState
+            when (
+                val resolution = NativeNotesInitialNoteResolver.resolve(
+                    explicitInitialNotePath = initialNotePath,
+                    persistedLastOpenedNotePath = savedPrefs.lastOpenedNotePath,
+                    entries = latest.entries,
+                    isOfflineMode = latest.isOfflineMode,
+                    isTreeTruncated = latest.isTreeTruncated,
+                    hasTreeError = latest.errorMessage != null,
+                )
+            ) {
+                is NativeNotesInitialNoteResolution.OpenExplicit -> {
+                    expandAncestorsAndPersist(resolution.path)
+                    lastObservedActiveDocPath = resolution.path
+                    val activeDoc = latest.activeDocument
+                    if (activeDoc != null && activeDoc.vaultId == vaultId && activeDoc.hostId == hostId) {
+                        treePreferences?.setLastOpenedNotePath(
+                            notePath = activeDoc.path,
+                            serverId = profile.id,
+                            hostId = hostId,
+                            vaultId = vaultId,
+                            isLocked = isLocked,
+                        )
+                    }
+                }
+                is NativeNotesInitialNoteResolution.ReopenRemembered -> {
+                    expandAncestorsAndPersist(resolution.path)
+                    lastObservedActiveDocPath = resolution.path
+                    if (latest.activeDocument?.path != resolution.path) {
+                        notesStore.openNote(
+                            profile = profile,
+                            path = resolution.path,
+                            pushHistory = false,
+                            isOnline = isOnline,
+                        )
+                    }
+                    val reopenedDoc = notesStore.currentState.activeDocument
+                    if (!isLocked && reopenedDoc != null && reopenedDoc.vaultId == vaultId && reopenedDoc.hostId == hostId) {
+                        treePreferences?.setLastOpenedNotePath(
+                            notePath = reopenedDoc.path,
+                            serverId = profile.id,
+                            hostId = hostId,
+                            vaultId = vaultId,
+                            isLocked = isLocked,
+                        )
+                    }
+                }
+                is NativeNotesInitialNoteResolution.None -> {
+                    if (resolution.clearStaleLastNote) {
+                        treePreferences?.clearLastOpenedNotePath(
+                            serverId = profile.id,
+                            hostId = hostId,
+                            vaultId = vaultId,
+                            isLocked = isLocked,
+                        )
+                    }
+                }
             }
+        }
+    }
+
+    // Persist last-opened note and expand ancestors whenever a genuinely new note opens
+    // (user tap, search hit, wikilink, or resumed draft) without re-expanding on refresh.
+    val activeDocForPrefs = uiState.activeDocument
+    LaunchedEffect(profile.id, vaultId, hostId, activeDocForPrefs?.path, isLocked) {
+        if (isLocked || activeDocForPrefs == null) return@LaunchedEffect
+        if (activeDocForPrefs.vaultId != vaultId || activeDocForPrefs.hostId != hostId) return@LaunchedEffect
+        treePreferences?.setLastOpenedNotePath(
+            notePath = activeDocForPrefs.path,
+            serverId = profile.id,
+            hostId = hostId,
+            vaultId = vaultId,
+            isLocked = isLocked,
+        )
+        if (activeDocForPrefs.path != lastObservedActiveDocPath) {
+            lastObservedActiveDocPath = activeDocForPrefs.path
+            expandAncestorsAndPersist(activeDocForPrefs.path)
         }
     }
 
@@ -283,16 +426,6 @@ fun NativeNotesBrowserScreen(
             }
         } else {
             onResumeDraftTarget?.invoke(dVault, dName, ed.hostId, dPath)
-        }
-    }
-
-    // Auto-expand top-level folders when a vault has at most 2 folders so files are immediately visible.
-    LaunchedEffect(uiState.treeNodes) {
-        if (expandedDirs.isEmpty()) {
-            val topDirs = uiState.treeNodes.filter { it.isDir }
-            if (topDirs.size in 1..2) {
-                expandedDirs = topDirs.map { it.path }.toSet()
-            }
         }
     }
 
@@ -469,72 +602,88 @@ fun NativeNotesBrowserScreen(
         }
 
         Row(modifier = Modifier.fillMaxSize()) {
-            NotesTreeSidebarPane(
-                vaultName = activeVaultName,
-                uiState = uiState,
-                expandedDirs = expandedDirs,
-                selectedPath = activeDoc?.path,
-                showBackButton = showBackButton,
-                isLocked = isLocked,
-                showBottomQuickAppend = !isDualPane || activeDoc == null,
-                audioFocusManager = audioFocusManager,
-                onBack = onBack,
-                onRefresh = {
-                    onHaptic(NativeHapticStyle.LIGHT)
-                    scope.launch {
-                        notesStore.openVault(
-                            profile = profile,
-                            vaultId = vaultId,
-                            vaultName = vaultName,
-                            hostId = hostId,
-                            isOnline = isOnline,
-                        )
-                    }
-                },
-                onOpenFullWeb = {
-                    onHaptic(NativeHapticStyle.LIGHT)
-                    onOpenFullWebView(vaultWebRoute)
-                },
-                onStartFlashcardStudy = {
-                    onHaptic(NativeHapticStyle.LIGHT)
-                    onStartFlashcardStudy(vaultId, activeVaultName, hostId, activeDoc?.path)
-                },
-                onOpenImportTriage = onOpenImportTriage?.let { cb ->
-                    {
+            if (!isDualPane || showsTreeSidebar) {
+                NotesTreeSidebarPane(
+                    vaultName = activeVaultName,
+                    uiState = uiState,
+                    expandedDirs = expandedDirs,
+                    selectedPath = activeDoc?.path,
+                    showBackButton = showBackButton,
+                    showCollapseSidebarButton = isDualPane,
+                    isLocked = isLocked,
+                    showBottomQuickAppend = !isDualPane || activeDoc == null,
+                    audioFocusManager = audioFocusManager,
+                    onBack = onBack,
+                    onToggleSidebar = if (isDualPane) ::toggleTreeSidebar else null,
+                    onRefresh = {
                         onHaptic(NativeHapticStyle.LIGHT)
-                        cb(vaultId, activeVaultName, hostId)
-                    }
-                },
-                outsideDraftEditorState = editorState?.takeIf { it.hasUnsavedDraftOutside(vaultId, hostId) },
-                onResumeOutsideDraft = ::resumeUnsavedDraft,
-                onDiscardOutsideDraft = { editorStore?.clearAll() },
-                onSearchChange = { q ->
-                    notesStore.updateSearchQuery(q)
-                    notesStore.scheduleOnlineSearch(profile = profile, isOnline = isOnline, coroutineScope = scope)
-                },
-                onToggleDir = { dirPath ->
-                    expandedDirs = if (dirPath in expandedDirs) expandedDirs - dirPath else expandedDirs + dirPath
-                },
-                onSelectPath = ::openEntry,
-                onQuickAppendDraftChange = { notesStore.updateQuickAppendDraft(it) },
-                onSubmitQuickAppend = ::submitQuickAppend,
-                onDismissBanners = { notesStore.dismissBanners() },
-                onHaptic = onHaptic,
-                modifier = if (isDualPane) {
-                    Modifier.width(300.dp).fillMaxHeight()
-                } else {
-                    Modifier.fillMaxSize()
-                },
-            )
+                        scope.launch {
+                            notesStore.openVault(
+                                profile = profile,
+                                vaultId = vaultId,
+                                vaultName = vaultName,
+                                hostId = hostId,
+                                isOnline = isOnline,
+                            )
+                        }
+                    },
+                    onOpenFullWeb = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onOpenFullWebView(vaultWebRoute)
+                    },
+                    onStartFlashcardStudy = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onStartFlashcardStudy(vaultId, activeVaultName, hostId, activeDoc?.path)
+                    },
+                    onOpenImportTriage = onOpenImportTriage?.let { cb ->
+                        {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            cb(vaultId, activeVaultName, hostId)
+                        }
+                    },
+                    outsideDraftEditorState = editorState?.takeIf { it.hasUnsavedDraftOutside(vaultId, hostId) },
+                    onResumeOutsideDraft = ::resumeUnsavedDraft,
+                    onDiscardOutsideDraft = { editorStore?.clearAll() },
+                    onSearchChange = { q ->
+                        notesStore.updateSearchQuery(q)
+                        notesStore.scheduleOnlineSearch(profile = profile, isOnline = isOnline, coroutineScope = scope)
+                    },
+                    onToggleDir = { dirPath ->
+                        val next = if (dirPath in expandedDirs) expandedDirs - dirPath else expandedDirs + dirPath
+                        expandedDirs = next
+                        treePreferences?.setExpandedFolderPaths(
+                            paths = next,
+                            serverId = profile.id,
+                            hostId = hostId,
+                            vaultId = vaultId,
+                            isLocked = isLocked,
+                        )
+                    },
+                    onSelectPath = ::openEntry,
+                    onQuickAppendDraftChange = { notesStore.updateQuickAppendDraft(it) },
+                    onSubmitQuickAppend = ::submitQuickAppend,
+                    onDismissBanners = { notesStore.dismissBanners() },
+                    onHaptic = onHaptic,
+                    modifier = if (isDualPane) {
+                        Modifier.width(300.dp).fillMaxHeight()
+                    } else {
+                        Modifier.fillMaxSize()
+                    },
+                )
+            }
 
             if (isDualPane) {
-                VerticalDivider(color = PocketColors.Border)
+                if (showsTreeSidebar) {
+                    VerticalDivider(color = PocketColors.Border)
+                }
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     if (activeDoc != null) {
                         NativeNoteReaderScreen(
                             document = activeDoc,
                             uiState = uiState,
                             showBackButton = false,
+                            showSidebarToggle = !showsTreeSidebar,
+                            onToggleSidebar = ::toggleTreeSidebar,
                             isLocked = isLocked,
                             audioFocusManager = audioFocusManager,
                             onBack = {
@@ -598,6 +747,8 @@ fun NativeNotesBrowserScreen(
                     } else {
                         EmptyNoteReaderPlaceholder(
                             vaultName = activeVaultName,
+                            showSidebarToggle = !showsTreeSidebar,
+                            onToggleSidebar = ::toggleTreeSidebar,
                             onStartFlashcardStudy = {
                                 onHaptic(NativeHapticStyle.LIGHT)
                                 onStartFlashcardStudy(vaultId, activeVaultName, hostId, null)
@@ -643,10 +794,12 @@ private fun NotesTreeSidebarPane(
     expandedDirs: Set<String>,
     selectedPath: String?,
     showBackButton: Boolean,
+    showCollapseSidebarButton: Boolean = false,
     isLocked: Boolean,
     showBottomQuickAppend: Boolean,
     audioFocusManager: AudioFocusManager?,
     onBack: (() -> Unit)?,
+    onToggleSidebar: (() -> Unit)? = null,
     onRefresh: () -> Unit,
     onOpenFullWeb: () -> Unit,
     onStartFlashcardStudy: () -> Unit,
@@ -690,6 +843,18 @@ private fun NotesTreeSidebarPane(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back to Home",
+                        tint = PocketColors.Text,
+                    )
+                }
+            }
+            if (showCollapseSidebarButton && onToggleSidebar != null) {
+                IconButton(
+                    onClick = onToggleSidebar,
+                    modifier = Modifier.testTag("notesBrowser.toggleSidebarButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.MenuOpen,
+                        contentDescription = "Hide folder tree",
                         tint = PocketColors.Text,
                     )
                 }
@@ -960,6 +1125,7 @@ private fun TreeNodeRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(if (isSelected) PocketColors.Accent.copy(alpha = 0.12f) else Color.Transparent)
             .clickable(onClick = onClick)
@@ -1065,6 +1231,8 @@ private fun SearchResultRow(
 @Composable
 private fun EmptyNoteReaderPlaceholder(
     vaultName: String,
+    showSidebarToggle: Boolean = false,
+    onToggleSidebar: (() -> Unit)? = null,
     onStartFlashcardStudy: () -> Unit,
     onOpenImportTriage: (() -> Unit)? = null,
     outsideDraftEditorState: NativeNoteEditorUiState? = null,
@@ -1072,45 +1240,62 @@ private fun EmptyNoteReaderPlaceholder(
     onDiscardOutsideDraft: (() -> Unit)? = null,
     onOpenFullWeb: () -> Unit,
 ) {
-    Column(
-        modifier = Modifier.fillMaxSize().padding(32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(
-            imageVector = Icons.AutoMirrored.Rounded.MenuBook,
-            contentDescription = null,
-            tint = PocketColors.Accent,
-            modifier = Modifier.size(44.dp),
-        )
-        Spacer(Modifier.height(12.dp))
-        Text(
-            text = vaultName,
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = PocketColors.Text,
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = "Pick a note on the left for instant light-mode reading, live checkboxes, and wikilinks — or launch Flashcard Study Mode.",
-            style = MaterialTheme.typography.bodySmall,
-            color = PocketColors.TextDim,
-        )
-        Spacer(Modifier.height(16.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Button(
-                onClick = onStartFlashcardStudy,
-                shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+    Box(modifier = Modifier.fillMaxSize()) {
+        if (showSidebarToggle && onToggleSidebar != null) {
+            IconButton(
+                onClick = onToggleSidebar,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp)
+                    .testTag("notesBrowser.showSidebarButton"),
             ) {
-                Icon(Icons.Rounded.Style, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Study Flashcards", color = Color.White)
+                Icon(
+                    imageVector = Icons.Rounded.Menu,
+                    contentDescription = "Show folder tree",
+                    tint = PocketColors.Text,
+                )
             }
-            OutlinedButton(onClick = onOpenFullWeb, shape = RoundedCornerShape(10.dp)) {
-                Icon(Icons.Rounded.EditNote, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Full Editor / Ink", color = PocketColors.Accent)
+        }
+        Column(
+            modifier = Modifier.fillMaxSize().padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.MenuBook,
+                contentDescription = null,
+                tint = PocketColors.Accent,
+                modifier = Modifier.size(44.dp),
+            )
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = vaultName,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = PocketColors.Text,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "Pick a note on the left for instant light-mode reading, live checkboxes, and wikilinks — or launch Flashcard Study Mode.",
+                style = MaterialTheme.typography.bodySmall,
+                color = PocketColors.TextDim,
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = onStartFlashcardStudy,
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                ) {
+                    Icon(Icons.Rounded.Style, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Study Flashcards", color = Color.White)
+                }
+                OutlinedButton(onClick = onOpenFullWeb, shape = RoundedCornerShape(10.dp)) {
+                    Icon(Icons.Rounded.EditNote, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Full Editor / Ink", color = PocketColors.Accent)
+                }
             }
         }
     }
@@ -1130,16 +1315,4 @@ private fun flattenTree(
         }
     }
     return out
-}
-
-private fun ancestorDirs(path: String): Set<String> {
-    val parts = path.split('/')
-    if (parts.size <= 1) return emptySet()
-    val dirs = LinkedHashSet<String>()
-    var prefix = ""
-    for (i in 0 until parts.lastIndex) {
-        prefix = if (prefix.isEmpty()) parts[i] else "$prefix/${parts[i]}"
-        dirs.add(prefix)
-    }
-    return dirs
 }

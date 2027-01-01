@@ -1311,6 +1311,8 @@ public struct ServerOnboardingView: View {
                         remainingProfiles: store.profiles,
                         wasActive: wasActive
                     )
+                } else if existing.urlString != saved.urlString {
+                    NativeNotesTreePreferences.shared.wipeServer(serverID: existing.id)
                 }
                 // Same-origin edits (display name, kind, or path-only URL edits) revoke
                 // and discard NOTHING per `ServerLifecycleCleanupPolicy`.

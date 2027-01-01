@@ -49,6 +49,7 @@ import com.shifamily.pocketagent.core.NativeNoteEditorClient
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
+import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeOpsClient
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativeSessionLauncherClient
@@ -78,6 +79,7 @@ import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.fastpath.FastPathNetworkFactory
 import com.shifamily.pocketagent.fastpath.SharedPreferencesFastPathPreferenceStore
+import com.shifamily.pocketagent.fastpath.SharedPreferencesNativeNotesTreePreferenceStore
 import com.shifamily.pocketagent.fastpath.SharedPreferencesWorkspaceSplitPreferenceStore
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.meeting.MeetingRecorderCoordinator
@@ -229,6 +231,9 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var nativeNotesStore: NativeNotesBrowserStore
+        private set
+
+    lateinit var nativeNotesTreePreferences: NativeNotesTreePreferences
         private set
 
     lateinit var nativeStudyDeckStore: NativeStudyDeckStore
@@ -580,6 +585,9 @@ class PocketAgentApplication : Application() {
         ).also { store ->
             store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
         }
+        nativeNotesTreePreferences = NativeNotesTreePreferences(
+            store = SharedPreferencesNativeNotesTreePreferenceStore(this),
+        )
         val notesHttpTransport = OkHttpSameOriginTransport()
         nativeNotesStore = NativeNotesBrowserStore(
             service = NativeNotesClient(
@@ -1021,7 +1029,7 @@ class PocketAgentApplication : Application() {
      * and (via [Companion.wipeAllNativeStoresOnLogout]) `RootShellScreen` so no window can
      * leave prompt drafts, queues, summaries, or native caches behind.
      */
-    fun wipeAllNativeStoresOnLogout() {
+    fun wipeAllNativeStoresOnLogout(loggedOutServerId: String? = null) {
         Companion.wipeAllNativeStoresOnLogout(
             attentionInboxStore = attentionInboxStore,
             diffViewerStoreRegistry = diffViewerStoreRegistry,
@@ -1032,6 +1040,8 @@ class PocketAgentApplication : Application() {
             nativeBrowserStore = nativeBrowserStore,
             nativeGlobalSearchStore = nativeGlobalSearchStore,
             nativeNotesStore = nativeNotesStore,
+            nativeNotesTreePreferences = nativeNotesTreePreferences,
+            loggedOutServerId = loggedOutServerId,
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
             nativeAnnotationsStore = nativeAnnotationsStore,
@@ -1071,6 +1081,8 @@ class PocketAgentApplication : Application() {
             nativeBrowserStore: NativeBrowserStore,
             nativeGlobalSearchStore: NativeGlobalSearchStore,
             nativeNotesStore: NativeNotesBrowserStore,
+            nativeNotesTreePreferences: NativeNotesTreePreferences,
+            loggedOutServerId: String? = null,
             nativeStudyDeckStore: NativeStudyDeckStore,
             nativeNoteEditorStore: NativeNoteEditorStore,
             nativeAnnotationsStore: NativeAnnotationsStore,
@@ -1098,6 +1110,11 @@ class PocketAgentApplication : Application() {
             nativeBrowserStore.setAuthenticated(false)
             nativeGlobalSearchStore.setAuthenticated(false)
             nativeNotesStore.setAuthenticated(false)
+            if (loggedOutServerId.isNullOrBlank()) {
+                nativeNotesTreePreferences.wipeAll()
+            } else {
+                nativeNotesTreePreferences.wipeServer(loggedOutServerId)
+            }
             nativeStudyDeckStore.setAuthenticated(false)
             nativeNoteEditorStore.setAuthenticated(false)
             nativeAnnotationsStore.setAuthenticated(false)

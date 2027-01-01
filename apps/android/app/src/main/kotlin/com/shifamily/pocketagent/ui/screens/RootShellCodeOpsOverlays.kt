@@ -81,6 +81,7 @@ import com.shifamily.pocketagent.core.NativeImportTriageStore
 import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
+import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.NativeSessionLaunchDestination
@@ -256,6 +257,7 @@ internal class RootShellOverlayServices(
     val nativeBrowserStore: NativeBrowserStore,
     val nativeGlobalSearchStore: NativeGlobalSearchStore,
     val nativeNotesStore: NativeNotesBrowserStore,
+    val nativeNotesTreePreferences: NativeNotesTreePreferences,
     val nativeStudyDeckStore: NativeStudyDeckStore,
     val nativeNoteEditorStore: NativeNoteEditorStore,
     val nativeAnnotationsStore: NativeAnnotationsStore,
@@ -852,6 +854,7 @@ internal fun RootShellNativeHomeSlot(
             }
         },
         notesStore = services.nativeNotesStore,
+        notesTreePreferences = services.nativeNotesTreePreferences,
         noteEditorStore = services.nativeNoteEditorStore,
         annotationsStore = services.nativeAnnotationsStore,
         docWorkspacesStore = services.nativeDocWorkspacesStore,
@@ -1614,6 +1617,7 @@ private fun RootShellGlobalSearchTargetOverlay(
                     initialNotePath = searchTarget.initialNotePath,
                     isOnline = isOnline,
                     isLocked = isLocked,
+                    treePreferences = services.nativeNotesTreePreferences,
                     showBackButton = true,
                     audioFocusManager = services.audioFocusManager,
                     onBack = {

@@ -159,6 +159,7 @@ class MainActivity : AppCompatActivity() {
                     nativeBrowserStore = app.nativeBrowserStore,
                     nativeGlobalSearchStore = app.nativeGlobalSearchStore,
                     nativeNotesStore = app.nativeNotesStore,
+                    nativeNotesTreePreferences = app.nativeNotesTreePreferences,
                     nativeStudyDeckStore = app.nativeStudyDeckStore,
                     nativeNoteEditorStore = app.nativeNoteEditorStore,
                     nativeAnnotationsStore = app.nativeAnnotationsStore,

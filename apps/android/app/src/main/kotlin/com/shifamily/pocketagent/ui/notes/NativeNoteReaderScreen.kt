@@ -59,6 +59,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lightbulb
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.QrCode2
@@ -155,6 +156,8 @@ fun NativeNoteReaderScreen(
     document: NativeNoteDocument,
     uiState: NativeNotesUiState,
     showBackButton: Boolean,
+    showSidebarToggle: Boolean = false,
+    onToggleSidebar: (() -> Unit)? = null,
     isLocked: Boolean,
     audioFocusManager: AudioFocusManager?,
     onBack: () -> Unit,
@@ -262,6 +265,18 @@ fun NativeNoteReaderScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            if (showSidebarToggle && onToggleSidebar != null) {
+                IconButton(
+                    onClick = onToggleSidebar,
+                    modifier = Modifier.testTag("notesReader.showSidebarButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Menu,
+                        contentDescription = "Show folder tree",
+                        tint = PocketColors.Text,
+                    )
+                }
+            }
             if (showBackButton || uiState.canNavigateBack) {
                 IconButton(
                     onClick = onBack,

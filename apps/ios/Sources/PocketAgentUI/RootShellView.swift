@@ -884,6 +884,7 @@ public struct RootShellView: View {
                                         globalSearchStore.setAuthenticated(authenticated)
                                         fastPathRouter.handleAuthenticatedChanged(authenticated)
                                         if !authenticated {
+                                            NativeNotesTreePreferences.shared.wipeServer(serverID: activeProfile.id)
                                             OnDeviceSummaryManager.shared.clearAll()
                                             showingAttentionInbox = false
                                             showingMeetingRecorder = false
@@ -3233,6 +3234,7 @@ public struct RootShellView: View {
         remainingEmpty: Bool
     ) {
         if remainingEmpty {
+            NativeNotesTreePreferences.shared.wipeAll()
             dismissAllNativeSheets(clearInboxStore: true)
             attentionInboxStore.handleServerDeleted()
             fastPathRouter.handleServerDeleted(remainingEmpty: true)
@@ -3291,6 +3293,10 @@ public struct RootShellView: View {
             LiveActivityManager.shared.endAll(forServerURL: previousServerURL)
         }
         if let previousProfileID {
+            if previousProfileID == activeProfile?.id,
+               previousServerURL != activeProfile?.urlString {
+                NativeNotesTreePreferences.shared.wipeServer(serverID: previousProfileID)
+            }
             SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
             commandPaletteStore.handleServerSwitched(from: previousProfileID)
             KeepAwakeManager.shared.handleServerSwitched(from: previousProfileID)

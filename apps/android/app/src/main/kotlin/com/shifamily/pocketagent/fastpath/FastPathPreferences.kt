@@ -17,6 +17,8 @@ import com.shifamily.pocketagent.core.NativeChatRequestBuilder
 import com.shifamily.pocketagent.core.NativeStructuredSessionSocket
 import com.shifamily.pocketagent.core.NativeStructuredWSFrame
 import com.shifamily.pocketagent.core.NativeStructuredWebSocketFactory
+import com.shifamily.pocketagent.core.NativeNotesTreePreferenceStore
+import com.shifamily.pocketagent.core.NativeNotesTreePreferencesLimits
 import com.shifamily.pocketagent.core.NativeTerminalError
 import com.shifamily.pocketagent.core.NativeTerminalFontPreferenceConstants
 import com.shifamily.pocketagent.core.NativeTerminalProtocolConstants
@@ -149,6 +151,37 @@ class SharedPreferencesTerminalFontPreferenceStore(
                 TerminalPinchQuantizer.clampFontSize(pt),
             )
             .apply()
+    }
+}
+
+/**
+ * Backup-excluded SharedPreferences store persisting per-vault Native Notes folder tree
+ * expansion, last-opened note path, and sidebar visibility (`PA-455`) inside
+ * `pocketagent_fast_path_prefs.xml` (explicitly excluded in `backup_rules.xml` and
+ * `data_extraction_rules.xml`).
+ *
+ * Wiped immediately on logout, server deletion, URL/origin change, and full sign-out;
+ * never read or mutated while App Lock is active.
+ */
+class SharedPreferencesNativeNotesTreePreferenceStore(
+    context: Context,
+) : NativeNotesTreePreferenceStore {
+    private val prefs = context.applicationContext.getSharedPreferences(
+        FastPathRouter.PREFS_FILE_NAME,
+        Context.MODE_PRIVATE,
+    )
+
+    override fun loadRawJson(): String? =
+        prefs.getString(NativeNotesTreePreferencesLimits.PREF_KEY_TREE_STATE_V1, null)
+
+    override fun saveRawJson(rawJson: String?) {
+        val editor = prefs.edit()
+        if (rawJson.isNullOrEmpty()) {
+            editor.remove(NativeNotesTreePreferencesLimits.PREF_KEY_TREE_STATE_V1)
+        } else {
+            editor.putString(NativeNotesTreePreferencesLimits.PREF_KEY_TREE_STATE_V1, rawJson)
+        }
+        editor.apply()
     }
 }
 

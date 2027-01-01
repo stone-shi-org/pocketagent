@@ -2418,6 +2418,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
     @Published public private(set) var isLoadingTree: Bool = false
     @Published public private(set) var isLoadingNote: Bool = false
     @Published public private(set) var isOfflineMode: Bool = false
+    @Published public private(set) var isTreeTruncated: Bool = false
     @Published public private(set) var conflictBannerMessage: String?
     @Published public private(set) var statusBannerMessage: String?
     @Published public private(set) var errorMessage: String?
@@ -2529,6 +2530,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
         isLoadingTree = false
         isLoadingNote = false
         isOfflineMode = false
+        isTreeTruncated = false
         conflictBannerMessage = nil
         statusBannerMessage = nil
         errorMessage = nil
@@ -2667,6 +2669,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
             treeNodes = NativeVaultTreeBuilder.buildTree(from: snapshot.entries)
             aliasesByPath = snapshot.aliasesByPath
             isOfflineMode = false
+            isTreeTruncated = snapshot.truncated
             isLoadingTree = false
 
             if let initialNotePath {

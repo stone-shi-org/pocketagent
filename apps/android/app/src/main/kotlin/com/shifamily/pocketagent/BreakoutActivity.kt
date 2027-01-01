@@ -887,7 +887,7 @@ private fun BreakoutShellScreen(
                             app.commandPaletteStore.handleLogout(profile)
                             app.offlineNotesCoordinator.handleLogout(profile)
                             app.externalAutomationManager.handleLogout()
-                            app.wipeAllNativeStoresOnLogout()
+                            app.wipeAllNativeStoresOnLogout(loggedOutServerId = profile.id)
                             activeDiffViewerRequest = null
                             showingMacroEditor = false
                             isTrackpadEnabled = false

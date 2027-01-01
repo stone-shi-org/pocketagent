@@ -1140,6 +1140,11 @@ public final class PocketWebViewController: UIViewController {
                 SpotlightIndexManager.shared.handleLogout(for: activeProfile)
                 CommandPaletteStore.shared.handleLogout(for: activeProfile)
                 OfflineNotesStore.shared.handleLogout(for: activeProfile)
+                if let profile = activeProfile {
+                    NativeNotesTreePreferences.shared.wipeServer(serverID: profile.id)
+                } else {
+                    NativeNotesTreePreferences.shared.wipeAll()
+                }
             }
 
         case .openNativeInkSheet(let request):

@@ -138,6 +138,7 @@ import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
+import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.NativeSessionLaunchKind
 import com.shifamily.pocketagent.core.NativeSessionLauncherService
@@ -202,6 +203,7 @@ fun NativeHomeScreen(
     onOpenVoiceMode: () -> Unit,
     onRequestLiveTextOcrForComposer: () -> Unit,
     notesStore: NativeNotesBrowserStore? = null,
+    notesTreePreferences: NativeNotesTreePreferences? = null,
     noteEditorStore: NativeNoteEditorStore? = null,
     annotationsStore: NativeAnnotationsStore? = null,
     docWorkspacesStore: NativeDocWorkspacesStore? = null,
@@ -505,6 +507,7 @@ fun NativeHomeScreen(
                 initialNotePath = selectedTarget.initialNotePath,
                 isOnline = isOnline,
                 isLocked = isLocked,
+                treePreferences = notesTreePreferences,
                 showBackButton = true,
                 audioFocusManager = audioFocusManager,
                 onBack = { onSelectTarget(null) },
@@ -1915,6 +1918,7 @@ fun NativeHomeScreen(
                             initialNotePath = selectedTarget.initialNotePath,
                             isOnline = isOnline,
                             isLocked = isLocked,
+                            treePreferences = notesTreePreferences,
                             showBackButton = false,
                             audioFocusManager = audioFocusManager,
                             onBack = { onSelectTarget(null) },

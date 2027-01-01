@@ -11,6 +11,7 @@ import com.shifamily.pocketagent.core.HttpRequest
 import com.shifamily.pocketagent.core.HttpResponse
 import com.shifamily.pocketagent.core.HttpTransport
 import com.shifamily.pocketagent.core.InMemoryFastPathPreferenceStore
+import com.shifamily.pocketagent.core.InMemoryNativeNotesTreePreferenceStore
 import com.shifamily.pocketagent.core.MissionControlCard
 import com.shifamily.pocketagent.core.MissionControlCardKind
 import com.shifamily.pocketagent.core.MissionControlSnapshot
@@ -76,6 +77,8 @@ import com.shifamily.pocketagent.core.NativeNoteSearchResult
 import com.shifamily.pocketagent.core.NativeNoteVault
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesService
+import com.shifamily.pocketagent.core.NativeNotesTreePreferences
+import com.shifamily.pocketagent.core.NativeNotesVaultTreeState
 import com.shifamily.pocketagent.core.NativeOpsClient
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativePocketChatLaunchDraft
@@ -514,6 +517,11 @@ class PocketAgentLogoutWipeTest {
         globalSearchStore.setAgentFilter(NativeGlobalSearchAgentFilter.CLAUDE)
         globalSearchStore.setDateWindow(NativeGlobalSearchDateWindow.DAYS_7)
 
+        val notesTreePrefs = NativeNotesTreePreferences(InMemoryNativeNotesTreePreferenceStore())
+        notesTreePrefs.setExpandedFolderPaths(setOf("secret-dir"), profile.id, null, "v1", isLocked = false)
+        notesTreePrefs.setLastOpenedNotePath("secret-dir/secret.md", profile.id, null, "v1", isLocked = false)
+        notesTreePrefs.setExpandedFolderPaths(setOf("other-dir"), "srv-other", null, "v1", isLocked = false)
+
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -550,6 +558,8 @@ class PocketAgentLogoutWipeTest {
             nativeBrowserStore = browserStore,
             nativeGlobalSearchStore = globalSearchStore,
             nativeNotesStore = notesStore,
+            nativeNotesTreePreferences = notesTreePrefs,
+            loggedOutServerId = profile.id,
             nativeStudyDeckStore = studyStore,
             nativeNoteEditorStore = noteEditorStore,
             nativeAnnotationsStore = annotationsStore,
@@ -576,6 +586,70 @@ class PocketAgentLogoutWipeTest {
         assertNull(notesStore.currentState.activeDocument)
         assertTrue(notesStore.currentState.entries.isEmpty())
         assertEquals("", notesStore.currentState.quickAppendDraft)
+        assertEquals(NativeNotesVaultTreeState.EMPTY, notesTreePrefs.load(profile.id, null, "v1", isLocked = false))
+        assertEquals(setOf("other-dir"), notesTreePrefs.load("srv-other", null, "v1", isLocked = false).expandedFolderPaths)
+
+        // Full sign-out (loggedOutServerId == null) wipes all remaining servers' persisted tree prefs.
+        PocketAgentApplication.wipeAllNativeStoresOnLogout(
+            attentionInboxStore = AttentionInboxStore(
+                service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                initialLocked = false,
+            ),
+            diffViewerStoreRegistry = DiffViewerStoreRegistry(
+                service = SessionDiffApiClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                initialLocked = false,
+            ),
+            fastPathRouter = FastPathRouter(
+                preferenceStore = InMemoryFastPathPreferenceStore(),
+                initialLocked = false,
+            ),
+            nativeHomeStore = NativeHomeStore(
+                service = NativeFleetClient(transport = noopHeadless, cookieHeaderProvider = noCookies),
+                initialLocked = false,
+            ),
+            nativeChatStore = NativeChatStore(
+                service = NativeChatClient(
+                    transport = noopHeadless,
+                    webSocketFactory = noopStructuredWs,
+                    cookieHeaderProvider = noCookies,
+                ),
+                initialLocked = false,
+            ),
+            nativeTerminalStore = NativeTerminalStore(
+                service = NativeTerminalClient(
+                    transport = noopHeadless,
+                    webSocketFactory = noopTerminalWs,
+                    cookieHeaderProvider = noCookies,
+                ),
+                initialLocked = false,
+            ),
+            nativeBrowserStore = browserStore,
+            nativeGlobalSearchStore = globalSearchStore,
+            nativeNotesStore = notesStore,
+            nativeNotesTreePreferences = notesTreePrefs,
+            loggedOutServerId = null,
+            nativeStudyDeckStore = studyStore,
+            nativeNoteEditorStore = noteEditorStore,
+            nativeAnnotationsStore = annotationsStore,
+            pdfAnnotationStoreRegistry = pdfAnnotationStoreRegistry,
+            nativeImportTriageStore = importTriageStore,
+            nativeDocWorkspacesStore = docWorkspacesStore,
+            nativeFileBrowserStore = NativeFileBrowserStore(
+                service = NativeFileBrowserClient(transport = noopHttp, cookieHeaderProvider = noCookies),
+                initialLocked = false,
+            ),
+            nativeCiLogStore = NativeCiLogStore(service = opsService, initialLocked = false),
+            nativeOpsConsoleStore = NativeOpsConsoleStore(service = opsService, initialLocked = false),
+            nativeDeviceApprovalStore = deviceApprovalStore,
+            nativeFleetAdminStore = fleetAdminStore,
+            nativeSessionLauncherStore = launcherStore,
+            nativeMissionControlStore = missionControlStore,
+            nativeUsageStore = usageStore,
+            workspaceInspectorRegistry = workspaceInspectorRegistry,
+            nativeWorktreeManagerStore = worktreeStore,
+            onDeviceSummaryManager = null,
+        )
+        assertEquals(0, notesTreePrefs.persistedVaultCount)
 
         assertFalse(studyStore.currentState.isAuthenticated)
         assertTrue(studyStore.currentState.cards.isEmpty())

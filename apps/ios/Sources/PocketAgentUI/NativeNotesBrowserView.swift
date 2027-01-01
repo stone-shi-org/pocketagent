@@ -27,7 +27,12 @@ public struct NativeNotesBrowserView: View {
     public let hostID: String?
     public let initialNotePath: String?
     public let isEmbeddedInWideFrame: Bool
+    public let isManagedByTabPool: Bool
+    public let initialScrollState: MacTabScrollState?
+    public let treePreferences: NativeNotesTreePreferences
     public let toggleTreeToken: Int
+    public let onActiveNotePathChanged: ((String?) -> Void)?
+    public let onShowsSidebarChanged: ((Bool) -> Void)?
     public let onOpenFullWebView: (String) -> Void
     public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
     public let onOpenImportTriage: ((String, String, String?) -> Void)?
@@ -38,6 +43,8 @@ public struct NativeNotesBrowserView: View {
     @State private var expandedFolderPaths: Set<String> = []
     @State private var showTreeSidebarOnWide: Bool = true
     @State private var showingReaderInSinglePane: Bool = false
+    @State private var lastLoadedOpenNoteNonce: UInt64 = 0
+    @State private var lastObservedActiveDocPath: String?
     @State private var pendingOpenFilePath: String?
     @State private var showingDiscardExternalDraftAlert: Bool = false
 
@@ -52,7 +59,12 @@ public struct NativeNotesBrowserView: View {
         hostID: String? = nil,
         initialNotePath: String? = nil,
         isEmbeddedInWideFrame: Bool = false,
+        isManagedByTabPool: Bool = false,
+        initialScrollState: MacTabScrollState? = nil,
+        treePreferences: NativeNotesTreePreferences = .shared,
         toggleTreeToken: Int = 0,
+        onActiveNotePathChanged: ((String?) -> Void)? = nil,
+        onShowsSidebarChanged: ((Bool) -> Void)? = nil,
         onOpenFullWebView: @escaping (String) -> Void,
         onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void,
         onOpenImportTriage: ((String, String, String?) -> Void)? = nil,
@@ -70,7 +82,13 @@ public struct NativeNotesBrowserView: View {
         self.hostID = hostID
         self.initialNotePath = initialNotePath
         self.isEmbeddedInWideFrame = isEmbeddedInWideFrame
+        self.isManagedByTabPool = isManagedByTabPool
+        self.initialScrollState = initialScrollState
+        self.treePreferences = treePreferences
         self.toggleTreeToken = toggleTreeToken
+        self.onActiveNotePathChanged = onActiveNotePathChanged
+        self.onShowsSidebarChanged = onShowsSidebarChanged
+        _showTreeSidebarOnWide = State(initialValue: initialScrollState?.showsNotesSidebar ?? true)
         self.onOpenFullWebView = onOpenFullWebView
         self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onOpenImportTriage = onOpenImportTriage
@@ -127,7 +145,7 @@ public struct NativeNotesBrowserView: View {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                     withAnimation(.easeInOut(duration: 0.18)) {
                         if horizontalSizeClass == .regular {
-                            showTreeSidebarOnWide.toggle()
+                            setShowTreeSidebar(!showTreeSidebarOnWide, persist: true)
                         }
                         if showingReaderInSinglePane {
                             showingReaderInSinglePane = false
@@ -175,7 +193,7 @@ public struct NativeNotesBrowserView: View {
         .onChange(of: toggleTreeToken) { _, _ in
             withAnimation(.easeInOut(duration: 0.18)) {
                 if horizontalSizeClass == .regular {
-                    showTreeSidebarOnWide.toggle()
+                    setShowTreeSidebar(!showTreeSidebarOnWide, persist: true)
                 }
                 if showingReaderInSinglePane {
                     showingReaderInSinglePane = false
@@ -185,20 +203,22 @@ public struct NativeNotesBrowserView: View {
             }
         }
         .accessibilityIdentifier("nativeNotes.browserView")
-        .task(id: "\(ObjectIdentifier(notesStore)):\(profile.id.uuidString):\(hostID ?? "local"):\(vaultID):\(initialNotePath ?? ""):\(notesStore.openNoteRequestNonce)") {
-            guard !appLock.isLocked else { return }
-            editorStore.handleVaultScopeChanged(vaultID: vaultID, hostID: hostID)
-            await notesStore.openVault(
-                profile: profile,
-                vaultID: vaultID,
-                vaultName: vaultName,
-                hostID: hostID,
-                initialNotePath: initialNotePath,
-                isOnline: networkObserver.isOnline
-            )
-            autoExpandTopFolders()
-            if initialNotePath != nil {
-                showingReaderInSinglePane = true
+        .task(id: "\(ObjectIdentifier(notesStore)):\(profile.id.uuidString):\(hostID ?? "local"):\(vaultID):\(initialNotePath ?? ""):\(notesStore.openNoteRequestNonce):\(appLock.isLocked)") {
+            await handleVaultAppear()
+        }
+        .onChange(of: notesStore.activeDocument?.path) { _, newPath in
+            guard !appLock.isLocked,
+                  let newPath,
+                  !newPath.isEmpty,
+                  let doc = notesStore.activeDocument,
+                  doc.vaultID == vaultID,
+                  doc.hostID == hostID else {
+                return
+            }
+            persistLastOpenedNote(newPath)
+            if newPath != lastObservedActiveDocPath {
+                lastObservedActiveDocPath = newPath
+                expandAncestors(of: newPath, persist: true)
             }
         }
         .onChange(of: notesStore.searchQuery) { _, _ in
@@ -206,10 +226,11 @@ public struct NativeNotesBrowserView: View {
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
-                showingReaderInSinglePane = false
-                pendingOpenFilePath = nil
-                showingDiscardExternalDraftAlert = false
+                clearTransientBrowserState()
             }
+        }
+        .onChange(of: profile.id) { _, _ in
+            clearTransientBrowserState()
         }
         .alert(
             "Discard Unsaved Edits?",
@@ -396,7 +417,7 @@ public struct NativeNotesBrowserView: View {
                 onTapTag: { tag in
                     notesStore.searchQuery = "#\(tag)"
                     showingReaderInSinglePane = false
-                    showTreeSidebarOnWide = true
+                    setShowTreeSidebar(true, persist: true)
                 },
                 onAskVaultAI: onAskVaultAI
             )
@@ -640,6 +661,13 @@ public struct NativeNotesBrowserView: View {
                                 expandedFolderPaths.insert(node.path)
                             }
                         }
+                        treePreferences.setExpandedFolderPaths(
+                            expandedFolderPaths,
+                            serverID: profile.id,
+                            hostID: hostID,
+                            vaultID: vaultID,
+                            isLocked: appLock.isLocked
+                        )
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -661,6 +689,7 @@ public struct NativeNotesBrowserView: View {
                         .padding(.leading, CGFloat(depth) * 14 + 8)
                         .padding(.trailing, 8)
                         .padding(.vertical, 7)
+                        .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -709,7 +738,7 @@ public struct NativeNotesBrowserView: View {
                 .padding(.leading, CGFloat(depth) * 14 + 22)
                 .padding(.trailing, 10)
                 .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .background(
                     isSelected ? PocketTheme.accent : Color.clear,
                     in: RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -746,6 +775,8 @@ public struct NativeNotesBrowserView: View {
             return
         }
         showingReaderInSinglePane = true
+        expandAncestors(of: path, persist: true)
+        lastObservedActiveDocPath = path
         Task {
             await notesStore.openNote(
                 profile: profile,
@@ -756,10 +787,161 @@ public struct NativeNotesBrowserView: View {
         }
     }
 
-    private func autoExpandTopFolders() {
-        for node in notesStore.treeNodes.prefix(4) where node.isDir {
-            expandedFolderPaths.insert(node.path)
+    @MainActor
+    private func handleVaultAppear() async {
+        guard !appLock.isLocked,
+              AppLockPolicy.allowsNativeNotesPresentation(isLocked: appLock.isLocked) else {
+            clearTransientBrowserState()
+            return
         }
+        editorStore.handleVaultScopeChanged(vaultID: vaultID, hostID: hostID)
+
+        let savedPrefs = treePreferences.load(
+            serverID: profile.id,
+            hostID: hostID,
+            vaultID: vaultID,
+            isLocked: appLock.isLocked
+        )
+        expandedFolderPaths = savedPrefs.expandedFolderPaths
+
+        let resolvedSidebarVisible = initialScrollState?.showsNotesSidebar
+            ?? savedPrefs.showsTreeSidebar
+            ?? true
+        setShowTreeSidebar(resolvedSidebarVisible, persist: false)
+
+        let explicitTargetNotePath: String? = isManagedByTabPool
+            ? (initialScrollState?.activeNotePath ?? initialNotePath)
+            : initialNotePath
+
+        let alreadyLoadedSameVault = isManagedByTabPool
+            && notesStore.activeVault?.vaultID == vaultID
+            && notesStore.activeVault?.hostID == hostID
+            && !notesStore.entries.isEmpty
+            && lastLoadedOpenNoteNonce == notesStore.openNoteRequestNonce
+            && (explicitTargetNotePath == nil || notesStore.activeDocument?.path == explicitTargetNotePath)
+        if alreadyLoadedSameVault {
+            if let activePath = notesStore.activeDocument?.path {
+                lastObservedActiveDocPath = activePath
+                onActiveNotePathChanged?(activePath)
+            }
+            return
+        }
+
+        lastLoadedOpenNoteNonce = notesStore.openNoteRequestNonce
+        await notesStore.openVault(
+            profile: profile,
+            vaultID: vaultID,
+            vaultName: vaultName,
+            hostID: hostID,
+            initialNotePath: explicitTargetNotePath,
+            isOnline: networkObserver.isOnline
+        )
+        guard !appLock.isLocked else {
+            clearTransientBrowserState()
+            return
+        }
+
+        let resolution = NativeNotesInitialNoteResolver.resolve(
+            explicitInitialNotePath: explicitTargetNotePath,
+            tabActiveNotePath: nil,
+            persistedLastOpenedNotePath: savedPrefs.lastOpenedNotePath,
+            entries: notesStore.entries,
+            isOfflineMode: notesStore.isOfflineMode,
+            isTreeTruncated: notesStore.isTreeTruncated,
+            hasTreeError: notesStore.errorMessage != nil
+        )
+        switch resolution {
+        case .openExplicit(let path):
+            expandAncestors(of: path, persist: true)
+            lastObservedActiveDocPath = path
+            showingReaderInSinglePane = true
+            if let activeDoc = notesStore.activeDocument,
+               activeDoc.vaultID == vaultID,
+               activeDoc.hostID == hostID {
+                persistLastOpenedNote(activeDoc.path)
+            }
+        case .reopenRemembered(let path):
+            expandAncestors(of: path, persist: true)
+            lastObservedActiveDocPath = path
+            if notesStore.activeDocument?.path != path {
+                await notesStore.openNote(
+                    profile: profile,
+                    path: path,
+                    pushHistory: false,
+                    isOnline: networkObserver.isOnline
+                )
+            }
+            guard !appLock.isLocked else {
+                clearTransientBrowserState()
+                return
+            }
+            if let activeDoc = notesStore.activeDocument,
+               activeDoc.vaultID == vaultID,
+               activeDoc.hostID == hostID {
+                showingReaderInSinglePane = true
+                persistLastOpenedNote(activeDoc.path)
+            }
+        case .none(let clearStaleLastNote):
+            if clearStaleLastNote {
+                treePreferences.clearLastOpenedNotePath(
+                    serverID: profile.id,
+                    hostID: hostID,
+                    vaultID: vaultID,
+                    isLocked: appLock.isLocked
+                )
+            }
+        }
+    }
+
+    private func expandAncestors(of path: String, persist: Bool) {
+        let ancestors = NativeNotesTreePathHelper.ancestorFolders(of: path)
+        guard !ancestors.isEmpty else { return }
+        let before = expandedFolderPaths
+        expandedFolderPaths.formUnion(ancestors)
+        if persist && expandedFolderPaths != before {
+            treePreferences.setExpandedFolderPaths(
+                expandedFolderPaths,
+                serverID: profile.id,
+                hostID: hostID,
+                vaultID: vaultID,
+                isLocked: appLock.isLocked
+            )
+        }
+    }
+
+    private func persistLastOpenedNote(_ path: String) {
+        guard !appLock.isLocked else { return }
+        treePreferences.setLastOpenedNotePath(
+            path,
+            serverID: profile.id,
+            hostID: hostID,
+            vaultID: vaultID,
+            isLocked: appLock.isLocked
+        )
+        onActiveNotePathChanged?(path)
+    }
+
+    private func setShowTreeSidebar(_ shown: Bool, persist: Bool) {
+        showTreeSidebarOnWide = shown
+        guard !appLock.isLocked else { return }
+        if persist {
+            treePreferences.setShowsTreeSidebar(
+                shown,
+                serverID: profile.id,
+                hostID: hostID,
+                vaultID: vaultID,
+                isLocked: appLock.isLocked
+            )
+        }
+        onShowsSidebarChanged?(shown)
+    }
+
+    private func clearTransientBrowserState() {
+        expandedFolderPaths.removeAll()
+        lastObservedActiveDocPath = nil
+        showingReaderInSinglePane = false
+        pendingOpenFilePath = nil
+        showingDiscardExternalDraftAlert = false
     }
 
     private func fileIcon(for path: String) -> String {

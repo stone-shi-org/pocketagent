@@ -2376,6 +2376,7 @@ data class NativeNotesUiState(
     val isLoadingTree: Boolean = false,
     val isLoadingNote: Boolean = false,
     val isOfflineMode: Boolean = false,
+    val isTreeTruncated: Boolean = false,
     val conflictBannerMessage: String? = null,
     val statusBannerMessage: String? = null,
     val errorMessage: String? = null,
@@ -2675,6 +2676,7 @@ class NativeNotesBrowserStore(
                     treeNodes = tree,
                     aliasesByPath = snapshot.aliasesByPath,
                     isOfflineMode = false,
+                    isTreeTruncated = snapshot.truncated,
                     isLoadingTree = false,
                 )
             }

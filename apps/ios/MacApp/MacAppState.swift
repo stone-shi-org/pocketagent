@@ -229,6 +229,9 @@ public final class MacAppState: ObservableObject {
     /// independent per-window `activeSurface`, `selectedTarget`, and `warmupState`.
     public let fastPathRouter: FastPathRouter
     public let terminalPreferencesStore: MacTerminalPreferencesStore
+    /// Persisted per-vault Native Notes tree expansion, last-opened note, and sidebar
+    /// visibility store (strictly app-private `UserDefaults`, PA-455).
+    public let notesTreePreferences: NativeNotesTreePreferences = .shared
 
     @Published public private(set) var summarySnapshot: WidgetSummarySnapshot?
     @Published public private(set) var hubHosts: [MacMenuBarHostRow] = []
@@ -897,6 +900,7 @@ public final class MacAppState: ObservableObject {
             lastEntityCacheRefreshAt = nil
             hubHosts = []
             attentionInboxStore.setAuthenticated(false)
+            notesTreePreferences.wipeServer(serverID: profile.id)
         }
         refreshCaptureCounts()
     }
@@ -1016,6 +1020,11 @@ public final class MacAppState: ObservableObject {
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
+            if let profile {
+                notesTreePreferences.wipeServer(serverID: profile.id)
+            } else {
+                notesTreePreferences.wipeAll()
+            }
         }
         guard let profile else { return }
         if authenticated {
@@ -1213,6 +1222,7 @@ public final class MacAppState: ObservableObject {
                 spokenCues.handleServerSwitched()
                 spokenCueEventDetector.reset()
                 offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
+                notesTreePreferences.wipeServer(serverID: id)
                 commandPaletteState.handleServerSwitched(fromServerID: id.uuidString)
                 attentionInboxStore.handleServerSwitched()
                 diagnosticsHealthTracker.remove(for: id)
@@ -1239,6 +1249,9 @@ public final class MacAppState: ObservableObject {
                 await self?.refreshAll()
             }
         } else {
+            if previous.urlString != updated.urlString {
+                notesTreePreferences.wipeServer(serverID: id)
+            }
             syncSharedServerSnapshot()
             reloadWidgets()
             spotlightManager.syncServerProfiles(serverStore.profiles)
@@ -1294,6 +1307,7 @@ public final class MacAppState: ObservableObject {
         spokenCues.handleServerDeleted()
         spokenCueEventDetector.reset()
         offlineNotesStore.handleServerDeleted(profile)
+        notesTreePreferences.wipeServer(serverID: id)
         diagnosticsHealthTracker.remove(for: id)
         commandPaletteState.handleServerDeleted(serverID: id.uuidString)
         attentionInboxStore.handleServerDeleted()
@@ -1312,6 +1326,9 @@ public final class MacAppState: ObservableObject {
             fastPathRouter.handleServerDeleted(remainingEmpty: remaining.isEmpty)
             hubHosts = []
             summarySnapshot = nil
+        }
+        if remaining.isEmpty {
+            notesTreePreferences.wipeAll()
         }
         if widgetSnapshotStore.load()?.profileID == id || remaining.isEmpty {
             widgetSnapshotStore.clear()
@@ -2382,6 +2399,10 @@ extension MacAppState: ServerProfileCleanupHandling {
         spokenCues.handleServerDeleted()
         spokenCueEventDetector.reset()
         offlineNotesStore.handleServerDeleted(profile)
+        notesTreePreferences.wipeServer(serverID: profile.id)
+        if remainingProfiles.isEmpty {
+            notesTreePreferences.wipeAll()
+        }
         diagnosticsHealthTracker.remove(for: profile.id)
         commandPaletteState.handleServerDeleted(serverID: profile.id.uuidString)
         attentionInboxStore.handleServerDeleted()
@@ -2471,6 +2492,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             spokenCues.handleServerSwitched()
             spokenCueEventDetector.reset()
             offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
+            notesTreePreferences.wipeServer(serverID: previous.id)
             commandPaletteState.handleServerSwitched(fromServerID: previous.id.uuidString)
             attentionInboxStore.handleServerSwitched()
             diagnosticsHealthTracker.remove(for: previous.id)

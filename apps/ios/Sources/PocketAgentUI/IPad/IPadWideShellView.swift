@@ -1181,6 +1181,7 @@ public struct IPadWideShellView: View {
             switch target {
             case .notesVault(let vaultID, let hostID, let name, let initialNotePath):
                 let tabID = target.id
+                let savedScroll = tabStore.scrollState(for: tabID)
                 NativeNotesBrowserView(
                     notesStore: tabStore.notesStore(for: tabID),
                     editorStore: noteEditorStore,
@@ -1190,9 +1191,17 @@ public struct IPadWideShellView: View {
                     vaultID: vaultID,
                     vaultName: name,
                     hostID: hostID,
-                    initialNotePath: tabStore.scrollState(for: tabID).activeNotePath ?? initialNotePath,
+                    initialNotePath: initialNotePath,
                     isEmbeddedInWideFrame: true,
+                    isManagedByTabPool: true,
+                    initialScrollState: savedScroll,
                     toggleTreeToken: notesToggleTreeToken,
+                    onActiveNotePathChanged: { updatedPath in
+                        tabStore.updateActiveNotePath(updatedPath, for: tabID)
+                    },
+                    onShowsSidebarChanged: { shown in
+                        tabStore.updateNotesSidebarVisible(shown, for: tabID)
+                    },
                     onOpenFullWebView: { hashRoute in
                         onOpenWebRoute(hashRoute, .notes)
                     },

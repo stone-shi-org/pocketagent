@@ -160,6 +160,7 @@ import com.shifamily.pocketagent.core.NativeNoteEditorClient
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesClient
+import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeSessionLauncherClient
 import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeSessionLauncherStore
@@ -271,6 +272,7 @@ import com.shifamily.pocketagent.download.handleWebDownloadRequest
 import com.shifamily.pocketagent.drop.DropZoneOverlay
 import com.shifamily.pocketagent.drop.NativeDropOverlayState
 import com.shifamily.pocketagent.drop.pocketAgentDropTarget
+import com.shifamily.pocketagent.fastpath.SharedPreferencesNativeNotesTreePreferenceStore
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.meeting.MeetingRecorderCoordinator
 import com.shifamily.pocketagent.meeting.MeetingRecorderScreen
@@ -498,6 +500,11 @@ fun RootShellScreen(
             ),
             offlineCache = offlineNotesCoordinator.cache,
             initialLocked = appLockManager.isLocked,
+        )
+    },
+    nativeNotesTreePreferences: NativeNotesTreePreferences = remember(activity) {
+        NativeNotesTreePreferences(
+            store = SharedPreferencesNativeNotesTreePreferenceStore(activity.applicationContext),
         )
     },
     nativeStudyDeckStore: NativeStudyDeckStore = remember(sessionCookieMirror, offlineNotesCoordinator) {
@@ -2124,6 +2131,8 @@ fun RootShellScreen(
                                 nativeBrowserStore = nativeBrowserStore,
                                 nativeGlobalSearchStore = nativeGlobalSearchStore,
                                 nativeNotesStore = nativeNotesStore,
+                                nativeNotesTreePreferences = nativeNotesTreePreferences,
+                                loggedOutServerId = latestActiveProfile?.id,
                                 nativeStudyDeckStore = nativeStudyDeckStore,
                                 nativeNoteEditorStore = nativeNoteEditorStore,
                                 nativeAnnotationsStore = nativeAnnotationsStore,
@@ -3272,6 +3281,7 @@ fun RootShellScreen(
         nativeBrowserStore,
         nativeGlobalSearchStore,
         nativeNotesStore,
+        nativeNotesTreePreferences,
         nativeStudyDeckStore,
         nativeNoteEditorStore,
         nativeAnnotationsStore,
@@ -3326,6 +3336,7 @@ fun RootShellScreen(
             nativeBrowserStore = nativeBrowserStore,
             nativeGlobalSearchStore = nativeGlobalSearchStore,
             nativeNotesStore = nativeNotesStore,
+            nativeNotesTreePreferences = nativeNotesTreePreferences,
             nativeStudyDeckStore = nativeStudyDeckStore,
             nativeNoteEditorStore = nativeNoteEditorStore,
             nativeAnnotationsStore = nativeAnnotationsStore,
