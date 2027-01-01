@@ -115,6 +115,7 @@ import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.code.FileBrowserToolbarButton
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -380,7 +381,7 @@ fun NativeDiffViewerScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         Surface(
-            color = PocketColors.Elevated,
+            color = LocalPocketColors.current.Elevated,
             modifier = Modifier
                 .fillMaxSize()
                 .then(
@@ -406,20 +407,20 @@ fun NativeDiffViewerScreen(
                         Icon(
                             imageVector = Icons.Rounded.Lock,
                             contentDescription = null,
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(32.dp),
                         )
                         Text(
                             text = "Unlock PocketAgent to review diffs.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                 }
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
                     // Top bar
-                    Surface(color = PocketColors.Background) {
+                    Surface(color = LocalPocketColors.current.Background) {
                         Column {
                             Row(
                                 modifier = Modifier
@@ -453,13 +454,13 @@ fun NativeDiffViewerScreen(
                                             CircularProgressIndicator(
                                                 modifier = Modifier.size(18.dp),
                                                 strokeWidth = 2.dp,
-                                                color = PocketColors.Accent,
+                                                color = LocalPocketColors.current.Accent,
                                             )
                                         } else {
                                             Icon(
                                                 imageVector = Icons.Rounded.Refresh,
                                                 contentDescription = "Refresh diff and artifacts",
-                                                tint = PocketColors.Text,
+                                                tint = LocalPocketColors.current.Text,
                                             )
                                         }
                                     }
@@ -473,7 +474,7 @@ fun NativeDiffViewerScreen(
                                                 text = if (activeTab == DiffViewerTab.DIFF) "Git Diff" else "Artifacts",
                                                 style = MaterialTheme.typography.titleMedium,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = PocketColors.Text,
+                                                color = LocalPocketColors.current.Text,
                                             )
                                             if (colorBadge != null) {
                                                 HostColorBadgePill(
@@ -488,7 +489,7 @@ fun NativeDiffViewerScreen(
                                                 text = displayedCwd,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontFamily = FontFamily.Monospace,
-                                                color = PocketColors.TextDim,
+                                                color = LocalPocketColors.current.TextDim,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.widthIn(max = 220.dp),
@@ -540,7 +541,7 @@ fun NativeDiffViewerScreen(
                                             Icon(
                                                 imageVector = Icons.Rounded.AutoAwesome,
                                                 contentDescription = "Summarize Diff",
-                                                tint = PocketColors.Accent,
+                                                tint = LocalPocketColors.current.Accent,
                                             )
                                         }
                                     }
@@ -557,7 +558,7 @@ fun NativeDiffViewerScreen(
                                             Icon(
                                                 imageVector = Icons.Rounded.QrCode2,
                                                 contentDescription = "Share View as QR",
-                                                tint = PocketColors.Text,
+                                                tint = LocalPocketColors.current.Text,
                                             )
                                         }
                                     }
@@ -569,7 +570,7 @@ fun NativeDiffViewerScreen(
                                             Text(
                                                 text = "Done",
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = PocketColors.Accent,
+                                                color = LocalPocketColors.current.Accent,
                                             )
                                         }
                                     }
@@ -608,7 +609,7 @@ fun NativeDiffViewerScreen(
                                     }
                                 }
                             }
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                         }
                     }
 
@@ -641,8 +642,8 @@ fun NativeDiffViewerScreen(
 
                             askFeedback?.let { fb ->
                                 val (tint, msg) = when (fb) {
-                                    is DiffAskFeedback.Info -> PocketColors.Ok to fb.message
-                                    is DiffAskFeedback.Warning -> PocketColors.Warn to fb.message
+                                    is DiffAskFeedback.Info -> LocalPocketColors.current.Ok to fb.message
+                                    is DiffAskFeedback.Warning -> LocalPocketColors.current.Warn to fb.message
                                 }
                                 Surface(
                                     color = tint.copy(alpha = 0.12f),
@@ -660,7 +661,7 @@ fun NativeDiffViewerScreen(
                                         Text(
                                             text = msg,
                                             style = MaterialTheme.typography.labelMedium,
-                                            color = PocketColors.Text,
+                                            color = LocalPocketColors.current.Text,
                                             modifier = Modifier.weight(1f),
                                         )
                                         IconButton(
@@ -670,7 +671,7 @@ fun NativeDiffViewerScreen(
                                             Icon(
                                                 imageVector = Icons.Rounded.Close,
                                                 contentDescription = "Dismiss message",
-                                                tint = PocketColors.TextDim,
+                                                tint = LocalPocketColors.current.TextDim,
                                                 modifier = Modifier.size(16.dp),
                                             )
                                         }
@@ -692,7 +693,7 @@ fun NativeDiffViewerScreen(
                                     item(key = "error") {
                                         DiffBannerCard(
                                             icon = Icons.Rounded.WarningAmber,
-                                            tint = PocketColors.Danger,
+                                            tint = LocalPocketColors.current.Danger,
                                             message = diffError,
                                             testTag = "diffViewer.errorBanner",
                                         )
@@ -709,13 +710,13 @@ fun NativeDiffViewerScreen(
                                             CircularProgressIndicator(
                                                 modifier = Modifier.size(20.dp),
                                                 strokeWidth = 2.dp,
-                                                color = PocketColors.Accent,
+                                                color = LocalPocketColors.current.Accent,
                                             )
                                             Spacer(modifier = Modifier.width(10.dp))
                                             Text(
                                                 text = "Loading working-tree diff…",
                                                 style = MaterialTheme.typography.bodyMedium,
-                                                color = PocketColors.TextDim,
+                                                color = LocalPocketColors.current.TextDim,
                                             )
                                         }
                                     }
@@ -723,8 +724,8 @@ fun NativeDiffViewerScreen(
                                     item(key = "empty") {
                                         Surface(
                                             shape = RoundedCornerShape(14.dp),
-                                            color = PocketColors.Background,
-                                            border = BorderStroke(1.dp, PocketColors.Border),
+                                            color = LocalPocketColors.current.Background,
+                                            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag("diffViewer.emptyState"),
@@ -739,19 +740,19 @@ fun NativeDiffViewerScreen(
                                                 Icon(
                                                     imageVector = Icons.Rounded.CheckCircle,
                                                     contentDescription = null,
-                                                    tint = PocketColors.Ok,
+                                                    tint = LocalPocketColors.current.Ok,
                                                     modifier = Modifier.size(30.dp),
                                                 )
                                                 Text(
                                                     text = "Working tree is clean",
                                                     style = MaterialTheme.typography.titleSmall,
                                                     fontWeight = FontWeight.SemiBold,
-                                                    color = PocketColors.Text,
+                                                    color = LocalPocketColors.current.Text,
                                                 )
                                                 Text(
                                                     text = "No uncommitted changes in this session's repository.",
                                                     style = MaterialTheme.typography.bodySmall,
-                                                    color = PocketColors.TextDim,
+                                                    color = LocalPocketColors.current.TextDim,
                                                 )
                                             }
                                         }
@@ -774,27 +775,27 @@ fun NativeDiffViewerScreen(
                                                     text = "${displayedDocument.files.size} file${if (displayedDocument.files.size == 1) "" else "s"}",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontWeight = FontWeight.SemiBold,
-                                                    color = PocketColors.Text,
+                                                    color = LocalPocketColors.current.Text,
                                                 )
                                                 Text(
                                                     text = "+${displayedDocument.totalAdditions}",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontFamily = FontFamily.Monospace,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = PocketColors.Ok,
+                                                    color = LocalPocketColors.current.Ok,
                                                 )
                                                 Text(
                                                     text = "-${displayedDocument.totalDeletions}",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontFamily = FontFamily.Monospace,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = PocketColors.Danger,
+                                                    color = LocalPocketColors.current.Danger,
                                                 )
                                             }
                                             Text(
                                                 text = "Tap any line to ask agent",
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = PocketColors.TextDim,
+                                                color = LocalPocketColors.current.TextDim,
                                             )
                                         }
                                     }
@@ -804,7 +805,7 @@ fun NativeDiffViewerScreen(
                                         item(key = "truncation") {
                                             DiffBannerCard(
                                                 icon = Icons.Rounded.ContentCut,
-                                                tint = PocketColors.Warn,
+                                                tint = LocalPocketColors.current.Warn,
                                                 message = truncationReason,
                                                 testTag = "diffViewer.truncationBanner",
                                             )
@@ -867,7 +868,7 @@ fun NativeDiffViewerScreen(
                                                 Text(
                                                     text = "Remaining lines in ${file.newPath} were truncated for display performance.",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = PocketColors.Warn,
+                                                    color = LocalPocketColors.current.Warn,
                                                     modifier = Modifier.padding(horizontal = 8.dp),
                                                 )
                                             }
@@ -925,7 +926,7 @@ private fun DiffNavigationToolbar(
     useSideBySide: Boolean,
     onToggleSideBySide: () -> Unit,
 ) {
-    Surface(color = PocketColors.Background) {
+    Surface(color = LocalPocketColors.current.Background) {
         Column {
             Row(
                 modifier = Modifier
@@ -937,8 +938,8 @@ private fun DiffNavigationToolbar(
                 Box {
                     Surface(
                         shape = CircleShape,
-                        color = PocketColors.Elevated,
-                        border = BorderStroke(0.75.dp, PocketColors.Border),
+                        color = LocalPocketColors.current.Elevated,
+                        border = BorderStroke(0.75.dp, LocalPocketColors.current.Border),
                         modifier = Modifier
                             .clip(CircleShape)
                             .clickable { onToggleFileJumper(true) }
@@ -952,19 +953,19 @@ private fun DiffNavigationToolbar(
                             Icon(
                                 imageVector = Icons.Rounded.Description,
                                 contentDescription = null,
-                                tint = PocketColors.Text,
+                                tint = LocalPocketColors.current.Text,
                                 modifier = Modifier.size(14.dp),
                             )
                             Text(
                                 text = "Files (${files.size})",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Icon(
                                 imageVector = Icons.Rounded.KeyboardArrowDown,
                                 contentDescription = null,
-                                tint = PocketColors.TextDim,
+                                tint = LocalPocketColors.current.TextDim,
                                 modifier = Modifier.size(15.dp),
                             )
                         }
@@ -995,8 +996,8 @@ private fun DiffNavigationToolbar(
                 if (hunkCount > 0) {
                     Surface(
                         shape = CircleShape,
-                        color = PocketColors.Elevated,
-                        border = BorderStroke(0.75.dp, PocketColors.Border),
+                        color = LocalPocketColors.current.Elevated,
+                        border = BorderStroke(0.75.dp, LocalPocketColors.current.Border),
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1011,7 +1012,7 @@ private fun DiffNavigationToolbar(
                                 Icon(
                                     imageVector = Icons.Rounded.KeyboardArrowUp,
                                     contentDescription = "Previous hunk",
-                                    tint = PocketColors.Text,
+                                    tint = LocalPocketColors.current.Text,
                                     modifier = Modifier.size(16.dp),
                                 )
                             }
@@ -1020,7 +1021,7 @@ private fun DiffNavigationToolbar(
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                                 modifier = Modifier.padding(horizontal = 4.dp),
                             )
                             IconButton(
@@ -1032,7 +1033,7 @@ private fun DiffNavigationToolbar(
                                 Icon(
                                     imageVector = Icons.Rounded.KeyboardArrowDown,
                                     contentDescription = "Next hunk",
-                                    tint = PocketColors.Text,
+                                    tint = LocalPocketColors.current.Text,
                                     modifier = Modifier.size(16.dp),
                                 )
                             }
@@ -1045,10 +1046,10 @@ private fun DiffNavigationToolbar(
                 if (canUseSideBySide) {
                     Surface(
                         shape = CircleShape,
-                        color = if (useSideBySide) PocketColors.Accent else PocketColors.Elevated,
+                        color = if (useSideBySide) LocalPocketColors.current.Accent else LocalPocketColors.current.Elevated,
                         border = BorderStroke(
                             0.75.dp,
-                            if (useSideBySide) PocketColors.Accent else PocketColors.Border,
+                            if (useSideBySide) LocalPocketColors.current.Accent else LocalPocketColors.current.Border,
                         ),
                         modifier = Modifier
                             .clip(CircleShape)
@@ -1070,20 +1071,20 @@ private fun DiffNavigationToolbar(
                             Icon(
                                 imageVector = if (useSideBySide) Icons.Rounded.ViewColumn else Icons.Rounded.ViewStream,
                                 contentDescription = null,
-                                tint = if (useSideBySide) Color.White else PocketColors.Text,
+                                tint = if (useSideBySide) Color.White else LocalPocketColors.current.Text,
                                 modifier = Modifier.size(14.dp),
                             )
                             Text(
                                 text = if (useSideBySide) "Split" else "Unified",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (useSideBySide) Color.White else PocketColors.Text,
+                                color = if (useSideBySide) Color.White else LocalPocketColors.current.Text,
                             )
                         }
                     }
                 }
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         }
     }
 }
@@ -1096,8 +1097,8 @@ private fun DiffFileHeaderCard(
     val badgeColor = badgeColorFor(file.kind)
     Surface(
         shape = RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diffViewer.file.${file.newPath}"),
@@ -1105,7 +1106,7 @@ private fun DiffFileHeaderCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(PocketColors.Elevated)
+                .background(LocalPocketColors.current.Elevated)
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1125,7 +1126,7 @@ private fun DiffFileHeaderCard(
                 style = MaterialTheme.typography.labelMedium,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -1138,7 +1139,7 @@ private fun DiffFileHeaderCard(
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            color = PocketColors.Ok,
+                            color = LocalPocketColors.current.Ok,
                         )
                     }
                     if (file.deletions > 0) {
@@ -1147,7 +1148,7 @@ private fun DiffFileHeaderCard(
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            color = PocketColors.Danger,
+                            color = LocalPocketColors.current.Danger,
                         )
                     }
                 }
@@ -1163,7 +1164,7 @@ private fun DiffFileHeaderCard(
                     Icon(
                         imageVector = Icons.Rounded.FolderOpen,
                         contentDescription = "Open full file",
-                        tint = PocketColors.Accent,
+                        tint = LocalPocketColors.current.Accent,
                         modifier = Modifier.size(16.dp),
                     )
                 }
@@ -1176,8 +1177,8 @@ private fun DiffFileHeaderCard(
 private fun DiffFileEmptyBodyCard(file: GitDiffFile) {
     Surface(
         shape = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
@@ -1193,13 +1194,13 @@ private fun DiffFileEmptyBodyCard(file: GitDiffFile) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(16.dp),
             )
             Text(
                 text = msg,
                 style = MaterialTheme.typography.bodySmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
         }
     }
@@ -1217,8 +1218,8 @@ private fun DiffHunkCard(
 ) {
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("diffViewer.hunk.${hunk.id}"),
@@ -1229,10 +1230,10 @@ private fun DiffHunkCard(
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.Accent,
+                color = LocalPocketColors.current.Accent,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(PocketColors.Accent.copy(alpha = 0.08f))
+                    .background(LocalPocketColors.current.Accent.copy(alpha = 0.08f))
                     .padding(horizontal = 10.dp, vertical = 5.dp),
             )
 
@@ -1258,7 +1259,7 @@ private fun DiffHunkCard(
                                 modifier = Modifier
                                     .width(1.dp)
                                     .height(22.dp)
-                                    .background(PocketColors.Border),
+                                    .background(LocalPocketColors.current.Border),
                             )
                             SideBySideCell(
                                 line = rightLine,
@@ -1286,7 +1287,7 @@ private fun DiffHunkCard(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(
-                                    if (isSelected) PocketColors.Accent.copy(alpha = 0.14f) else lineBgColorFor(line.kind),
+                                    if (isSelected) LocalPocketColors.current.Accent.copy(alpha = 0.14f) else lineBgColorFor(line.kind),
                                 )
                                 .clickable { onSelectLine(line) }
                                 .horizontalScroll(hScroll)
@@ -1320,7 +1321,7 @@ private fun DiffHunkCard(
                                 text = line.text.ifEmpty { " " },
                                 fontSize = 12.sp,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 softWrap = false,
                             )
                         }
@@ -1347,8 +1348,8 @@ private fun SideBySideCell(
     modifier: Modifier = Modifier,
 ) {
     val bg = when {
-        line == null -> PocketColors.Elevated.copy(alpha = 0.65f)
-        isSelected -> PocketColors.Accent.copy(alpha = 0.14f)
+        line == null -> LocalPocketColors.current.Elevated.copy(alpha = 0.65f)
+        isSelected -> LocalPocketColors.current.Accent.copy(alpha = 0.14f)
         else -> lineBgColorFor(line.kind)
     }
     Row(
@@ -1362,7 +1363,7 @@ private fun SideBySideCell(
             text = (line?.anchorLineNumber?.toString().orEmpty()).padStart(4, ' '),
             fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
-            color = line?.let { gutterColorFor(it.kind) } ?: PocketColors.TextDim,
+            color = line?.let { gutterColorFor(it.kind) } ?: LocalPocketColors.current.TextDim,
             modifier = Modifier.width(32.dp),
         )
         Text(
@@ -1370,14 +1371,14 @@ private fun SideBySideCell(
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Bold,
-            color = line?.let { gutterColorFor(it.kind) } ?: PocketColors.TextDim,
+            color = line?.let { gutterColorFor(it.kind) } ?: LocalPocketColors.current.TextDim,
             modifier = Modifier.width(12.dp),
         )
         Text(
             text = line?.text.orEmpty(),
             fontSize = 11.5.sp,
             fontFamily = FontFamily.Monospace,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
@@ -1395,7 +1396,7 @@ private fun AskAgentLineActionBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(PocketColors.Accent.copy(alpha = 0.08f))
+            .background(LocalPocketColors.current.Accent.copy(alpha = 0.08f))
             .padding(horizontal = 10.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1403,7 +1404,7 @@ private fun AskAgentLineActionBar(
         Button(
             onClick = onAskAgent,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+            colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent),
             modifier = Modifier.testTag("diffViewer.askAgentButton"),
         ) {
             Icon(
@@ -1423,7 +1424,7 @@ private fun AskAgentLineActionBar(
         OutlinedButton(
             onClick = onCopyLine,
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-            border = BorderStroke(1.dp, PocketColors.Border),
+            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             modifier = Modifier.testTag("diffViewer.copyLineButton"),
         ) {
             Icon(
@@ -1455,7 +1456,7 @@ private fun ArtifactsTabContent(
             item(key = "art_err") {
                 DiffBannerCard(
                     icon = Icons.Rounded.WarningAmber,
-                    tint = PocketColors.Danger,
+                    tint = LocalPocketColors.current.Danger,
                     message = errorMessage,
                     testTag = "diffViewer.artifactsErrorBanner",
                 )
@@ -1473,18 +1474,18 @@ private fun ArtifactsTabContent(
                     CircularProgressIndicator(
                         modifier = Modifier.size(20.dp),
                         strokeWidth = 2.dp,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                     Spacer(modifier = Modifier.width(10.dp))
-                    Text("Loading artifacts…", style = MaterialTheme.typography.bodyMedium, color = PocketColors.TextDim)
+                    Text("Loading artifacts…", style = MaterialTheme.typography.bodyMedium, color = LocalPocketColors.current.TextDim)
                 }
             }
         } else if (artifacts.isEmpty()) {
             item(key = "art_empty") {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = PocketColors.Background,
-                    border = BorderStroke(1.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Background,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -1497,14 +1498,14 @@ private fun ArtifactsTabContent(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
                             contentDescription = null,
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(28.dp),
                         )
                         Text(
                             text = if (artifactsSupported) "No artifacts yet" else "Artifacts unavailable for this session",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -1513,8 +1514,8 @@ private fun ArtifactsTabContent(
             items(artifacts, key = { it.id }) { item ->
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = PocketColors.Background,
-                    border = BorderStroke(1.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Background,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
@@ -1531,7 +1532,7 @@ private fun ArtifactsTabContent(
                         Icon(
                             imageVector = Icons.Rounded.Description,
                             contentDescription = null,
-                            tint = PocketColors.Accent,
+                            tint = LocalPocketColors.current.Accent,
                             modifier = Modifier.size(22.dp),
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -1543,7 +1544,7 @@ private fun ArtifactsTabContent(
                                     text = item.displayName,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1551,9 +1552,9 @@ private fun ArtifactsTabContent(
                                     Text(
                                         text = "scratch",
                                         fontSize = 10.sp,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                         modifier = Modifier
-                                            .background(PocketColors.Elevated, CircleShape)
+                                            .background(LocalPocketColors.current.Elevated, CircleShape)
                                             .padding(horizontal = 6.dp, vertical = 1.dp),
                                     )
                                 }
@@ -1561,13 +1562,13 @@ private fun ArtifactsTabContent(
                             Text(
                                 text = "${item.kind} · ${formatArtifactSize(item.safeSize)}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                             item.summary?.takeIf { it.isNotBlank() }?.let { summary ->
                                 Text(
                                     text = summary,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1577,7 +1578,7 @@ private fun ArtifactsTabContent(
                             text = "Open",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                         )
                     }
                 }
@@ -1615,30 +1616,42 @@ private fun DiffBannerCard(
             Text(
                 text = message,
                 style = MaterialTheme.typography.bodySmall,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
             )
         }
     }
 }
 
-private fun badgeColorFor(kind: GitDiffFileChangeKind): Color = when (kind) {
-    GitDiffFileChangeKind.ADDED -> PocketColors.Ok
-    GitDiffFileChangeKind.DELETED -> PocketColors.Danger
-    GitDiffFileChangeKind.RENAMED, GitDiffFileChangeKind.COPIED -> PocketColors.Accent
-    GitDiffFileChangeKind.BINARY, GitDiffFileChangeKind.UNTRACKED -> PocketColors.Warn
-    GitDiffFileChangeKind.MODIFIED -> PocketColors.Accent
+@Composable
+private fun badgeColorFor(kind: GitDiffFileChangeKind): Color {
+    val colors = LocalPocketColors.current
+    return when (kind) {
+        GitDiffFileChangeKind.ADDED -> colors.Ok
+        GitDiffFileChangeKind.DELETED -> colors.Danger
+        GitDiffFileChangeKind.RENAMED, GitDiffFileChangeKind.COPIED -> colors.Accent
+        GitDiffFileChangeKind.BINARY, GitDiffFileChangeKind.UNTRACKED -> colors.Warn
+        GitDiffFileChangeKind.MODIFIED -> colors.Accent
+    }
 }
 
-private fun lineBgColorFor(kind: GitDiffLineKind): Color = when (kind) {
-    GitDiffLineKind.ADDITION -> PocketColors.Ok.copy(alpha = 0.12f)
-    GitDiffLineKind.DELETION -> PocketColors.Danger.copy(alpha = 0.12f)
-    GitDiffLineKind.CONTEXT, GitDiffLineKind.NO_NEWLINE -> Color.Transparent
+@Composable
+private fun lineBgColorFor(kind: GitDiffLineKind): Color {
+    val colors = LocalPocketColors.current
+    return when (kind) {
+        GitDiffLineKind.ADDITION -> colors.Ok.copy(alpha = if (colors.isDark) 0.18f else 0.12f)
+        GitDiffLineKind.DELETION -> colors.Danger.copy(alpha = if (colors.isDark) 0.18f else 0.12f)
+        GitDiffLineKind.CONTEXT, GitDiffLineKind.NO_NEWLINE -> Color.Transparent
+    }
 }
 
-private fun gutterColorFor(kind: GitDiffLineKind): Color = when (kind) {
-    GitDiffLineKind.ADDITION -> PocketColors.Ok
-    GitDiffLineKind.DELETION -> PocketColors.Danger
-    GitDiffLineKind.CONTEXT, GitDiffLineKind.NO_NEWLINE -> PocketColors.TextDim
+@Composable
+private fun gutterColorFor(kind: GitDiffLineKind): Color {
+    val colors = LocalPocketColors.current
+    return when (kind) {
+        GitDiffLineKind.ADDITION -> colors.Ok
+        GitDiffLineKind.DELETION -> colors.Danger
+        GitDiffLineKind.CONTEXT, GitDiffLineKind.NO_NEWLINE -> colors.TextDim
+    }
 }
 
 private fun formatArtifactSize(bytes: Int): String = when {

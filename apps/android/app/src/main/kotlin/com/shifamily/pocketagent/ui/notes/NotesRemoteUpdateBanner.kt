@@ -37,6 +37,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.shifamily.pocketagent.core.NativeRemoteNoteUpdateNotice
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 
 /**
  * Non-destructive Quick Editor banner displayed when Vault SSE detects a remote edit
@@ -54,7 +55,7 @@ fun NotesRemoteUpdateBanner(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(PocketColors.Warn.copy(alpha = 0.14f))
+            .background(LocalPocketColors.current.Warn.copy(alpha = 0.14f))
             .padding(horizontal = 12.dp, vertical = 8.dp)
             .testTag("noteEditor.remoteUpdateBanner"),
         verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -66,18 +67,18 @@ fun NotesRemoteUpdateBanner(
             Icon(
                 imageVector = Icons.Rounded.Sync,
                 contentDescription = null,
-                tint = PocketColors.Warn,
+                tint = LocalPocketColors.current.Warn,
                 modifier = Modifier.size(18.dp),
             )
             Text(
                 text = "Updated remotely by ${notice.actorLabel} — Reload or Compare",
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
                 modifier = Modifier.weight(1f),
             )
             IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
-                Icon(Icons.Rounded.Close, contentDescription = "Dismiss remote notice", tint = PocketColors.TextDim, modifier = Modifier.size(18.dp))
+                Icon(Icons.Rounded.Close, contentDescription = "Dismiss remote notice", tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(18.dp))
             }
         }
         Row(
@@ -98,7 +99,7 @@ fun NotesRemoteUpdateBanner(
                 onClick = onCompare,
                 enabled = !isLoadingCompare,
                 shape = RoundedCornerShape(8.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Warn, contentColor = Color.White),
+                colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Warn, contentColor = Color.White),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("noteEditor.remoteCompareButton"),
@@ -136,13 +137,13 @@ fun NotesRemoteCompareDialog(
                 Text(
                     text = "Edited remotely by ${notice.actorLabel}. Reload the server copy or explicitly overwrite it with your draft.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
-                Text("Your Local Draft", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = PocketColors.Accent)
+                Text("Your Local Draft", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = LocalPocketColors.current.Accent)
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = PocketColors.Elevated,
-                    border = BorderStroke(1.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Elevated,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     SelectionContainer {
@@ -153,11 +154,11 @@ fun NotesRemoteCompareDialog(
                         )
                     }
                 }
-                Text("Latest Server Version (${notice.actorLabel})", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = PocketColors.Warn)
+                Text("Latest Server Version (${notice.actorLabel})", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = LocalPocketColors.current.Warn)
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = PocketColors.Elevated,
-                    border = BorderStroke(1.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Elevated,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     SelectionContainer {
@@ -183,7 +184,7 @@ fun NotesRemoteCompareDialog(
                     Button(
                         onClick = { onOverwriteWithMine(notice.version) },
                         enabled = !isBusy,
-                        colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Danger),
+                        colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Danger),
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text("Keep Mine", color = Color.White)

@@ -136,6 +136,8 @@ import com.shifamily.pocketagent.core.OriginGuard
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
+import com.shifamily.pocketagent.ui.theme.PocketColorPalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.max
@@ -399,7 +401,7 @@ fun ChatTranscriptList(
         when {
             uiState.isLoadingHistory && uiState.timeline.isEmpty() -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = PocketColors.Accent, strokeWidth = 2.5.dp)
+                    CircularProgressIndicator(color = LocalPocketColors.current.Accent, strokeWidth = 2.5.dp)
                 }
             }
 
@@ -413,7 +415,7 @@ fun ChatTranscriptList(
                     Text(
                         text = "No messages yet. Type a prompt below or open Full View.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         textAlign = TextAlign.Center,
                     )
                 }
@@ -565,8 +567,8 @@ fun ChatTranscriptList(
         ) {
             Surface(
                 shape = RoundedCornerShape(24.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                 shadowElevation = 4.dp,
                 modifier = Modifier
                     .heightIn(min = 48.dp)
@@ -587,14 +589,14 @@ fun ChatTranscriptList(
                     Icon(
                         imageVector = Icons.Rounded.ArrowDownward,
                         contentDescription = null,
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
                         text = "Latest",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Medium,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -692,7 +694,7 @@ private fun StickyPinnedPromptsOverlay(
     val pushPx = with(density) { overlay.pushOffset.dp.roundToPx() }
 
     Surface(
-        color = PocketColors.Background.copy(alpha = 0.92f),
+        color = LocalPocketColors.current.Background.copy(alpha = 0.92f),
         shadowElevation = 2.dp,
         modifier = modifier
             .fillMaxWidth()
@@ -718,8 +720,8 @@ private fun StickyPinnedPromptsOverlay(
                         val summary = header.display.singleLineSummary.ifBlank { "Prompt" }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = PocketColors.Elevated.copy(alpha = 0.95f),
-                            border = BorderStroke(1.dp, PocketColors.Border),
+                            color = LocalPocketColors.current.Elevated.copy(alpha = 0.95f),
+                            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(min = 48.dp)
@@ -739,7 +741,7 @@ private fun StickyPinnedPromptsOverlay(
                                     text = summary,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Medium,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
@@ -747,7 +749,7 @@ private fun StickyPinnedPromptsOverlay(
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowDownward,
                                     contentDescription = null,
-                                    tint = PocketColors.TextDim,
+                                    tint = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.size(15.dp),
                                 )
                             }
@@ -755,7 +757,7 @@ private fun StickyPinnedPromptsOverlay(
                     }
                 }
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         }
     }
 }
@@ -773,8 +775,8 @@ private fun HighlightableRowFrame(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .background(PocketColors.Accent.copy(alpha = 0.10f))
-            .border(1.5.dp, PocketColors.Accent.copy(alpha = 0.60f), RoundedCornerShape(12.dp))
+            .background(LocalPocketColors.current.Accent.copy(alpha = 0.10f))
+            .border(1.5.dp, LocalPocketColors.current.Accent.copy(alpha = 0.60f), RoundedCornerShape(12.dp))
             .padding(6.dp)
             .testTag("fastpath.chat.highlightedItem"),
     ) {
@@ -807,8 +809,8 @@ private fun ChatUserPromptBubble(
     ) {
         Surface(
             shape = RoundedCornerShape(16.dp, 16.dp, 6.dp, 16.dp),
-            color = PocketColors.Elevated,
-            border = BorderStroke(1.dp, PocketColors.Border),
+            color = LocalPocketColors.current.Elevated,
+            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             modifier = Modifier
                 .widthIn(max = 560.dp)
                 .testTag("fastpath.chat.userMessage"),
@@ -829,7 +831,7 @@ private fun ChatUserPromptBubble(
                                 bodyText
                             },
                             style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.5.sp, lineHeight = 21.sp),
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             maxLines = if (isCollapsible && !isExpanded) 3 else Int.MAX_VALUE,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(top = 2.dp),
@@ -854,7 +856,7 @@ private fun ChatUserPromptBubble(
                         Icon(
                             imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                             contentDescription = "Copy prompt",
-                            tint = if (copied) PocketColors.Ok else PocketColors.TextDim,
+                            tint = if (copied) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(16.dp),
                         )
                     }
@@ -900,7 +902,7 @@ private fun ChatUserPromptBubble(
                             text = if (isExpanded) "Show less" else "Show more",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                 }
@@ -916,8 +918,8 @@ private fun PromptMetaChip(
 ) {
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -927,13 +929,13 @@ private fun PromptMetaChip(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(13.dp),
             )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = 180.dp),
@@ -1082,7 +1084,7 @@ private fun ChatTranscriptBodyRowView(
                         Text(
                             text = label,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (item.stats.isError) PocketColors.Danger else PocketColors.TextDim,
+                            color = if (item.stats.isError) LocalPocketColors.current.Danger else LocalPocketColors.current.TextDim,
                             modifier = Modifier.padding(horizontal = 4.dp),
                         )
                     }
@@ -1113,7 +1115,7 @@ private fun AssistantMessageRow(
             parseObsidianInline = false,
         ).blocks
     }
-    val baseColor = if (item.isInterim) PocketColors.TextDim else PocketColors.Text
+    val baseColor = if (item.isInterim) LocalPocketColors.current.TextDim else LocalPocketColors.current.Text
     val baseFontSize = if (item.isInterim) 13.5.sp else 15.sp
     val baseLineHeight = if (item.isInterim) 20.sp else 23.sp
 
@@ -1150,14 +1152,14 @@ private fun AssistantMessageRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 CircularProgressIndicator(
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                     strokeWidth = 1.8.dp,
                     modifier = Modifier.size(12.dp),
                 )
                 Text(
                     text = "Streaming…",
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
             }
         } else if (item.text.isNotBlank()) {
@@ -1214,14 +1216,14 @@ private fun CopyActionChip(
         Icon(
             imageVector = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
             contentDescription = null,
-            tint = if (isCopied) PocketColors.Ok else PocketColors.TextDim,
+            tint = if (isCopied) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
             modifier = Modifier.size(14.dp),
         )
         Spacer(Modifier.width(4.dp))
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (isCopied) PocketColors.Ok else PocketColors.TextDim,
+            color = if (isCopied) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
         )
     }
 }
@@ -1254,19 +1256,19 @@ private fun QuietThinkingDisclosureRow(
             Icon(
                 imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
                 contentDescription = if (expanded) "Collapse" else "Expand",
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(16.dp),
             )
             Icon(
                 imageVector = Icons.Rounded.Psychology,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(15.dp),
             )
             Text(
                 text = if (item.isStreaming) "Thinking…" else "Thinking",
                 style = MaterialTheme.typography.labelMedium,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 modifier = Modifier.weight(1f),
             )
             if (item.text.isNotBlank()) {
@@ -1289,7 +1291,7 @@ private fun QuietThinkingDisclosureRow(
                     Icon(
                         imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                         contentDescription = "Copy thinking",
-                        tint = if (copied) PocketColors.Ok else PocketColors.TextDim,
+                        tint = if (copied) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(15.dp),
                     )
                 }
@@ -1307,13 +1309,13 @@ private fun QuietThinkingDisclosureRow(
                     modifier = Modifier
                         .width(1.5.dp)
                         .fillMaxHeight()
-                        .background(PocketColors.Border),
+                        .background(LocalPocketColors.current.Border),
                 )
                 SelectionContainer(modifier = Modifier.weight(1f)) {
                     Text(
                         text = item.text,
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -1350,13 +1352,13 @@ private fun GroupedToolDisclosureRow(
             Icon(
                 imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
                 contentDescription = if (expanded) "Collapse" else "Expand",
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(16.dp),
             )
             Text(
                 text = group.summaryText,
                 style = MaterialTheme.typography.labelMedium,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -1374,7 +1376,7 @@ private fun GroupedToolDisclosureRow(
                     modifier = Modifier
                         .width(1.5.dp)
                         .fillMaxHeight()
-                        .background(PocketColors.Border),
+                        .background(LocalPocketColors.current.Border),
                 )
                 Column(
                     modifier = Modifier.weight(1f),
@@ -1435,25 +1437,25 @@ private fun QuietToolDisclosureRow(
             Icon(
                 imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
                 contentDescription = if (expanded) "Collapse" else "Expand",
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(16.dp),
             )
             when (tool.status) {
                 NativeChatToolStatus.RUNNING -> CircularProgressIndicator(
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     strokeWidth = 1.8.dp,
                     modifier = Modifier.size(13.dp),
                 )
                 NativeChatToolStatus.ERROR -> Icon(
                     imageVector = Icons.Rounded.ErrorOutline,
                     contentDescription = "Failed",
-                    tint = PocketColors.Danger,
+                    tint = LocalPocketColors.current.Danger,
                     modifier = Modifier.size(15.dp),
                 )
                 NativeChatToolStatus.DENIED -> Icon(
                     imageVector = Icons.Rounded.Cancel,
                     contentDescription = "Denied",
-                    tint = PocketColors.Warn,
+                    tint = LocalPocketColors.current.Warn,
                     modifier = Modifier.size(15.dp),
                 )
                 NativeChatToolStatus.OK -> Unit
@@ -1462,9 +1464,9 @@ private fun QuietToolDisclosureRow(
                 text = title,
                 style = MaterialTheme.typography.labelMedium,
                 color = when {
-                    isError -> PocketColors.Danger
-                    isDenied -> PocketColors.Warn
-                    else -> PocketColors.TextDim
+                    isError -> LocalPocketColors.current.Danger
+                    isDenied -> LocalPocketColors.current.Warn
+                    else -> LocalPocketColors.current.TextDim
                 },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -1475,7 +1477,7 @@ private fun QuietToolDisclosureRow(
                     text = statusText,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (isError) PocketColors.Danger else PocketColors.Warn,
+                    color = if (isError) LocalPocketColors.current.Danger else LocalPocketColors.current.Warn,
                 )
             }
             Box(
@@ -1497,7 +1499,7 @@ private fun QuietToolDisclosureRow(
                 Icon(
                     imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                     contentDescription = "Copy tool",
-                    tint = if (copied) PocketColors.Ok else PocketColors.TextDim,
+                    tint = if (copied) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                     modifier = Modifier.size(15.dp),
                 )
             }
@@ -1515,7 +1517,7 @@ private fun QuietToolDisclosureRow(
                     modifier = Modifier
                         .width(1.5.dp)
                         .fillMaxHeight()
-                        .background(PocketColors.Border),
+                        .background(LocalPocketColors.current.Border),
                 )
                 Column(
                     modifier = Modifier.weight(1f),
@@ -1527,7 +1529,7 @@ private fun QuietToolDisclosureRow(
                             text = toolFilePath,
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                     val inputPrev = tool.inputPreview
@@ -1535,7 +1537,7 @@ private fun QuietToolDisclosureRow(
                         Text(
                             text = "Input",
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             fontWeight = FontWeight.SemiBold,
                         )
                         SelectionContainer {
@@ -1544,11 +1546,11 @@ private fun QuietToolDisclosureRow(
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.sp,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(PocketColors.Elevated)
+                                    .background(LocalPocketColors.current.Elevated)
                                     .padding(8.dp),
                             )
                         }
@@ -1558,7 +1560,7 @@ private fun QuietToolDisclosureRow(
                         Text(
                             text = if (tool.truncated) "Output (truncated)" else "Output",
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             fontWeight = FontWeight.SemiBold,
                         )
                         SelectionContainer {
@@ -1567,11 +1569,11 @@ private fun QuietToolDisclosureRow(
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.sp,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(PocketColors.Elevated)
+                                    .background(LocalPocketColors.current.Elevated)
                                     .padding(8.dp),
                             )
                         }
@@ -1604,8 +1606,8 @@ private fun CompactionNoticeCard(
 
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Elevated,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("fastpath.chat.compactionCard.$id"),
@@ -1626,14 +1628,14 @@ private fun CompactionNoticeCard(
                     Icon(
                         imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
                         contentDescription = if (expanded) "Collapse summary" else "Expand summary",
-                        tint = PocketColors.TextDim,
+                        tint = LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(16.dp),
                     )
                 }
                 Text(
                     text = detail.headlineText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     modifier = Modifier.weight(1f),
                 )
                 Box(
@@ -1655,19 +1657,19 @@ private fun CompactionNoticeCard(
                     Icon(
                         imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                         contentDescription = "Copy compaction summary",
-                        tint = if (copied) PocketColors.Ok else PocketColors.TextDim,
+                        tint = if (copied) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(15.dp),
                     )
                 }
             }
             AnimatedVisibility(visible = expanded && detail.summary.isNotBlank()) {
                 Column(modifier = Modifier.fillMaxWidth()) {
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                     SelectionContainer {
                         Text(
                             text = detail.summary,
                             style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             modifier = Modifier.padding(12.dp),
                         )
                     }
@@ -1689,8 +1691,8 @@ private fun CommandOutputCard(
 
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Elevated,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("fastpath.chat.commandOutput.$id"),
@@ -1706,14 +1708,14 @@ private fun CommandOutputCard(
                 Icon(
                     imageVector = Icons.Rounded.Terminal,
                     contentDescription = null,
-                    tint = PocketColors.TextDim,
+                    tint = LocalPocketColors.current.TextDim,
                     modifier = Modifier.size(15.dp),
                 )
                 Text(
                     text = "Command output",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.Medium,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     modifier = Modifier.weight(1f),
                 )
                 Box(
@@ -1735,19 +1737,19 @@ private fun CommandOutputCard(
                     Icon(
                         imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                         contentDescription = "Copy command output",
-                        tint = if (copied) PocketColors.Ok else PocketColors.TextDim,
+                        tint = if (copied) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(15.dp),
                     )
                 }
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
             SelectionContainer {
                 Text(
                     text = text,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState())
@@ -1789,20 +1791,20 @@ private fun PageDeltaPlainTextRow(delta: NativeChatPageDeltaItem) {
                 Icon(
                     imageVector = if (expanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
                     contentDescription = null,
-                    tint = PocketColors.TextDim,
+                    tint = LocalPocketColors.current.TextDim,
                     modifier = Modifier.size(16.dp),
                 )
             }
             Icon(
                 imageVector = Icons.Rounded.Visibility,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(15.dp),
             )
             Text(
                 text = delta.collapsedSummaryLine,
                 style = MaterialTheme.typography.labelMedium,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -1811,8 +1813,8 @@ private fun PageDeltaPlainTextRow(delta: NativeChatPageDeltaItem) {
         AnimatedVisibility(visible = expanded && delta.hasExpandableBody) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = 10.dp, bottom = 6.dp),
@@ -1827,35 +1829,35 @@ private fun PageDeltaPlainTextRow(delta: NativeChatPageDeltaItem) {
                                 text = delta.url,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         delta.text?.let { transcript ->
                             Text(
                                 text = transcript,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                         }
                         delta.added.forEach { block ->
                             Text(
                                 text = "+ [${block.tag}] ${block.text}",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                         }
                         delta.updated.forEach { block ->
                             Text(
                                 text = "~ [${block.tag}] ${block.text}",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                         }
                         if (delta.removedKeys.isNotEmpty()) {
                             Text(
                                 text = "- Removed: ${delta.removedKeys.joinToString(", ")}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                     }
@@ -1870,14 +1872,14 @@ private fun QuietNoticeRow(item: NativeChatTimelineItem.Notice) {
     val isWarn = item.level == "warn" || item.level == "error"
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = if (isWarn) PocketColors.Warn.copy(alpha = 0.08f) else PocketColors.Elevated,
-        border = BorderStroke(1.dp, if (isWarn) PocketColors.Warn.copy(alpha = 0.30f) else PocketColors.Border),
+        color = if (isWarn) LocalPocketColors.current.Warn.copy(alpha = 0.08f) else LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, if (isWarn) LocalPocketColors.current.Warn.copy(alpha = 0.30f) else LocalPocketColors.current.Border),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Text(
             text = item.text,
             style = MaterialTheme.typography.bodySmall,
-            color = if (isWarn) PocketColors.Warn else PocketColors.TextDim,
+            color = if (isWarn) LocalPocketColors.current.Warn else LocalPocketColors.current.TextDim,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
         )
     }
@@ -1946,13 +1948,13 @@ private fun ChatTurnChangedFilesRow(
                 Icon(
                     imageVector = if (isExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
                     contentDescription = null,
-                    tint = PocketColors.TextDim,
+                    tint = LocalPocketColors.current.TextDim,
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
                     text = summary.collapsedSummaryText,
                     style = MaterialTheme.typography.labelMedium,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1961,13 +1963,13 @@ private fun ChatTurnChangedFilesRow(
             if (showsUndoneBadge) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = PocketColors.Elevated,
-                    border = BorderStroke(1.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Elevated,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 ) {
                     Text(
                         text = "Undone",
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         modifier = Modifier
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                             .testTag("fastpath.chat.changedFiles.undone.${summary.turnId ?: turnId}"),
@@ -1984,7 +1986,7 @@ private fun ChatTurnChangedFilesRow(
                 ) {
                     if (isThisTurnUndoing) {
                         CircularProgressIndicator(
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             strokeWidth = 1.8.dp,
                             modifier = Modifier.size(13.dp),
                         )
@@ -1992,7 +1994,7 @@ private fun ChatTurnChangedFilesRow(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.Undo,
                             contentDescription = null,
-                            tint = if (isUndoEnabled) PocketColors.Text else PocketColors.TextDim,
+                            tint = if (isUndoEnabled) LocalPocketColors.current.Text else LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(15.dp),
                         )
                     }
@@ -2000,7 +2002,7 @@ private fun ChatTurnChangedFilesRow(
                     Text(
                         text = if (isThisTurnUndoing) "Undoing…" else "Undo this turn",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (isUndoEnabled) PocketColors.Text else PocketColors.TextDim,
+                        color = if (isUndoEnabled) LocalPocketColors.current.Text else LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -2010,7 +2012,7 @@ private fun ChatTurnChangedFilesRow(
             Text(
                 text = undoErrorMessage,
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.Danger,
+                color = LocalPocketColors.current.Danger,
                 modifier = Modifier
                     .padding(start = 24.dp)
                     .testTag("fastpath.chat.changedFiles.undoError.${summary.turnId ?: turnId}"),
@@ -2029,7 +2031,7 @@ private fun ChatTurnChangedFilesRow(
                     modifier = Modifier
                         .width(1.5.dp)
                         .fillMaxHeight()
-                        .background(PocketColors.Border),
+                        .background(LocalPocketColors.current.Border),
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     summary.files.forEach { file ->
@@ -2048,7 +2050,7 @@ private fun ChatTurnChangedFilesRow(
                                 text = file.relPath,
                                 style = MaterialTheme.typography.labelMedium,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
@@ -2057,14 +2059,14 @@ private fun ChatTurnChangedFilesRow(
                                 Text(
                                     text = "(deleted)",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             } else if (file.inWorktree) {
                                 val branch = file.worktreeBranch?.let { ": $it" }.orEmpty()
                                 Text(
                                     text = "(worktree$branch)",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             }
                             file.lineStatText?.let { stat ->
@@ -2072,7 +2074,7 @@ private fun ChatTurnChangedFilesRow(
                                     text = stat,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             }
                         }
@@ -2101,8 +2103,8 @@ private fun ChatFollowUpSuggestionsRow(
         suggestions.forEachIndexed { idx, suggestion ->
             Surface(
                 shape = RoundedCornerShape(18.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(18.dp))
@@ -2116,7 +2118,7 @@ private fun ChatFollowUpSuggestionsRow(
                     Text(
                         text = suggestion,
                         style = MaterialTheme.typography.bodySmall,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -2135,12 +2137,13 @@ private fun AdaptiveSingleFillCodeCard(
 ) {
     var copied by remember(code) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val highlighted = remember(code) { buildAdaptiveHighlightedCodeString(code) }
+    val colors = LocalPocketColors.current
+    val highlighted = remember(code, colors) { buildAdaptiveHighlightedCodeString(code, colors) }
 
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = PocketColors.Elevated,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("fastpath.chat.codeCard"),
@@ -2157,7 +2160,7 @@ private fun AdaptiveSingleFillCodeCard(
                     text = language?.lowercase() ?: "code",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
                 TextButton(
                     onClick = {
@@ -2176,14 +2179,14 @@ private fun AdaptiveSingleFillCodeCard(
                     Icon(
                         imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                         contentDescription = "Copy code",
-                        tint = if (copied) PocketColors.Ok else PocketColors.TextDim,
+                        tint = if (copied) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(14.dp),
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
                         text = if (copied) "Copied" else "Copy",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (copied) PocketColors.Ok else PocketColors.TextDim,
+                        color = if (copied) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -2203,19 +2206,22 @@ private fun AdaptiveSingleFillCodeCard(
     }
 }
 
-private fun buildAdaptiveHighlightedCodeString(code: String): AnnotatedString = buildAnnotatedString {
+private fun buildAdaptiveHighlightedCodeString(
+    code: String,
+    colors: PocketColorPalette,
+): AnnotatedString = buildAnnotatedString {
     val lines = code.split('\n')
     lines.forEachIndexed { lineIdx, line ->
         if (lineIdx > 0) append('\n')
         val tokens = NativeCodeHighlighter.tokenizeLine(line)
         for (tok in tokens) {
             val color = when (tok.kind) {
-                NativeCodeTokenKind.PLAIN -> PocketColors.Ink
-                NativeCodeTokenKind.KEYWORD -> Color(0xFFB42318)
-                NativeCodeTokenKind.STRING -> Color(0xFF0A66C2)
-                NativeCodeTokenKind.COMMENT -> Color(0xFF6E7781)
-                NativeCodeTokenKind.NUMBER -> Color(0xFF0550AE)
-                NativeCodeTokenKind.TYPE_NAME -> Color(0xFF6F42C1)
+                NativeCodeTokenKind.PLAIN -> colors.Text
+                NativeCodeTokenKind.KEYWORD -> colors.CodeKeyword
+                NativeCodeTokenKind.STRING -> colors.CodeString
+                NativeCodeTokenKind.COMMENT -> colors.CodeComment
+                NativeCodeTokenKind.NUMBER -> colors.CodeNumber
+                NativeCodeTokenKind.TYPE_NAME -> colors.CodeType
             }
             withStyle(SpanStyle(color = color)) {
                 append(tok.text)
@@ -2270,7 +2276,7 @@ private fun ChatProseWithInlineImages(
     if (tokens.size == 1 && tokens[0] is NativeMarkdownProseToken.Text) {
         SelectionContainer(modifier = modifier) {
             Text(
-                text = remember(raw) { buildInlineMarkdown(raw) },
+                text = rememberInlineMarkdown(raw),
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = baseFontSize, lineHeight = baseLineHeight),
                 color = baseColor,
             )
@@ -2288,7 +2294,7 @@ private fun ChatProseWithInlineImages(
                     if (token.text.isNotBlank()) {
                         SelectionContainer {
                             Text(
-                                text = remember(token.text) { buildInlineMarkdown(token.text) },
+                                text = rememberInlineMarkdown(token.text),
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     fontSize = baseFontSize,
                                     lineHeight = baseLineHeight,
@@ -2356,13 +2362,13 @@ private fun ChatMarkdownBlock(
             val weight = if (block.level <= 2) FontWeight.Bold else FontWeight.SemiBold
             SelectionContainer {
                 Text(
-                    text = remember(block.text) { buildInlineMarkdown(block.text) },
+                    text = rememberInlineMarkdown(block.text),
                     style = MaterialTheme.typography.titleMedium.copy(
                         fontSize = size,
                         fontWeight = weight,
                         lineHeight = (size.value + 6).sp,
                     ),
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
             }
         }
@@ -2398,7 +2404,7 @@ private fun ChatMarkdownBlock(
                         fontWeight = FontWeight.SemiBold,
                         lineHeight = baseLineHeight,
                     ),
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     modifier = Modifier.width(14.dp),
                 )
                 ChatProseWithInlineImages(
@@ -2432,7 +2438,7 @@ private fun ChatMarkdownBlock(
                         fontWeight = FontWeight.Medium,
                         lineHeight = baseLineHeight,
                     ),
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     textAlign = TextAlign.End,
                     modifier = Modifier
                         .widthIn(min = 20.dp)
@@ -2466,20 +2472,20 @@ private fun ChatMarkdownBlock(
                 Icon(
                     imageVector = if (block.checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
                     contentDescription = null,
-                    tint = if (block.checked) PocketColors.Ok else PocketColors.TextDim,
+                    tint = if (block.checked) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                     modifier = Modifier
                         .padding(top = 2.dp)
                         .size(16.dp),
                 )
                 SelectionContainer(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = remember(raw) { buildInlineMarkdown(raw) },
+                        text = rememberInlineMarkdown(raw),
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontSize = baseFontSize,
                             lineHeight = baseLineHeight,
                             textDecoration = if (block.checked) TextDecoration.LineThrough else TextDecoration.None,
                         ),
-                        color = if (block.checked) PocketColors.TextDim else baseColor,
+                        color = if (block.checked) LocalPocketColors.current.TextDim else baseColor,
                     )
                 }
             }
@@ -2498,17 +2504,17 @@ private fun ChatMarkdownBlock(
                     modifier = Modifier
                         .width(3.dp)
                         .fillMaxHeight()
-                        .background(PocketColors.BorderStrong, RoundedCornerShape(2.dp)),
+                        .background(LocalPocketColors.current.BorderStrong, RoundedCornerShape(2.dp)),
                 )
                 SelectionContainer(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = remember(raw) { buildInlineMarkdown(raw) },
+                        text = rememberInlineMarkdown(raw),
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontSize = baseFontSize,
                             lineHeight = baseLineHeight,
                             fontStyle = FontStyle.Italic,
                         ),
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -2519,8 +2525,8 @@ private fun ChatMarkdownBlock(
             val body = remember(block.bodyLines) { block.bodyLines.joinToString("\n").trim() }
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
@@ -2530,12 +2536,12 @@ private fun ChatMarkdownBlock(
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                     if (body.isNotEmpty()) {
                         SelectionContainer {
                             Text(
-                                text = remember(body) { buildInlineMarkdown(body) },
+                                text = rememberInlineMarkdown(body),
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp, lineHeight = 20.sp),
                                 color = baseColor,
                             )
@@ -2550,7 +2556,7 @@ private fun ChatMarkdownBlock(
         }
 
         is NativeNoteMarkdownBlock.Divider -> {
-            HorizontalDivider(color = PocketColors.Border, modifier = Modifier.padding(vertical = 4.dp))
+            HorizontalDivider(color = LocalPocketColors.current.Border, modifier = Modifier.padding(vertical = 4.dp))
         }
 
         is NativeNoteMarkdownBlock.CodeBlock -> {
@@ -2587,20 +2593,20 @@ private fun ChatMarkdownTable(block: NativeNoteMarkdownBlock.Table) {
     ) {
         Surface(
             shape = RoundedCornerShape(10.dp),
-            color = PocketColors.Background,
-            border = BorderStroke(1.dp, PocketColors.Border),
+            color = LocalPocketColors.current.Background,
+            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         ) {
             Column {
-                Row(modifier = Modifier.background(PocketColors.Elevated)) {
+                Row(modifier = Modifier.background(LocalPocketColors.current.Elevated)) {
                     for (col in 0 until colCount) {
                         val cell = if (col < block.headers.size) plainMarkdownText(block.headers[col]) else ""
                         Text(
-                            text = remember(cell) { buildInlineMarkdown(cell) },
+                            text = rememberInlineMarkdown(cell),
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.SemiBold,
                                 lineHeight = 18.sp,
                             ),
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             textAlign = textAlign(col),
                             modifier = Modifier
                                 .width(widths[col])
@@ -2608,16 +2614,16 @@ private fun ChatMarkdownTable(block: NativeNoteMarkdownBlock.Table) {
                         )
                     }
                 }
-                HorizontalDivider(color = PocketColors.Border)
+                HorizontalDivider(color = LocalPocketColors.current.Border)
                 block.rows.forEachIndexed { rIdx, row ->
-                    val rowBg = if (rIdx % 2 == 0) PocketColors.Background else PocketColors.Elevated.copy(alpha = 0.45f)
+                    val rowBg = if (rIdx % 2 == 0) LocalPocketColors.current.Background else LocalPocketColors.current.Elevated.copy(alpha = 0.45f)
                     Row(modifier = Modifier.background(rowBg)) {
                         for (col in 0 until colCount) {
                             val cell = if (col < row.size) plainMarkdownText(row[col]) else ""
                             Text(
-                                text = remember(cell) { buildInlineMarkdown(cell) },
+                                text = rememberInlineMarkdown(cell),
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 textAlign = textAlign(col),
                                 modifier = Modifier
                                     .width(widths[col])
@@ -2625,18 +2631,24 @@ private fun ChatMarkdownTable(block: NativeNoteMarkdownBlock.Table) {
                             )
                         }
                     }
-                    if (rIdx + 1 < block.rows.size) HorizontalDivider(color = PocketColors.Border)
+                    if (rIdx + 1 < block.rows.size) HorizontalDivider(color = LocalPocketColors.current.Border)
                 }
             }
         }
     }
 }
 
-private fun buildInlineMarkdown(raw: String): AnnotatedString = buildAnnotatedString {
-    appendInlineMarkdown(raw)
+@Composable
+private fun rememberInlineMarkdown(raw: String): AnnotatedString {
+    val colors = LocalPocketColors.current
+    return remember(raw, colors) { buildInlineMarkdown(raw, colors) }
 }
 
-private fun AnnotatedString.Builder.appendInlineMarkdown(text: String) {
+private fun buildInlineMarkdown(raw: String, colors: PocketColorPalette): AnnotatedString = buildAnnotatedString {
+    appendInlineMarkdown(raw, colors)
+}
+
+private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, colors: PocketColorPalette) {
     var i = 0
     while (i < text.length) {
         if (text[i] == '`') {
@@ -2646,8 +2658,8 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String) {
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 12.5.sp,
-                        background = PocketColors.Elevated,
-                        color = PocketColors.Ink,
+                        background = colors.Elevated,
+                        color = colors.Text,
                     ),
                 ) {
                     append("\u00A0${text.substring(i + 1, end)}\u00A0")
@@ -2663,14 +2675,14 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String) {
                 if (closeParen > closeBracket + 2) {
                     val label = text.substring(i + 1, closeBracket)
                     val url = text.substring(closeBracket + 2, closeParen).trim()
-                    val linkStyle = SpanStyle(color = PocketColors.Accent, textDecoration = TextDecoration.Underline)
+                    val linkStyle = SpanStyle(color = colors.Accent, textDecoration = TextDecoration.Underline)
                     if (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) {
                         val start = length
-                        appendInlineMarkdown(label)
+                        appendInlineMarkdown(label, colors)
                         addLink(LinkAnnotation.Url(url = url, styles = TextLinkStyles(style = linkStyle)), start, length)
                     } else {
-                        withStyle(SpanStyle(color = PocketColors.Accent)) {
-                            appendInlineMarkdown(label)
+                        withStyle(SpanStyle(color = colors.Accent)) {
+                            appendInlineMarkdown(label, colors)
                         }
                     }
                     i = closeParen + 1
@@ -2682,7 +2694,7 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String) {
             val end = text.indexOf("**", i + 2)
             if (end > i + 2) {
                 withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
-                    appendInlineMarkdown(text.substring(i + 2, end))
+                    appendInlineMarkdown(text.substring(i + 2, end), colors)
                 }
                 i = end + 2
                 continue
@@ -2692,7 +2704,7 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String) {
             val end = text.indexOf("~~", i + 2)
             if (end > i + 2) {
                 withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
-                    appendInlineMarkdown(text.substring(i + 2, end))
+                    appendInlineMarkdown(text.substring(i + 2, end), colors)
                 }
                 i = end + 2
                 continue
@@ -2702,7 +2714,7 @@ private fun AnnotatedString.Builder.appendInlineMarkdown(text: String) {
             val end = text.indexOf('*', i + 1)
             if (end > i + 1) {
                 withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                    appendInlineMarkdown(text.substring(i + 1, end))
+                    appendInlineMarkdown(text.substring(i + 1, end), colors)
                 }
                 i = end + 1
                 continue

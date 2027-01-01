@@ -117,6 +117,7 @@ import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.chrome.composeColor
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -241,12 +242,12 @@ fun NativeMissionControlScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(PocketColors.Elevated)
+            .background(LocalPocketColors.current.Elevated)
             .testTag("missionControl.root"),
     ) {
         // Top toolbar
         Surface(
-            color = PocketColors.Background,
+            color = LocalPocketColors.current.Background,
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("missionControl.toolbar"),
@@ -270,7 +271,7 @@ fun NativeMissionControlScreen(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back to Home",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
 
@@ -278,7 +279,7 @@ fun NativeMissionControlScreen(
                     text = if (isWideBoard) "Mission Control" else "Agents",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -296,7 +297,7 @@ fun NativeMissionControlScreen(
                     Icon(
                         imageVector = if (showSearchBar) Icons.Rounded.Close else Icons.Rounded.Search,
                         contentDescription = "Filter agents",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
 
@@ -312,7 +313,7 @@ fun NativeMissionControlScreen(
                         Icon(
                             imageVector = Icons.Rounded.Add,
                             contentDescription = "New Session or Chat",
-                            tint = PocketColors.Accent,
+                            tint = LocalPocketColors.current.Accent,
                         )
                     }
                     DropdownMenu(
@@ -353,7 +354,7 @@ fun NativeMissionControlScreen(
                     Icon(
                         imageVector = Icons.Rounded.Refresh,
                         contentDescription = "Refresh Mission Control",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
 
@@ -363,7 +364,7 @@ fun NativeMissionControlScreen(
                         onOpenWebRoute(fullWebAgentsRoute, WebViewHandoffReason.FULL_WEB_VIEW)
                     },
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                    border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier
                         .height(34.dp)
@@ -373,7 +374,7 @@ fun NativeMissionControlScreen(
                     Icon(
                         imageVector = Icons.Rounded.Language,
                         contentDescription = null,
-                        tint = PocketColors.Accent,
+                        tint = LocalPocketColors.current.Accent,
                         modifier = Modifier.size(14.dp),
                     )
                     Spacer(Modifier.width(4.dp))
@@ -381,16 +382,16 @@ fun NativeMissionControlScreen(
                         text = if (isWideBoard) "Full Web" else "Web",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                         maxLines = 1,
                     )
                 }
             }
         }
-        HorizontalDivider(color = PocketColors.Border)
+        HorizontalDivider(color = LocalPocketColors.current.Border)
 
         if (showSearchBar) {
-            Surface(color = PocketColors.Background, modifier = Modifier.fillMaxWidth()) {
+            Surface(color = LocalPocketColors.current.Background, modifier = Modifier.fillMaxWidth()) {
                 OutlinedTextField(
                     value = state.searchQuery,
                     onValueChange = { missionStore.setSearchQuery(it) },
@@ -400,7 +401,7 @@ fun NativeMissionControlScreen(
                         Icon(
                             imageVector = Icons.Rounded.Search,
                             contentDescription = null,
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(18.dp),
                         )
                     },
@@ -413,8 +414,8 @@ fun NativeMissionControlScreen(
                     },
                     shape = RoundedCornerShape(10.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = PocketColors.Accent,
-                        unfocusedBorderColor = PocketColors.Border,
+                        focusedBorderColor = LocalPocketColors.current.Accent,
+                        unfocusedBorderColor = LocalPocketColors.current.Border,
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -422,12 +423,12 @@ fun NativeMissionControlScreen(
                         .testTag("missionControl.searchField"),
                 )
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         }
 
         // Wide summary chip strip
         if (isWideBoard) {
-            Surface(color = PocketColors.Background, modifier = Modifier.fillMaxWidth()) {
+            Surface(color = LocalPocketColors.current.Background, modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -435,25 +436,25 @@ fun NativeMissionControlScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    SummaryChip(buckets.needsYou.size, "Needs You", PocketColors.Warn, "missionControl.summary.needsYou")
-                    SummaryChip(buckets.running.size, "Running", PocketColors.Accent, "missionControl.summary.running")
-                    SummaryChip(buckets.idleRecent.size, "Idle", PocketColors.Ok, "missionControl.summary.idle")
+                    SummaryChip(buckets.needsYou.size, "Needs You", LocalPocketColors.current.Warn, "missionControl.summary.needsYou")
+                    SummaryChip(buckets.running.size, "Running", LocalPocketColors.current.Accent, "missionControl.summary.running")
+                    SummaryChip(buckets.idleRecent.size, "Idle", LocalPocketColors.current.Ok, "missionControl.summary.idle")
                     Spacer(Modifier.weight(1f))
                     if (state.isLoading) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                         )
                     }
                 }
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         }
 
         // Hub host filter strip
         if (profile.kind == ServerKind.HUB && state.hosts.isNotEmpty()) {
-            Surface(color = PocketColors.Background, modifier = Modifier.fillMaxWidth()) {
+            Surface(color = LocalPocketColors.current.Background, modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -489,7 +490,7 @@ fun NativeMissionControlScreen(
                     }
                 }
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         }
 
         // Error banner
@@ -498,7 +499,7 @@ fun NativeMissionControlScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(PocketColors.Warn.copy(alpha = 0.10f))
+                    .background(LocalPocketColors.current.Warn.copy(alpha = 0.10f))
                     .padding(horizontal = 14.dp, vertical = 8.dp)
                     .testTag("missionControl.errorBanner"),
                 verticalAlignment = Alignment.CenterVertically,
@@ -507,13 +508,13 @@ fun NativeMissionControlScreen(
                 Icon(
                     imageVector = Icons.Rounded.WarningAmber,
                     contentDescription = null,
-                    tint = PocketColors.Warn,
+                    tint = LocalPocketColors.current.Warn,
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
                     text = err,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -522,7 +523,7 @@ fun NativeMissionControlScreen(
                     text = "Full Web",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                     modifier = Modifier.clickable {
                         onOpenWebRoute(fullWebAgentsRoute, WebViewHandoffReason.FULL_WEB_VIEW)
                     },
@@ -535,7 +536,7 @@ fun NativeMissionControlScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(PocketColors.Warn.copy(alpha = 0.14f))
+                    .background(LocalPocketColors.current.Warn.copy(alpha = 0.14f))
                     .padding(horizontal = 14.dp, vertical = 8.dp)
                     .testTag("missionControl.partialWarningsBanner"),
                 verticalAlignment = Alignment.Top,
@@ -544,7 +545,7 @@ fun NativeMissionControlScreen(
                 Icon(
                     imageVector = Icons.Rounded.WarningAmber,
                     contentDescription = "Partial data warning",
-                    tint = PocketColors.Warn,
+                    tint = LocalPocketColors.current.Warn,
                     modifier = Modifier
                         .padding(top = 1.dp)
                         .size(16.dp),
@@ -557,7 +558,7 @@ fun NativeMissionControlScreen(
                         Text(
                             text = warning,
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -565,7 +566,7 @@ fun NativeMissionControlScreen(
                     text = "Retry",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                     modifier = Modifier
                         .clickable(enabled = !state.isLoading && !isLocked) {
                             onHaptic(NativeHapticStyle.LIGHT)
@@ -574,7 +575,7 @@ fun NativeMissionControlScreen(
                         .testTag("missionControl.partialWarningsRetry"),
                 )
             }
-            HorizontalDivider(color = PocketColors.Warn.copy(alpha = 0.25f))
+            HorizontalDivider(color = LocalPocketColors.current.Warn.copy(alpha = 0.25f))
         }
 
         // Adaptive board body
@@ -590,8 +591,8 @@ fun NativeMissionControlScreen(
                 columns.forEach { column ->
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = PocketColors.Background.copy(alpha = 0.65f),
-                        border = BorderStroke(1.dp, PocketColors.Border),
+                        color = LocalPocketColors.current.Background.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
@@ -672,7 +673,7 @@ fun NativeMissionControlScreen(
             ) {
                 Surface(
                     shape = RoundedCornerShape(11.dp),
-                    color = PocketColors.Border.copy(alpha = 0.55f),
+                    color = LocalPocketColors.current.Border.copy(alpha = 0.55f),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -693,7 +694,7 @@ fun NativeMissionControlScreen(
                                     scope.launch { pagerState.animateScrollToPage(idx) }
                                 },
                                 shape = RoundedCornerShape(8.dp),
-                                color = if (selected) PocketColors.Background else Color.Transparent,
+                                color = if (selected) LocalPocketColors.current.Background else Color.Transparent,
                                 shadowElevation = if (selected) 1.dp else 0.dp,
                                 modifier = Modifier
                                     .weight(1f)
@@ -714,21 +715,21 @@ fun NativeMissionControlScreen(
                                         text = column.compactTitle,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) PocketColors.Text else PocketColors.TextDim,
+                                        color = if (selected) LocalPocketColors.current.Text else LocalPocketColors.current.TextDim,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Spacer(Modifier.width(4.dp))
                                     Surface(
                                         shape = CircleShape,
-                                        color = if (selected) accent.copy(alpha = 0.18f) else PocketColors.Border,
+                                        color = if (selected) accent.copy(alpha = 0.18f) else LocalPocketColors.current.Border,
                                     ) {
                                         Text(
                                             text = count.toString(),
                                             fontSize = 10.sp,
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = FontFamily.Monospace,
-                                            color = if (selected) accent else PocketColors.TextDim,
+                                            color = if (selected) accent else LocalPocketColors.current.TextDim,
                                             modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                                         )
                                     }
@@ -847,7 +848,7 @@ fun NativeMissionControlScreen(
                     },
                     modifier = Modifier.testTag("missionControl.confirmStopButton"),
                 ) {
-                    Text(stopCard.stopVerb, color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text(stopCard.stopVerb, color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -888,7 +889,7 @@ private fun ColumnBody(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(PocketColors.Background)
+                    .background(LocalPocketColors.current.Background)
                     .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
@@ -905,7 +906,7 @@ private fun ColumnBody(
                         text = column.title,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                     Surface(shape = CircleShape, color = accent.copy(alpha = 0.14f)) {
                         Text(
@@ -921,12 +922,12 @@ private fun ColumnBody(
                 Text(
                     text = column.subtitle,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
         }
 
         PullToRefreshBox(
@@ -962,12 +963,12 @@ private fun ColumnBody(
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(20.dp),
                                         strokeWidth = 2.dp,
-                                        color = PocketColors.Accent,
+                                        color = LocalPocketColors.current.Accent,
                                     )
                                     Text(
                                         text = "Loading agents…",
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                         textAlign = TextAlign.Center,
                                     )
                                 }
@@ -976,20 +977,20 @@ private fun ColumnBody(
                                     Icon(
                                         imageVector = Icons.Rounded.WarningAmber,
                                         contentDescription = null,
-                                        tint = PocketColors.Warn,
+                                        tint = LocalPocketColors.current.Warn,
                                         modifier = Modifier.size(24.dp),
                                     )
                                     Text(
                                         text = incompleteColumnCopy(column),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = PocketColors.Text,
+                                        color = LocalPocketColors.current.Text,
                                         textAlign = TextAlign.Center,
                                     )
                                     TextButton(
                                         onClick = onRefresh,
                                         enabled = !isLoading && !isLocked,
                                     ) {
-                                        Text("Retry", color = PocketColors.Accent, fontWeight = FontWeight.SemiBold)
+                                        Text("Retry", color = LocalPocketColors.current.Accent, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
 
@@ -997,13 +998,13 @@ private fun ColumnBody(
                                     Icon(
                                         imageVector = emptyColumnIcon(column),
                                         contentDescription = null,
-                                        tint = PocketColors.TextDim.copy(alpha = 0.7f),
+                                        tint = LocalPocketColors.current.TextDim.copy(alpha = 0.7f),
                                         modifier = Modifier.size(24.dp),
                                     )
                                     Text(
                                         text = emptyColumnCopy(column),
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                         textAlign = TextAlign.Center,
                                     )
                                 }
@@ -1057,10 +1058,10 @@ private fun MissionCardView(
 
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = PocketColors.Background,
+        color = LocalPocketColors.current.Background,
         border = BorderStroke(
             width = if (isNeedsYou) 1.5.dp else 1.dp,
-            color = if (isNeedsYou) PocketColors.Warn.copy(alpha = 0.65f) else PocketColors.Border,
+            color = if (isNeedsYou) LocalPocketColors.current.Warn.copy(alpha = 0.65f) else LocalPocketColors.current.Border,
         ),
         shadowElevation = 1.dp,
         modifier = Modifier
@@ -1096,7 +1097,7 @@ private fun MissionCardView(
                             text = card.displayTitle,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1109,7 +1110,7 @@ private fun MissionCardView(
                         Text(
                             text = sub,
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1119,7 +1120,7 @@ private fun MissionCardView(
                         val elapsed = card.formattedElapsed(nowMs) ?: "live"
                         Surface(
                             shape = CircleShape,
-                            color = PocketColors.Accent.copy(alpha = 0.12f),
+                            color = LocalPocketColors.current.Accent.copy(alpha = 0.12f),
                             modifier = Modifier.testTag("missionControl.timer.${card.itemId}"),
                         ) {
                             Row(
@@ -1130,7 +1131,7 @@ private fun MissionCardView(
                                 Icon(
                                     imageVector = Icons.Rounded.Timer,
                                     contentDescription = null,
-                                    tint = PocketColors.Accent,
+                                    tint = LocalPocketColors.current.Accent,
                                     modifier = Modifier.size(11.dp),
                                 )
                                 Text(
@@ -1138,7 +1139,7 @@ private fun MissionCardView(
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     fontFamily = FontFamily.Monospace,
-                                    color = PocketColors.Accent,
+                                    color = LocalPocketColors.current.Accent,
                                 )
                             }
                         }
@@ -1147,7 +1148,7 @@ private fun MissionCardView(
                             Text(
                                 text = rel,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                                 maxLines = 1,
                             )
                         }
@@ -1171,35 +1172,35 @@ private fun MissionCardView(
                     if (colorBadge != null) {
                         HostColorBadgePill(badge = colorBadge, compact = true)
                     } else if (!hostLbl.isNullOrBlank()) {
-                        PillTag(hostLbl, PocketColors.TextDim, PocketColors.Elevated)
+                        PillTag(hostLbl, LocalPocketColors.current.TextDim, LocalPocketColors.current.Elevated)
                     }
 
                     card.model?.takeIf { it.isNotBlank() }?.let { model ->
                         PillTag(
                             text = model,
-                            tint = PocketColors.Text,
-                            bg = PocketColors.Elevated,
+                            tint = LocalPocketColors.current.Text,
+                            bg = LocalPocketColors.current.Elevated,
                             monospaced = true,
                             tag = "missionControl.model.${card.itemId}",
                         )
                     }
 
                     card.gitBranch?.takeIf { it.isNotBlank() }?.let { branch ->
-                        PillTag(branch, PocketColors.Ok, PocketColors.Ok.copy(alpha = 0.10f), monospaced = true)
+                        PillTag(branch, LocalPocketColors.current.Ok, LocalPocketColors.current.Ok.copy(alpha = 0.10f), monospaced = true)
                     }
 
                     if (card.kind == MissionControlCardKind.TERMINAL_SESSION) {
-                        PillTag(if (card.adopted) "tmux" else "PTY", PocketColors.TextDim, PocketColors.Elevated)
+                        PillTag(if (card.adopted) "tmux" else "PTY", LocalPocketColors.current.TextDim, LocalPocketColors.current.Elevated)
                     } else if (card.kind == MissionControlCardKind.POCKET_AGENT) {
-                        PillTag("Pocket Agent", PocketColors.Accent, PocketColors.Accent.copy(alpha = 0.10f))
+                        PillTag("Pocket Agent", LocalPocketColors.current.Accent, LocalPocketColors.current.Accent.copy(alpha = 0.10f))
                     }
 
                     if (card.unread && card.column == MissionControlColumn.IDLE_RECENT) {
-                        PillTag("Unread", PocketColors.Ok, PocketColors.Ok.copy(alpha = 0.12f))
+                        PillTag("Unread", LocalPocketColors.current.Ok, LocalPocketColors.current.Ok.copy(alpha = 0.12f))
                     }
 
                     if (card.skipPermissionsEnabled) {
-                        PillTag("Auto-approve", PocketColors.Warn, PocketColors.Warn.copy(alpha = 0.14f))
+                        PillTag("Auto-approve", LocalPocketColors.current.Warn, LocalPocketColors.current.Warn.copy(alpha = 0.14f))
                     }
                 }
             }
@@ -1242,8 +1243,8 @@ private fun MissionCardView(
                         Icons.Rounded.ChatBubbleOutline
                     },
                     label = if (card.kind == MissionControlCardKind.TERMINAL_SESSION) "PTY" else "Open",
-                    tint = PocketColors.Accent,
-                    bg = PocketColors.Accent.copy(alpha = 0.10f),
+                    tint = LocalPocketColors.current.Accent,
+                    bg = LocalPocketColors.current.Accent.copy(alpha = 0.10f),
                     onClick = onOpen,
                     tag = "missionControl.open.${card.itemId}",
                 )
@@ -1256,8 +1257,8 @@ private fun MissionCardView(
                             Icons.Rounded.Difference
                         },
                         label = if (card.kind == MissionControlCardKind.POCKET_AGENT) "Files" else "Diff",
-                        tint = PocketColors.Text,
-                        bg = PocketColors.Elevated,
+                        tint = LocalPocketColors.current.Text,
+                        bg = LocalPocketColors.current.Elevated,
                         onClick = onOpenDiff,
                         tag = "missionControl.diff.${card.itemId}",
                     )
@@ -1269,8 +1270,8 @@ private fun MissionCardView(
                     ActionPillButton(
                         icon = Icons.Rounded.StopCircle,
                         label = card.stopVerb,
-                        tint = PocketColors.Danger,
-                        bg = PocketColors.Danger.copy(alpha = 0.10f),
+                        tint = LocalPocketColors.current.Danger,
+                        bg = LocalPocketColors.current.Danger.copy(alpha = 0.10f),
                         enabled = !isBusyAction && !isLocked,
                         onClick = onRequestStop,
                         tag = "missionControl.stop.${card.itemId}",
@@ -1302,7 +1303,7 @@ private fun ApprovalControlsSection(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .background(PocketColors.Warn.copy(alpha = 0.08f))
+            .background(LocalPocketColors.current.Warn.copy(alpha = 0.08f))
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -1314,7 +1315,7 @@ private fun ApprovalControlsSection(
                 Icon(
                     imageVector = Icons.Rounded.Build,
                     contentDescription = null,
-                    tint = PocketColors.Warn,
+                    tint = LocalPocketColors.current.Warn,
                     modifier = Modifier.size(13.dp),
                 )
                 Text(
@@ -1322,7 +1323,7 @@ private fun ApprovalControlsSection(
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.Monospace,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
             }
         }
@@ -1338,11 +1339,11 @@ private fun ApprovalControlsSection(
                                 text = preview,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(PocketColors.Elevated)
+                                    .background(LocalPocketColors.current.Elevated)
                                     .padding(6.dp),
                             )
                         }
@@ -1355,7 +1356,7 @@ private fun ApprovalControlsSection(
                                 .fillMaxWidth()
                                 .heightIn(max = 220.dp)
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(PocketColors.Elevated)
+                                .background(LocalPocketColors.current.Elevated)
                                 .verticalScroll(rememberScrollState())
                                 .padding(6.dp)
                                 .testTag("missionControl.approval.fullInputScroll.${card.itemId}"),
@@ -1365,7 +1366,7 @@ private fun ApprovalControlsSection(
                                     text = preview,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                             }
                         }
@@ -1377,13 +1378,13 @@ private fun ApprovalControlsSection(
                             text = preview,
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             maxLines = MissionControlCard.COLLAPSED_PREVIEW_MAX_LINES,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(6.dp))
-                                .background(PocketColors.Elevated)
+                                .background(LocalPocketColors.current.Elevated)
                                 .padding(6.dp),
                         )
                     }
@@ -1400,7 +1401,7 @@ private fun ApprovalControlsSection(
                         Icon(
                             imageVector = if (isExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
                             contentDescription = null,
-                            tint = PocketColors.Accent,
+                            tint = LocalPocketColors.current.Accent,
                             modifier = Modifier.size(14.dp),
                         )
                         Text(
@@ -1411,7 +1412,7 @@ private fun ApprovalControlsSection(
                             },
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                         )
                     }
                 }
@@ -1421,7 +1422,7 @@ private fun ApprovalControlsSection(
                 text = "No tool arguments",
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
         }
 
@@ -1431,7 +1432,7 @@ private fun ApprovalControlsSection(
                 Text(
                     text = "Input exceeds inline preview limit$suffix and is truncated — inspect in Full View before allowing.",
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.Warn,
+                    color = LocalPocketColors.current.Warn,
                 )
             }
 
@@ -1439,7 +1440,7 @@ private fun ApprovalControlsSection(
                 Text(
                     text = "Open chat or Full View to inspect command before allowing.",
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
             }
 
@@ -1447,7 +1448,7 @@ private fun ApprovalControlsSection(
                 Text(
                     text = "Expand and inspect the full input before allowing.",
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.Warn,
+                    color = LocalPocketColors.current.Warn,
                 )
             }
         }
@@ -1462,7 +1463,7 @@ private fun ApprovalControlsSection(
                     icon = Icons.AutoMirrored.Rounded.OpenInNew,
                     label = "Review in Full View",
                     tint = Color.White,
-                    bg = PocketColors.Accent,
+                    bg = LocalPocketColors.current.Accent,
                     onClick = { onOpenFullView(card.fullWebHashRoute) },
                     tag = "missionControl.approval.fullView.${card.itemId}",
                 )
@@ -1472,7 +1473,7 @@ private fun ApprovalControlsSection(
                         icon = Icons.Rounded.Check,
                         label = "Allow",
                         tint = Color.White,
-                        bg = PocketColors.Ok,
+                        bg = LocalPocketColors.current.Ok,
                         enabled = !isBusyAction && !isLocked,
                         onClick = { onResolveApproval(renderedApprovalId, true, isExpanded) },
                         tag = "missionControl.approval.allow.${card.itemId}",
@@ -1483,7 +1484,7 @@ private fun ApprovalControlsSection(
                             icon = Icons.Rounded.FindInPage,
                             label = "Inspect Input",
                             tint = Color.White,
-                            bg = PocketColors.Accent,
+                            bg = LocalPocketColors.current.Accent,
                             enabled = !isBusyAction && !isLocked,
                             onClick = { onToggleExpandApproval(bindingKey) },
                             tag = "missionControl.approval.inspect.${card.itemId}",
@@ -1493,7 +1494,7 @@ private fun ApprovalControlsSection(
                         icon = Icons.AutoMirrored.Rounded.OpenInNew,
                         label = "Full View",
                         tint = Color.White,
-                        bg = PocketColors.Accent,
+                        bg = LocalPocketColors.current.Accent,
                         onClick = { onOpenFullView(card.fullWebHashRoute) },
                         tag = "missionControl.approval.fullView.${card.itemId}",
                     )
@@ -1502,8 +1503,8 @@ private fun ApprovalControlsSection(
                 ActionPillButton(
                     icon = Icons.Rounded.Close,
                     label = "Deny",
-                    tint = PocketColors.Danger,
-                    bg = PocketColors.Danger.copy(alpha = 0.14f),
+                    tint = LocalPocketColors.current.Danger,
+                    bg = LocalPocketColors.current.Danger.copy(alpha = 0.14f),
                     enabled = !isBusyAction && !isLocked,
                     onClick = { onResolveApproval(renderedApprovalId, false, isExpanded) },
                     tag = "missionControl.approval.deny.${card.itemId}",
@@ -1515,7 +1516,7 @@ private fun ApprovalControlsSection(
                 CircularProgressIndicator(
                     modifier = Modifier.size(14.dp),
                     strokeWidth = 2.dp,
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                 )
             }
         }
@@ -1526,7 +1527,7 @@ private fun ApprovalControlsSection(
 private fun SummaryChip(count: Int, label: String, color: Color, tag: String) {
     Surface(
         shape = CircleShape,
-        color = PocketColors.Elevated,
+        color = LocalPocketColors.current.Elevated,
         modifier = Modifier.testTag(tag),
     ) {
         Row(
@@ -1544,12 +1545,12 @@ private fun SummaryChip(count: Int, label: String, color: Color, tag: String) {
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
             )
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 maxLines = 1,
             )
         }
@@ -1568,8 +1569,8 @@ private fun HostFilterPill(
     Surface(
         onClick = onClick,
         shape = CircleShape,
-        color = if (selected) PocketColors.Accent else PocketColors.Elevated,
-        border = if (selected) null else BorderStroke(0.75.dp, PocketColors.Border),
+        color = if (selected) LocalPocketColors.current.Accent else LocalPocketColors.current.Elevated,
+        border = if (selected) null else BorderStroke(0.75.dp, LocalPocketColors.current.Border),
         modifier = Modifier.testTag("missionControl.hostFilter.${hostId ?: "all"}"),
     ) {
         Row(
@@ -1581,20 +1582,20 @@ private fun HostFilterPill(
                 Box(
                     modifier = Modifier
                         .size(7.dp)
-                        .background(tag.composeColor(isDarkSurface = false), CircleShape),
+                        .background(tag.composeColor(isDarkSurface = LocalPocketColors.current.isDark), CircleShape),
                 )
             } else if (hostId != null) {
                 Box(
                     modifier = Modifier
                         .size(7.dp)
-                        .background(if (online) PocketColors.Ok else PocketColors.BorderStrong, CircleShape),
+                        .background(if (online) LocalPocketColors.current.Ok else LocalPocketColors.current.BorderStrong, CircleShape),
                 )
             }
             Text(
                 text = title,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) Color.White else PocketColors.Text,
+                color = if (selected) Color.White else LocalPocketColors.current.Text,
                 maxLines = 1,
             )
         }
@@ -1665,10 +1666,14 @@ private fun ActionPillButton(
     }
 }
 
-private fun columnAccentColor(column: MissionControlColumn): Color = when (column) {
-    MissionControlColumn.NEEDS_YOU -> PocketColors.Warn
-    MissionControlColumn.RUNNING -> PocketColors.Accent
-    MissionControlColumn.IDLE_RECENT -> PocketColors.Ok
+@Composable
+private fun columnAccentColor(column: MissionControlColumn): Color {
+    val colors = LocalPocketColors.current
+    return when (column) {
+        MissionControlColumn.NEEDS_YOU -> colors.Warn
+        MissionControlColumn.RUNNING -> colors.Accent
+        MissionControlColumn.IDLE_RECENT -> colors.Ok
+    }
 }
 
 private fun emptyColumnIcon(column: MissionControlColumn): ImageVector = when (column) {

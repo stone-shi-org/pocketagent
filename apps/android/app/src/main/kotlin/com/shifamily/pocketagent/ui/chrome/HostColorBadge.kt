@@ -40,7 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTag
-import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 
 /** Resolves a Compose [Color] for [HostColorTag] tuned for light or dark surfaces. */
 fun HostColorTag.composeColor(isDarkSurface: Boolean = false): Color =
@@ -55,7 +55,7 @@ fun HostColorTag.composeColor(isDarkSurface: Boolean = false): Color =
 @Composable
 fun HostColorBadgePill(
     badge: HostColorBadgeInfo,
-    isDarkSurface: Boolean = false,
+    isDarkSurface: Boolean = LocalPocketColors.current.isDark,
     compact: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
@@ -118,7 +118,7 @@ fun HostColorTagPicker(
             text = title,
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
         )
         Row(
             modifier = Modifier
@@ -129,12 +129,13 @@ fun HostColorTagPicker(
         ) {
             // "None" option
             val noneSelected = selection == null
+            val colors = LocalPocketColors.current
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = if (noneSelected) PocketColors.Elevated else PocketColors.Background,
+                color = if (noneSelected) colors.Elevated else colors.Background,
                 border = BorderStroke(
                     width = if (noneSelected) 1.5.dp else 1.dp,
-                    color = if (noneSelected) PocketColors.Accent else PocketColors.BorderStrong,
+                    color = if (noneSelected) colors.Accent else colors.BorderStrong,
                 ),
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
@@ -153,27 +154,27 @@ fun HostColorTagPicker(
                     Icon(
                         imageVector = Icons.Rounded.Block,
                         contentDescription = null,
-                        tint = if (noneSelected) PocketColors.Accent else PocketColors.TextDim,
+                        tint = if (noneSelected) colors.Accent else colors.TextDim,
                         modifier = Modifier.size(14.dp),
                     )
                     Text(
                         text = "None",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = if (noneSelected) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (noneSelected) PocketColors.Accent else PocketColors.Text,
+                        color = if (noneSelected) colors.Accent else colors.Text,
                     )
                 }
             }
 
             for (tag in HostColorTag.entries) {
                 val isSelected = selection == tag
-                val accent = tag.composeColor(isDarkSurface = false)
+                val accent = tag.composeColor(isDarkSurface = colors.isDark)
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = if (isSelected) accent.copy(alpha = 0.16f) else PocketColors.Background,
+                    color = if (isSelected) accent.copy(alpha = 0.16f) else colors.Background,
                     border = BorderStroke(
                         width = if (isSelected) 1.5.dp else 1.dp,
-                        color = if (isSelected) accent else PocketColors.BorderStrong,
+                        color = if (isSelected) accent else colors.BorderStrong,
                     ),
                     modifier = Modifier
                         .clip(RoundedCornerShape(10.dp))
@@ -215,7 +216,7 @@ fun HostColorTagPicker(
                             text = tag.displayName,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                            color = if (isSelected) accent else PocketColors.Text,
+                            color = if (isSelected) accent else colors.Text,
                         )
                     }
                 }
@@ -225,7 +226,7 @@ fun HostColorTagPicker(
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
         }
     }
@@ -261,7 +262,7 @@ fun HostColorTagPickerDialog(
                         }
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
                 HostColorTagPicker(
                     selection = currentTag,

@@ -53,6 +53,7 @@ import com.shifamily.pocketagent.core.RedirectDecision
 import com.shifamily.pocketagent.core.SameOriginRedirectPolicy
 import com.shifamily.pocketagent.network.MTLSClientRegistry
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -470,8 +471,8 @@ fun ChatServerImageView(
         ChatImageLoadUiState.Loading -> {
             Surface(
                 shape = RoundedCornerShape(12.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = modifier
                     .widthIn(min = 120.dp, max = 320.dp)
                     .heightIn(min = 64.dp),
@@ -482,14 +483,14 @@ fun ChatServerImageView(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     CircularProgressIndicator(
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
                         text = resolution.filename,
                         style = MaterialTheme.typography.labelMedium,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -511,8 +512,8 @@ fun ChatServerImageView(
         ChatImageLoadUiState.Failed -> {
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = modifier
                     .heightIn(min = 48.dp)
                     .clickable(enabled = !isLocked, role = Role.Button) { onOpenPreview(openTarget) }
@@ -526,13 +527,13 @@ fun ChatServerImageView(
                     Icon(
                         imageVector = Icons.Rounded.Image,
                         contentDescription = null,
-                        tint = PocketColors.TextDim,
+                        tint = LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(18.dp),
                     )
                     Text(
                         text = resolution.altText.ifBlank { resolution.filename },
                         style = MaterialTheme.typography.labelMedium,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -587,11 +588,11 @@ fun ChatInlineImageView(
                 modifier = modifier
                     .size(width = 120.dp, height = 72.dp)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(PocketColors.Elevated),
+                    .background(LocalPocketColors.current.Elevated),
                 contentAlignment = Alignment.Center,
             ) {
                 CircularProgressIndicator(
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                     strokeWidth = 2.dp,
                     modifier = Modifier.size(18.dp),
                 )
@@ -612,8 +613,8 @@ fun ChatInlineImageView(
         ChatImageLoadUiState.Failed -> {
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = modifier.heightIn(min = 48.dp),
             ) {
                 Row(
@@ -624,13 +625,13 @@ fun ChatInlineImageView(
                     Icon(
                         imageVector = Icons.Rounded.BrokenImage,
                         contentDescription = null,
-                        tint = PocketColors.TextDim,
+                        tint = LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
                         text = filename,
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -652,8 +653,8 @@ fun ChatRemoteImageLinkPill(
     val uriHandler = LocalUriHandler.current
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Elevated,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = modifier
             .heightIn(min = 48.dp)
             .clickable(role = Role.Button) {
@@ -669,21 +670,21 @@ fun ChatRemoteImageLinkPill(
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                 contentDescription = null,
-                tint = PocketColors.Accent,
+                tint = LocalPocketColors.current.Accent,
                 modifier = Modifier.size(16.dp),
             )
             Column(modifier = Modifier.weight(1f, fill = false)) {
                 Text(
                     text = resolution.label,
                     style = MaterialTheme.typography.labelMedium,
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = "External image (not loaded automatically)",
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -700,8 +701,8 @@ fun ChatUnavailableImagePill(
 ) {
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Elevated,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = modifier.testTag("fastpath.chat.unavailableImage"),
     ) {
         Row(
@@ -712,13 +713,13 @@ fun ChatUnavailableImagePill(
             Icon(
                 imageVector = Icons.Rounded.BrokenImage,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(15.dp),
             )
             Text(
                 text = resolution.altText.ifBlank { resolution.name },
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -742,8 +743,8 @@ private fun ChatDecodedBitmapThumbnail(
     ) {
         Surface(
             shape = RoundedCornerShape(12.dp),
-            color = PocketColors.Elevated,
-            border = BorderStroke(1.dp, PocketColors.Border),
+            color = LocalPocketColors.current.Elevated,
+            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             modifier = Modifier
                 .clip(RoundedCornerShape(12.dp))
                 .heightIn(min = 48.dp, max = 320.dp)
@@ -764,7 +765,7 @@ private fun ChatDecodedBitmapThumbnail(
             Text(
                 text = caption,
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )

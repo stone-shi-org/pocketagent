@@ -7,8 +7,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -21,10 +25,12 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-/** Light-only visual tokens mirroring `apps/web/src/styles.css` and `apps/ios` `PocketTheme`. */
+/** Static light-mode baseline visual tokens mirroring `apps/web/src/styles.css` and `apps/ios` `PocketTheme`. */
 object PocketColors {
     val Background = Color(0xFFFFFFFF)
     val Elevated = Color(0xFFF4F4F6)
+    val SidebarSurface = Color(0xFFF6F6F8)
+    val SelectedRow = Color(0xFFE5E5EA)
     val Border = Color(0xFFE6E6EB)
     val BorderStrong = Color(0xFFD3D3D9)
     val Text = Color(0xFF0B0B0D)
@@ -39,30 +45,150 @@ object PocketColors {
     val ConsoleText = Color(0xFFE6EDF3)
 }
 
-private val PocketLightColorScheme = lightColorScheme(
-    primary = PocketColors.Accent,
-    onPrimary = PocketColors.OnAccent,
-    secondary = PocketColors.Ink,
+/**
+ * Adaptive Material 3 token palette provided via [LocalPocketColors] (`PA-452`).
+ * Allows wide tablet / unfolded foldable / DeX surfaces to adapt cleanly to light & dark
+ * themes while keeping compact phones consistent on [PocketLightColorPalette].
+ */
+@Immutable
+data class PocketColorPalette(
+    val isDark: Boolean,
+    val Background: Color,
+    val Elevated: Color,
+    val SidebarSurface: Color,
+    val SelectedRow: Color,
+    val Border: Color,
+    val BorderStrong: Color,
+    val Text: Color,
+    val TextDim: Color,
+    val Accent: Color,
+    val OnAccent: Color,
+    val Ok: Color,
+    val Warn: Color,
+    val Danger: Color,
+    val Ink: Color,
+    val Console: Color,
+    val ConsoleText: Color,
+    val CodeKeyword: Color,
+    val CodeString: Color,
+    val CodeComment: Color,
+    val CodeNumber: Color,
+    val CodeType: Color,
+    val HighlightBackground: Color,
+)
+
+val PocketLightColorPalette = PocketColorPalette(
+    isDark = false,
+    Background = PocketColors.Background,
+    Elevated = PocketColors.Elevated,
+    SidebarSurface = PocketColors.SidebarSurface,
+    SelectedRow = PocketColors.SelectedRow,
+    Border = PocketColors.Border,
+    BorderStrong = PocketColors.BorderStrong,
+    Text = PocketColors.Text,
+    TextDim = PocketColors.TextDim,
+    Accent = PocketColors.Accent,
+    OnAccent = PocketColors.OnAccent,
+    Ok = PocketColors.Ok,
+    Warn = PocketColors.Warn,
+    Danger = PocketColors.Danger,
+    Ink = PocketColors.Ink,
+    Console = PocketColors.Console,
+    ConsoleText = PocketColors.ConsoleText,
+    CodeKeyword = Color(0xFFB42318),
+    CodeString = Color(0xFF0A66C2),
+    CodeComment = Color(0xFF6E7781),
+    CodeNumber = Color(0xFF0550AE),
+    CodeType = Color(0xFF6F42C1),
+    HighlightBackground = Color(0xFFFFF3B0),
+)
+
+val PocketDarkColorPalette = PocketColorPalette(
+    isDark = true,
+    Background = Color(0xFF111318),
+    Elevated = Color(0xFF1A1D24),
+    SidebarSurface = Color(0xFF161920),
+    SelectedRow = Color(0xFF282D38),
+    Border = Color(0xFF2A2F3A),
+    BorderStrong = Color(0xFF3A4150),
+    Text = Color(0xFFF2F4F8),
+    TextDim = Color(0xFF9BA3B0),
+    Accent = Color(0xFF4D94FF),
+    OnAccent = Color(0xFFFFFFFF),
+    Ok = Color(0xFF34C76A),
+    Warn = Color(0xFFFF9F0A),
+    Danger = Color(0xFFFF453A),
+    Ink = Color(0xFF1C212B),
+    Console = Color(0xFF0B0E13),
+    ConsoleText = Color(0xFFE6EDF3),
+    CodeKeyword = Color(0xFFFF7B72),
+    CodeString = Color(0xFFA5D6FF),
+    CodeComment = Color(0xFF8B949E),
+    CodeNumber = Color(0xFF79C0FF),
+    CodeType = Color(0xFFD2A8FF),
+    HighlightBackground = Color(0xFF5C4B16),
+)
+
+val LocalPocketColors = staticCompositionLocalOf { PocketLightColorPalette }
+
+val PocketLightColorScheme = lightColorScheme(
+    primary = PocketLightColorPalette.Accent,
+    onPrimary = PocketLightColorPalette.OnAccent,
+    secondary = PocketLightColorPalette.Ink,
     onSecondary = Color.White,
-    background = PocketColors.Background,
-    onBackground = PocketColors.Text,
-    surface = PocketColors.Background,
-    onSurface = PocketColors.Text,
-    surfaceVariant = PocketColors.Elevated,
-    onSurfaceVariant = PocketColors.TextDim,
-    outline = PocketColors.BorderStrong,
-    outlineVariant = PocketColors.Border,
-    error = PocketColors.Danger,
+    background = PocketLightColorPalette.Background,
+    onBackground = PocketLightColorPalette.Text,
+    surface = PocketLightColorPalette.Background,
+    onSurface = PocketLightColorPalette.Text,
+    surfaceVariant = PocketLightColorPalette.Elevated,
+    onSurfaceVariant = PocketLightColorPalette.TextDim,
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = PocketLightColorPalette.SidebarSurface,
+    surfaceContainer = PocketLightColorPalette.Elevated,
+    surfaceContainerHigh = Color(0xFFECECF0),
+    surfaceContainerHighest = PocketLightColorPalette.SelectedRow,
+    outline = PocketLightColorPalette.BorderStrong,
+    outlineVariant = PocketLightColorPalette.Border,
+    error = PocketLightColorPalette.Danger,
+    onError = Color.White,
+)
+
+val PocketDarkColorScheme = darkColorScheme(
+    primary = PocketDarkColorPalette.Accent,
+    onPrimary = PocketDarkColorPalette.OnAccent,
+    secondary = Color(0xFFCBD5E1),
+    onSecondary = Color(0xFF0B0E13),
+    background = PocketDarkColorPalette.Background,
+    onBackground = PocketDarkColorPalette.Text,
+    surface = PocketDarkColorPalette.Background,
+    onSurface = PocketDarkColorPalette.Text,
+    surfaceVariant = PocketDarkColorPalette.Elevated,
+    onSurfaceVariant = PocketDarkColorPalette.TextDim,
+    surfaceContainerLowest = Color(0xFF0D0F14),
+    surfaceContainerLow = PocketDarkColorPalette.SidebarSurface,
+    surfaceContainer = PocketDarkColorPalette.Elevated,
+    surfaceContainerHigh = Color(0xFF222630),
+    surfaceContainerHighest = PocketDarkColorPalette.SelectedRow,
+    outline = PocketDarkColorPalette.BorderStrong,
+    outlineVariant = PocketDarkColorPalette.Border,
+    error = PocketDarkColorPalette.Danger,
     onError = Color.White,
 )
 
 @Composable
-fun PocketAgentTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = PocketLightColorScheme,
-        typography = Typography(),
-        content = content,
-    )
+fun PocketAgentTheme(
+    darkTheme: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val palette = if (darkTheme) PocketDarkColorPalette else PocketLightColorPalette
+    val colorScheme = if (darkTheme) PocketDarkColorScheme else PocketLightColorScheme
+    CompositionLocalProvider(LocalPocketColors provides palette) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = Typography(),
+            content = content,
+        )
+    }
 }
 
 /** Shell prompt (`>_`) icon matching `apps/web/public/favicon.svg` and iOS `PocketAgentBrandMark`. */
@@ -75,7 +201,7 @@ fun PocketAgentBrandMark(
         modifier = modifier
             .size(size)
             .clip(RoundedCornerShape(size * (7f / 32f)))
-            .background(PocketColors.Ink)
+            .background(PocketColors.Console)
             .clearAndSetSemantics { },
     ) {
         Canvas(modifier = Modifier.size(size)) {

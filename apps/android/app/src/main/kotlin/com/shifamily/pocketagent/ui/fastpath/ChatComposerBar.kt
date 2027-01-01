@@ -110,6 +110,7 @@ import com.shifamily.pocketagent.core.NativeSlashCommandInfo
 import com.shifamily.pocketagent.core.NativeUsageProviderSnapshot
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 
 /** Stable callback holder for [ChatComposerBar] to prevent bloated Compose lambdas (DEX VerifyError hygiene). */
 @Immutable
@@ -350,7 +351,7 @@ fun ChatComposerBar(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .background(PocketColors.Background),
+            .background(LocalPocketColors.current.Background),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -392,9 +393,9 @@ fun ChatComposerBar(
             // ---- 3. Floating M3 Composer Card (enabled for live + in-place resume) ----
             if (uiState.showsComposer) {
                 Surface(
-                    color = PocketColors.Background,
+                    color = LocalPocketColors.current.Background,
                     shadowElevation = 3.dp,
-                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                    border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                     shape = RoundedCornerShape(18.dp),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -427,7 +428,7 @@ fun ChatComposerBar(
                             Text(
                                 text = "${uiState.queuedPromptCount} prompt${if (uiState.queuedPromptCount == 1) "" else "s"} queued",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.Accent,
+                                color = LocalPocketColors.current.Accent,
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier.padding(horizontal = 6.dp),
                             )
@@ -444,8 +445,8 @@ fun ChatComposerBar(
                                 uiState.stagedAttachments.forEach { att ->
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
-                                        color = PocketColors.Elevated,
-                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        color = LocalPocketColors.current.Elevated,
+                                        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(start = 8.dp, end = 2.dp),
@@ -455,13 +456,13 @@ fun ChatComposerBar(
                                             Icon(
                                                 imageVector = Icons.Rounded.AttachFile,
                                                 contentDescription = null,
-                                                tint = PocketColors.Accent,
+                                                tint = LocalPocketColors.current.Accent,
                                                 modifier = Modifier.size(14.dp),
                                             )
                                             Text(
                                                 text = att.safeFileName,
                                                 style = MaterialTheme.typography.labelSmall,
-                                                color = PocketColors.Text,
+                                                color = LocalPocketColors.current.Text,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.widthIn(max = 150.dp),
@@ -473,7 +474,7 @@ fun ChatComposerBar(
                                                 Icon(
                                                     imageVector = Icons.Rounded.Close,
                                                     contentDescription = "Remove ${att.safeFileName}",
-                                                    tint = PocketColors.TextDim,
+                                                    tint = LocalPocketColors.current.TextDim,
                                                     modifier = Modifier.size(16.dp),
                                                 )
                                             }
@@ -489,7 +490,7 @@ fun ChatComposerBar(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(PocketColors.Accent.copy(alpha = 0.08f))
+                                    .background(LocalPocketColors.current.Accent.copy(alpha = 0.08f))
                                     .padding(horizontal = 10.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -501,7 +502,7 @@ fun ChatComposerBar(
                                         "Listening (Cloud Speech)…"
                                     },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = PocketColors.Accent,
+                                    color = LocalPocketColors.current.Accent,
                                     fontWeight = FontWeight.Medium,
                                 )
                                 TextButton(
@@ -546,10 +547,10 @@ fun ChatComposerBar(
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = PocketColors.Accent,
-                                unfocusedBorderColor = PocketColors.Border,
-                                focusedContainerColor = PocketColors.Elevated.copy(alpha = 0.35f),
-                                unfocusedContainerColor = PocketColors.Elevated.copy(alpha = 0.35f),
+                                focusedBorderColor = LocalPocketColors.current.Accent,
+                                unfocusedBorderColor = LocalPocketColors.current.Border,
+                                focusedContainerColor = LocalPocketColors.current.Elevated.copy(alpha = 0.35f),
+                                unfocusedContainerColor = LocalPocketColors.current.Elevated.copy(alpha = 0.35f),
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -660,7 +661,7 @@ fun ChatComposerBar(
                                         Icon(
                                             imageVector = Icons.Rounded.Add,
                                             contentDescription = "Attach file, photo, or scan",
-                                            tint = PocketColors.Text,
+                                            tint = LocalPocketColors.current.Text,
                                         )
                                     }
                                     DropdownMenu(
@@ -747,8 +748,8 @@ fun ChatComposerBar(
                                     )
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
-                                        color = PocketColors.Elevated,
-                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        color = LocalPocketColors.current.Elevated,
+                                        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                         modifier = Modifier
                                             .heightIn(min = 48.dp)
                                             .clip(RoundedCornerShape(10.dp))
@@ -763,14 +764,14 @@ fun ChatComposerBar(
                                             Icon(
                                                 imageVector = Icons.Rounded.Tune,
                                                 contentDescription = null,
-                                                tint = PocketColors.TextDim,
+                                                tint = LocalPocketColors.current.TextDim,
                                                 modifier = Modifier.size(15.dp),
                                             )
                                             Text(
                                                 text = modelLabel,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Medium,
-                                                color = PocketColors.Text,
+                                                color = LocalPocketColors.current.Text,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier.widthIn(max = 170.dp),
@@ -791,7 +792,7 @@ fun ChatComposerBar(
                                 Icon(
                                     imageVector = if (isDictationListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
                                     contentDescription = if (isDictationListening) "Stop dictation" else "Dictate",
-                                    tint = if (isDictationListening) PocketColors.Danger else PocketColors.TextDim,
+                                    tint = if (isDictationListening) LocalPocketColors.current.Danger else LocalPocketColors.current.TextDim,
                                 )
                             }
 
@@ -809,7 +810,7 @@ fun ChatComposerBar(
                                         modifier = Modifier
                                             .size(38.dp)
                                             .clip(CircleShape)
-                                            .background(PocketColors.Danger),
+                                            .background(LocalPocketColors.current.Danger),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         Icon(
@@ -832,7 +833,7 @@ fun ChatComposerBar(
                                         modifier = Modifier
                                             .size(38.dp)
                                             .clip(CircleShape)
-                                            .background(if (sendEnabled) PocketColors.Accent else PocketColors.Border),
+                                            .background(if (sendEnabled) LocalPocketColors.current.Accent else LocalPocketColors.current.Border),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         if (uiState.isSending || uiState.isResumingSession) {
@@ -845,7 +846,7 @@ fun ChatComposerBar(
                                             Icon(
                                                 imageVector = Icons.AutoMirrored.Rounded.Send,
                                                 contentDescription = "Send message",
-                                                tint = if (sendEnabled) Color.White else PocketColors.TextDim,
+                                                tint = if (sendEnabled) Color.White else LocalPocketColors.current.TextDim,
                                                 modifier = Modifier.size(18.dp),
                                             )
                                         }
@@ -883,19 +884,19 @@ private fun ComposerStatusLineBar(
     callbacks: ChatComposerCallbacks,
 ) {
     val accentColor = when (statusLine.tone) {
-        ComposerStatusTone.RED -> PocketColors.Danger
-        ComposerStatusTone.ORANGE -> PocketColors.Warn
-        ComposerStatusTone.SECONDARY -> PocketColors.TextDim
+        ComposerStatusTone.RED -> LocalPocketColors.current.Danger
+        ComposerStatusTone.ORANGE -> LocalPocketColors.current.Warn
+        ComposerStatusTone.SECONDARY -> LocalPocketColors.current.TextDim
     }
     val containerColor = when (statusLine.tone) {
-        ComposerStatusTone.RED -> PocketColors.Danger.copy(alpha = 0.08f)
-        ComposerStatusTone.ORANGE -> PocketColors.Warn.copy(alpha = 0.10f)
-        ComposerStatusTone.SECONDARY -> PocketColors.Elevated
+        ComposerStatusTone.RED -> LocalPocketColors.current.Danger.copy(alpha = 0.08f)
+        ComposerStatusTone.ORANGE -> LocalPocketColors.current.Warn.copy(alpha = 0.10f)
+        ComposerStatusTone.SECONDARY -> LocalPocketColors.current.Elevated
     }
     val borderColor = when (statusLine.tone) {
-        ComposerStatusTone.RED -> PocketColors.Danger.copy(alpha = 0.30f)
-        ComposerStatusTone.ORANGE -> PocketColors.Warn.copy(alpha = 0.32f)
-        ComposerStatusTone.SECONDARY -> PocketColors.Border
+        ComposerStatusTone.RED -> LocalPocketColors.current.Danger.copy(alpha = 0.30f)
+        ComposerStatusTone.ORANGE -> LocalPocketColors.current.Warn.copy(alpha = 0.32f)
+        ComposerStatusTone.SECONDARY -> LocalPocketColors.current.Border
     }
 
     Surface(
@@ -930,7 +931,7 @@ private fun ComposerStatusLineBar(
             Text(
                 text = statusLine.text,
                 style = MaterialTheme.typography.labelSmall,
-                color = if (statusLine.tone == ComposerStatusTone.SECONDARY) PocketColors.Text else accentColor,
+                color = if (statusLine.tone == ComposerStatusTone.SECONDARY) LocalPocketColors.current.Text else accentColor,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.weight(1f),
             )
@@ -950,7 +951,7 @@ private fun ComposerStatusLineBar(
                         },
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = if (statusLine.isContinueScheduled) PocketColors.Ok else PocketColors.Accent,
+                        color = if (statusLine.isContinueScheduled) LocalPocketColors.current.Ok else LocalPocketColors.current.Accent,
                     )
                 }
             }
@@ -963,7 +964,7 @@ private fun ComposerStatusLineBar(
                     Text(
                         text = if (isStoppingSession) "Stopping…" else "Stop",
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.Danger,
+                        color = LocalPocketColors.current.Danger,
                     )
                 }
             }
@@ -972,7 +973,7 @@ private fun ComposerStatusLineBar(
                     onClick = callbacks.onOpenInspector,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Details", style = MaterialTheme.typography.labelSmall, color = PocketColors.Accent)
+                    Text("Details", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Accent)
                 }
             }
             if (statusLine.showsClearRecoveredDraftAction) {
@@ -982,7 +983,7 @@ private fun ComposerStatusLineBar(
                         .heightIn(min = 48.dp)
                         .testTag("fastpath.chat.draftDiscardButton"),
                 ) {
-                    Text("Discard", style = MaterialTheme.typography.labelSmall, color = PocketColors.Danger)
+                    Text("Discard", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Danger)
                 }
             }
             if (statusLine.showsDismissRecoveredDraftAction) {
@@ -992,7 +993,7 @@ private fun ComposerStatusLineBar(
                         .heightIn(min = 48.dp)
                         .testTag("fastpath.chat.draftKeepButton"),
                 ) {
-                    Text("Keep", style = MaterialTheme.typography.labelSmall, color = PocketColors.Accent)
+                    Text("Keep", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Accent)
                 }
             }
             if (statusLine.showsOpenFullWebAction) {
@@ -1000,7 +1001,7 @@ private fun ComposerStatusLineBar(
                     onClick = callbacks.onOpenFullWebView,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Full View", style = MaterialTheme.typography.labelSmall, color = PocketColors.Accent)
+                    Text("Full View", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Accent)
                 }
             }
             if (statusLine.showsDismissDictationError) {
@@ -1008,7 +1009,7 @@ private fun ComposerStatusLineBar(
                     onClick = callbacks.onDismissDictationError,
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Dismiss", style = MaterialTheme.typography.labelSmall, color = PocketColors.TextDim)
+                    Text("Dismiss", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.TextDim)
                 }
             } else if (statusLine.id == "error.chat") {
                 IconButton(
@@ -1018,7 +1019,7 @@ private fun ComposerStatusLineBar(
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Dismiss error",
-                        tint = PocketColors.TextDim,
+                        tint = LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(16.dp),
                     )
                 }
@@ -1036,9 +1037,9 @@ private fun ComposerApprovalModeChip(
     onDismiss: () -> Unit,
     onSelectAgentMode: (String) -> Unit,
 ) {
-    val bg = if (approvalMode.isWarning) PocketColors.Warn.copy(alpha = 0.14f) else PocketColors.Elevated
-    val border = if (approvalMode.isWarning) PocketColors.Warn.copy(alpha = 0.45f) else PocketColors.Border
-    val fg = if (approvalMode.isWarning) PocketColors.Warn else PocketColors.Text
+    val bg = if (approvalMode.isWarning) LocalPocketColors.current.Warn.copy(alpha = 0.14f) else LocalPocketColors.current.Elevated
+    val border = if (approvalMode.isWarning) LocalPocketColors.current.Warn.copy(alpha = 0.45f) else LocalPocketColors.current.Border
+    val fg = if (approvalMode.isWarning) LocalPocketColors.current.Warn else LocalPocketColors.current.Text
 
     Box {
         Surface(
@@ -1088,29 +1089,29 @@ private fun ComposerApprovalModeChip(
                     text = approvalMode.headline,
                     style = MaterialTheme.typography.labelLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (approvalMode.isWarning) PocketColors.Warn else PocketColors.Text,
+                    color = if (approvalMode.isWarning) LocalPocketColors.current.Warn else LocalPocketColors.current.Text,
                 )
                 Text(
                     text = approvalMode.explanation,
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
                 approvalMode.additionalDetails.forEach { detail ->
                     Text(
                         text = detail,
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
             }
 
             if (approvalMode.supportsModeSelection && availableModes.isNotEmpty()) {
-                HorizontalDivider(color = PocketColors.Border)
+                HorizontalDivider(color = LocalPocketColors.current.Border)
                 Text(
                     text = "Agent Mode",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 )
                 availableModes.forEach { mode ->
@@ -1121,13 +1122,13 @@ private fun ComposerApprovalModeChip(
                                 Text(
                                     text = mode.name,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                                 if (mode.description.isNotBlank()) {
                                     Text(
                                         text = mode.description,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -1135,7 +1136,7 @@ private fun ComposerApprovalModeChip(
                             }
                         },
                         trailingIcon = if (selected) {
-                            { Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = PocketColors.Accent) }
+                            { Icon(Icons.Rounded.Check, contentDescription = "Selected", tint = LocalPocketColors.current.Accent) }
                         } else {
                             null
                         },
@@ -1161,8 +1162,8 @@ private fun SlashCommandPickerCard(
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.BorderStrong),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
         shadowElevation = 4.dp,
         modifier = Modifier
             .fillMaxWidth()
@@ -1178,13 +1179,13 @@ private fun SlashCommandPickerCard(
                 Text(
                     text = staleNotice,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(PocketColors.Elevated)
+                        .background(LocalPocketColors.current.Elevated)
                         .padding(horizontal = 12.dp, vertical = 6.dp),
                 )
-                HorizontalDivider(color = PocketColors.Border)
+                HorizontalDivider(color = LocalPocketColors.current.Border)
             }
             commands.forEachIndexed { idx, cmd ->
                 val isHighlighted = idx == highlightedIndex
@@ -1199,7 +1200,7 @@ private fun SlashCommandPickerCard(
                         .heightIn(min = 48.dp)
                         .background(
                             if (isHighlighted && !cmd.isTerminalOnly) {
-                                PocketColors.Accent.copy(alpha = 0.08f)
+                                LocalPocketColors.current.Accent.copy(alpha = 0.08f)
                             } else {
                                 Color.Transparent
                             },
@@ -1220,14 +1221,14 @@ private fun SlashCommandPickerCard(
                                 style = MaterialTheme.typography.labelMedium,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (cmd.isTerminalOnly) PocketColors.TextDim else PocketColors.Text,
+                                color = if (cmd.isTerminalOnly) LocalPocketColors.current.TextDim else LocalPocketColors.current.Text,
                             )
                             if (cmd.argumentHint.isNotBlank()) {
                                 Text(
                                     text = cmd.argumentHint,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -1238,7 +1239,7 @@ private fun SlashCommandPickerCard(
                             Text(
                                 text = subtext,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -1251,7 +1252,7 @@ private fun SlashCommandPickerCard(
                     }
                 }
                 if (idx + 1 < commands.size) {
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                 }
             }
         }
@@ -1267,8 +1268,8 @@ private fun FileMentionPickerCard(
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.BorderStrong),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
         shadowElevation = 4.dp,
         modifier = Modifier
             .fillMaxWidth()
@@ -1289,14 +1290,14 @@ private fun FileMentionPickerCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     CircularProgressIndicator(
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                         strokeWidth = 2.dp,
                         modifier = Modifier.size(16.dp),
                     )
                     Text(
                         text = "Loading workspace files…",
                         style = MaterialTheme.typography.labelMedium,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
             } else {
@@ -1307,7 +1308,7 @@ private fun FileMentionPickerCard(
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .background(
-                                if (isHighlighted) PocketColors.Accent.copy(alpha = 0.08f) else Color.Transparent,
+                                if (isHighlighted) LocalPocketColors.current.Accent.copy(alpha = 0.08f) else Color.Transparent,
                             )
                             .clickable(role = Role.Button) { onPick(filePath) }
                             .padding(horizontal = 12.dp, vertical = 10.dp)
@@ -1318,21 +1319,21 @@ private fun FileMentionPickerCard(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.InsertDriveFile,
                             contentDescription = null,
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
                             text = filePath,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontFamily.Monospace,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                     }
                     if (idx + 1 < files.size) {
-                        HorizontalDivider(color = PocketColors.Border)
+                        HorizontalDivider(color = LocalPocketColors.current.Border)
                     }
                 }
             }
@@ -1344,13 +1345,13 @@ private fun FileMentionPickerCard(
 private fun PickerBadge(label: String) {
     Surface(
         shape = RoundedCornerShape(6.dp),
-        color = PocketColors.Elevated,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = PocketColors.TextDim,
+            color = LocalPocketColors.current.TextDim,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
         )
     }
@@ -1378,8 +1379,8 @@ private fun ModelEffortPickerDialog(
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             shape = RoundedCornerShape(20.dp),
-            color = PocketColors.Background,
-            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+            color = LocalPocketColors.current.Background,
+            border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
             shadowElevation = 6.dp,
             modifier = Modifier
                 .fillMaxWidth()
@@ -1402,16 +1403,16 @@ private fun ModelEffortPickerDialog(
                         text = "Model & Reasoning",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                     IconButton(
                         onClick = onDismiss,
                         modifier = Modifier.size(48.dp),
                     ) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = PocketColors.TextDim)
+                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = LocalPocketColors.current.TextDim)
                     }
                 }
-                HorizontalDivider(color = PocketColors.Border)
+                HorizontalDivider(color = LocalPocketColors.current.Border)
 
                 Column(
                     modifier = Modifier
@@ -1433,12 +1434,12 @@ private fun ModelEffortPickerDialog(
                                     text = "Thinking",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                                 Text(
                                     text = "Allow extended reasoning before answering",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             }
                             Switch(
@@ -1455,7 +1456,7 @@ private fun ModelEffortPickerDialog(
                                 text = "Reasoning Effort",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1483,7 +1484,7 @@ private fun ModelEffortPickerDialog(
                                 text = "Model",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                             val grouped = remember(models) {
                                 models.groupBy { it.group?.takeIf { g -> g.isNotBlank() } ?: "" }
@@ -1495,7 +1496,7 @@ private fun ModelEffortPickerDialog(
                                         text = provider,
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                         modifier = Modifier.padding(top = 6.dp),
                                     )
                                 }
@@ -1505,13 +1506,13 @@ private fun ModelEffortPickerDialog(
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
                                         color = if (selected) {
-                                            PocketColors.Accent.copy(alpha = 0.08f)
+                                            LocalPocketColors.current.Accent.copy(alpha = 0.08f)
                                         } else {
-                                            PocketColors.Elevated
+                                            LocalPocketColors.current.Elevated
                                         },
                                         border = BorderStroke(
                                             1.dp,
-                                            if (selected) PocketColors.Accent else PocketColors.Border,
+                                            if (selected) LocalPocketColors.current.Accent else LocalPocketColors.current.Border,
                                         ),
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -1535,13 +1536,13 @@ private fun ModelEffortPickerDialog(
                                                     text = model.displayName,
                                                     style = MaterialTheme.typography.bodyMedium,
                                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = PocketColors.Text,
+                                                    color = LocalPocketColors.current.Text,
                                                 )
                                                 if (model.description.isNotBlank()) {
                                                     Text(
                                                         text = model.description,
                                                         style = MaterialTheme.typography.labelSmall,
-                                                        color = PocketColors.TextDim,
+                                                        color = LocalPocketColors.current.TextDim,
                                                         maxLines = 2,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
@@ -1551,7 +1552,7 @@ private fun ModelEffortPickerDialog(
                                                 Icon(
                                                     imageVector = Icons.Rounded.Check,
                                                     contentDescription = "Selected",
-                                                    tint = PocketColors.Accent,
+                                                    tint = LocalPocketColors.current.Accent,
                                                     modifier = Modifier.size(18.dp),
                                                 )
                                             }
@@ -1575,8 +1576,8 @@ private fun EffortOptionChip(
 ) {
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) PocketColors.Accent.copy(alpha = 0.12f) else PocketColors.Elevated,
-        border = BorderStroke(1.dp, if (selected) PocketColors.Accent else PocketColors.Border),
+        color = if (selected) LocalPocketColors.current.Accent.copy(alpha = 0.12f) else LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, if (selected) LocalPocketColors.current.Accent else LocalPocketColors.current.Border),
         modifier = Modifier
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
@@ -1590,7 +1591,7 @@ private fun EffortOptionChip(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (selected) PocketColors.Accent else PocketColors.Text,
+                color = if (selected) LocalPocketColors.current.Accent else LocalPocketColors.current.Text,
             )
         }
     }
@@ -1610,8 +1611,8 @@ private fun ChatPromptQueueTray(
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = PocketColors.Elevated,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Elevated,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .testTag("fastpath.chat.promptQueueTray"),
@@ -1631,21 +1632,21 @@ private fun ChatPromptQueueTray(
                     text = "Queued Prompts (${items.size})",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                 )
                 if (isMutating) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(12.dp),
                         strokeWidth = 1.6.dp,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                 }
             }
             items.forEach { item ->
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = PocketColors.Background,
-                    border = BorderStroke(0.75.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Background,
+                    border = BorderStroke(0.75.dp, LocalPocketColors.current.Border),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("fastpath.chat.queuedItem.${item.id}"),
@@ -1662,7 +1663,7 @@ private fun ChatPromptQueueTray(
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                         )
                         Spacer(Modifier.width(4.dp))
                         Column(
@@ -1680,7 +1681,7 @@ private fun ChatPromptQueueTray(
                             Text(
                                 text = displayText,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (item.text.isBlank()) PocketColors.TextDim else PocketColors.Text,
+                                color = if (item.text.isBlank()) LocalPocketColors.current.TextDim else LocalPocketColors.current.Text,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -1693,7 +1694,7 @@ private fun ChatPromptQueueTray(
                                 text = badgeLabel,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontSize = 10.sp,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         if (canMoveUp(item)) {
@@ -1707,7 +1708,7 @@ private fun ChatPromptQueueTray(
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowUpward,
                                     contentDescription = "Move queued prompt up",
-                                    tint = PocketColors.TextDim,
+                                    tint = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
@@ -1723,7 +1724,7 @@ private fun ChatPromptQueueTray(
                                 Icon(
                                     imageVector = Icons.Rounded.ArrowDownward,
                                     contentDescription = "Move queued prompt down",
-                                    tint = PocketColors.TextDim,
+                                    tint = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
@@ -1739,7 +1740,7 @@ private fun ChatPromptQueueTray(
                                 Icon(
                                     imageVector = Icons.Rounded.Edit,
                                     contentDescription = "Edit queued prompt",
-                                    tint = PocketColors.TextDim,
+                                    tint = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
@@ -1755,7 +1756,7 @@ private fun ChatPromptQueueTray(
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.Send,
                                     contentDescription = "Send queued prompt now",
-                                    tint = PocketColors.Accent,
+                                    tint = LocalPocketColors.current.Accent,
                                     modifier = Modifier.size(18.dp),
                                 )
                             }
@@ -1770,7 +1771,7 @@ private fun ChatPromptQueueTray(
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Cancel queued prompt",
-                                tint = PocketColors.Danger,
+                                tint = LocalPocketColors.current.Danger,
                                 modifier = Modifier.size(18.dp),
                             )
                         }

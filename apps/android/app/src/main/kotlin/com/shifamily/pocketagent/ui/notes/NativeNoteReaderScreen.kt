@@ -139,6 +139,8 @@ import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.OnDeviceSummaryConfig
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
+import com.shifamily.pocketagent.ui.theme.PocketColorPalette
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -269,7 +271,7 @@ fun NativeNoteReaderScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(PocketColors.Background)
+            .background(LocalPocketColors.current.Background)
             .testTag("notesReader.container"),
     ) {
         // ---- Persistent Reader Top Bar ----
@@ -277,7 +279,7 @@ fun NativeNoteReaderScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp)
-                .background(PocketColors.Background)
+                .background(LocalPocketColors.current.Background)
                 .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -290,7 +292,7 @@ fun NativeNoteReaderScreen(
                     Icon(
                         imageVector = Icons.Rounded.Menu,
                         contentDescription = "Show folder tree",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -302,7 +304,7 @@ fun NativeNoteReaderScreen(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = if (uiState.canNavigateBack) "Previous note" else "Back to files",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -312,7 +314,7 @@ fun NativeNoteReaderScreen(
                     text = document.title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -320,7 +322,7 @@ fun NativeNoteReaderScreen(
                     text = document.path,
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -330,7 +332,7 @@ fun NativeNoteReaderScreen(
                 CircularProgressIndicator(
                     modifier = Modifier.size(18.dp).padding(end = 2.dp),
                     strokeWidth = 2.dp,
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                 )
             }
 
@@ -345,7 +347,7 @@ fun NativeNoteReaderScreen(
                     Icon(
                         imageVector = Icons.Rounded.Style,
                         contentDescription = "Study Flashcards",
-                        tint = PocketColors.Accent,
+                        tint = LocalPocketColors.current.Accent,
                     )
                 }
             }
@@ -361,7 +363,7 @@ fun NativeNoteReaderScreen(
                     Icon(
                         imageVector = Icons.Rounded.QrCode2,
                         contentDescription = "Share route QR",
-                        tint = PocketColors.TextDim,
+                        tint = LocalPocketColors.current.TextDim,
                     )
                 }
             }
@@ -377,7 +379,7 @@ fun NativeNoteReaderScreen(
                     if (activeAnnotations.isNotEmpty()) {
                         BadgedBox(
                             badge = {
-                                Badge(containerColor = PocketColors.Accent, contentColor = Color.White) {
+                                Badge(containerColor = LocalPocketColors.current.Accent, contentColor = Color.White) {
                                     Text(activeAnnotations.size.coerceAtMost(99).toString())
                                 }
                             },
@@ -385,14 +387,14 @@ fun NativeNoteReaderScreen(
                             Icon(
                                 imageVector = Icons.Rounded.BorderColor,
                                 contentDescription = "Personal Annotations",
-                                tint = PocketColors.Accent,
+                                tint = LocalPocketColors.current.Accent,
                             )
                         }
                     } else {
                         Icon(
                             imageVector = Icons.Rounded.BorderColor,
                             contentDescription = "Personal Annotations",
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                         )
                     }
                 }
@@ -408,7 +410,7 @@ fun NativeNoteReaderScreen(
                         onStartQuickEdit()
                     },
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.55f)),
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                     modifier = Modifier
                         .height(34.dp)
@@ -417,7 +419,7 @@ fun NativeNoteReaderScreen(
                     Icon(
                         imageVector = Icons.Rounded.Edit,
                         contentDescription = "Quick Edit",
-                        tint = PocketColors.Accent,
+                        tint = LocalPocketColors.current.Accent,
                         modifier = Modifier.size(15.dp),
                     )
                     Spacer(Modifier.width(3.dp))
@@ -425,7 +427,7 @@ fun NativeNoteReaderScreen(
                         text = "Edit",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                         maxLines = 1,
                     )
                 }
@@ -438,7 +440,7 @@ fun NativeNoteReaderScreen(
                 },
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = PocketColors.Accent,
+                    containerColor = LocalPocketColors.current.Accent,
                     contentColor = Color.White,
                 ),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
@@ -460,7 +462,7 @@ fun NativeNoteReaderScreen(
                 )
             }
         }
-        HorizontalDivider(color = PocketColors.Border)
+        HorizontalDivider(color = LocalPocketColors.current.Border)
 
         if (editorState != null &&
             editorState.hasUnsavedDraftOutside(document) &&
@@ -481,8 +483,8 @@ fun NativeNoteReaderScreen(
         ) {
             NotesStatusBanner(
                 icon = Icons.Rounded.WarningAmber,
-                tint = PocketColors.Warn,
-                background = PocketColors.Warn.copy(alpha = 0.10f),
+                tint = LocalPocketColors.current.Warn,
+                background = LocalPocketColors.current.Warn.copy(alpha = 0.10f),
                 text = annotationsState.sidecarError ?: "Annotations sidecar is read-only (invalid format).",
                 tag = "notesReader.annotationsReadOnlyBanner",
             )
@@ -495,8 +497,8 @@ fun NativeNoteReaderScreen(
         if (conflictBanner != null) {
             NotesStatusBanner(
                 icon = Icons.Rounded.WarningAmber,
-                tint = PocketColors.Warn,
-                background = PocketColors.Warn.copy(alpha = 0.12f),
+                tint = LocalPocketColors.current.Warn,
+                background = LocalPocketColors.current.Warn.copy(alpha = 0.12f),
                 text = conflictBanner,
                 actionLabel = "Reload",
                 onAction = onReloadNote,
@@ -506,8 +508,8 @@ fun NativeNoteReaderScreen(
         } else if (errorBanner != null) {
             NotesStatusBanner(
                 icon = Icons.Rounded.ErrorOutline,
-                tint = PocketColors.Danger,
-                background = PocketColors.Danger.copy(alpha = 0.10f),
+                tint = LocalPocketColors.current.Danger,
+                background = LocalPocketColors.current.Danger.copy(alpha = 0.10f),
                 text = errorBanner,
                 onDismiss = onDismissBanners,
                 tag = "notesReader.errorBanner",
@@ -515,11 +517,11 @@ fun NativeNoteReaderScreen(
         } else if (statusBanner != null) {
             NotesStatusBanner(
                 icon = if (uiState.isOfflineMode) Icons.Rounded.CloudOff else Icons.Rounded.Info,
-                tint = if (uiState.isOfflineMode) PocketColors.Warn else PocketColors.Accent,
+                tint = if (uiState.isOfflineMode) LocalPocketColors.current.Warn else LocalPocketColors.current.Accent,
                 background = if (uiState.isOfflineMode) {
-                    PocketColors.Warn.copy(alpha = 0.10f)
+                    LocalPocketColors.current.Warn.copy(alpha = 0.10f)
                 } else {
-                    PocketColors.Accent.copy(alpha = 0.08f)
+                    LocalPocketColors.current.Accent.copy(alpha = 0.08f)
                 },
                 text = statusBanner,
                 onDismiss = onDismissBanners,
@@ -528,8 +530,8 @@ fun NativeNoteReaderScreen(
         } else if (document.isOfflineFallback) {
             NotesStatusBanner(
                 icon = Icons.Rounded.CloudOff,
-                tint = PocketColors.Warn,
-                background = PocketColors.Warn.copy(alpha = 0.10f),
+                tint = LocalPocketColors.current.Warn,
+                background = LocalPocketColors.current.Warn.copy(alpha = 0.10f),
                 text = "Viewing cached offline copy — reconnect to edit tasks.",
                 actionLabel = "Refresh",
                 onAction = onReloadNote,
@@ -553,7 +555,7 @@ fun NativeNoteReaderScreen(
                         text = document.title,
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
 
                     FlowRow(
@@ -561,32 +563,32 @@ fun NativeNoteReaderScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         document.vaultName?.takeIf { it.isNotBlank() }?.let { vName ->
-                            ReaderMetaPill(text = vName, color = PocketColors.Accent)
+                            ReaderMetaPill(text = vName, color = LocalPocketColors.current.Accent)
                         }
                         if (document.isStudyLesson) {
                             val mastery = document.mastery ?: 0
                             ReaderMetaPill(
                                 text = "L$mastery ${OfflineCachedNote.masteryDisplayName(mastery)}",
-                                color = if (mastery >= 3) PocketColors.Ok else PocketColors.Accent,
+                                color = if (mastery >= 3) LocalPocketColors.current.Ok else LocalPocketColors.current.Accent,
                                 icon = Icons.Rounded.School,
                             )
                             (document.trackTitle ?: document.track)?.takeIf { it.isNotBlank() }?.let { track ->
-                                ReaderMetaPill(text = track, color = PocketColors.TextDim)
+                                ReaderMetaPill(text = track, color = LocalPocketColors.current.TextDim)
                             }
                             document.nextReview?.let { nr ->
-                                ReaderMetaPill(text = "Review $nr", color = PocketColors.TextDim)
+                                ReaderMetaPill(text = "Review $nr", color = LocalPocketColors.current.TextDim)
                             }
                         }
                         for (tag in parsed.frontmatter.tags.take(8)) {
-                            ReaderMetaPill(text = "#$tag", color = PocketColors.TextDim)
+                            ReaderMetaPill(text = "#$tag", color = LocalPocketColors.current.TextDim)
                         }
                     }
 
                     if (parsed.frontmatter.properties.isNotEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = PocketColors.Elevated,
-                            border = BorderStroke(1.dp, PocketColors.Border),
+                            color = LocalPocketColors.current.Elevated,
+                            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
@@ -599,12 +601,12 @@ fun NativeNoteReaderScreen(
                                             text = "${prop.key}:",
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = PocketColors.TextDim,
+                                            color = LocalPocketColors.current.TextDim,
                                         )
                                         Text(
                                             text = prop.value,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = PocketColors.Text,
+                                            color = LocalPocketColors.current.Text,
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -624,21 +626,21 @@ fun NativeNoteReaderScreen(
                                 onSummarizeNote(document.content, document.title)
                             },
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.5f)),
+                            border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.5f)),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             modifier = Modifier.testTag("notesReader.summarizeButton"),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.AutoAwesome,
                                 contentDescription = null,
-                                tint = PocketColors.Accent,
+                                tint = LocalPocketColors.current.Accent,
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = "Summarize on Device",
                                 style = MaterialTheme.typography.labelMedium,
-                                color = PocketColors.Accent,
+                                color = LocalPocketColors.current.Accent,
                             )
                         }
                     }
@@ -646,13 +648,13 @@ fun NativeNoteReaderScreen(
                     if (document.truncated) {
                         NotesStatusBanner(
                             icon = Icons.Rounded.Info,
-                            tint = PocketColors.Warn,
-                            background = PocketColors.Warn.copy(alpha = 0.10f),
+                            tint = LocalPocketColors.current.Warn,
+                            background = LocalPocketColors.current.Warn.copy(alpha = 0.10f),
                             text = "Long note truncated for offline cache. Reconnect or tap Full Editor / Ink to view all.",
                         )
                     }
 
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                 }
             }
 
@@ -661,7 +663,7 @@ fun NativeNoteReaderScreen(
                     Text(
                         text = "This note is empty. Tap Full Editor / Ink to start writing.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         modifier = Modifier.padding(vertical = 24.dp),
                     )
                 }
@@ -693,24 +695,24 @@ fun NativeNoteReaderScreen(
             if (activeAnnotations.isNotEmpty() && annotationsState != null) {
                 item(key = "annotations-header:${document.id}") {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HorizontalDivider(color = PocketColors.Border, modifier = Modifier.padding(top = 8.dp))
+                        HorizontalDivider(color = LocalPocketColors.current.Border, modifier = Modifier.padding(top = 8.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Icon(Icons.Rounded.BorderColor, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(16.dp))
+                            Icon(Icons.Rounded.BorderColor, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(16.dp))
                             Text(
                                 text = "Highlights & Remarks (${activeAnnotations.size})",
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 modifier = Modifier.weight(1f),
                             )
                             TextButton(
                                 onClick = { showAnnotationsSheet = true },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                             ) {
-                                Text("Manage", style = MaterialTheme.typography.labelSmall, color = PocketColors.Accent)
+                                Text("Manage", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Accent)
                             }
                         }
                     }
@@ -745,7 +747,7 @@ fun NativeNoteReaderScreen(
         }
 
         // ---- Bottom Quick Append Bullet / Voice Note Bar ----
-        HorizontalDivider(color = PocketColors.Border)
+        HorizontalDivider(color = LocalPocketColors.current.Border)
         QuickAppendBulletBar(
             draft = uiState.quickAppendDraft,
             isSubmitting = uiState.isAppendingQuickNote,
@@ -824,7 +826,7 @@ internal fun NativeMarkdownBlockView(
                 Text(
                     text = block.text,
                     style = style,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     modifier = Modifier.padding(top = if (block.level <= 2) 6.dp else 2.dp),
                 )
             }
@@ -835,7 +837,7 @@ internal fun NativeMarkdownBlockView(
                 RichInlineSegmentsText(
                     segments = block.segments,
                     style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 22.sp),
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     annotations = annotations,
                     onWikilinkTap = onWikilinkTap,
                 )
@@ -876,7 +878,7 @@ internal fun NativeMarkdownBlockView(
                     modifier = Modifier
                         .width(3.dp)
                         .fillMaxHeight()
-                        .background(PocketColors.BorderStrong, RoundedCornerShape(2.dp)),
+                        .background(LocalPocketColors.current.BorderStrong, RoundedCornerShape(2.dp)),
                 )
                 Spacer(Modifier.width(12.dp))
                 SelectionContainer {
@@ -886,7 +888,7 @@ internal fun NativeMarkdownBlockView(
                             fontStyle = FontStyle.Italic,
                             lineHeight = 21.sp,
                         ),
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         annotations = annotations,
                         onWikilinkTap = onWikilinkTap,
                         modifier = Modifier.padding(vertical = 2.dp),
@@ -914,7 +916,7 @@ internal fun NativeMarkdownBlockView(
                     CircularProgressIndicator(
                         modifier = Modifier.padding(top = 2.dp).size(18.dp),
                         strokeWidth = 2.dp,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                 } else {
                     Icon(
@@ -924,7 +926,7 @@ internal fun NativeMarkdownBlockView(
                             Icons.Rounded.CheckBoxOutlineBlank
                         },
                         contentDescription = if (block.checked) "Completed task" else "Incomplete task",
-                        tint = if (block.checked) PocketColors.Ok else PocketColors.Accent,
+                        tint = if (block.checked) LocalPocketColors.current.Ok else LocalPocketColors.current.Accent,
                         modifier = Modifier.padding(top = 1.dp).size(20.dp),
                     )
                 }
@@ -934,7 +936,7 @@ internal fun NativeMarkdownBlockView(
                         lineHeight = 21.sp,
                         textDecoration = if (block.checked) TextDecoration.LineThrough else TextDecoration.None,
                     ),
-                    color = if (block.checked) PocketColors.TextDim else PocketColors.Text,
+                    color = if (block.checked) LocalPocketColors.current.TextDim else LocalPocketColors.current.Text,
                     annotations = annotations,
                     onWikilinkTap = onWikilinkTap,
                     modifier = Modifier.weight(1f),
@@ -954,14 +956,14 @@ internal fun NativeMarkdownBlockView(
                     text = "•",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Bold,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     modifier = Modifier.padding(top = 0.dp),
                 )
                 SelectionContainer {
                     RichInlineSegmentsText(
                         segments = block.segments,
                         style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         annotations = annotations,
                         onWikilinkTap = onWikilinkTap,
                         modifier = Modifier.weight(1f),
@@ -982,13 +984,13 @@ internal fun NativeMarkdownBlockView(
                     text = "${block.number}.",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
                 SelectionContainer {
                     RichInlineSegmentsText(
                         segments = block.segments,
                         style = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp),
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         annotations = annotations,
                         onWikilinkTap = onWikilinkTap,
                         modifier = Modifier.weight(1f),
@@ -999,7 +1001,7 @@ internal fun NativeMarkdownBlockView(
 
         NativeNoteMarkdownBlock.Divider -> {
             HorizontalDivider(
-                color = PocketColors.Border,
+                color = LocalPocketColors.current.Border,
                 modifier = Modifier.padding(vertical = 4.dp),
             )
         }
@@ -1107,8 +1109,8 @@ private fun MarkdownTableCard(
     }
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier.fillMaxWidth(),
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -1123,7 +1125,7 @@ private fun MarkdownTableCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(PocketColors.Elevated)
+                        .background(LocalPocketColors.current.Elevated)
                         .padding(vertical = 8.dp),
                 ) {
                     headers.forEachIndexed { col, cellSegments ->
@@ -1135,19 +1137,19 @@ private fun MarkdownTableCard(
                                 fontWeight = FontWeight.SemiBold,
                                 textAlign = align,
                             ),
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             onWikilinkTap = onWikilinkTap,
                             modifier = colMod.padding(horizontal = 12.dp),
                         )
                     }
                 }
-                HorizontalDivider(color = PocketColors.Border, modifier = Modifier.fillMaxWidth())
+                HorizontalDivider(color = LocalPocketColors.current.Border, modifier = Modifier.fillMaxWidth())
                 rows.forEachIndexed { rowIdx, row ->
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(
-                                if (rowIdx % 2 == 1) PocketColors.Elevated.copy(alpha = 0.45f) else PocketColors.Background,
+                                if (rowIdx % 2 == 1) LocalPocketColors.current.Elevated.copy(alpha = 0.45f) else LocalPocketColors.current.Background,
                             )
                             .padding(vertical = 7.dp),
                     ) {
@@ -1161,14 +1163,14 @@ private fun MarkdownTableCard(
                                     lineHeight = 18.sp,
                                     textAlign = align,
                                 ),
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 onWikilinkTap = onWikilinkTap,
                                 modifier = colMod.padding(horizontal = 12.dp),
                             )
                         }
                     }
                     if (rowIdx < rows.lastIndex) {
-                        HorizontalDivider(color = PocketColors.Border.copy(alpha = 0.6f), modifier = Modifier.fillMaxWidth())
+                        HorizontalDivider(color = LocalPocketColors.current.Border.copy(alpha = 0.6f), modifier = Modifier.fillMaxWidth())
                     }
                 }
             }
@@ -1190,7 +1192,8 @@ private fun MarkdownCalloutCard(
     var collapsed by remember(callout.kind, callout.title, callout.initiallyCollapsed) {
         mutableStateOf(callout.initiallyCollapsed)
     }
-    val (accent, icon) = remember(callout.kind) { calloutStyle(callout.kind) }
+    val colors = LocalPocketColors.current
+    val (accent, icon) = remember(callout.kind, colors) { calloutStyle(callout.kind, colors) }
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1237,7 +1240,7 @@ private fun MarkdownCalloutCard(
                         RichInlineSegmentsText(
                             segments = bodySegments,
                             style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             onWikilinkTap = onWikilinkTap,
                         )
                     }
@@ -1247,16 +1250,16 @@ private fun MarkdownCalloutCard(
     }
 }
 
-private fun calloutStyle(kind: String): Pair<Color, ImageVector> = when (kind.lowercase()) {
+private fun calloutStyle(kind: String, colors: PocketColorPalette): Pair<Color, ImageVector> = when (kind.lowercase()) {
     "tip", "hint", "important" -> Color(0xFF0E8A6A) to Icons.Rounded.Lightbulb
-    "warning", "caution", "attention" -> PocketColors.Warn to Icons.Rounded.WarningAmber
-    "danger", "error", "failure", "fail", "missing" -> PocketColors.Danger to Icons.Rounded.ErrorOutline
+    "warning", "caution", "attention" -> colors.Warn to Icons.Rounded.WarningAmber
+    "danger", "error", "failure", "fail", "missing" -> colors.Danger to Icons.Rounded.ErrorOutline
     "bug" -> Color(0xFFC92A6A) to Icons.Rounded.BugReport
-    "success", "check", "done" -> PocketColors.Ok to Icons.Rounded.CheckCircleOutline
+    "success", "check", "done" -> colors.Ok to Icons.Rounded.CheckCircleOutline
     "question", "help", "faq" -> Color(0xFF7B4DFF) to Icons.AutoMirrored.Rounded.HelpOutline
-    "quote", "cite" -> PocketColors.TextDim to Icons.Rounded.FormatQuote
+    "quote", "cite" -> colors.TextDim to Icons.Rounded.FormatQuote
     "example", "abstract", "summary", "tldr" -> Color(0xFF007EA7) to Icons.Rounded.Description
-    else -> PocketColors.Accent to Icons.Rounded.Info
+    else -> colors.Accent to Icons.Rounded.Info
 }
 
 @Composable
@@ -1268,18 +1271,19 @@ internal fun RichInlineSegmentsText(
     modifier: Modifier = Modifier,
     annotations: List<NativeNoteAnnotation> = emptyList(),
 ) {
-    val annotated = remember(segments, color, annotations) {
+    val colors = LocalPocketColors.current
+    val annotated = remember(segments, color, annotations, colors) {
         buildAnnotatedString {
             for (seg in segments) {
                 when (seg) {
-                    is NativeMarkdownInlineSegment.Text -> appendStyledMarkdownInline(seg.value)
+                    is NativeMarkdownInlineSegment.Text -> appendStyledMarkdownInline(seg.value, colors)
                     is NativeMarkdownInlineSegment.Wikilink -> {
                         val linkStyles = TextLinkStyles(
                             style = SpanStyle(
-                                color = PocketColors.Accent,
+                                color = colors.Accent,
                                 fontWeight = FontWeight.Medium,
                                 textDecoration = TextDecoration.Underline,
-                                background = PocketColors.Accent.copy(alpha = 0.08f),
+                                background = colors.Accent.copy(alpha = 0.08f),
                             ),
                         )
                         val link = LinkAnnotation.Clickable(
@@ -1294,8 +1298,8 @@ internal fun RichInlineSegmentsText(
                     is NativeMarkdownInlineSegment.Tag -> {
                         withStyle(
                             SpanStyle(
-                                color = PocketColors.Accent,
-                                background = PocketColors.Accent.copy(alpha = 0.10f),
+                                color = colors.Accent,
+                                background = colors.Accent.copy(alpha = 0.10f),
                                 fontWeight = FontWeight.Medium,
                                 fontSize = 12.sp,
                             ),
@@ -1315,7 +1319,7 @@ internal fun RichInlineSegmentsText(
                         val idx = plain.indexOf(needle, startIndex = searchFrom)
                         if (idx < 0) break
                         addStyle(
-                            style = SpanStyle(background = annotationHighlightBackground(ann.color)),
+                            style = SpanStyle(background = annotationHighlightBackground(ann.color, colors.isDark)),
                             start = idx,
                             end = idx + needle.length,
                         )
@@ -1333,7 +1337,7 @@ internal fun RichInlineSegmentsText(
     )
 }
 
-private fun AnnotatedString.Builder.appendStyledMarkdownInline(raw: String) {
+private fun AnnotatedString.Builder.appendStyledMarkdownInline(raw: String, colors: PocketColorPalette) {
     val text = raw.replace("\\|", "|")
     var i = 0
     val len = text.length
@@ -1345,7 +1349,7 @@ private fun AnnotatedString.Builder.appendStyledMarkdownInline(raw: String) {
                 withStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
-                        background = PocketColors.Elevated,
+                        background = colors.Elevated,
                         fontSize = 12.sp,
                     ),
                 ) {
@@ -1370,7 +1374,7 @@ private fun AnnotatedString.Builder.appendStyledMarkdownInline(raw: String) {
         if (i + 1 < len && text[i] == '~' && text[i + 1] == '~') {
             val end = text.indexOf("~~", i + 2)
             if (end > i + 2) {
-                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = PocketColors.TextDim)) {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = colors.TextDim)) {
                     append(text.substring(i + 2, end))
                 }
                 i = end + 2
@@ -1381,7 +1385,7 @@ private fun AnnotatedString.Builder.appendStyledMarkdownInline(raw: String) {
         if (i + 1 < len && text[i] == '=' && text[i + 1] == '=') {
             val end = text.indexOf("==", i + 2)
             if (end > i + 2) {
-                withStyle(SpanStyle(background = Color(0xFFFFF3B0))) {
+                withStyle(SpanStyle(background = colors.HighlightBackground)) {
                     append(text.substring(i + 2, end))
                 }
                 i = end + 2
@@ -1406,7 +1410,7 @@ private fun AnnotatedString.Builder.appendStyledMarkdownInline(raw: String) {
                 val closeParen = text.indexOf(')', closeBracket + 2)
                 if (closeParen > closeBracket + 2) {
                     val label = text.substring(i + 1, closeBracket)
-                    withStyle(SpanStyle(color = PocketColors.Accent, textDecoration = TextDecoration.Underline)) {
+                    withStyle(SpanStyle(color = colors.Accent, textDecoration = TextDecoration.Underline)) {
                         append(label)
                     }
                     i = closeParen + 1
@@ -1491,7 +1495,7 @@ internal fun NotesStatusBanner(
         Text(
             text = text,
             style = MaterialTheme.typography.labelSmall,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
             modifier = Modifier.weight(1f),
         )
         if (actionLabel != null && onAction != null) {
@@ -1507,11 +1511,11 @@ internal fun NotesStatusBanner(
         }
         if (onDismiss != null) {
             IconButton(onClick = onDismiss, modifier = Modifier.size(24.dp)) {
-                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = PocketColors.TextDim, modifier = Modifier.size(15.dp))
+                Icon(Icons.Rounded.Close, contentDescription = "Dismiss", tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(15.dp))
             }
         }
     }
-    HorizontalDivider(color = PocketColors.Border)
+    HorizontalDivider(color = LocalPocketColors.current.Border)
 }
 
 /**
@@ -1580,7 +1584,7 @@ internal fun QuickAppendBulletBar(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(PocketColors.Elevated)
+            .background(LocalPocketColors.current.Elevated)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
@@ -1590,7 +1594,7 @@ internal fun QuickAppendBulletBar(
             Text(
                 text = disclosureBanner,
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
@@ -1598,7 +1602,7 @@ internal fun QuickAppendBulletBar(
             Text(
                 text = speechError,
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.Danger,
+                color = LocalPocketColors.current.Danger,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
         }
@@ -1627,13 +1631,13 @@ internal fun QuickAppendBulletBar(
                     modifier = Modifier
                         .size(38.dp)
                         .clip(CircleShape)
-                        .background(if (listening) PocketColors.Danger.copy(alpha = 0.14f) else Color.Transparent)
+                        .background(if (listening) LocalPocketColors.current.Danger.copy(alpha = 0.14f) else Color.Transparent)
                         .testTag("notes.quickAppendVoiceButton"),
                 ) {
                     Icon(
                         imageVector = if (listening) Icons.Rounded.MicOff else Icons.Rounded.Mic,
                         contentDescription = if (listening) "Stop dictation" else "Dictate voice note",
-                        tint = if (listening) PocketColors.Danger else PocketColors.Accent,
+                        tint = if (listening) LocalPocketColors.current.Danger else LocalPocketColors.current.Accent,
                     )
                 }
             }
@@ -1651,12 +1655,12 @@ internal fun QuickAppendBulletBar(
                 },
                 singleLine = true,
                 enabled = !isSubmitting && !isLocked,
-                textStyle = MaterialTheme.typography.bodySmall.copy(color = PocketColors.Text),
+                textStyle = MaterialTheme.typography.bodySmall.copy(color = LocalPocketColors.current.Text),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = PocketColors.Background,
-                    unfocusedContainerColor = PocketColors.Background,
-                    focusedBorderColor = PocketColors.Accent,
-                    unfocusedBorderColor = PocketColors.Border,
+                    focusedContainerColor = LocalPocketColors.current.Background,
+                    unfocusedContainerColor = LocalPocketColors.current.Background,
+                    focusedBorderColor = LocalPocketColors.current.Accent,
+                    unfocusedBorderColor = LocalPocketColors.current.Border,
                 ),
                 shape = RoundedCornerShape(12.dp),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -1685,7 +1689,7 @@ internal fun QuickAppendBulletBar(
                     .size(40.dp)
                     .clip(CircleShape)
                     .background(
-                        if (draft.isNotBlank() && !isSubmitting) PocketColors.Accent else PocketColors.Border,
+                        if (draft.isNotBlank() && !isSubmitting) LocalPocketColors.current.Accent else LocalPocketColors.current.Border,
                     )
                     .testTag("notes.quickAppendSendButton"),
             ) {
@@ -1699,7 +1703,7 @@ internal fun QuickAppendBulletBar(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.Send,
                         contentDescription = "Append bullet",
-                        tint = if (draft.isNotBlank()) Color.White else PocketColors.TextDim,
+                        tint = if (draft.isNotBlank()) Color.White else LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(18.dp),
                     )
                 }
@@ -1721,7 +1725,7 @@ internal fun QuickAppendBulletBar(
                         speechRecognizer.start(isLocked = isLocked, allowCloudFallback = true)
                     },
                 ) {
-                    Text("Continue", color = PocketColors.Accent, fontWeight = FontWeight.SemiBold)
+                    Text("Continue", color = LocalPocketColors.current.Accent, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {

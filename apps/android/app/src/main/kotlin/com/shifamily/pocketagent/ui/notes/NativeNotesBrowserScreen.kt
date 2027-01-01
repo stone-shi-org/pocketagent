@@ -108,6 +108,7 @@ import com.shifamily.pocketagent.core.PdfAnnotatorRequestValidator
 import com.shifamily.pocketagent.core.ResolvedNativeWikilink
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -682,7 +683,7 @@ fun NativeNotesBrowserScreen(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(PocketColors.Background)
+            .background(LocalPocketColors.current.Background)
             .testTag("notesBrowser.container"),
     ) {
         val isDualPane = maxWidth >= 680.dp
@@ -874,7 +875,7 @@ fun NativeNotesBrowserScreen(
 
             if (isDualPane) {
                 if (showsTreeSidebar) {
-                    VerticalDivider(color = PocketColors.Border)
+                    VerticalDivider(color = LocalPocketColors.current.Border)
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     if (activeDoc != null) {
@@ -991,7 +992,7 @@ fun NativeNotesBrowserScreen(
                         proceed()
                     },
                 ) {
-                    Text("Discard", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Discard", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -1129,7 +1130,7 @@ private fun NotesTreeSidebarPane(
 
     Column(
         modifier = modifier
-            .background(PocketColors.Elevated)
+            .background(LocalPocketColors.current.Elevated)
             .testTag("notesBrowser.treePane"),
     ) {
         // ---- Header ----
@@ -1137,7 +1138,7 @@ private fun NotesTreeSidebarPane(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(52.dp)
-                .background(PocketColors.Background)
+                .background(LocalPocketColors.current.Background)
                 .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -1150,7 +1151,7 @@ private fun NotesTreeSidebarPane(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back to Home",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -1162,14 +1163,14 @@ private fun NotesTreeSidebarPane(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.MenuOpen,
                         contentDescription = "Hide folder tree",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
             }
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.MenuBook,
                 contentDescription = null,
-                tint = PocketColors.Accent,
+                tint = LocalPocketColors.current.Accent,
                 modifier = Modifier.padding(start = 4.dp).size(18.dp),
             )
             Spacer(Modifier.width(6.dp))
@@ -1177,7 +1178,7 @@ private fun NotesTreeSidebarPane(
                 text = vaultName,
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -1190,7 +1191,7 @@ private fun NotesTreeSidebarPane(
                     Icon(
                         imageVector = Icons.Rounded.Inbox,
                         contentDescription = "Import Triage Queue",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -1201,7 +1202,7 @@ private fun NotesTreeSidebarPane(
                 Icon(
                     imageVector = Icons.Rounded.Style,
                     contentDescription = "Flashcard Study Mode",
-                    tint = PocketColors.Accent,
+                    tint = LocalPocketColors.current.Accent,
                 )
             }
             IconButton(
@@ -1211,7 +1212,7 @@ private fun NotesTreeSidebarPane(
                 Icon(
                     imageVector = Icons.Rounded.EditNote,
                     contentDescription = "Open Full Editor / Ink",
-                    tint = PocketColors.Text,
+                    tint = LocalPocketColors.current.Text,
                 )
             }
             IconButton(
@@ -1221,11 +1222,11 @@ private fun NotesTreeSidebarPane(
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
                     contentDescription = "Refresh vault",
-                    tint = PocketColors.TextDim,
+                    tint = LocalPocketColors.current.TextDim,
                 )
             }
         }
-        HorizontalDivider(color = PocketColors.Border)
+        HorizontalDivider(color = LocalPocketColors.current.Border)
 
         if (outsideDraftEditorState != null && onResumeOutsideDraft != null && onDiscardOutsideDraft != null) {
             NativeUnsavedDraftBanner(
@@ -1254,12 +1255,12 @@ private fun NotesTreeSidebarPane(
                 }
             },
             singleLine = true,
-            textStyle = MaterialTheme.typography.bodySmall.copy(color = PocketColors.Text),
+            textStyle = MaterialTheme.typography.bodySmall.copy(color = LocalPocketColors.current.Text),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedContainerColor = PocketColors.Background,
-                unfocusedContainerColor = PocketColors.Background,
-                focusedBorderColor = PocketColors.Accent,
-                unfocusedBorderColor = PocketColors.Border,
+                focusedContainerColor = LocalPocketColors.current.Background,
+                unfocusedContainerColor = LocalPocketColors.current.Background,
+                focusedBorderColor = LocalPocketColors.current.Accent,
+                unfocusedBorderColor = LocalPocketColors.current.Border,
             ),
             shape = RoundedCornerShape(10.dp),
             modifier = Modifier
@@ -1296,19 +1297,19 @@ private fun NotesTreeSidebarPane(
         if (treeError != null && uiState.activeDocument == null) {
             NotesStatusBanner(
                 icon = Icons.Rounded.ErrorOutline,
-                tint = PocketColors.Danger,
-                background = PocketColors.Danger.copy(alpha = 0.10f),
+                tint = LocalPocketColors.current.Danger,
+                background = LocalPocketColors.current.Danger.copy(alpha = 0.10f),
                 text = treeError,
                 onDismiss = onDismissBanners,
             )
         } else if (treeStatus != null && uiState.activeDocument == null) {
             NotesStatusBanner(
                 icon = if (uiState.isOfflineMode) Icons.Rounded.CloudOff else Icons.Rounded.Info,
-                tint = if (uiState.isOfflineMode) PocketColors.Warn else PocketColors.Accent,
+                tint = if (uiState.isOfflineMode) LocalPocketColors.current.Warn else LocalPocketColors.current.Accent,
                 background = if (uiState.isOfflineMode) {
-                    PocketColors.Warn.copy(alpha = 0.10f)
+                    LocalPocketColors.current.Warn.copy(alpha = 0.10f)
                 } else {
-                    PocketColors.Accent.copy(alpha = 0.08f)
+                    LocalPocketColors.current.Accent.copy(alpha = 0.08f)
                 },
                 text = treeStatus,
                 onDismiss = onDismissBanners,
@@ -1324,9 +1325,9 @@ private fun NotesTreeSidebarPane(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        CircularProgressIndicator(modifier = Modifier.size(28.dp), color = PocketColors.Accent)
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), color = LocalPocketColors.current.Accent)
                         Spacer(Modifier.height(10.dp))
-                        Text("Loading vault…", style = MaterialTheme.typography.bodySmall, color = PocketColors.TextDim)
+                        Text("Loading vault…", style = MaterialTheme.typography.bodySmall, color = LocalPocketColors.current.TextDim)
                     }
                 }
 
@@ -1337,7 +1338,7 @@ private fun NotesTreeSidebarPane(
                             Text(
                                 text = "No matching notes.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                     } else {
@@ -1367,7 +1368,7 @@ private fun NotesTreeSidebarPane(
                                     "No pinned notes yet"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Spacer(Modifier.height(10.dp))
                             OutlinedButton(
@@ -1375,7 +1376,7 @@ private fun NotesTreeSidebarPane(
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.heightIn(min = 48.dp),
                             ) {
-                                Text("Show All Notes", color = PocketColors.Accent)
+                                Text("Show All Notes", color = LocalPocketColors.current.Accent)
                             }
                         }
                     } else {
@@ -1419,7 +1420,7 @@ private fun NotesTreeSidebarPane(
         }
 
         if (showBottomQuickAppend) {
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
             QuickAppendBulletBar(
                 draft = uiState.quickAppendDraft,
                 isSubmitting = uiState.isAppendingQuickNote,
@@ -1447,19 +1448,19 @@ private fun EmptyVaultTreeColumn(
         Icon(
             imageVector = if (isOffline) Icons.Rounded.CloudOff else Icons.AutoMirrored.Rounded.MenuBook,
             contentDescription = null,
-            tint = PocketColors.TextDim,
+            tint = LocalPocketColors.current.TextDim,
             modifier = Modifier.size(34.dp),
         )
         Spacer(Modifier.height(8.dp))
         Text(
             text = if (isOffline) "No cached notes available" else "No notes in this vault yet",
             style = MaterialTheme.typography.titleSmall,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
         )
         if (!isOffline) {
             Spacer(Modifier.height(10.dp))
             OutlinedButton(onClick = onOpenFullWeb, shape = RoundedCornerShape(10.dp)) {
-                Text("Open Full Editor / Ink", color = PocketColors.Accent)
+                Text("Open Full Editor / Ink", color = LocalPocketColors.current.Accent)
             }
         }
     }
@@ -1489,9 +1490,9 @@ private fun TreeNodeRow(
         else -> Icons.Rounded.Description
     }
     val iconTint = when {
-        isSelected -> PocketColors.Accent
-        node.isDir -> PocketColors.Warn
-        else -> PocketColors.TextDim
+        isSelected -> LocalPocketColors.current.Accent
+        node.isDir -> LocalPocketColors.current.Warn
+        else -> LocalPocketColors.current.TextDim
     }
 
     Row(
@@ -1499,7 +1500,7 @@ private fun TreeNodeRow(
             .fillMaxWidth()
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(if (isSelected) PocketColors.Accent.copy(alpha = 0.12f) else Color.Transparent)
+            .background(if (isSelected) LocalPocketColors.current.Accent.copy(alpha = 0.12f) else Color.Transparent)
             .clickable(onClick = onClick)
             .padding(
                 start = (8 + row.depth * 16).dp,
@@ -1515,7 +1516,7 @@ private fun TreeNodeRow(
             Icon(
                 imageVector = if (row.isExpanded) Icons.Rounded.ExpandMore else Icons.Rounded.ChevronRight,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(16.dp),
             )
         } else {
@@ -1526,16 +1527,16 @@ private fun TreeNodeRow(
             text = entry?.displayTitle ?: node.name,
             style = MaterialTheme.typography.bodySmall,
             fontWeight = if (isSelected || node.isDir) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (isSelected) PocketColors.Accent else PocketColors.Text,
+            color = if (isSelected) LocalPocketColors.current.Accent else LocalPocketColors.current.Text,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         if (entry?.pinned == true) {
-            Icon(Icons.Rounded.PushPin, contentDescription = "Pinned", tint = PocketColors.Accent, modifier = Modifier.size(13.dp))
+            Icon(Icons.Rounded.PushPin, contentDescription = "Pinned", tint = LocalPocketColors.current.Accent, modifier = Modifier.size(13.dp))
         }
         if (entry?.starred == true) {
-            Icon(Icons.Rounded.Star, contentDescription = "Starred", tint = PocketColors.Warn, modifier = Modifier.size(13.dp))
+            Icon(Icons.Rounded.Star, contentDescription = "Starred", tint = LocalPocketColors.current.Warn, modifier = Modifier.size(13.dp))
         }
         NotesTreeRowOverflowMenu(
             node = node,
@@ -1558,8 +1559,8 @@ private fun SearchResultRow(
 ) {
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.Border),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
@@ -1575,7 +1576,7 @@ private fun SearchResultRow(
                     text = hit.title,
                     style = MaterialTheme.typography.bodySmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -1584,7 +1585,7 @@ private fun SearchResultRow(
                     Text(
                         text = loc,
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1594,7 +1595,7 @@ private fun SearchResultRow(
                 text = hit.path,
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1602,7 +1603,7 @@ private fun SearchResultRow(
                 Text(
                     text = hit.snippet,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.Text.copy(alpha = 0.8f),
+                    color = LocalPocketColors.current.Text.copy(alpha = 0.8f),
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -1635,7 +1636,7 @@ private fun EmptyNoteReaderPlaceholder(
                 Icon(
                     imageVector = Icons.Rounded.Menu,
                     contentDescription = "Show folder tree",
-                    tint = PocketColors.Text,
+                    tint = LocalPocketColors.current.Text,
                 )
             }
         }
@@ -1647,7 +1648,7 @@ private fun EmptyNoteReaderPlaceholder(
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.MenuBook,
                 contentDescription = null,
-                tint = PocketColors.Accent,
+                tint = LocalPocketColors.current.Accent,
                 modifier = Modifier.size(44.dp),
             )
             Spacer(Modifier.height(12.dp))
@@ -1655,29 +1656,29 @@ private fun EmptyNoteReaderPlaceholder(
                 text = vaultName,
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
             )
             Spacer(Modifier.height(6.dp))
             Text(
                 text = "Pick a note on the left for instant light-mode reading, live checkboxes, and wikilinks — or launch Flashcard Study Mode.",
                 style = MaterialTheme.typography.bodySmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
             Spacer(Modifier.height(16.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = onStartFlashcardStudy,
                     shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent),
                 ) {
                     Icon(Icons.Rounded.Style, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Study Flashcards", color = Color.White)
                 }
                 OutlinedButton(onClick = onOpenFullWeb, shape = RoundedCornerShape(10.dp)) {
-                    Icon(Icons.Rounded.EditNote, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Rounded.EditNote, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Full Editor / Ink", color = PocketColors.Accent)
+                    Text("Full Editor / Ink", color = LocalPocketColors.current.Accent)
                 }
             }
         }

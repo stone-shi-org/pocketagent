@@ -70,6 +70,7 @@ import com.shifamily.pocketagent.core.NativeChatQuestionAnswer
 import com.shifamily.pocketagent.core.NativeChatQuestionItem
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -107,7 +108,7 @@ fun ChatPendingApprovalsSection(
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .background(PocketColors.Elevated)
+            .background(LocalPocketColors.current.Elevated)
             .padding(horizontal = 12.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -143,8 +144,8 @@ private fun ChatInlineApprovalCard(
     val isQuestionForm = approval.questions.isNotEmpty()
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = PocketColors.Background,
-        border = BorderStroke(1.dp, PocketColors.BorderStrong),
+        color = LocalPocketColors.current.Background,
+        border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
         shadowElevation = 2.dp,
         modifier = Modifier
             .fillMaxWidth()
@@ -193,15 +194,15 @@ private fun ApprovalCardHeader(
     ) {
         Surface(
             shape = RoundedCornerShape(8.dp),
-            color = if (isQuestionForm) PocketColors.Accent.copy(alpha = 0.10f) else PocketColors.Elevated,
-            border = BorderStroke(1.dp, PocketColors.Border),
+            color = if (isQuestionForm) LocalPocketColors.current.Accent.copy(alpha = 0.10f) else LocalPocketColors.current.Elevated,
+            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             modifier = Modifier.size(32.dp),
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = if (isQuestionForm) Icons.AutoMirrored.Rounded.HelpOutline else Icons.Rounded.Build,
                     contentDescription = null,
-                    tint = if (isQuestionForm) PocketColors.Accent else PocketColors.Text,
+                    tint = if (isQuestionForm) LocalPocketColors.current.Accent else LocalPocketColors.current.Text,
                     modifier = Modifier.size(18.dp),
                 )
             }
@@ -222,7 +223,7 @@ private fun ApprovalCardHeader(
                     },
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -239,7 +240,7 @@ private fun ApprovalCardHeader(
                 Text(
                     text = approval.title,
                     style = MaterialTheme.typography.bodySmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -265,7 +266,7 @@ private fun ChatToolApprovalBody(
             text = approvalFilePath,
             style = MaterialTheme.typography.labelSmall,
             fontFamily = FontFamily.Monospace,
-            color = PocketColors.TextDim,
+            color = LocalPocketColors.current.TextDim,
         )
     }
 
@@ -274,7 +275,7 @@ private fun ChatToolApprovalBody(
         Text(
             text = approvalReason,
             style = MaterialTheme.typography.bodySmall,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
         )
     }
 
@@ -282,8 +283,8 @@ private fun ChatToolApprovalBody(
     if (!approvalSummary.isNullOrBlank()) {
         Surface(
             shape = RoundedCornerShape(10.dp),
-            color = PocketColors.Elevated,
-            border = BorderStroke(1.dp, PocketColors.Border),
+            color = LocalPocketColors.current.Elevated,
+            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -297,7 +298,7 @@ private fun ChatToolApprovalBody(
                     Text(
                         text = if (approval.isInputTruncated) "Preview (truncated)" else "Command / Input",
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         fontWeight = FontWeight.Medium,
                     )
                     TextButton(
@@ -320,7 +321,7 @@ private fun ChatToolApprovalBody(
                         Icon(
                             imageVector = if (copiedCommand) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                             contentDescription = null,
-                            tint = if (copiedCommand) PocketColors.Ok else PocketColors.TextDim,
+                            tint = if (copiedCommand) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(15.dp),
                         )
                         Spacer(Modifier.width(4.dp))
@@ -331,11 +332,11 @@ private fun ChatToolApprovalBody(
                                 NativeChatCopyFormatter.approvalInputLabel(approval.isInputTruncated)
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (copiedCommand) PocketColors.Ok else PocketColors.TextDim,
+                            color = if (copiedCommand) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                         )
                     }
                 }
-                HorizontalDivider(color = PocketColors.Border)
+                HorizontalDivider(color = LocalPocketColors.current.Border)
                 SelectionContainer {
                     Box(
                         modifier = Modifier
@@ -350,7 +351,7 @@ private fun ChatToolApprovalBody(
                             fontFamily = FontFamily.Monospace,
                             fontSize = 12.sp,
                             lineHeight = 17.sp,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -364,7 +365,7 @@ private fun ChatToolApprovalBody(
             Text(
                 text = "This prompt contains interactive questions. Open Full View to answer.",
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.Warn,
+                color = LocalPocketColors.current.Warn,
             )
         }
 
@@ -372,7 +373,7 @@ private fun ChatToolApprovalBody(
             Text(
                 text = "Full command details were not loaded. Allow is disabled — open Full View to inspect before allowing.",
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.Warn,
+                color = LocalPocketColors.current.Warn,
                 modifier = Modifier.testTag("fastpath.chat.approval.inputNotLoadedNotice.${approval.id}"),
             )
         }
@@ -383,7 +384,7 @@ private fun ChatToolApprovalBody(
             Text(
                 text = "Command input was truncated$suffix. Allow is disabled — open Full View to inspect before allowing.",
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.Warn,
+                color = LocalPocketColors.current.Warn,
                 modifier = Modifier.testTag("fastpath.chat.approval.truncatedNotice.${approval.id}"),
             )
         }
@@ -401,12 +402,12 @@ private fun ChatToolApprovalBody(
                 enabled = !isBusy,
                 onClick = { callbacks.onDecide(approval.id, NativeChatApprovalChoice.DENY) },
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, PocketColors.Danger),
+                border = BorderStroke(1.dp, LocalPocketColors.current.Danger),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("fastpath.chat.approval.deny.${approval.id}"),
             ) {
-                Text("Deny", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                Text("Deny", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
             }
 
             // Always render Allow so fail-closed disabled state is explicit and verifiable.
@@ -415,9 +416,9 @@ private fun ChatToolApprovalBody(
                 onClick = { callbacks.onDecide(approval.id, NativeChatApprovalChoice.ALLOW_ONCE) },
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = PocketColors.Ok,
-                    disabledContainerColor = PocketColors.Border,
-                    disabledContentColor = PocketColors.TextDim,
+                    containerColor = LocalPocketColors.current.Ok,
+                    disabledContainerColor = LocalPocketColors.current.Border,
+                    disabledContentColor = LocalPocketColors.current.TextDim,
                 ),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
@@ -432,7 +433,7 @@ private fun ChatToolApprovalBody(
                 } else {
                     Text(
                         text = "Allow",
-                        color = if (allowEnabled) Color.White else PocketColors.TextDim,
+                        color = if (allowEnabled) Color.White else LocalPocketColors.current.TextDim,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -443,10 +444,10 @@ private fun ChatToolApprovalBody(
                     enabled = allowEnabled,
                     onClick = { callbacks.onDecide(approval.id, NativeChatApprovalChoice.ALLOW_SESSION) },
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, PocketColors.Ok),
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Ok),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Allow Session", color = PocketColors.Ok)
+                    Text("Allow Session", color = LocalPocketColors.current.Ok)
                 }
             }
 
@@ -455,10 +456,10 @@ private fun ChatToolApprovalBody(
                     enabled = allowEnabled,
                     onClick = { callbacks.onDecide(approval.id, NativeChatApprovalChoice.ALLOW_WORKSPACE) },
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, PocketColors.Ok),
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Ok),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Allow Workspace", color = PocketColors.Ok)
+                    Text("Allow Workspace", color = LocalPocketColors.current.Ok)
                 }
             }
         }
@@ -467,7 +468,7 @@ private fun ChatToolApprovalBody(
             Button(
                 onClick = callbacks.onOpenFullView,
                 shape = RoundedCornerShape(10.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("fastpath.chat.approval.fullView.${approval.id}"),
@@ -531,7 +532,7 @@ private fun ChatQuestionApprovalForm(
                 },
             )
             if (qIdx + 1 < approval.questions.size) {
-                HorizontalDivider(color = PocketColors.Border)
+                HorizontalDivider(color = LocalPocketColors.current.Border)
             }
         }
 
@@ -543,8 +544,8 @@ private fun ChatQuestionApprovalForm(
             singleLine = true,
             shape = RoundedCornerShape(10.dp),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = PocketColors.Accent,
-                unfocusedBorderColor = PocketColors.BorderStrong,
+                focusedBorderColor = LocalPocketColors.current.Accent,
+                unfocusedBorderColor = LocalPocketColors.current.BorderStrong,
             ),
             modifier = Modifier
                 .fillMaxWidth()
@@ -560,12 +561,12 @@ private fun ChatQuestionApprovalForm(
                 enabled = !isBusy,
                 onClick = { onDecline(declineNote.trim().takeIf { it.isNotEmpty() }) },
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, PocketColors.Danger),
+                border = BorderStroke(1.dp, LocalPocketColors.current.Danger),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("fastpath.chat.questionForm.decline.${approval.id}"),
             ) {
-                Text("Decline", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                Text("Decline", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
             }
 
             Button(
@@ -577,9 +578,9 @@ private fun ChatQuestionApprovalForm(
                 },
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = PocketColors.Accent,
-                    disabledContainerColor = PocketColors.Border,
-                    disabledContentColor = PocketColors.TextDim,
+                    containerColor = LocalPocketColors.current.Accent,
+                    disabledContainerColor = LocalPocketColors.current.Border,
+                    disabledContentColor = LocalPocketColors.current.TextDim,
                 ),
                 modifier = Modifier
                     .weight(1f)
@@ -595,7 +596,7 @@ private fun ChatQuestionApprovalForm(
                 } else {
                     Text(
                         text = if (approval.questions.size == 1) "Submit Answer" else "Submit Answers",
-                        color = if (validatedAnswer != null) Color.White else PocketColors.TextDim,
+                        color = if (validatedAnswer != null) Color.White else LocalPocketColors.current.TextDim,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -621,13 +622,13 @@ private fun QuestionItemSection(
         if (question.header.isNotBlank()) {
             Surface(
                 shape = RoundedCornerShape(6.dp),
-                color = PocketColors.Elevated,
+                color = LocalPocketColors.current.Elevated,
             ) {
                 Text(
                     text = question.header,
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                 )
             }
@@ -636,13 +637,13 @@ private fun QuestionItemSection(
             text = question.question,
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
         )
         if (question.multiSelect) {
             Text(
                 text = "Select one or more options",
                 style = MaterialTheme.typography.labelSmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
             )
         }
 
@@ -650,10 +651,10 @@ private fun QuestionItemSection(
             val selected = option.label in selectedLabels
             Surface(
                 shape = RoundedCornerShape(10.dp),
-                color = if (selected) PocketColors.Accent.copy(alpha = 0.08f) else PocketColors.Elevated,
+                color = if (selected) LocalPocketColors.current.Accent.copy(alpha = 0.08f) else LocalPocketColors.current.Elevated,
                 border = BorderStroke(
                     width = 1.dp,
-                    color = if (selected) PocketColors.Accent else PocketColors.Border,
+                    color = if (selected) LocalPocketColors.current.Accent else LocalPocketColors.current.Border,
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -679,7 +680,7 @@ private fun QuestionItemSection(
                             if (selected) Icons.Rounded.RadioButtonChecked else Icons.Rounded.RadioButtonUnchecked
                         },
                         contentDescription = null,
-                        tint = if (selected) PocketColors.Accent else PocketColors.TextDim,
+                        tint = if (selected) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
                         modifier = Modifier.size(20.dp),
                     )
                     Column(modifier = Modifier.weight(1f)) {
@@ -687,13 +688,13 @@ private fun QuestionItemSection(
                             text = option.label,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                         if (option.description.isNotBlank()) {
                             Text(
                                 text = option.description,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                     }
@@ -709,8 +710,8 @@ private fun QuestionItemSection(
             maxLines = 3,
             shape = RoundedCornerShape(10.dp),
             colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = PocketColors.Accent,
-                unfocusedBorderColor = PocketColors.BorderStrong,
+                focusedBorderColor = LocalPocketColors.current.Accent,
+                unfocusedBorderColor = LocalPocketColors.current.BorderStrong,
             ),
             modifier = Modifier
                 .fillMaxWidth()

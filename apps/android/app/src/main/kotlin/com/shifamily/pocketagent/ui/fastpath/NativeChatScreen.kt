@@ -122,6 +122,7 @@ import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivit
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
 import com.shifamily.pocketagent.ui.code.FileBrowserToolbarButton
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -890,7 +891,7 @@ fun NativeChatScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(PocketColors.Background)
+            .background(LocalPocketColors.current.Background)
             .pocketAgentDropTarget(
                 activity = activity,
                 coroutineScope = scope,
@@ -927,7 +928,7 @@ fun NativeChatScreen(
                 onExportTranscriptMarkdown = { triggerTranscriptExport() },
                 onHaptic = onHaptic,
             )
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
 
             // Standing safety/policy disclosure bar (always visible when active, e.g. Auto-approve).
             if (disclosureSummary != null && !isLocked) {
@@ -1073,7 +1074,7 @@ private fun ChatScreenHeader(
 ) {
     var showOverflowMenu by remember { mutableStateOf(false) }
 
-    Surface(color = PocketColors.Background, tonalElevation = 0.dp) {
+    Surface(color = LocalPocketColors.current.Background, tonalElevation = 0.dp) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1092,7 +1093,7 @@ private fun ChatScreenHeader(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = "Back",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
             } else {
@@ -1111,7 +1112,7 @@ private fun ChatScreenHeader(
                         text = target.displayTitle,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier
@@ -1127,10 +1128,10 @@ private fun ChatScreenHeader(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     val dotColor = when {
-                        uiState.pendingApprovals.isNotEmpty() || uiState.pendingBrowserHelps.isNotEmpty() -> PocketColors.Warn
-                        uiState.isReconnecting -> PocketColors.Warn
-                        uiState.isConnectedStream -> PocketColors.Ok
-                        else -> PocketColors.TextDim
+                        uiState.pendingApprovals.isNotEmpty() || uiState.pendingBrowserHelps.isNotEmpty() -> LocalPocketColors.current.Warn
+                        uiState.isReconnecting -> LocalPocketColors.current.Warn
+                        uiState.isConnectedStream -> LocalPocketColors.current.Ok
+                        else -> LocalPocketColors.current.TextDim
                     }
                     Box(modifier = Modifier.size(7.dp).background(dotColor, CircleShape))
                     val statusSuffix = when {
@@ -1143,7 +1144,7 @@ private fun ChatScreenHeader(
                     Text(
                         text = target.subtitle + statusSuffix,
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1188,7 +1189,7 @@ private fun ChatScreenHeader(
                     Icon(
                         imageVector = Icons.Rounded.Difference,
                         contentDescription = if (target.isPlannerChat) "Artifacts" else "Diff",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -1213,7 +1214,7 @@ private fun ChatScreenHeader(
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
                         contentDescription = "Inspector",
-                        tint = if (isInspectorOpen) PocketColors.Accent else PocketColors.Text,
+                        tint = if (isInspectorOpen) LocalPocketColors.current.Accent else LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -1228,7 +1229,7 @@ private fun ChatScreenHeader(
                     Icon(
                         imageVector = Icons.Rounded.MoreVert,
                         contentDescription = "Chat actions",
-                        tint = PocketColors.Text,
+                        tint = LocalPocketColors.current.Text,
                     )
                 }
                 DropdownMenu(
@@ -1265,7 +1266,7 @@ private fun ChatScreenHeader(
                             modifier = Modifier.testTag("fastpath.chat.shareQrButton"),
                         )
                     }
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                     DropdownMenuItem(
                         leadingIcon = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
                         text = { Text("Open Full View") },
@@ -1286,9 +1287,9 @@ private fun ChatStandingDisclosureBanner(summary: NativeDisclosurePillSummary) {
     var expanded by remember(summary) { mutableStateOf(false) }
     val primary = summary.primary
     val toneColor = when (primary.variant) {
-        NativeDisclosureVariant.DANGER -> PocketColors.Warn
-        NativeDisclosureVariant.WARN -> PocketColors.Warn
-        NativeDisclosureVariant.INFO -> PocketColors.TextDim
+        NativeDisclosureVariant.DANGER -> LocalPocketColors.current.Warn
+        NativeDisclosureVariant.WARN -> LocalPocketColors.current.Warn
+        NativeDisclosureVariant.INFO -> LocalPocketColors.current.TextDim
     }
     val hasSkipDisclosure = summary.sortedItems.any {
         it.id == "auto-approve" || it.id == "skip-tool-approvals"
@@ -1346,7 +1347,7 @@ private fun ChatStandingDisclosureBanner(summary: NativeDisclosurePillSummary) {
                         Text(
                             text = "${item.label}: ${item.detail}",
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -1398,7 +1399,7 @@ private fun ChatScreenDialogs(
                         Text(
                             text = slashRejection,
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.Danger,
+                            color = LocalPocketColors.current.Danger,
                             modifier = Modifier.testTag("fastpath.chat.editQueueError"),
                         )
                     }
@@ -1415,7 +1416,7 @@ private fun ChatScreenDialogs(
                     },
                     modifier = Modifier.testTag("fastpath.chat.editQueueSaveButton"),
                 ) {
-                    Text("Save", fontWeight = FontWeight.SemiBold, color = PocketColors.Accent)
+                    Text("Save", fontWeight = FontWeight.SemiBold, color = LocalPocketColors.current.Accent)
                 }
             },
             dismissButton = {
@@ -1442,7 +1443,7 @@ private fun ChatScreenDialogs(
                     onClick = { onConfirmUndo(turnId) },
                     modifier = Modifier.testTag("fastpath.chat.undoConfirmButton"),
                 ) {
-                    Text("Undo Turn", fontWeight = FontWeight.SemiBold, color = PocketColors.Danger)
+                    Text("Undo Turn", fontWeight = FontWeight.SemiBold, color = LocalPocketColors.current.Danger)
                 }
             },
             dismissButton = {
@@ -1466,7 +1467,7 @@ private fun ChatScreenDialogs(
                     onClick = { onConfirmUndoOverwrite(pendingUndoConflict.turnId) },
                     modifier = Modifier.testTag("fastpath.chat.undoOverwriteButton"),
                 ) {
-                    Text("Overwrite Anyway", fontWeight = FontWeight.SemiBold, color = PocketColors.Danger)
+                    Text("Overwrite Anyway", fontWeight = FontWeight.SemiBold, color = LocalPocketColors.current.Danger)
                 }
             },
             dismissButton = {

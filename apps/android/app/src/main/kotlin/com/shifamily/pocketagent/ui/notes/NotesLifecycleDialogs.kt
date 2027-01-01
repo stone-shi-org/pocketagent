@@ -85,6 +85,7 @@ import com.shifamily.pocketagent.core.normalizeNewFolderPath
 import com.shifamily.pocketagent.core.normalizeNewNotePath
 import com.shifamily.pocketagent.core.normalizeRenameTargetPath
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.launch
 
 /**
@@ -168,9 +169,9 @@ fun NotesBrowserActionBar(
                     .heightIn(min = 48.dp)
                     .testTag("notesBrowser.newNoteButton"),
             ) {
-                Icon(Icons.AutoMirrored.Rounded.NoteAdd, contentDescription = null, modifier = Modifier.size(16.dp), tint = PocketColors.Accent)
+                Icon(Icons.AutoMirrored.Rounded.NoteAdd, contentDescription = null, modifier = Modifier.size(16.dp), tint = LocalPocketColors.current.Accent)
                 Spacer(Modifier.width(4.dp))
-                Text("Note", style = MaterialTheme.typography.labelMedium, color = PocketColors.Accent)
+                Text("Note", style = MaterialTheme.typography.labelMedium, color = LocalPocketColors.current.Accent)
             }
 
             OutlinedButton(
@@ -185,9 +186,9 @@ fun NotesBrowserActionBar(
                     .heightIn(min = 48.dp)
                     .testTag("notesBrowser.newFolderButton"),
             ) {
-                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp), tint = PocketColors.Text)
+                Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp), tint = LocalPocketColors.current.Text)
                 Spacer(Modifier.width(4.dp))
-                Text("Folder", style = MaterialTheme.typography.labelMedium, color = PocketColors.Text)
+                Text("Folder", style = MaterialTheme.typography.labelMedium, color = LocalPocketColors.current.Text)
             }
 
             IconButton(
@@ -200,7 +201,7 @@ fun NotesBrowserActionBar(
                     .size(48.dp)
                     .testTag("notesBrowser.trashButton"),
             ) {
-                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Open Vault Trash", tint = PocketColors.TextDim)
+                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Open Vault Trash", tint = LocalPocketColors.current.TextDim)
             }
 
             Spacer(Modifier.weight(1f))
@@ -220,8 +221,8 @@ private fun NotesFilterPill(
 ) {
     Surface(
         shape = RoundedCornerShape(10.dp),
-        color = if (selected) PocketColors.Accent else PocketColors.Background,
-        border = if (selected) null else BorderStroke(1.dp, PocketColors.Border),
+        color = if (selected) LocalPocketColors.current.Accent else LocalPocketColors.current.Background,
+        border = if (selected) null else BorderStroke(1.dp, LocalPocketColors.current.Border),
         modifier = modifier
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
@@ -233,7 +234,7 @@ private fun NotesFilterPill(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = if (selected) Color.White else PocketColors.Text,
+                color = if (selected) Color.White else LocalPocketColors.current.Text,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -244,10 +245,10 @@ private fun NotesFilterPill(
 @Composable
 private fun NotesSseIndicator(sseState: NativeVaultSSEState) {
     val (dotColor, label) = when (sseState) {
-        NativeVaultSSEState.Connected -> PocketColors.Ok to "Live"
+        NativeVaultSSEState.Connected -> LocalPocketColors.current.Ok to "Live"
         NativeVaultSSEState.Connecting,
         is NativeVaultSSEState.Reconnecting,
-        -> PocketColors.Warn to "Sync…"
+        -> LocalPocketColors.current.Warn to "Sync…"
         NativeVaultSSEState.Disconnected -> return
     }
     Row(
@@ -264,7 +265,7 @@ private fun NotesSseIndicator(sseState: NativeVaultSSEState) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = PocketColors.TextDim,
+            color = LocalPocketColors.current.TextDim,
         )
     }
 }
@@ -281,7 +282,7 @@ fun NotesUndoToastBanner(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .background(PocketColors.Accent.copy(alpha = 0.10f))
+            .background(LocalPocketColors.current.Accent.copy(alpha = 0.10f))
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .testTag("notesBrowser.undoToast"),
         verticalAlignment = Alignment.CenterVertically,
@@ -290,13 +291,13 @@ fun NotesUndoToastBanner(
         Icon(
             imageVector = Icons.AutoMirrored.Rounded.Undo,
             contentDescription = null,
-            tint = PocketColors.Accent,
+            tint = LocalPocketColors.current.Accent,
             modifier = Modifier.size(18.dp),
         )
         Text(
             text = toast.summary,
             style = MaterialTheme.typography.bodySmall,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -311,11 +312,11 @@ fun NotesUndoToastBanner(
             if (isBusy) {
                 CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
             } else {
-                Text("Undo", color = PocketColors.Accent, fontWeight = FontWeight.Bold)
+                Text("Undo", color = LocalPocketColors.current.Accent, fontWeight = FontWeight.Bold)
             }
         }
         IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
-            Icon(Icons.Rounded.Close, contentDescription = "Dismiss undo", tint = PocketColors.TextDim, modifier = Modifier.size(18.dp))
+            Icon(Icons.Rounded.Close, contentDescription = "Dismiss undo", tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -344,7 +345,7 @@ fun NotesTreeRowOverflowMenu(
             Icon(
                 imageVector = Icons.Rounded.MoreVert,
                 contentDescription = "Actions for ${node.name}",
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(18.dp),
             )
         }
@@ -380,8 +381,8 @@ fun NotesTreeRowOverflowMenu(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Move to Trash", color = PocketColors.Danger) },
-                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = PocketColors.Danger) },
+                        text = { Text("Move to Trash", color = LocalPocketColors.current.Danger) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = LocalPocketColors.current.Danger) },
                         onClick = {
                             expanded = false
                             onDelete(node)
@@ -423,8 +424,8 @@ fun NotesTreeRowOverflowMenu(
                         },
                     )
                     DropdownMenuItem(
-                        text = { Text("Move to Trash", color = PocketColors.Danger) },
-                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = PocketColors.Danger) },
+                        text = { Text("Move to Trash", color = LocalPocketColors.current.Danger) },
+                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = LocalPocketColors.current.Danger) },
                         onClick = {
                             expanded = false
                             onDelete(node)
@@ -486,12 +487,12 @@ fun NotesCreateEntryDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (!state.parentFolder.isNullOrBlank()) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Icon(Icons.Rounded.Folder, contentDescription = null, tint = PocketColors.Warn, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Rounded.Folder, contentDescription = null, tint = LocalPocketColors.current.Warn, modifier = Modifier.size(16.dp))
                         Text(
                             text = "Inside ${state.parentFolder}/",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                         )
                     }
                 }
@@ -518,11 +519,11 @@ fun NotesCreateEntryDialog(
                         text = normalized,
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily = FontFamily.Monospace,
-                        color = PocketColors.Ok,
+                        color = LocalPocketColors.current.Ok,
                     )
                 }
                 (validationError ?: submitError)?.let { err ->
-                    Text(text = err, style = MaterialTheme.typography.labelSmall, color = PocketColors.Danger)
+                    Text(text = err, style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Danger)
                 }
             }
         },
@@ -539,7 +540,7 @@ fun NotesCreateEntryDialog(
                     }
                 },
                 enabled = !isSubmitting && normalized != null,
-                colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent),
                 modifier = Modifier
                     .heightIn(min = 48.dp)
                     .testTag("notesCreate.confirm"),
@@ -591,7 +592,7 @@ fun NotesRenameMoveDialog(
                     text = "From: ${node.path}",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
                 OutlinedTextField(
                     value = targetInput,
@@ -618,18 +619,18 @@ fun NotesRenameMoveDialog(
                     Text("Update inbound wikilinks & links", style = MaterialTheme.typography.bodySmall)
                 }
                 (validationError ?: localError)?.let { err ->
-                    Text(text = err, style = MaterialTheme.typography.labelSmall, color = PocketColors.Danger)
+                    Text(text = err, style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Danger)
                 }
                 preview?.let { p ->
                     Surface(
                         shape = RoundedCornerShape(10.dp),
-                        color = PocketColors.Elevated,
-                        border = BorderStroke(1.dp, PocketColors.Border),
+                        color = LocalPocketColors.current.Elevated,
+                        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Icon(Icons.Rounded.Link, contentDescription = null, tint = PocketColors.Accent, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Rounded.Link, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(16.dp))
                                 Text(
                                     text = if (p.affectedNoteCount == 0) {
                                         "No other notes link to this item."
@@ -638,7 +639,7 @@ fun NotesRenameMoveDialog(
                                     },
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                             }
                             p.affectedNotes.take(5).forEach { affected ->
@@ -646,7 +647,7 @@ fun NotesRenameMoveDialog(
                                     text = "• ${affected.path} (${affected.linkCount})",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -670,7 +671,7 @@ fun NotesRenameMoveDialog(
                         }
                     },
                     enabled = !isBusy && validatedTarget != null,
-                    colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("notesRename.previewButton"),
@@ -694,7 +695,7 @@ fun NotesRenameMoveDialog(
                         }
                     },
                     enabled = !isBusy && validatedTarget != null,
-                    colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                    colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent),
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .testTag("notesRename.confirmButton"),
@@ -741,7 +742,7 @@ fun NotesTrashBottomSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = PocketColors.Background,
+        containerColor = LocalPocketColors.current.Background,
     ) {
         Column(
             modifier = Modifier
@@ -759,7 +760,7 @@ fun NotesTrashBottomSheet(
                     text = "Vault Trash",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                     modifier = Modifier.weight(1f),
                 )
                 if (entries.isNotEmpty()) {
@@ -770,19 +771,19 @@ fun NotesTrashBottomSheet(
                             .heightIn(min = 48.dp)
                             .testTag("notesTrash.emptyButton"),
                     ) {
-                        Text("Empty Trash", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                        Text("Empty Trash", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
 
             if (!errorMessage.isNullOrBlank()) {
-                Text(text = errorMessage, style = MaterialTheme.typography.bodySmall, color = PocketColors.Danger)
+                Text(text = errorMessage, style = MaterialTheme.typography.bodySmall, color = LocalPocketColors.current.Danger)
             }
 
             when {
                 isLoading && entries.isEmpty() -> {
                     Box(modifier = Modifier.fillMaxWidth().height(140.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = PocketColors.Accent)
+                        CircularProgressIndicator(color = LocalPocketColors.current.Accent)
                     }
                 }
                 entries.isEmpty() -> {
@@ -790,9 +791,9 @@ fun NotesTrashBottomSheet(
                         modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(32.dp))
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(32.dp))
                         Spacer(Modifier.height(6.dp))
-                        Text("Trash is empty", style = MaterialTheme.typography.bodyMedium, color = PocketColors.TextDim)
+                        Text("Trash is empty", style = MaterialTheme.typography.bodyMedium, color = LocalPocketColors.current.TextDim)
                     }
                 }
                 else -> {
@@ -803,8 +804,8 @@ fun NotesTrashBottomSheet(
                         items(entries, key = { it.versionId }) { entry ->
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
-                                color = PocketColors.Elevated,
-                                border = BorderStroke(1.dp, PocketColors.Border),
+                                color = LocalPocketColors.current.Elevated,
+                                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Row(
@@ -812,7 +813,7 @@ fun NotesTrashBottomSheet(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Icon(Icons.Rounded.Description, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.Description, contentDescription = null, tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(18.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = entry.name,
@@ -825,14 +826,14 @@ fun NotesTrashBottomSheet(
                                             text = entry.relPath,
                                             style = MaterialTheme.typography.labelSmall,
                                             fontFamily = FontFamily.Monospace,
-                                            color = PocketColors.TextDim,
+                                            color = LocalPocketColors.current.TextDim,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
                                             text = "${entry.size} B · deleted by ${entry.actor}",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = PocketColors.TextDim,
+                                            color = LocalPocketColors.current.TextDim,
                                         )
                                     }
                                     IconButton(
@@ -852,7 +853,7 @@ fun NotesTrashBottomSheet(
                                             .size(48.dp)
                                             .testTag("notesTrash.restore.${entry.versionId}"),
                                     ) {
-                                        Icon(Icons.Rounded.RestoreFromTrash, contentDescription = "Restore ${entry.name}", tint = PocketColors.Accent)
+                                        Icon(Icons.Rounded.RestoreFromTrash, contentDescription = "Restore ${entry.name}", tint = LocalPocketColors.current.Accent)
                                     }
                                     IconButton(
                                         onClick = { pendingPurge = entry },
@@ -861,7 +862,7 @@ fun NotesTrashBottomSheet(
                                             .size(48.dp)
                                             .testTag("notesTrash.purge.${entry.versionId}"),
                                     ) {
-                                        Icon(Icons.Rounded.DeleteForever, contentDescription = "Purge ${entry.name}", tint = PocketColors.Danger)
+                                        Icon(Icons.Rounded.DeleteForever, contentDescription = "Purge ${entry.name}", tint = LocalPocketColors.current.Danger)
                                     }
                                 }
                             }
@@ -885,7 +886,7 @@ fun NotesTrashBottomSheet(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Overwrite", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Overwrite", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -907,7 +908,7 @@ fun NotesTrashBottomSheet(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Purge", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Purge", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -929,7 +930,7 @@ fun NotesTrashBottomSheet(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Empty Trash", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Empty Trash", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -1008,7 +1009,7 @@ fun NotesBrowserCrudDialogsHost(
                         .heightIn(min = 48.dp)
                         .testTag("notesDelete.confirmButton"),
                 ) {
-                    Text("Move to Trash", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Move to Trash", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {
@@ -1050,7 +1051,7 @@ fun NotesBrowserCrudDialogsHost(
                     },
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    Text("Force Undo", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text("Force Undo", color = LocalPocketColors.current.Danger, fontWeight = FontWeight.SemiBold)
                 }
             },
             dismissButton = {

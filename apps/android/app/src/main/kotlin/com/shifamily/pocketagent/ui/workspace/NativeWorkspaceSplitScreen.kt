@@ -114,6 +114,7 @@ import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalScreen
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalTheme
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -479,7 +480,7 @@ fun NativeWorkspaceSplitScreen(
             ModalBottomSheet(
                 onDismissRequest = { inspectorStore.closeInspector() },
                 sheetState = sheetState,
-                containerColor = PocketColors.Elevated,
+                containerColor = LocalPocketColors.current.Elevated,
                 dragHandle = null,
             ) {
                 Box(
@@ -597,7 +598,7 @@ private fun SplitDividerHandle(
         modifier = Modifier
             .width(dividerWidthDp.dp)
             .fillMaxHeight()
-            .background(if (hingeAligned) PocketColors.Ink.copy(alpha = 0.08f) else PocketColors.Elevated)
+            .background(if (hingeAligned) LocalPocketColors.current.Text.copy(alpha = 0.08f) else LocalPocketColors.current.Elevated)
             .then(
                 if (hingeAligned) {
                     Modifier
@@ -655,14 +656,14 @@ private fun SplitDividerHandle(
             modifier = Modifier
                 .width(1.dp)
                 .fillMaxHeight()
-                .background(PocketColors.Border),
+                .background(LocalPocketColors.current.Border),
         )
         Box(
             modifier = Modifier
                 .width(4.dp)
                 .height(36.dp)
                 .clip(CircleShape)
-                .background(if (hingeAligned) PocketColors.Accent.copy(alpha = 0.45f) else PocketColors.BorderStrong),
+                .background(if (hingeAligned) LocalPocketColors.current.Accent.copy(alpha = 0.45f) else LocalPocketColors.current.BorderStrong),
         )
     }
 }
@@ -707,15 +708,15 @@ private fun WorkspaceInspectorPaneContent(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(PocketColors.Elevated),
+                .background(LocalPocketColors.current.Elevated),
             contentAlignment = Alignment.Center,
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Rounded.Lock, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(28.dp))
-                Text("Unlock PocketAgent to view the inspector.", style = MaterialTheme.typography.bodySmall, color = PocketColors.TextDim)
+                Icon(Icons.Rounded.Lock, contentDescription = null, tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(28.dp))
+                Text("Unlock PocketAgent to view the inspector.", style = MaterialTheme.typography.bodySmall, color = LocalPocketColors.current.TextDim)
             }
         }
         return
@@ -724,10 +725,10 @@ private fun WorkspaceInspectorPaneContent(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(PocketColors.Elevated),
+            .background(LocalPocketColors.current.Elevated),
     ) {
         // Header Bar + Tab Switcher
-        Surface(color = PocketColors.Background) {
+        Surface(color = LocalPocketColors.current.Background) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -747,14 +748,14 @@ private fun WorkspaceInspectorPaneContent(
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
                             contentDescription = null,
-                            tint = PocketColors.Accent,
+                            tint = LocalPocketColors.current.Accent,
                             modifier = Modifier.size(16.dp),
                         )
                         Text(
                             text = "Inspector",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -766,7 +767,7 @@ private fun WorkspaceInspectorPaneContent(
                     ) {
                         Surface(
                             shape = CircleShape,
-                            color = PocketColors.Accent.copy(alpha = 0.12f),
+                            color = LocalPocketColors.current.Accent.copy(alpha = 0.12f),
                             modifier = Modifier
                                 .clip(CircleShape)
                                 .clickable(enabled = AppLockPolicy.allowsWorktreeManagerPresentation(isLocked)) {
@@ -783,14 +784,14 @@ private fun WorkspaceInspectorPaneContent(
                                 Icon(
                                     imageVector = Icons.Rounded.AccountTree,
                                     contentDescription = null,
-                                    tint = PocketColors.Accent,
+                                    tint = LocalPocketColors.current.Accent,
                                     modifier = Modifier.size(13.dp),
                                 )
                                 Text(
                                     text = "Worktrees",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Accent,
+                                    color = LocalPocketColors.current.Accent,
                                     maxLines = 1,
                                 )
                             }
@@ -806,7 +807,7 @@ private fun WorkspaceInspectorPaneContent(
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Close Inspector",
-                                tint = PocketColors.TextDim,
+                                tint = LocalPocketColors.current.TextDim,
                                 modifier = Modifier.size(16.dp),
                             )
                         }
@@ -826,12 +827,12 @@ private fun WorkspaceInspectorPaneContent(
                                 onClick = { onSelectTab(tab) },
                                 shape = SegmentedButtonDefaults.itemShape(index = idx, count = availableTabs.size),
                                 colors = SegmentedButtonDefaults.colors(
-                                    activeContainerColor = PocketColors.Accent.copy(alpha = 0.14f),
-                                    activeContentColor = PocketColors.Accent,
-                                    inactiveContainerColor = PocketColors.Elevated,
-                                    inactiveContentColor = PocketColors.Text,
-                                    activeBorderColor = PocketColors.Accent.copy(alpha = 0.4f),
-                                    inactiveBorderColor = PocketColors.Border,
+                                    activeContainerColor = LocalPocketColors.current.Accent.copy(alpha = 0.14f),
+                                    activeContentColor = LocalPocketColors.current.Accent,
+                                    inactiveContainerColor = LocalPocketColors.current.Elevated,
+                                    inactiveContentColor = LocalPocketColors.current.Text,
+                                    activeBorderColor = LocalPocketColors.current.Accent.copy(alpha = 0.4f),
+                                    inactiveBorderColor = LocalPocketColors.current.Border,
                                 ),
                                 icon = {},
                                 modifier = Modifier.testTag("workspaceSplit.tab.${tab.wireValue}"),
@@ -861,7 +862,7 @@ private fun WorkspaceInspectorPaneContent(
                 }
             }
         }
-        HorizontalDivider(color = PocketColors.Border)
+        HorizontalDivider(color = LocalPocketColors.current.Border)
 
         // Active Tab Body
         Box(
@@ -1113,14 +1114,14 @@ private fun PairedTerminalLauncherPane(
         Icon(
             imageVector = Icons.Rounded.Terminal,
             contentDescription = null,
-            tint = PocketColors.Accent,
+            tint = LocalPocketColors.current.Accent,
             modifier = Modifier.size(34.dp),
         )
         Text(
             text = "Paired PTY Terminal",
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
         )
         val trimmedCwd = cwd?.trim().orEmpty()
         if (trimmedCwd.isNotEmpty()) {
@@ -1128,7 +1129,7 @@ private fun PairedTerminalLauncherPane(
                 text = trimmedCwd,
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
@@ -1137,7 +1138,7 @@ private fun PairedTerminalLauncherPane(
             Text(
                 text = "No workspace directory attached to this session.",
                 style = MaterialTheme.typography.bodySmall,
-                color = PocketColors.TextDim,
+                color = LocalPocketColors.current.TextDim,
                 textAlign = TextAlign.Center,
             )
         }
@@ -1146,7 +1147,7 @@ private fun PairedTerminalLauncherPane(
             Text(
                 text = errorMessage,
                 style = MaterialTheme.typography.bodySmall,
-                color = PocketColors.Danger,
+                color = LocalPocketColors.current.Danger,
                 textAlign = TextAlign.Center,
             )
         }
@@ -1160,13 +1161,13 @@ private fun PairedTerminalLauncherPane(
                     text = "Attach Running Shell",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                 )
                 matchingShells.take(4).forEach { shell ->
                     Surface(
                         shape = RoundedCornerShape(10.dp),
-                        color = PocketColors.Background,
-                        border = BorderStroke(1.dp, PocketColors.Border),
+                        color = LocalPocketColors.current.Background,
+                        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
@@ -1180,13 +1181,13 @@ private fun PairedTerminalLauncherPane(
                             Box(
                                 modifier = Modifier
                                     .size(7.dp)
-                                    .background(PocketColors.Ok, CircleShape),
+                                    .background(LocalPocketColors.current.Ok, CircleShape),
                             )
                             Text(
                                 text = shell.displayTitle,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
@@ -1194,7 +1195,7 @@ private fun PairedTerminalLauncherPane(
                             Icon(
                                 imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                                 contentDescription = "Attach",
-                                tint = PocketColors.Accent,
+                                tint = LocalPocketColors.current.Accent,
                                 modifier = Modifier.size(16.dp),
                             )
                         }
@@ -1207,7 +1208,7 @@ private fun PairedTerminalLauncherPane(
             Button(
                 onClick = { onStartShell(trimmedCwd) },
                 enabled = !isStarting && !isLocked,
-                colors = ButtonDefaults.buttonColors(containerColor = PocketColors.Accent),
+                colors = ButtonDefaults.buttonColors(containerColor = LocalPocketColors.current.Accent),
                 modifier = Modifier.testTag("workspaceSplit.startPairedShellButton"),
             ) {
                 if (isStarting) {
@@ -1241,18 +1242,18 @@ private fun InspectorEmptyPlaceholder(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
     ) {
-        Icon(icon, contentDescription = null, tint = PocketColors.TextDim, modifier = Modifier.size(28.dp))
+        Icon(icon, contentDescription = null, tint = LocalPocketColors.current.TextDim, modifier = Modifier.size(28.dp))
         Text(
             text = title,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
-            color = PocketColors.Text,
+            color = LocalPocketColors.current.Text,
             textAlign = TextAlign.Center,
         )
         Text(
             text = detail,
             style = MaterialTheme.typography.bodySmall,
-            color = PocketColors.TextDim,
+            color = LocalPocketColors.current.TextDim,
             textAlign = TextAlign.Center,
         )
     }
