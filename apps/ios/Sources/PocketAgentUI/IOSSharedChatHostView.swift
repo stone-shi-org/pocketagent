@@ -495,9 +495,11 @@ public struct IOSSharedChatHostView: View {
                 fileAttachmentTask?.cancel()
                 fileAttachmentTask = nil
                 speechRecognizer.cancel()
-                if !isManagedByTabPool && !shouldKeepStreamOnDisappear() {
-                    chatStore.onApprovalHaptic = nil
-                }
+                // Intentionally leave `chatStore.onApprovalHaptic` intact on disappear:
+                // it captures `appLock` weakly and checks lock state on every trigger, while
+                // clearing it here would race with overlapping `.id(target.id)` transitions
+                // (in-place resume / parent-chat switches) and clear the underlying chat's
+                // handler when dismissing a Global Search sheet sharing `fallbackChatStore`.
             }
             .onChange(of: appLock.isLocked) { _, locked in
                 if locked {

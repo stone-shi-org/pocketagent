@@ -1054,10 +1054,356 @@ final class IPhoneSharedChatParityTests: XCTestCase {
         chatStore.onApprovalHaptic?(.warning)
         XCTAssertEqual(triggered.entries.count, 1, "Approval haptics must stay suppressed while App Lock is active")
 
-        // Single-store disappear cleans up closure.
+        // Unlock again and confirm disappear does not clobber handler on a shared store.
+        appLock._setLockedForTesting(false)
         window.rootViewController = nil
-        await waitUntil { chatStore.onApprovalHaptic == nil }
-        XCTAssertNil(chatStore.onApprovalHaptic)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNotNil(
+            chatStore.onApprovalHaptic,
+            "Disappear must not nil out chatStore.onApprovalHaptic on a shared store"
+        )
+        // Lock-gating still holds even after the host view disappears.
+        appLock._setLockedForTesting(true)
+        chatStore.onApprovalHaptic?(.warning)
+        XCTAssertEqual(triggered.entries.count, 1)
+    }
+
+    private final class OverlappingHostLifecycleState: ObservableObject {
+        @Published var showOldHost = true
+        @Published var showNewHost = false
+        var oldAppearCount = 0
+        var oldDidDisappear = false
+        var newDidAppear = false
+    }
+
+    private struct OverlappingApprovalHapticsHarnessView: View {
+        @ObservedObject var state: OverlappingHostLifecycleState
+        let chatStore: NativeChatStore
+        let usageStore: NativeUsageStore
+        let appLock: AppLockManager
+        let scrollMemory: NativeChatScrollMemory
+        let profile: ServerProfile
+        let oldTarget: FastPathTargetSelection
+        let newTarget: FastPathTargetSelection
+        let oldHandler: @MainActor (NativeHapticStyle, Bool) -> Void
+        let newHandler: @MainActor (NativeHapticStyle, Bool) -> Void
+
+        var body: some View {
+            ZStack {
+                if state.showOldHost {
+                    IOSSharedChatHostView(
+                        chatStore: chatStore,
+                        usageStore: usageStore,
+                        appLock: appLock,
+                        scrollMemory: scrollMemory,
+                        speechRecognizer: OnDeviceSpeechRecognizer(),
+                        approvalHapticHandler: oldHandler,
+                        profile: profile,
+                        target: oldTarget,
+                        isManagedByTabPool: false,
+                        showsCompactNavigationChrome: true,
+                        shouldKeepStreamOnDisappear: { false },
+                        onOpenFullWebView: { _ in },
+                        onOpenVoiceMode: {},
+                        onToast: { _ in }
+                    )
+                    .id(oldTarget.id)
+                    .onAppear { state.oldAppearCount += 1 }
+                    .onDisappear { state.oldDidDisappear = true }
+                }
+
+                if state.showNewHost {
+                    IOSSharedChatHostView(
+                        chatStore: chatStore,
+                        usageStore: usageStore,
+                        appLock: appLock,
+                        scrollMemory: scrollMemory,
+                        speechRecognizer: OnDeviceSpeechRecognizer(),
+                        approvalHapticHandler: newHandler,
+                        profile: profile,
+                        target: newTarget,
+                        isManagedByTabPool: false,
+                        showsCompactNavigationChrome: true,
+                        shouldKeepStreamOnDisappear: { false },
+                        onOpenFullWebView: { _ in },
+                        onOpenVoiceMode: {},
+                        onToast: { _ in }
+                    )
+                    .id(newTarget.id)
+                    .onAppear { state.newDidAppear = true }
+                }
+            }
+        }
+    }
+
+    private final class SheetHostLifecycleState: ObservableObject {
+        @Published var showingSearchSheet = false
+        var underlyingAppearCount = 0
+        var sheetDidAppear = false
+        var sheetDidDisappear = false
+    }
+
+    private struct GlobalSearchSheetApprovalHapticsHarnessView: View {
+        @ObservedObject var state: SheetHostLifecycleState
+        let chatStore: NativeChatStore
+        let usageStore: NativeUsageStore
+        let appLock: AppLockManager
+        let scrollMemory: NativeChatScrollMemory
+        let profile: ServerProfile
+        let underlyingTarget: FastPathTargetSelection
+        let sheetTarget: FastPathTargetSelection
+        let sharedHandler: @MainActor (NativeHapticStyle, Bool) -> Void
+
+        var body: some View {
+            ZStack {
+                NavigationStack {
+                    IOSSharedChatHostView(
+                        chatStore: chatStore,
+                        usageStore: usageStore,
+                        appLock: appLock,
+                        scrollMemory: scrollMemory,
+                        speechRecognizer: OnDeviceSpeechRecognizer(),
+                        approvalHapticHandler: sharedHandler,
+                        profile: profile,
+                        target: underlyingTarget,
+                        isManagedByTabPool: false,
+                        showsCompactNavigationChrome: true,
+                        shouldKeepStreamOnDisappear: { false },
+                        onOpenFullWebView: { _ in },
+                        onOpenVoiceMode: {},
+                        onToast: { _ in }
+                    )
+                    .onAppear { state.underlyingAppearCount += 1 }
+                }
+
+                if state.showingSearchSheet {
+                    NavigationStack {
+                        IOSSharedChatHostView(
+                            chatStore: chatStore,
+                            usageStore: usageStore,
+                            appLock: appLock,
+                            scrollMemory: scrollMemory,
+                            speechRecognizer: OnDeviceSpeechRecognizer(),
+                            approvalHapticHandler: sharedHandler,
+                            profile: profile,
+                            target: sheetTarget,
+                            isManagedByTabPool: false,
+                            showsCompactNavigationChrome: true,
+                            shouldKeepStreamOnDisappear: { false },
+                            onOpenFullWebView: { _ in },
+                            onOpenVoiceMode: {},
+                            onToast: { _ in }
+                        )
+                        .onAppear { state.sheetDidAppear = true }
+                        .onDisappear { state.sheetDidDisappear = true }
+                    }
+                }
+            }
+        }
+    }
+
+    func testApprovalHapticsSurviveOverlappingAppearDisappearOnSharedStore() async throws {
+        let profile = try ServerProfile(
+            id: UUID(),
+            name: "Local",
+            urlString: "https://server.example.com",
+            kind: .standalone
+        )
+        let service = SingleStoreResumeMockService()
+        let oldTarget = FastPathTargetSelection.codingSession(
+            sessionID: "overlap-old",
+            hostID: nil,
+            title: "Old Ended Session",
+            agentDisplayName: "Claude",
+            cwd: "/workspace/app",
+            isLive: true,
+            skipPermissionsEnabled: false
+        )
+        let newTarget = FastPathTargetSelection.codingSession(
+            sessionID: "overlap-new",
+            hostID: nil,
+            title: "Resumed Session",
+            agentDisplayName: "Claude",
+            cwd: "/workspace/app",
+            isLive: true,
+            skipPermissionsEnabled: false
+        )
+
+        let lockSuite = "PA449.OverlapHaptics.\(UUID().uuidString)"
+        let lockDefaults = UserDefaults(suiteName: lockSuite)!
+        defer { lockDefaults.removePersistentDomain(forName: lockSuite) }
+        let appLock = AppLockManager(defaults: lockDefaults)
+        defer { appLock._setLockedForTesting(false) }
+
+        let sharedStore = NativeChatStore(service: service)
+        sharedStore.setLocked(false)
+        let usageStore = NativeUsageStore(service: NativeUsageClient(cookieProvider: StubCookieProvider()))
+        let scrollMemory = NativeChatScrollMemory()
+        let lifecycle = OverlappingHostLifecycleState()
+
+        @MainActor
+        final class TaggedHapticRecorder {
+            var events: [(String, NativeHapticStyle, Bool)] = []
+        }
+        let recorder = TaggedHapticRecorder()
+
+        let harness = OverlappingApprovalHapticsHarnessView(
+            state: lifecycle,
+            chatStore: sharedStore,
+            usageStore: usageStore,
+            appLock: appLock,
+            scrollMemory: scrollMemory,
+            profile: profile,
+            oldTarget: oldTarget,
+            newTarget: newTarget,
+            oldHandler: { style, locked in
+                recorder.events.append(("old", style, locked))
+            },
+            newHandler: { style, locked in
+                recorder.events.append(("new", style, locked))
+            }
+        )
+
+        let host = UIHostingController(rootView: harness)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        // 1. Old host mounts and binds its handler.
+        await waitUntil { lifecycle.oldAppearCount == 1 && sharedStore.onApprovalHaptic != nil }
+        sharedStore.onApprovalHaptic?(.warning)
+        XCTAssertEqual(recorder.events.last?.0, "old")
+
+        // 2. Incoming host appears BEFORE outgoing host disappears (common SwiftUI `.id(target.id)` ordering).
+        lifecycle.showNewHost = true
+        await waitUntil { lifecycle.newDidAppear }
+        sharedStore.onApprovalHaptic?(.warning)
+        XCTAssertEqual(recorder.events.last?.0, "new", "Incoming host must bind its handler on appear")
+
+        // 3. Outgoing host now disappears — must NOT clear incoming host's binding.
+        lifecycle.showOldHost = false
+        await waitUntil { lifecycle.oldDidDisappear }
+        XCTAssertTrue(lifecycle.oldDidDisappear)
+        XCTAssertNotNil(
+            sharedStore.onApprovalHaptic,
+            "Outgoing host disappear must not clear incoming host's approval haptic handler"
+        )
+
+        let countBefore = recorder.events.count
+        sharedStore.onApprovalHaptic?(.success)
+        XCTAssertEqual(recorder.events.count, countBefore + 1)
+        XCTAssertEqual(recorder.events.last?.0, "new")
+        XCTAssertEqual(recorder.events.last?.1, .success)
+
+        // 4. Lock gating remains enforced on the surviving handler.
+        appLock._setLockedForTesting(true)
+        sharedStore.onApprovalHaptic?(.warning)
+        XCTAssertEqual(
+            recorder.events.count,
+            countBefore + 1,
+            "Surviving approval haptic handler must remain lock-gated"
+        )
+    }
+
+    func testApprovalHapticsSurviveGlobalSearchSheetDismissalOnSharedStore() async throws {
+        let profile = try ServerProfile(
+            id: UUID(),
+            name: "Local",
+            urlString: "https://server.example.com",
+            kind: .standalone
+        )
+        let service = SingleStoreResumeMockService()
+        let underlyingTarget = FastPathTargetSelection.codingSession(
+            sessionID: "sheet-underlying",
+            hostID: nil,
+            title: "Underlying Chat",
+            agentDisplayName: "Claude",
+            cwd: "/workspace/app",
+            isLive: true,
+            skipPermissionsEnabled: false
+        )
+        let sheetTarget = FastPathTargetSelection.codingSession(
+            sessionID: "sheet-search-result",
+            hostID: nil,
+            title: "Global Search Sheet Chat",
+            agentDisplayName: "Claude",
+            cwd: "/workspace/app",
+            isLive: true,
+            skipPermissionsEnabled: false
+        )
+
+        let lockSuite = "PA449.SheetHaptics.\(UUID().uuidString)"
+        let lockDefaults = UserDefaults(suiteName: lockSuite)!
+        defer { lockDefaults.removePersistentDomain(forName: lockSuite) }
+        let appLock = AppLockManager(defaults: lockDefaults)
+        defer { appLock._setLockedForTesting(false) }
+
+        let sharedStore = NativeChatStore(service: service)
+        sharedStore.setLocked(false)
+        let usageStore = NativeUsageStore(service: NativeUsageClient(cookieProvider: StubCookieProvider()))
+        let scrollMemory = NativeChatScrollMemory()
+        let lifecycle = SheetHostLifecycleState()
+
+        @MainActor
+        final class SheetHapticRecorder {
+            var events: [(NativeHapticStyle, Bool)] = []
+        }
+        let recorder = SheetHapticRecorder()
+
+        let harness = GlobalSearchSheetApprovalHapticsHarnessView(
+            state: lifecycle,
+            chatStore: sharedStore,
+            usageStore: usageStore,
+            appLock: appLock,
+            scrollMemory: scrollMemory,
+            profile: profile,
+            underlyingTarget: underlyingTarget,
+            sheetTarget: sheetTarget,
+            sharedHandler: { style, locked in
+                recorder.events.append((style, locked))
+            }
+        )
+
+        let host = UIHostingController(rootView: harness)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 874))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        // 1. Underlying chat appears and binds handler on shared fallback store.
+        await waitUntil { lifecycle.underlyingAppearCount == 1 && sharedStore.onApprovalHaptic != nil }
+        sharedStore.onApprovalHaptic?(.warning)
+        XCTAssertEqual(recorder.events.count, 1)
+
+        // 2. Global Search sheet opens on the same shared fallback store.
+        lifecycle.showingSearchSheet = true
+        await waitUntil { lifecycle.sheetDidAppear }
+        XCTAssertTrue(lifecycle.sheetDidAppear)
+
+        // 3. Global Search sheet dismisses; underlying chat receives no second onAppear.
+        lifecycle.showingSearchSheet = false
+        await waitUntil { lifecycle.sheetDidDisappear }
+        XCTAssertTrue(lifecycle.sheetDidDisappear)
+        XCTAssertEqual(
+            lifecycle.underlyingAppearCount,
+            1,
+            "Underlying chat should not require a second onAppear after modal sheet dismissal"
+        )
+        XCTAssertNotNil(
+            sharedStore.onApprovalHaptic,
+            "Dismissing Global Search sheet must leave underlying chat's approval haptic handler intact"
+        )
+
+        // 4. Underlying chat still triggers haptics when unlocked and stays suppressed when locked.
+        sharedStore.onApprovalHaptic?(.warning)
+        XCTAssertEqual(recorder.events.count, 2)
+        XCTAssertEqual(recorder.events.last?.0, .warning)
+        XCTAssertEqual(recorder.events.last?.1, false)
+
+        appLock._setLockedForTesting(true)
+        sharedStore.onApprovalHaptic?(.warning)
+        XCTAssertEqual(recorder.events.count, 2, "Handler must stay lock-gated after sheet dismissal")
     }
 
     func testSharedChatPerToolSummarizeCallbackDefaultNilAndOptionalWiring() throws {
