@@ -4873,6 +4873,15 @@ public struct MacShellWindowView: View {
                 ?? nativeHomeStore.vaults.first(where: { $0.vaultID == explicitVaultID && $0.hostID == request.hostID })?.name
                 ?? cachedNotes.first(where: { $0.vaultId == explicitVaultID && $0.hostId == request.hostID })?.vaultName
                 ?? explicitVaultID
+        } else if request.openTodayDailyNote,
+                  let activeVault = tabStore.resolveNotesStore(
+                      for: tabStore.activeTarget ?? fastPathRouter.selectedTarget,
+                      useTabPool: fastPathRouter.isFastPathEnabled
+                  ).activeVault,
+                  request.hostID == nil || activeVault.hostID == request.hostID {
+            resolvedVaultID = activeVault.vaultID
+            resolvedHostID = activeVault.hostID
+            resolvedVaultName = activeVault.name
         } else if let fallback = MacNotesPolicy.resolveDefaultVault(
             onlineVaults: nativeHomeStore.vaults,
             offlineNotes: cachedNotes,
@@ -4902,13 +4911,13 @@ public struct MacShellWindowView: View {
                 name: resolvedVaultName,
                 initialNotePath: request.openTodayDailyNote ? nil : request.notePath
             )
-            let targetStore = tabStore.notesStore(for: vaultTarget.id)
+            openPermanentTab(vaultTarget)
+            let targetStore = tabStore.resolveNotesStore(for: vaultTarget, useTabPool: true)
             if request.openTodayDailyNote {
                 targetStore.requestDailyNoteOnAppear(vaultID: resolvedVaultID, hostID: resolvedHostID)
             } else {
                 targetStore.bumpOpenNoteRequestNonce()
             }
-            openPermanentTab(vaultTarget)
         } else {
             if request.openTodayDailyNote {
                 tabStore.fallbackNotesStore.requestDailyNoteOnAppear(vaultID: resolvedVaultID, hostID: resolvedHostID)

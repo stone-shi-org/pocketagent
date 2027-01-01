@@ -984,7 +984,9 @@ fun RootShellScreen(
             diffViewerStoreRegistry.releaseStore(windowInspectorDiffOwnerId)
         }
     }
+    val latestUsesSessionTabPool by rememberUpdatedState(usesSessionTabPool)
     val latestUsesWideTabletLayout by rememberUpdatedState(usesWideTabletLayout)
+    val latestWindowTabStore by rememberUpdatedState(windowTabStore)
     val latestDesktopChromeMode by rememberUpdatedState(desktopChromeMode)
     val desktopSidebarCollapsedState = remember {
         mutableStateOf(DesktopChromePolicy.defaultSidebarCollapsed(layoutProfile, externalDisplayMetrics))
@@ -1485,12 +1487,22 @@ fun RootShellScreen(
         val availableVaults = nativeHomeStore.currentState.vaults.ifEmpty {
             NativeVaultTreeBuilder.syntheticFleetVaults(offlineNotesCoordinator.uiState.value.cachedNotes)
         }
-        val target = NativeDailyNoteRoutingPolicy.resolveNativeTarget(
+        val useTabPool = latestUsesSessionTabPool || latestUsesWideTabletLayout
+        val activeTabStore = if (useTabPool) {
+            latestWindowTabStore ?: sessionTabStoreRegistry.getStore(windowInstanceId)
+        } else {
+            null
+        }
+        NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
             isFastPathEnabled = fastPathRouter.currentState.isFastPathEnabled,
             isLocked = appLockManager.isLocked,
             requestedVaultId = requestedVaultId,
             requestedHostId = requestedHostId,
-            activeVault = nativeNotesStore.currentState.activeVault,
+            useSessionTabPool = useTabPool,
+            tabStore = activeTabStore,
+            fastPathRouter = fastPathRouter,
+            appLevelNotesStore = nativeNotesStore,
+            appLevelChatStore = nativeChatStore,
             availableVaults = availableVaults,
             defaultVaultIdHint = ctx.defaultVaultId,
             defaultHostIdHint = ctx.defaultHostId,
@@ -1509,16 +1521,6 @@ fun RootShellScreen(
         activeRouteHandoffPayload = null
         showingOnDeviceSummary = false
         inAppSheetUrl = null
-
-        nativeChatStore.closeActiveTarget()
-        nativeNotesStore.requestDailyNoteOnAppear(vaultId = target.vaultId, hostId = target.hostId)
-        fastPathRouter.selectNativeTarget(
-            FastPathTargetSelection.NotesVault(
-                vaultId = target.vaultId,
-                hostId = target.hostId,
-                name = target.vaultName,
-            ),
-        )
         return true
     }
 

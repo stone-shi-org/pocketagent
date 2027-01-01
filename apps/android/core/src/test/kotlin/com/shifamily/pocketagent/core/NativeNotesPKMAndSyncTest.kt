@@ -1,10 +1,16 @@
 package com.shifamily.pocketagent.core
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.TimeZone
@@ -635,5 +641,265 @@ class NativeNotesPKMAndSyncTest {
         store.handleServerDeleted()
         assertNull(store.currentState.syncStatus)
         assertTrue(store.currentState.recentNotePaths.isEmpty())
+    }
+
+    @Test
+    fun dailyNoteDispatchUsesPooledStoreOnWideTabletsAndAppLevelStoreOnPhones() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val transport = MockHttpTransport { req ->
+                when {
+                    req.url.contains("/vaults/v2/tree") -> HttpResponse(
+                        200,
+                        """{"vault":{"id":"v2","name":"Work"},"entries":[{"path":"Spec.md","isDir":false}]}""".encodeToByteArray(),
+                    )
+                    req.url.contains("/vaults/v1/tree") -> HttpResponse(
+                        200,
+                        """{"vault":{"id":"v1","name":"Personal"},"entries":[{"path":"Index.md","isDir":false}]}""".encodeToByteArray(),
+                    )
+                    req.url.contains("/index/notes") -> HttpResponse(
+                        200,
+                        """{"notes":[]}""".encodeToByteArray(),
+                    )
+                    else -> HttpResponse(404, """{"error":"Not found"}""".encodeToByteArray())
+                }
+            }
+            val noopHeadless = object : HeadlessHttpTransport {
+                override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse =
+                    error("Unexpected headless HTTP")
+
+                override suspend fun streamSse(
+                    request: HttpRequest,
+                    originGuard: OriginGuard,
+                    maxBytes: Int,
+                    onLine: (String) -> Boolean,
+                ): Int = error("Unexpected SSE")
+            }
+            val noopChatService = object : NativeChatService {
+                override suspend fun fetchHistory(profile: ServerProfile, target: FastPathTargetSelection) =
+                    emptyList<NativeChatEvent>()
+
+                override suspend fun subscribePlannerEvents(
+                    profile: ServerProfile,
+                    chatId: String,
+                    hostId: String?,
+                    onEvent: (NativeChatEvent) -> Unit,
+                ) {}
+
+                override suspend fun sendPlannerMessage(
+                    profile: ServerProfile,
+                    chatId: String,
+                    hostId: String?,
+                    content: String,
+                    attachmentIds: List<String>,
+                    onEvent: (NativeChatEvent) -> Unit,
+                ) {}
+
+                override suspend fun queuePlannerMessage(
+                    profile: ServerProfile,
+                    chatId: String,
+                    hostId: String?,
+                    content: String,
+                    attachmentIds: List<String>,
+                ) = 0
+
+                override suspend fun resolvePlannerApproval(
+                    profile: ServerProfile,
+                    chatId: String,
+                    hostId: String?,
+                    approvalId: String,
+                    choice: NativeChatApprovalChoice,
+                    onEvent: (NativeChatEvent) -> Unit,
+                ) {}
+
+                override suspend fun interruptPlannerChat(profile: ServerProfile, chatId: String, hostId: String?) {}
+
+                override suspend fun resolveSessionPermission(
+                    profile: ServerProfile,
+                    sessionId: String,
+                    hostId: String?,
+                    requestId: String,
+                    choice: NativeChatApprovalChoice,
+                ) {}
+
+                override suspend fun connectStructuredSession(
+                    profile: ServerProfile,
+                    sessionId: String,
+                    hostId: String?,
+                    afterSeq: Int?,
+                    epoch: String?,
+                    onFrame: (NativeStructuredWSFrame) -> Unit,
+                    onClosed: (NativeChatError?) -> Unit,
+                ): NativeStructuredSessionSocket = error("Unexpected WS")
+
+                override suspend fun uploadAttachment(
+                    profile: ServerProfile,
+                    hostId: String?,
+                    fileName: String,
+                    mimeType: String,
+                    bytes: ByteArray,
+                ) = "att-1"
+
+                override suspend fun markRead(profile: ServerProfile, target: FastPathTargetSelection) {}
+            }
+            val noopTerminalWs = NativeTerminalWebSocketFactory { _, _, _, _, _, _, _, _, _, _, _ ->
+                error("Unexpected terminal WS")
+            }
+
+            fun makeNotesStore(locked: Boolean) = NativeNotesBrowserStore(
+                service = NativeNotesClient(transport = transport, cookieHeaderProvider = { "pocketagent_sid=tok" }),
+                offlineCache = null,
+                initialLocked = locked,
+                scope = scope,
+            )
+
+            val tabStore = SessionTabStore(
+                chatStoreFactory = { locked, queueStore ->
+                    NativeChatStore(
+                        service = noopChatService,
+                        initialLocked = locked,
+                        promptQueueStore = queueStore,
+                        scope = scope,
+                    )
+                },
+                terminalStoreFactory = { locked ->
+                    NativeTerminalStore(
+                        service = NativeTerminalClient(
+                            transport = noopHeadless,
+                            webSocketFactory = noopTerminalWs,
+                            cookieHeaderProvider = { null },
+                        ),
+                        initialLocked = locked,
+                        scope = scope,
+                    )
+                },
+                notesStoreFactory = ::makeNotesStore,
+                annotationsStoreFactory = { locked ->
+                    NativeAnnotationsStore(
+                        service = NativeAnnotationsClient(transport = transport, cookieHeaderProvider = { null }),
+                        initialLocked = locked,
+                    )
+                },
+                docWorkspacesStoreFactory = { locked ->
+                    NativeDocWorkspacesStore(
+                        service = NativeDocWorkspacesClient(transport = transport, cookieHeaderProvider = { null }),
+                        initialLocked = locked,
+                        scope = scope,
+                    )
+                },
+                scope = scope,
+            )
+
+            val appLevelNotesStore = makeNotesStore(false)
+            val appLevelChatStore = NativeChatStore(service = noopChatService, initialLocked = false, scope = scope)
+            val router = FastPathRouter(defaultEnabled = true)
+            val vaults = listOf(
+                FleetVaultItem(vaultId = "v1", name = "Personal", hostId = null),
+                FleetVaultItem(vaultId = "v2", name = "Work", hostId = null),
+            )
+
+            // 1. Wide tablet (session tab pool ON): starts on a coding chat tab, receives pocketagent://daily-note.
+            val chatTab = FastPathTargetSelection.CodingSession(
+                sessionId = "sess-1",
+                hostId = null,
+                title = "Backend",
+                agentDisplayName = "Claude",
+                cwd = "/repo",
+                isLive = true,
+            )
+            tabStore.openPermanent(chatTab)
+            router.selectNativeTarget(chatTab)
+
+            val tabletDispatch = NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
+                isFastPathEnabled = true,
+                isLocked = false,
+                useSessionTabPool = true,
+                tabStore = tabStore,
+                fastPathRouter = router,
+                appLevelNotesStore = appLevelNotesStore,
+                appLevelChatStore = appLevelChatStore,
+                availableVaults = vaults,
+            )
+            assertNotNull(tabletDispatch)
+            assertTrue(tabletDispatch!!.usedSessionTabPool)
+            assertEquals("v1", tabletDispatch.target.vaultId)
+            // TabletWideShellScreen renders `tabStore.notesStore(tabId)` / `tabStore.resolveNotesStore(selection, true)`
+            val renderedWideStore = tabStore.notesStore(tabletDispatch.vaultSelection.id)
+            assertSame(renderedWideStore, tabletDispatch.notesStore)
+            assertSame(renderedWideStore, tabStore.resolveNotesStore(tabletDispatch.vaultSelection, useTabPool = true))
+            assertNotSame(appLevelNotesStore, renderedWideStore)
+            // Tab was opened/selected permanently in tabStore and router points to it (keeping chat tab alive)
+            assertEquals(tabletDispatch.vaultSelection, tabStore.activeTarget)
+            assertEquals(tabletDispatch.vaultSelection, router.currentState.selectedTarget)
+            assertNotNull(tabStore.currentState.tab(chatTab.id))
+            // Daily-note request landed ONLY on the pooled store, NOT on appLevelNotesStore
+            assertTrue(renderedWideStore.consumePendingDailyNote("v1", null))
+            assertFalse(appLevelNotesStore.consumePendingDailyNote("v1", null))
+
+            // 2. Wide tablet with Vault B ("v2") loaded in the active pooled Notes tab:
+            //    dispatching daily-note with requestedVaultId == null must read activeVault from
+            //    that pooled store (picking "v2" over "v1") and bump openNoteRequestNonce so an
+            //    already-mounted Notes tab immediately opens today's daily note.
+            val vaultBTarget = FastPathTargetSelection.NotesVault(vaultId = "v2", hostId = null, name = "Work")
+            tabStore.openPermanent(vaultBTarget)
+            val vaultBStore = tabStore.notesStore(vaultBTarget.id)
+            vaultBStore.openVault(standaloneProfile, vaultId = "v2", vaultName = "Work", hostId = null, isOnline = true)
+            val nonceBefore = vaultBStore.currentState.openNoteRequestNonce
+
+            val activeVaultDispatch = NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
+                isFastPathEnabled = true,
+                isLocked = false,
+                useSessionTabPool = true,
+                tabStore = tabStore,
+                fastPathRouter = router,
+                appLevelNotesStore = appLevelNotesStore,
+                appLevelChatStore = appLevelChatStore,
+                availableVaults = vaults,
+            )
+            assertNotNull(activeVaultDispatch)
+            assertEquals("v2", activeVaultDispatch!!.target.vaultId)
+            assertSame(vaultBStore, activeVaultDispatch.notesStore)
+            assertTrue(vaultBStore.currentState.openNoteRequestNonce > nonceBefore)
+            assertTrue(vaultBStore.consumePendingDailyNote("v2", null))
+            assertFalse(appLevelNotesStore.consumePendingDailyNote("v2", null))
+
+            // 3. Compact phone fallback (`useSessionTabPool = false`):
+            //    reads activeVault from appLevelNotesStore and queues the request on appLevelNotesStore.
+            appLevelNotesStore.openVault(standaloneProfile, vaultId = "v2", vaultName = "Work", hostId = null, isOnline = true)
+            val phoneRouter = FastPathRouter(defaultEnabled = true)
+            val phoneDispatch = NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
+                isFastPathEnabled = true,
+                isLocked = false,
+                useSessionTabPool = false,
+                tabStore = tabStore,
+                fastPathRouter = phoneRouter,
+                appLevelNotesStore = appLevelNotesStore,
+                appLevelChatStore = appLevelChatStore,
+                availableVaults = vaults,
+            )
+            assertNotNull(phoneDispatch)
+            assertFalse(phoneDispatch!!.usedSessionTabPool)
+            assertEquals("v2", phoneDispatch.target.vaultId)
+            assertSame(appLevelNotesStore, phoneDispatch.notesStore)
+            assertTrue(appLevelNotesStore.consumePendingDailyNote("v2", null))
+            assertFalse(vaultBStore.consumePendingDailyNote("v2", null))
+            assertEquals(phoneDispatch.vaultSelection, phoneRouter.currentState.selectedTarget)
+
+            // 4. App Lock & Fast-Path disabled fail closed without mutating pooled or app-level stores.
+            val lockedDispatch = NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
+                isFastPathEnabled = true,
+                isLocked = true,
+                useSessionTabPool = true,
+                tabStore = tabStore,
+                fastPathRouter = router,
+                appLevelNotesStore = appLevelNotesStore,
+                availableVaults = vaults,
+            )
+            assertNull(lockedDispatch)
+            assertFalse(vaultBStore.consumePendingDailyNote("v2", null))
+            assertFalse(appLevelNotesStore.consumePendingDailyNote("v2", null))
+        } finally {
+            scope.cancel()
+        }
     }
 }

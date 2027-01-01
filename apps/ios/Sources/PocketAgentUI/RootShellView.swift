@@ -4657,31 +4657,21 @@ public struct RootShellView: View {
         requestedHostID: String?
     ) -> Bool {
         let hints = SharedContainerCoordinator.shared.hintsStore.load(forProfileID: profile.id)
-        let activeVault = nativeNotesStore.activeVault
-        guard let target = NativeDailyNoteRoutingPolicy.resolveNativeTarget(
+        guard NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
             isFastPathEnabled: fastPathRouter.isFastPathEnabled,
             isLocked: appLock.isLocked,
             requestedVaultID: requestedVaultID,
             requestedHostID: requestedHostID,
-            activeVault: activeVault,
+            useSessionTabPool: usesSessionTabPool,
+            sessionTabStore: sessionTabStore,
+            fastPathRouter: fastPathRouter,
             availableVaults: nativeHomeStore.vaults,
             hints: hints,
             isHub: profile.kind == .hub
-        ) else {
+        ) != nil else {
             return false
         }
         dismissAllNativeSheets(dismissVoiceMode: true)
-        let vaultSelection = FastPathTargetSelection.notesVault(
-            vaultID: target.vaultID,
-            hostID: target.hostID,
-            name: target.vaultName
-        )
-        let targetStore = sessionTabStore.resolveNotesStore(
-            for: vaultSelection,
-            useTabPool: usesSessionTabPool
-        )
-        targetStore.requestDailyNoteOnAppear(vaultID: target.vaultID, hostID: target.hostID)
-        fastPathRouter.selectNativeTarget(vaultSelection)
         return true
     }
 

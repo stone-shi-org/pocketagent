@@ -650,6 +650,14 @@ data class NativeDailyNoteRouteTarget(
     val vaultName: String,
 )
 
+/** Result of dispatching a `pocketagent://daily-note` route into Fast-Path Native Notes (`PA-458`). */
+data class NativeDailyNoteDispatchResult(
+    val target: NativeDailyNoteRouteTarget,
+    val vaultSelection: FastPathTargetSelection.NotesVault,
+    val notesStore: NativeNotesBrowserStore,
+    val usedSessionTabPool: Boolean,
+)
+
 /**
  * Pure-JVM routing policy deciding whether `pocketagent://daily-note` (or `#/notes/<id>?date=today`)
  * opens natively inside Fast-Path Notes rather than forcing WebView (`PA-458`).
@@ -751,6 +759,92 @@ object NativeDailyNoteRoutingPolicy {
                 segs[3] to segs[1]
             else -> null
         }
+    }
+
+    /**
+     * Pure-JVM Fast-Path Daily Note dispatcher (`PA-458`).
+     *
+     * When the multi-tab `SessionTabStore` pool is active (Android tablets, foldables, DeX),
+     * reads `activeVault` from the active pooled notes store, opens/selects the vault's
+     * permanent Notes tab in [tabStore], and queues `requestDailyNoteOnAppear(...)` on the
+     * exact pooled store returned by `tabStore.resolveNotesStore(vaultSelection, useTabPool = true)`
+     * (the same store rendered by `TabletWideShellScreen` and `RootShellCodeOpsOverlays`).
+     * On compact phones (`useSessionTabPool == false` or `tabStore == null`), falls back to
+     * [appLevelNotesStore] and closes any active single-pane chat target.
+     */
+    fun dispatchNativeDailyNote(
+        isFastPathEnabled: Boolean,
+        isLocked: Boolean,
+        requestedVaultId: String? = null,
+        requestedHostId: String? = null,
+        useSessionTabPool: Boolean,
+        tabStore: SessionTabStore?,
+        fastPathRouter: FastPathRouter,
+        appLevelNotesStore: NativeNotesBrowserStore,
+        appLevelChatStore: NativeChatStore? = null,
+        availableVaults: List<FleetVaultItem> = emptyList(),
+        defaultVaultIdHint: String? = null,
+        defaultHostIdHint: String? = null,
+        isHub: Boolean = false,
+    ): NativeDailyNoteDispatchResult? {
+        val poolStore = if (useSessionTabPool) tabStore else null
+        val activeTarget = if (poolStore != null) {
+            poolStore.activeTarget ?: fastPathRouter.currentState.selectedTarget
+        } else {
+            fastPathRouter.currentState.selectedTarget
+        }
+        val activeNotesStore = if (poolStore != null) {
+            poolStore.resolveNotesStore(target = activeTarget, useTabPool = true)
+        } else {
+            appLevelNotesStore
+        }
+        val activeVault = activeNotesStore.currentState.activeVault
+            ?: (activeTarget as? FastPathTargetSelection.NotesVault)?.let { notesTarget ->
+                NativeNoteVault(
+                    vaultId = notesTarget.vaultId,
+                    name = notesTarget.name,
+                    hostId = notesTarget.hostId,
+                )
+            }
+
+        val target = resolveNativeTarget(
+            isFastPathEnabled = isFastPathEnabled,
+            isLocked = isLocked,
+            requestedVaultId = requestedVaultId,
+            requestedHostId = requestedHostId,
+            activeVault = activeVault,
+            availableVaults = availableVaults,
+            defaultVaultIdHint = defaultVaultIdHint,
+            defaultHostIdHint = defaultHostIdHint,
+            isHub = isHub,
+        ) ?: return null
+
+        val vaultSelection = FastPathTargetSelection.NotesVault(
+            vaultId = target.vaultId,
+            hostId = target.hostId,
+            name = target.vaultName,
+        )
+
+        val targetNotesStore = if (poolStore != null) {
+            poolStore.openPermanent(vaultSelection)
+            poolStore.resolveNotesStore(target = vaultSelection, useTabPool = true)
+        } else {
+            appLevelChatStore?.closeActiveTarget()
+            appLevelNotesStore
+        }
+
+        targetNotesStore.requestDailyNoteOnAppear(
+            vaultId = target.vaultId,
+            hostId = target.hostId,
+        )
+        fastPathRouter.selectNativeTarget(vaultSelection)
+
+        return NativeDailyNoteDispatchResult(
+            target = target,
+            vaultSelection = vaultSelection,
+            notesStore = targetNotesStore,
+            usedSessionTabPool = poolStore != null,
+        )
     }
 }
 

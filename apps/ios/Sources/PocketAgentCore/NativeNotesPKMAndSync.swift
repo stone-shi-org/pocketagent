@@ -1039,6 +1039,98 @@ public enum NativeDailyNoteRoutingPolicy {
 
         return nil
     }
+
+    public struct NativeDailyNoteDispatchResult {
+        public let target: NativeDailyNoteRouteTarget
+        public let vaultSelection: FastPathTargetSelection
+        public let notesStore: NativeNotesBrowserStore
+        public let usedSessionTabPool: Bool
+
+        public init(
+            target: NativeDailyNoteRouteTarget,
+            vaultSelection: FastPathTargetSelection,
+            notesStore: NativeNotesBrowserStore,
+            usedSessionTabPool: Bool
+        ) {
+            self.target = target
+            self.vaultSelection = vaultSelection
+            self.notesStore = notesStore
+            self.usedSessionTabPool = usedSessionTabPool
+        }
+    }
+
+    /// Dispatches `pocketagent://daily-note` (or `#/notes/<id>?date=today`) directly into
+    /// Fast-Path Native Notes (`PA-458`). When `useSessionTabPool` is `true` (iPad wide/compact
+    /// & macOS), reads `activeVault` from the active pooled notes store, opens/selects the
+    /// vault's permanent Notes tab in `sessionTabStore`, and queues `requestDailyNoteOnAppear`
+    /// on the exact pooled store that `IPadWideShellView` / `MacShellWindowView` renders.
+    /// On iPhone (`useSessionTabPool == false`), falls back to `sessionTabStore.fallbackNotesStore`.
+    @MainActor
+    @discardableResult
+    public static func dispatchNativeDailyNote(
+        isFastPathEnabled: Bool,
+        isLocked: Bool,
+        requestedVaultID: String? = nil,
+        requestedHostID: String? = nil,
+        useSessionTabPool: Bool,
+        sessionTabStore: MacSessionTabStore,
+        fastPathRouter: FastPathRouter,
+        availableVaults: [FleetVaultItem] = [],
+        hints: SharedCaptureHints? = nil,
+        isHub: Bool = false
+    ) -> NativeDailyNoteDispatchResult? {
+        let activeTarget = useSessionTabPool
+            ? (sessionTabStore.activeTarget ?? fastPathRouter.selectedTarget)
+            : fastPathRouter.selectedTarget
+        let activeNotesStore = sessionTabStore.resolveNotesStore(
+            for: activeTarget,
+            useTabPool: useSessionTabPool
+        )
+        let activeVault: NativeNoteVault?
+        if let loadedVault = activeNotesStore.activeVault {
+            activeVault = loadedVault
+        } else if case .notesVault(let vaultID, let hostID, let name, _) = activeTarget {
+            activeVault = NativeNoteVault(vaultID: vaultID, name: name, hostID: hostID)
+        } else {
+            activeVault = nil
+        }
+
+        guard let target = resolveNativeTarget(
+            isFastPathEnabled: isFastPathEnabled,
+            isLocked: isLocked,
+            requestedVaultID: requestedVaultID,
+            requestedHostID: requestedHostID,
+            activeVault: activeVault,
+            availableVaults: availableVaults,
+            hints: hints,
+            isHub: isHub
+        ) else {
+            return nil
+        }
+
+        let vaultSelection = FastPathTargetSelection.notesVault(
+            vaultID: target.vaultID,
+            hostID: target.hostID,
+            name: target.vaultName
+        )
+
+        if useSessionTabPool {
+            _ = sessionTabStore.openPermanent(vaultSelection)
+        }
+        let targetStore = sessionTabStore.resolveNotesStore(
+            for: vaultSelection,
+            useTabPool: useSessionTabPool
+        )
+        targetStore.requestDailyNoteOnAppear(vaultID: target.vaultID, hostID: target.hostID)
+        fastPathRouter.selectNativeTarget(vaultSelection)
+
+        return NativeDailyNoteDispatchResult(
+            target: target,
+            vaultSelection: vaultSelection,
+            notesStore: targetStore,
+            usedSessionTabPool: useSessionTabPool
+        )
+    }
 }
 
 // MARK: - Git Sync Status & Conflicts (`GET/POST .../sync`, `PATCH .../vaults/:id`, `GET .../sync/conflicts`)

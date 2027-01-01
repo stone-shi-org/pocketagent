@@ -741,4 +741,114 @@ final class NativeNotesPKMAndSyncTests: XCTestCase {
         store.handleServerDeleted()
         XCTAssertNil(store.syncStatus)
     }
+
+    @MainActor
+    func testDailyNoteDispatchUsesPooledStoreOnIPadAndFallbackStoreOnIPhone() async throws {
+        struct StubCookieProvider: SessionCookieProvider {
+            func cookieHeader(for url: URL) async -> String? { "pocketagent_sid=tok" }
+        }
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PA458DailyDispatch-\(UUID().uuidString)", isDirectory: true)
+        let cacheSuite = "PA458DailyDispatch.\(UUID().uuidString)"
+        let cacheDefaults = UserDefaults(suiteName: cacheSuite)!
+        let cache = OfflineNotesCache(rootDirectoryURL: cacheDir, defaults: cacheDefaults)
+
+        let routerSuite = "PA458Router.\(UUID().uuidString)"
+        let routerDefaults = UserDefaults(suiteName: routerSuite)!
+        let router = FastPathRouter(defaults: routerDefaults, defaultEnabled: true)
+        let tabStore = MacSessionTabStore(
+            cookieProvider: StubCookieProvider(),
+            offlineNotesCache: cache,
+            isLocked: false,
+            networkOnlineProvider: { true }
+        )
+        let vaults = [
+            FleetVaultItem(vaultID: "v1", name: "Personal", hostID: nil),
+            FleetVaultItem(vaultID: "v2", name: "Work", hostID: nil),
+        ]
+
+        // 1. iPad wide shell (`useSessionTabPool == true`): opens permanent Notes tab in tabStore
+        //    and queues daily note on the exact pooled store rendered by IPadWideShellView.
+        let chatTarget = FastPathTargetSelection.codingSession(
+            sessionID: "sess-1",
+            hostID: nil,
+            title: "Backend",
+            agentDisplayName: "Claude",
+            cwd: "/repo",
+            isLive: true
+        )
+        _ = tabStore.openPermanent(chatTarget)
+        router.selectNativeTarget(chatTarget)
+
+        let ipadDispatch = NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
+            isFastPathEnabled: true,
+            isLocked: false,
+            useSessionTabPool: true,
+            sessionTabStore: tabStore,
+            fastPathRouter: router,
+            availableVaults: vaults
+        )
+        XCTAssertNotNil(ipadDispatch)
+        XCTAssertEqual(ipadDispatch?.usedSessionTabPool, true)
+        XCTAssertEqual(ipadDispatch?.target.vaultID, "v1")
+        let renderedWideStore = tabStore.notesStore(for: ipadDispatch!.vaultSelection.id)
+        XCTAssertTrue(ipadDispatch!.notesStore === renderedWideStore)
+        XCTAssertFalse(renderedWideStore === tabStore.fallbackNotesStore)
+        XCTAssertEqual(tabStore.activeTarget, ipadDispatch?.vaultSelection)
+        XCTAssertEqual(router.selectedTarget, ipadDispatch?.vaultSelection)
+        XCTAssertTrue(renderedWideStore.consumePendingDailyNote(vaultID: "v1", hostID: nil))
+        XCTAssertFalse(tabStore.fallbackNotesStore.consumePendingDailyNote(vaultID: "v1", hostID: nil))
+
+        // 2. iPad with Vault B ("v2") active in the tab pool: reads activeVault from the active
+        //    pooled tab (picking "v2" even though "v1" is first in availableVaults) and bumps nonce.
+        let vaultBTarget = FastPathTargetSelection.notesVault(vaultID: "v2", hostID: nil, name: "Work")
+        _ = tabStore.openPermanent(vaultBTarget)
+        let vaultBStore = tabStore.notesStore(for: vaultBTarget.id)
+        let nonceBefore = vaultBStore.openNoteRequestNonce
+
+        let activeTabDispatch = NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
+            isFastPathEnabled: true,
+            isLocked: false,
+            useSessionTabPool: true,
+            sessionTabStore: tabStore,
+            fastPathRouter: router,
+            availableVaults: vaults
+        )
+        XCTAssertEqual(activeTabDispatch?.target.vaultID, "v2")
+        XCTAssertTrue(activeTabDispatch?.notesStore === vaultBStore)
+        XCTAssertGreaterThan(vaultBStore.openNoteRequestNonce, nonceBefore)
+        XCTAssertTrue(vaultBStore.consumePendingDailyNote(vaultID: "v2", hostID: nil))
+        XCTAssertFalse(tabStore.fallbackNotesStore.consumePendingDailyNote(vaultID: "v2", hostID: nil))
+
+        // 3. iPhone fallback (`useSessionTabPool == false`): targets fallbackNotesStore without
+        //    mutating pooled stores.
+        let phoneRouterDefaults = UserDefaults(suiteName: "PA458PhoneRouter.\(UUID().uuidString)")!
+        let phoneRouter = FastPathRouter(defaults: phoneRouterDefaults, defaultEnabled: true)
+        let phoneDispatch = NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
+            isFastPathEnabled: true,
+            isLocked: false,
+            useSessionTabPool: false,
+            sessionTabStore: tabStore,
+            fastPathRouter: phoneRouter,
+            availableVaults: vaults
+        )
+        XCTAssertNotNil(phoneDispatch)
+        XCTAssertEqual(phoneDispatch?.usedSessionTabPool, false)
+        XCTAssertTrue(phoneDispatch?.notesStore === tabStore.fallbackNotesStore)
+        XCTAssertTrue(tabStore.fallbackNotesStore.consumePendingDailyNote(vaultID: "v1", hostID: nil))
+        XCTAssertFalse(renderedWideStore.consumePendingDailyNote(vaultID: "v1", hostID: nil))
+
+        // 4. App Lock fails closed without mutating stores.
+        let lockedDispatch = NativeDailyNoteRoutingPolicy.dispatchNativeDailyNote(
+            isFastPathEnabled: true,
+            isLocked: true,
+            useSessionTabPool: true,
+            sessionTabStore: tabStore,
+            fastPathRouter: router,
+            availableVaults: vaults
+        )
+        XCTAssertNil(lockedDispatch)
+        XCTAssertFalse(vaultBStore.consumePendingDailyNote(vaultID: "v2", hostID: nil))
+        XCTAssertFalse(tabStore.fallbackNotesStore.consumePendingDailyNote(vaultID: "v1", hostID: nil))
+    }
 }

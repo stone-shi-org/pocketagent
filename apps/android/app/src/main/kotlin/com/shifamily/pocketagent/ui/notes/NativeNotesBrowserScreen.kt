@@ -531,6 +531,7 @@ fun NativeNotesBrowserScreen(
                 daily?.path?.let { path ->
                     expandAncestorsAndPersist(path)
                     lastObservedActiveDocPath = path
+                    onActiveNotePathChanged?.invoke(path)
                 }
                 return@LaunchedEffect
             }
