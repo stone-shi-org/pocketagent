@@ -1,6 +1,11 @@
 package com.shifamily.pocketagent.ui.layout
 
 import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -13,6 +18,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.window.layout.FoldingFeature
 import androidx.window.layout.WindowInfoTracker
 import androidx.window.layout.WindowMetricsCalculator
+import com.shifamily.pocketagent.core.DeviceFormFactor
+import com.shifamily.pocketagent.core.DeviceFormFactorClassifier
 import com.shifamily.pocketagent.core.DeviceLayoutClassifier
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
 import com.shifamily.pocketagent.core.FoldingFeatureOrientation
@@ -27,6 +34,52 @@ import com.shifamily.pocketagent.core.FoldingFeatureState
 object FoldableDeviceTracker {
     @Volatile
     var hasObservedFoldingFeature: Boolean = false
+}
+
+/**
+ * Classifies the physical Android hardware form factor at process startup (`PA-454`):
+ * - Watch, TV, Automotive, and PC/ChromeOS -> [DeviceFormFactor.OTHER] (Fast-Path default OFF).
+ * - Foldables (hinge-angle hardware feature, `Sensor.TYPE_HINGE_ANGLE`, or observed
+ *   `FoldingFeature`) -> [DeviceFormFactor.FOLDABLE] (Fast-Path default OFF, even when unfolded).
+ * - Non-foldable devices with `smallestScreenWidthDp >= 600` -> [DeviceFormFactor.TABLET]
+ *   (Fast-Path default ON).
+ * - Everything else -> [DeviceFormFactor.PHONE] (Fast-Path default OFF).
+ */
+fun detectDeviceFormFactor(context: Context): DeviceFormFactor {
+    val appContext = context.applicationContext ?: context
+    val pm = appContext.packageManager
+    val config = appContext.resources.configuration
+    val uiModeType = config.uiMode and Configuration.UI_MODE_TYPE_MASK
+
+    val isWatch = pm.hasSystemFeature(PackageManager.FEATURE_WATCH) ||
+        uiModeType == Configuration.UI_MODE_TYPE_WATCH
+    @Suppress("DEPRECATION")
+    val isTelevision = pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
+        pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+        uiModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    val isAutomotive = pm.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE) ||
+        uiModeType == Configuration.UI_MODE_TYPE_CAR
+    val isDesktopOrPc = pm.hasSystemFeature(PackageManager.FEATURE_PC)
+
+    val hasHingeFeature = pm.hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)
+    val hasHingeSensor = runCatching {
+        val sensorManager = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        sensorManager?.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE) != null
+    }.getOrDefault(false)
+
+    val swDp = config.smallestScreenWidthDp.takeIf {
+        it != Configuration.SMALLEST_SCREEN_WIDTH_DP_UNDEFINED && it > 0
+    } ?: minOf(config.screenWidthDp, config.screenHeightDp)
+
+    return DeviceFormFactorClassifier.classify(
+        smallestScreenWidthDp = swDp,
+        hasHingeAngleSensor = hasHingeFeature || hasHingeSensor,
+        hasObservedFoldingFeature = FoldableDeviceTracker.hasObservedFoldingFeature,
+        isWatch = isWatch,
+        isTelevision = isTelevision,
+        isAutomotive = isAutomotive,
+        isDesktopOrPc = isDesktopOrPc,
+    )
 }
 
 /**

@@ -378,6 +378,13 @@ object FastPathRouteBuilder {
  * Never persists home lists, chat transcripts, terminal buffers, selections, or secrets.
  */
 interface FastPathPreferenceStore {
+    /**
+     * Returns the explicitly persisted user choice, or `null` when the preference key has never
+     * been written (allowing hardware defaults such as Android tablet default-ON to apply while
+     * strictly honoring an explicit `false`).
+     */
+    fun loadEnabledOrNull(): Boolean? = loadEnabled()
+
     fun loadEnabled(): Boolean
     fun saveEnabled(enabled: Boolean)
 
@@ -388,16 +395,18 @@ interface FastPathPreferenceStore {
 }
 
 class InMemoryFastPathPreferenceStore(
-    initialEnabled: Boolean = false,
+    initialEnabled: Boolean? = null,
     initialNativeTerminalEnabled: Boolean = true,
 ) : FastPathPreferenceStore {
     @Volatile
-    private var enabled: Boolean = initialEnabled
+    private var enabled: Boolean? = initialEnabled
 
     @Volatile
     private var nativeTerminalEnabled: Boolean = initialNativeTerminalEnabled
 
-    override fun loadEnabled(): Boolean = enabled
+    override fun loadEnabledOrNull(): Boolean? = enabled
+
+    override fun loadEnabled(): Boolean = enabled ?: false
 
     override fun saveEnabled(enabled: Boolean) {
         this.enabled = enabled
@@ -466,11 +475,13 @@ data class FastPathRouterState(
 }
 
 /**
- * Opt-in router coordinating zero-WebView cold-start native Compose Home & Chat
- * alongside silent off-screen Chromium WebView pre-warming (PA-387, mirroring iOS PA-361).
+ * Router coordinating zero-WebView cold-start native Compose Home & Chat alongside silent
+ * off-screen Chromium WebView pre-warming (`PA-387`, tablet default-ON in `PA-454`).
  *
  * Privacy & App Lock invariants:
- * - Persists **only** the single boolean `isFastPathEnabled` opt-in preference (default `false`).
+ * - Persists **only** the single boolean `isFastPathEnabled` preference (distinguishing unset
+ *   from explicit `false`; defaults ON for Android tablets only via [defaultFastPathEnabled],
+ *   default OFF for phones, foldables, and non-tablet devices).
  *   Never persists home lists, transcripts, session titles, or chat selections.
  * - Strictly obeys [AppLockPolicy]: hides and clears in-memory selection while locked,
  *   on logout, or on server switch/deletion, and refuses interactive native routing while locked.
@@ -479,6 +490,7 @@ class FastPathRouter(
     private val preferenceStore: FastPathPreferenceStore = InMemoryFastPathPreferenceStore(),
     initialLocked: Boolean = false,
     startInWebView: Boolean = false,
+    defaultEnabled: Boolean = false,
 ) {
     private val lock = Any()
     private val _state: MutableStateFlow<FastPathRouterState>
@@ -490,7 +502,7 @@ class FastPathRouter(
         get() = _state.value
 
     init {
-        val enabled = preferenceStore.loadEnabled()
+        val enabled = preferenceStore.loadEnabledOrNull() ?: defaultEnabled
         val nativeTerminalEnabled = preferenceStore.loadNativeTerminalEnabled()
         val initialSurface = if (startInWebView) {
             FastPathSurface.WebView(
@@ -711,6 +723,13 @@ class FastPathRouter(
         const val PREFS_FILE_NAME: String = "pocketagent_fast_path_prefs"
         const val PREF_KEY_ENABLED: String = "fast_path_enabled_v1"
         const val PREF_KEY_NATIVE_TERMINAL_ENABLED: String = "native_terminal_enabled_v1"
+
+        /**
+         * Defaults Native Fast-Path Home & Chat to ON for Android tablets only (`PA-454`).
+         * Phones, foldables, and non-tablet devices remain default OFF unless opted in.
+         */
+        fun defaultFastPathEnabled(formFactor: DeviceFormFactor): Boolean =
+            formFactor == DeviceFormFactor.TABLET
     }
 }
 

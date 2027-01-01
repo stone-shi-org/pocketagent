@@ -1,6 +1,7 @@
 package com.shifamily.pocketagent.fastpath
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.shifamily.pocketagent.actions.OkHttpHeadlessTransport
 import com.shifamily.pocketagent.core.FastPathPreferenceStore
 import com.shifamily.pocketagent.core.FastPathRouter
@@ -45,20 +46,29 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Backup-excluded SharedPreferences store persisting ONLY the single boolean
- * `fast_path_enabled_v1` opt-in preference (default `false`).
+ * `fast_path_enabled_v1` preference, distinguishing an unset key (`null`) from an explicit
+ * `false` so Android tablets default ON while respecting an explicit opt-out (`PA-454`).
  *
  * Strictly zero secrets, zero transcripts, zero home lists, zero selections persisted.
  */
-class SharedPreferencesFastPathPreferenceStore(
-    context: Context,
+class SharedPreferencesFastPathPreferenceStore internal constructor(
+    private val prefs: SharedPreferences,
 ) : FastPathPreferenceStore {
-    private val prefs = context.applicationContext.getSharedPreferences(
-        FastPathRouter.PREFS_FILE_NAME,
-        Context.MODE_PRIVATE,
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(
+            FastPathRouter.PREFS_FILE_NAME,
+            Context.MODE_PRIVATE,
+        ),
     )
 
-    override fun loadEnabled(): Boolean =
-        prefs.getBoolean(FastPathRouter.PREF_KEY_ENABLED, false)
+    override fun loadEnabledOrNull(): Boolean? =
+        if (!prefs.contains(FastPathRouter.PREF_KEY_ENABLED)) {
+            null
+        } else {
+            prefs.getBoolean(FastPathRouter.PREF_KEY_ENABLED, false)
+        }
+
+    override fun loadEnabled(): Boolean = loadEnabledOrNull() ?: false
 
     override fun saveEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(FastPathRouter.PREF_KEY_ENABLED, enabled).apply()

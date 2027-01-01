@@ -81,6 +81,95 @@ class NativeFastPathTest {
     }
 
     @Test
+    fun fastPathRouterDefaultsOnForAndroidTabletsOnlyAndPreservesExplicitChoices() {
+        // 1. Form-factor classifier separates tablets from phones, unfolded foldables, and TV/Watch/Auto/PC
+        assertEquals(DeviceFormFactor.TABLET, DeviceFormFactorClassifier.classify(smallestScreenWidthDp = 800))
+        assertEquals(DeviceFormFactor.TABLET, DeviceFormFactorClassifier.classify(smallestScreenWidthDp = 600))
+        assertEquals(DeviceFormFactor.PHONE, DeviceFormFactorClassifier.classify(smallestScreenWidthDp = 412))
+        assertEquals(
+            DeviceFormFactor.FOLDABLE,
+            DeviceFormFactorClassifier.classify(smallestScreenWidthDp = 841, hasHingeAngleSensor = true),
+        )
+        assertEquals(
+            DeviceFormFactor.FOLDABLE,
+            DeviceFormFactorClassifier.classify(smallestScreenWidthDp = 841, hasObservedFoldingFeature = true),
+        )
+        assertEquals(
+            DeviceFormFactor.OTHER,
+            DeviceFormFactorClassifier.classify(smallestScreenWidthDp = 960, isTelevision = true),
+        )
+        assertEquals(
+            DeviceFormFactor.OTHER,
+            DeviceFormFactorClassifier.classify(smallestScreenWidthDp = 960, isAutomotive = true),
+        )
+        assertEquals(
+            DeviceFormFactor.OTHER,
+            DeviceFormFactorClassifier.classify(smallestScreenWidthDp = 960, isDesktopOrPc = true),
+        )
+        assertEquals(
+            DeviceFormFactor.OTHER,
+            DeviceFormFactorClassifier.classify(smallestScreenWidthDp = 200, isWatch = true),
+        )
+
+        // 2. Unset tablet -> ON (Native Fast-Path + Native PTY Terminal default ON)
+        assertTrue(FastPathRouter.defaultFastPathEnabled(DeviceFormFactor.TABLET))
+        val unsetTabletPrefs = InMemoryFastPathPreferenceStore()
+        assertNull(unsetTabletPrefs.loadEnabledOrNull())
+        val tabletRouter = FastPathRouter(
+            preferenceStore = unsetTabletPrefs,
+            defaultEnabled = FastPathRouter.defaultFastPathEnabled(DeviceFormFactor.TABLET),
+        )
+        assertTrue(tabletRouter.currentState.isFastPathEnabled)
+        assertTrue(tabletRouter.currentState.shouldShowNativeSurface)
+        assertTrue(tabletRouter.currentState.shouldUseNativeTerminal)
+        assertFalse(tabletRouter.currentState.shouldMountWebView)
+
+        // 3. Explicit OFF on tablet -> stays OFF across cold restarts (and terminal follows Fast-Path OFF)
+        tabletRouter.setFastPathEnabled(false)
+        assertEquals(false, unsetTabletPrefs.loadEnabledOrNull())
+        assertFalse(tabletRouter.currentState.isFastPathEnabled)
+        assertFalse(tabletRouter.currentState.shouldUseNativeTerminal)
+        val restartedTabletRouter = FastPathRouter(
+            preferenceStore = unsetTabletPrefs,
+            defaultEnabled = FastPathRouter.defaultFastPathEnabled(DeviceFormFactor.TABLET),
+        )
+        assertFalse(restartedTabletRouter.currentState.isFastPathEnabled)
+        assertFalse(restartedTabletRouter.currentState.shouldShowNativeSurface)
+        assertFalse(restartedTabletRouter.currentState.shouldUseNativeTerminal)
+        assertTrue(restartedTabletRouter.currentState.shouldMountWebView)
+
+        // 4. Unset phone, foldable, and non-tablet devices -> default OFF
+        for (nonTablet in listOf(DeviceFormFactor.PHONE, DeviceFormFactor.FOLDABLE, DeviceFormFactor.OTHER)) {
+            assertFalse("Expected default OFF for $nonTablet", FastPathRouter.defaultFastPathEnabled(nonTablet))
+            val router = FastPathRouter(
+                preferenceStore = InMemoryFastPathPreferenceStore(),
+                defaultEnabled = FastPathRouter.defaultFastPathEnabled(nonTablet),
+            )
+            assertFalse(router.currentState.isFastPathEnabled)
+            assertFalse(router.currentState.shouldShowNativeSurface)
+            assertFalse(router.currentState.shouldUseNativeTerminal)
+            assertTrue(router.currentState.shouldMountWebView)
+        }
+
+        // 5. Explicit ON on phone (and foldable) -> ON (with Native PTY Terminal following cleanly)
+        val phonePrefs = InMemoryFastPathPreferenceStore()
+        val phoneRouter = FastPathRouter(
+            preferenceStore = phonePrefs,
+            defaultEnabled = FastPathRouter.defaultFastPathEnabled(DeviceFormFactor.PHONE),
+        )
+        assertFalse(phoneRouter.currentState.isFastPathEnabled)
+        phoneRouter.setFastPathEnabled(true)
+        assertEquals(true, phonePrefs.loadEnabledOrNull())
+        val restartedPhoneRouter = FastPathRouter(
+            preferenceStore = phonePrefs,
+            defaultEnabled = FastPathRouter.defaultFastPathEnabled(DeviceFormFactor.PHONE),
+        )
+        assertTrue(restartedPhoneRouter.currentState.isFastPathEnabled)
+        assertTrue(restartedPhoneRouter.currentState.shouldShowNativeSurface)
+        assertTrue(restartedPhoneRouter.currentState.shouldUseNativeTerminal)
+    }
+
+    @Test
     fun fastPathRouterHandoffAndReturnPillAndUnauthorizedFlow() {
         val prefs = InMemoryFastPathPreferenceStore(initialEnabled = true)
         val router = FastPathRouter(preferenceStore = prefs)

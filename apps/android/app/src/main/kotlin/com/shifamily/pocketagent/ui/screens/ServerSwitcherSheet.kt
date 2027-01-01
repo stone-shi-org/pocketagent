@@ -1031,7 +1031,7 @@ fun ServerSwitcherSheet(
                                 color = LocalPocketColors.current.Text,
                             )
                             Text(
-                                text = "Off by default. Launch straight into a 120 Hz native Compose Home/Fleet browser and streaming Chat while silently pre-warming WebView off-screen for 1-tap handoff to terminals, Notes/Ink, and Full View. Strictly memory-only (only this toggle is saved) and wiped immediately on App Lock or logout.",
+                                text = "On by default on Android tablets; opt-in on phones and foldables. Launch straight into a 120 Hz native Compose workspace and streaming Chat while silently pre-warming WebView off-screen for 1-tap handoff to Full Web View, terminals, and Notes/Ink. Strictly memory-only (only this toggle is saved) and wiped immediately on App Lock or logout.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = LocalPocketColors.current.TextDim,
                             )

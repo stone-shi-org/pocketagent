@@ -109,6 +109,7 @@ import com.shifamily.pocketagent.sync.EncryptedTerminalMacroPersistence
 import com.shifamily.pocketagent.sync.ProfileBackupManager
 import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
 import com.shifamily.pocketagent.ui.fastpath.ChatSandboxedRichRenderer
+import com.shifamily.pocketagent.ui.layout.detectDeviceFormFactor
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
@@ -541,6 +542,7 @@ class PocketAgentApplication : Application() {
         fastPathRouter = FastPathRouter(
             preferenceStore = SharedPreferencesFastPathPreferenceStore(this),
             initialLocked = appLockManager.isLocked,
+            defaultEnabled = FastPathRouter.defaultFastPathEnabled(detectDeviceFormFactor(this)),
         )
         val fastPathTransport = FastPathNetworkFactory.createStreamingHttpTransport()
         val fastPathCookieProvider: (com.shifamily.pocketagent.core.Origin) -> String? = { origin ->
