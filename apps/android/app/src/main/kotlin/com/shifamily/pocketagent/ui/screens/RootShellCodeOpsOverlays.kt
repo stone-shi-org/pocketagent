@@ -1669,6 +1669,10 @@ private fun RootShellGlobalSearchTargetOverlay(
                     } else {
                         null
                     },
+                    quickLookTempStaging = services.quickLookTempStaging,
+                    cookieHeaderProvider = { origin ->
+                        services.sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
+                    },
                     onResumeDraftTarget = { vId, vName, hId, nPath ->
                         services.nativeNotesStore.bumpOpenNoteRequestNonce()
                         services.codeOpsState.activeGlobalSearchTarget = FastPathTargetSelection.NotesVault(

@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -79,6 +80,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -97,6 +99,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -118,6 +121,7 @@ import com.shifamily.pocketagent.core.NativeNoteAnnotationKind
 import com.shifamily.pocketagent.core.NativeNoteDocument
 import com.shifamily.pocketagent.core.NativeNoteEditorConflict
 import com.shifamily.pocketagent.core.NativeNoteEditorUiState
+import com.shifamily.pocketagent.core.NativeNoteFindEngine
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
 import com.shifamily.pocketagent.core.NativeRemoteNoteUpdateNotice
 import com.shifamily.pocketagent.core.NativeVaultTreeEntry
@@ -161,6 +165,7 @@ fun NativeNoteEditorScreen(
     onOverwriteRemoteUpdate: ((serverVersion: String) -> Unit)? = null,
     onDismissRemoteUpdate: (() -> Unit)? = null,
     onUploadAttachment: (suspend (NotesPickedAttachment) -> String?)? = null,
+    toggleFindToken: Int = 0,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -168,6 +173,7 @@ fun NativeNoteEditorScreen(
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val colors = LocalPocketColors.current
     var textFieldValue by remember(document.id) {
         mutableStateOf(
             TextFieldValue(
@@ -183,6 +189,47 @@ fun NativeNoteEditorScreen(
     var pendingRemoteOverwriteVersion by remember { mutableStateOf<String?>(null) }
     var attachmentLocalError by remember { mutableStateOf<String?>(null) }
     var isEditingInternally by remember { mutableStateOf(false) }
+    var showFindBar by remember(document.id, isLocked) { mutableStateOf(false) }
+    var findQuery by remember(document.id, isLocked) { mutableStateOf("") }
+    var findFocusToken by remember(document.id, isLocked) { mutableIntStateOf(0) }
+    var activeFindMatchIndex by remember(document.id, isLocked) { mutableIntStateOf(0) }
+    val scrollState = rememberScrollState()
+
+    val editFindMatches = remember(textFieldValue.text, findQuery, showFindBar) {
+        if (showFindBar) {
+            NativeNoteFindEngine.findMatches(textFieldValue.text, findQuery)
+        } else {
+            emptyList()
+        }
+    }
+    val clampedFindIndex = if (editFindMatches.isEmpty()) 0 else activeFindMatchIndex.coerceIn(0, editFindMatches.lastIndex)
+
+    LaunchedEffect(toggleFindToken) {
+        if (toggleFindToken > 0 && !isLocked) {
+            showFindBar = true
+            findFocusToken += 1
+        }
+    }
+
+    LaunchedEffect(findQuery) {
+        activeFindMatchIndex = 0
+    }
+
+    fun navigateToFindMatch(nextIndex: Int) {
+        val match = editFindMatches.getOrNull(nextIndex) ?: return
+        activeFindMatchIndex = nextIndex
+        if (textFieldValue.composition == null) {
+            val start = match.start.coerceIn(0, textFieldValue.text.length)
+            val end = match.end.coerceIn(start, textFieldValue.text.length)
+            textFieldValue = textFieldValue.copy(selection = TextRange(start, end))
+        }
+        val totalLines = (textFieldValue.text.count { it == '\n' } + 1).coerceAtLeast(1)
+        val fraction = ((match.lineNumber - 1).toFloat() / totalLines.toFloat()).coerceIn(0f, 1f)
+        val targetScroll = (scrollState.maxValue * fraction).toInt()
+        scope.launch {
+            scrollState.animateScrollTo(targetScroll)
+        }
+    }
 
     fun handlePickedAttachment(picked: NotesPickedAttachment) {
         val upload = onUploadAttachment ?: return
@@ -417,6 +464,28 @@ fun NativeNoteEditorScreen(
             IconButton(
                 onClick = {
                     onHaptic(NativeHapticStyle.LIGHT)
+                    if (showFindBar) {
+                        showFindBar = false
+                        findQuery = ""
+                    } else {
+                        showFindBar = true
+                        findFocusToken += 1
+                    }
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("noteEditor.findButton"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = "Find in note (Ctrl+F)",
+                    tint = if (showFindBar) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
+                )
+            }
+
+            IconButton(
+                onClick = {
+                    onHaptic(NativeHapticStyle.LIGHT)
                     onOpenFullEditor(document.fullWebHashRoute)
                 },
                 modifier = Modifier.testTag("noteEditor.fullEditorButton"),
@@ -463,6 +532,44 @@ fun NativeNoteEditorScreen(
             }
         }
         HorizontalDivider(color = LocalPocketColors.current.Border)
+
+        // ---- In-Note Find Bar (Edit Mode, PA-457) ----
+        if (showFindBar && !isLocked) {
+            NotesFindBar(
+                query = findQuery,
+                activeMatchIndex = clampedFindIndex,
+                matchCount = editFindMatches.size,
+                focusToken = findFocusToken,
+                onQueryChange = { findQuery = it },
+                onPrevious = {
+                    if (editFindMatches.isNotEmpty()) {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        val next = NativeNoteFindEngine.stepIndex(
+                            current = clampedFindIndex,
+                            matchCount = editFindMatches.size,
+                            delta = -1,
+                        )
+                        navigateToFindMatch(next)
+                    }
+                },
+                onNext = {
+                    if (editFindMatches.isNotEmpty()) {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        val next = NativeNoteFindEngine.stepIndex(
+                            current = clampedFindIndex,
+                            matchCount = editFindMatches.size,
+                            delta = 1,
+                        )
+                        navigateToFindMatch(next)
+                    }
+                },
+                onClose = {
+                    showFindBar = false
+                    findQuery = ""
+                },
+            )
+            HorizontalDivider(color = LocalPocketColors.current.Border)
+        }
 
         // ---- Status / Error / Conflict / Remote SSE Banners ----
         val conflict = editorState.parkedConflict
@@ -543,7 +650,17 @@ fun NativeNoteEditorScreen(
         }
 
         // ---- CJK/IME-Safe Markdown Text Field ----
-        val scrollState = rememberScrollState()
+        val findVisualTransformation = remember(showFindBar, editFindMatches, clampedFindIndex, colors.isDark) {
+            if (showFindBar && editFindMatches.isNotEmpty()) {
+                NotesFindHighlightVisualTransformation(
+                    matches = editFindMatches,
+                    activeMatchIndex = clampedFindIndex,
+                    isDark = colors.isDark,
+                )
+            } else {
+                VisualTransformation.None
+            }
+        }
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -569,6 +686,7 @@ fun NativeNoteEditorScreen(
                     isEditingInternally = false
                 },
                 enabled = !isLocked && !editorState.isReloadingConflict,
+                visualTransformation = findVisualTransformation,
                 textStyle = TextStyle(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 14.sp,

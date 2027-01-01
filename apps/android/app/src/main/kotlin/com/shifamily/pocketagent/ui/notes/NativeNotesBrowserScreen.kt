@@ -108,8 +108,11 @@ import com.shifamily.pocketagent.core.NativeNotesVaultTreeState
 import com.shifamily.pocketagent.core.NativeTagSortMode
 import com.shifamily.pocketagent.core.NativeVaultTreeFilter
 import com.shifamily.pocketagent.core.NativeVaultTreeNode
+import com.shifamily.pocketagent.core.NativeWikilinkResolver
+import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
 import com.shifamily.pocketagent.core.PdfAnnotatorRequestValidator
+import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ResolvedNativeWikilink
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.theme.PocketColors
@@ -167,6 +170,8 @@ fun NativeNotesBrowserScreen(
     onShowsSidebarChanged: ((Boolean) -> Unit)? = null,
     toggleTreeSidebarToken: Int = 0,
     refreshToken: Int = 0,
+    quickLookTempStaging: QuickLookTempStaging? = null,
+    cookieHeaderProvider: ((Origin) -> String?)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -226,6 +231,12 @@ fun NativeNotesBrowserScreen(
         mutableStateOf(false)
     }
     var toggleBacklinksToken by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableIntStateOf(0)
+    }
+    var toggleFindToken by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableIntStateOf(0)
+    }
+    var toggleOutlineToken by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
         mutableIntStateOf(0)
     }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -509,6 +520,14 @@ fun NativeNotesBrowserScreen(
         }
     }
 
+    // Prefetch nested Markdown embeds (`![[Other Note]]`, depth <= 3, cycle-safe, memory-only) (`PA-457`).
+    LaunchedEffect(profile.id, activeDocForAnnotations?.id, activeDocForAnnotations?.version, isOnline, isLocked) {
+        val doc = activeDocForAnnotations
+        if (!isLocked && doc != null && NativeNotesPathPolicy.isMarkdownPath(doc.path)) {
+            notesStore.loadEmbeddedNotes(document = doc, profile = profile, isOnline = isOnline)
+        }
+    }
+
     fun guardUnsavedDraft(targetPath: String?, action: () -> Unit) {
         val ed = editorState
         if (ed != null && ed.hasUnsavedChanges) {
@@ -680,6 +699,87 @@ fun NativeNotesBrowserScreen(
         }
     }
 
+    fun navigateHistoryBack() {
+        if (isLocked || !uiState.canNavigateBack) return
+        guardUnsavedDraft(targetPath = null) {
+            if (editorState != null && editorState.isEditing && !editorState.hasUnsavedChanges) {
+                editorStore.exitEditMode()
+            }
+            scope.launch { notesStore.navigateBack(profile = profile, isOnline = isOnline) }
+        }
+    }
+
+    fun navigateHistoryForward() {
+        if (isLocked || !uiState.canNavigateForward) return
+        guardUnsavedDraft(targetPath = null) {
+            if (editorState != null && editorState.isEditing && !editorState.hasUnsavedChanges) {
+                editorStore.exitEditMode()
+            }
+            scope.launch { notesStore.navigateForward(profile = profile, isOnline = isOnline) }
+        }
+    }
+
+    fun handleSelectBreadcrumbFolder(folderPath: String, isDualPaneLayout: Boolean) {
+        if (isLocked) return
+        notesStore.setSidebarMode(NativeNotesSidebarMode.FILES)
+        notesStore.clearTagFilter()
+        if (folderPath.isNotEmpty()) {
+            val nextExpanded = expandedDirs + NativeNotesTreePathHelper.ancestorFolders(folderPath) + folderPath
+            if (nextExpanded != expandedDirs) {
+                expandedDirs = nextExpanded
+                treePreferences?.setExpandedFolderPaths(
+                    paths = nextExpanded,
+                    serverId = profile.id,
+                    hostId = hostId,
+                    vaultId = vaultId,
+                    isLocked = isLocked,
+                )
+            }
+        }
+        if (isDualPaneLayout) {
+            if (!showsTreeSidebar) {
+                showsTreeSidebar = true
+                onShowsSidebarChanged?.invoke(true)
+                treePreferences?.setShowsTreeSidebar(
+                    shows = true,
+                    serverId = profile.id,
+                    hostId = hostId,
+                    vaultId = vaultId,
+                    isLocked = isLocked,
+                )
+            }
+        } else {
+            guardUnsavedDraft(targetPath = null) {
+                if (editorState != null && editorState.isEditing && !editorState.hasUnsavedChanges) {
+                    editorStore.exitEditMode()
+                }
+                notesStore.closeActiveDocument()
+            }
+        }
+    }
+
+    fun navigateEmbeddedNote(path: String, heading: String?) {
+        if (isLocked) return
+        guardUnsavedDraft(targetPath = path) {
+            if (editorState != null && editorState.isEditing && !editorState.hasUnsavedChanges && !editorState.matches(vaultId, hostId, path)) {
+                editorStore.exitEditMode()
+            }
+            val anchorSlug = heading?.takeIf { it.isNotBlank() }?.let {
+                NativeWikilinkResolver.headingSlug(it)
+            }
+            scope.launch {
+                notesStore.openNote(
+                    profile = profile,
+                    path = path,
+                    headingAnchor = anchorSlug,
+                    pushHistory = true,
+                    isOnline = isOnline,
+                )
+                expandAncestorsAndPersist(path)
+            }
+        }
+    }
+
     fun openEntry(path: String) {
         onHaptic(NativeHapticStyle.LIGHT)
         if (onOpenPdfAnnotator != null && isOnline && PdfAnnotatorRequestValidator.isValidPdfPath(path)) {
@@ -739,7 +839,7 @@ fun NativeNotesBrowserScreen(
                     editorStore.exitEditMode()
                 }
                 scope.launch {
-                    notesStore.openNote(profile = profile, path = path, pushHistory = false, isOnline = isOnline)
+                    notesStore.openNote(profile = profile, path = path, pushHistory = true, isOnline = isOnline)
                 }
             }
         }
@@ -839,8 +939,63 @@ fun NativeNotesBrowserScreen(
                 val native = keyEvent.nativeKeyEvent
                 if (native.action != AndroidKeyEvent.ACTION_DOWN || isLocked) return@onPreviewKeyEvent false
                 val hasPrimaryMod = native.isCtrlPressed || native.isMetaPressed
+                // Alt+Left / Alt+Right for Back/Forward note history (PA-457)
+                if (native.isAltPressed && !hasPrimaryMod && !native.isShiftPressed) {
+                    return@onPreviewKeyEvent when (native.keyCode) {
+                        AndroidKeyEvent.KEYCODE_DPAD_LEFT -> {
+                            if (uiState.canNavigateBack) {
+                                navigateHistoryBack()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        AndroidKeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            if (uiState.canNavigateForward) {
+                                navigateHistoryForward()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        else -> false
+                    }
+                }
                 if (!hasPrimaryMod || native.isAltPressed) return@onPreviewKeyEvent false
                 when {
+                    native.keyCode == AndroidKeyEvent.KEYCODE_F && !native.isShiftPressed -> {
+                        if (uiState.activeDocument != null) {
+                            toggleFindToken += 1
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    native.keyCode == AndroidKeyEvent.KEYCODE_O && native.isShiftPressed -> {
+                        val doc = uiState.activeDocument
+                        if (doc != null && NativeNotesPathPolicy.isMarkdownPath(doc.path)) {
+                            toggleOutlineToken += 1
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    native.keyCode == AndroidKeyEvent.KEYCODE_LEFT_BRACKET && !native.isShiftPressed -> {
+                        if (uiState.canNavigateBack) {
+                            navigateHistoryBack()
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    native.keyCode == AndroidKeyEvent.KEYCODE_RIGHT_BRACKET && !native.isShiftPressed -> {
+                        if (uiState.canNavigateForward) {
+                            navigateHistoryForward()
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     native.keyCode == AndroidKeyEvent.KEYCODE_O && !native.isShiftPressed -> {
                         openQuickSwitcherNow()
                         true
@@ -958,6 +1113,15 @@ fun NativeNotesBrowserScreen(
                     scope.launch { notesStore.loadBacklinksAndLinks(profile, activeDoc.path, isOnline) }
                 },
                 toggleBacklinksToken = toggleBacklinksToken,
+                profile = profile,
+                cookieHeaderProvider = cookieHeaderProvider,
+                quickLookTempStaging = quickLookTempStaging,
+                isOnline = isOnline,
+                onForward = ::navigateHistoryForward,
+                onSelectBreadcrumbFolder = { folder -> handleSelectBreadcrumbFolder(folder, isDualPaneLayout = false) },
+                onNavigateEmbeddedNote = ::navigateEmbeddedNote,
+                toggleFindToken = toggleFindToken,
+                toggleOutlineToken = toggleOutlineToken,
                 onHaptic = onHaptic,
             )
             NotesBrowserPkmDialogsHost(
@@ -1199,6 +1363,15 @@ fun NativeNotesBrowserScreen(
                                 scope.launch { notesStore.loadBacklinksAndLinks(profile, activeDoc.path, isOnline) }
                             },
                             toggleBacklinksToken = toggleBacklinksToken,
+                            profile = profile,
+                            cookieHeaderProvider = cookieHeaderProvider,
+                            quickLookTempStaging = quickLookTempStaging,
+                            isOnline = isOnline,
+                            onForward = ::navigateHistoryForward,
+                            onSelectBreadcrumbFolder = { folder -> handleSelectBreadcrumbFolder(folder, isDualPaneLayout = true) },
+                            onNavigateEmbeddedNote = ::navigateEmbeddedNote,
+                            toggleFindToken = toggleFindToken,
+                            toggleOutlineToken = toggleOutlineToken,
                             onHaptic = onHaptic,
                         )
                     } else {

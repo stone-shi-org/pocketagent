@@ -1838,6 +1838,8 @@ private fun TabletWideDetailSurface(
                         stores.tabStore.notesStore(draftTarget.id).bumpOpenNoteRequestNonce()
                         onOpenPermanentTarget(draftTarget)
                     },
+                    quickLookTempStaging = stores.quickLookTempStaging,
+                    cookieHeaderProvider = stores.cookieHeaderProvider,
                     onHaptic = callbacks.onHaptic,
                     modifier = Modifier.fillMaxSize(),
                 )

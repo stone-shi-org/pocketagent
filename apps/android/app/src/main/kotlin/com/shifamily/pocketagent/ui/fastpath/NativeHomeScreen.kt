@@ -533,6 +533,8 @@ fun NativeHomeScreen(
                         ),
                     )
                 },
+                quickLookTempStaging = quickLookTempStaging,
+                cookieHeaderProvider = cookieHeaderProvider,
                 onHaptic = onHaptic,
                 modifier = modifier.fillMaxSize(),
             )
@@ -1949,6 +1951,8 @@ fun NativeHomeScreen(
                                     ),
                                 )
                             },
+                            quickLookTempStaging = quickLookTempStaging,
+                            cookieHeaderProvider = cookieHeaderProvider,
                             onHaptic = onHaptic,
                             modifier = Modifier.fillMaxSize(),
                         )

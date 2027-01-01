@@ -65,6 +65,7 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.School
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -86,7 +87,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -130,15 +133,24 @@ import com.shifamily.pocketagent.core.NativeMarkdownTableAlignment
 import com.shifamily.pocketagent.core.NativeNoteAnnotation
 import com.shifamily.pocketagent.core.NativeNoteDocument
 import com.shifamily.pocketagent.core.NativeNoteEditorUiState
+import com.shifamily.pocketagent.core.NativeNoteFindEngine
 import com.shifamily.pocketagent.core.NativeNoteMarkdownBlock
 import com.shifamily.pocketagent.core.NativeNoteMarkdownParser
+import com.shifamily.pocketagent.core.NativeNoteOutlineExtractor
+import com.shifamily.pocketagent.core.NativeNoteOutlineHeading
+import com.shifamily.pocketagent.core.NativeNoteRichDocumentParser
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
 import com.shifamily.pocketagent.core.NativeNotesUiState
 import com.shifamily.pocketagent.core.NativeRemoteNoteUpdateNotice
 import com.shifamily.pocketagent.core.NativeVaultTreeEntry
 import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.OnDeviceSummaryConfig
+import com.shifamily.pocketagent.core.Origin
+import com.shifamily.pocketagent.core.OriginGuard
+import com.shifamily.pocketagent.core.QuickLookTempStaging
+import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
+import com.shifamily.pocketagent.ui.fastpath.ChatImagePreviewTarget
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.PocketColorPalette
@@ -206,6 +218,15 @@ fun NativeNoteReaderScreen(
     onSelectBacklinkMention: ((sourcePath: String, line: Int?) -> Unit)? = null,
     onRefreshBacklinks: (() -> Unit)? = null,
     toggleBacklinksToken: Int = 0,
+    profile: ServerProfile? = null,
+    cookieHeaderProvider: ((Origin) -> String?)? = null,
+    quickLookTempStaging: QuickLookTempStaging? = null,
+    isOnline: Boolean = true,
+    onForward: (() -> Unit)? = null,
+    onSelectBreadcrumbFolder: ((String) -> Unit)? = null,
+    onNavigateEmbeddedNote: ((path: String, heading: String?) -> Unit)? = null,
+    toggleFindToken: Int = 0,
+    toggleOutlineToken: Int = 0,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -239,6 +260,7 @@ fun NativeNoteReaderScreen(
             onOverwriteRemoteUpdate = onOverwriteRemoteUpdate,
             onDismissRemoteUpdate = onDismissRemoteUpdate,
             onUploadAttachment = onUploadAttachment,
+            toggleFindToken = toggleFindToken,
             onHaptic = onHaptic,
             modifier = modifier,
         )
@@ -246,9 +268,16 @@ fun NativeNoteReaderScreen(
     }
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showAnnotationsSheet by remember(document.id) { mutableStateOf(false) }
     var showBacklinks by remember(document.id, isLocked) { mutableStateOf(false) }
+    var showOutline by remember(document.id, isLocked) { mutableStateOf(false) }
+    var showFindBar by remember(document.id, isLocked) { mutableStateOf(false) }
+    var findQuery by remember(document.id, isLocked) { mutableStateOf("") }
+    var findFocusToken by remember(document.id, isLocked) { mutableIntStateOf(0) }
+    var activeFindMatchIndex by remember(document.id, isLocked) { mutableIntStateOf(0) }
     var highlightedBlockIndex by remember(document.id) { mutableStateOf<Int?>(null) }
+    var activeImagePreview by remember(document.id, isLocked) { mutableStateOf<ChatImagePreviewTarget?>(null) }
     val supportsBacklinks = !document.isOfflineFallback &&
         !uiState.isOfflineMode &&
         NativeNotesPathPolicy.isMarkdownPath(document.path) &&
@@ -263,25 +292,123 @@ fun NativeNoteReaderScreen(
         }
     }
     val parsed = remember(document.id, document.content) {
-        NativeNoteMarkdownParser.parse(document.content)
+        NativeNoteRichDocumentParser.parse(document.content)
     }
+    val outlineHeadings = remember(document.id, document.content, parsed) {
+        NativeNoteOutlineExtractor.extract(document.content, parsed)
+    }
+    val readFindMatches = remember(parsed, findQuery, showFindBar) {
+        if (showFindBar) {
+            NativeNoteFindEngine.findReadModeMatches(parsed, findQuery)
+        } else {
+            emptyList()
+        }
+    }
+    val clampedFindIndex = if (readFindMatches.isEmpty()) 0 else activeFindMatchIndex.coerceIn(0, readFindMatches.lastIndex)
+    val activeReadFindMatch = readFindMatches.getOrNull(clampedFindIndex)
+
     val listState = rememberLazyListState()
+    val activeOutlineHeadingId by remember(outlineHeadings) {
+        derivedStateOf {
+            val firstBlockIdx = (listState.firstVisibleItemIndex - 1).coerceAtLeast(0)
+            outlineHeadings.lastOrNull { (it.blockIndex ?: Int.MAX_VALUE) <= firstBlockIdx }?.id
+                ?: outlineHeadings.firstOrNull()?.id
+        }
+    }
+
+    val originGuard = remember(profile?.urlString) {
+        profile?.urlString?.let { OriginGuard.fromUrlString(it) }
+    }
+    val richContext = remember(
+        profile?.urlString,
+        originGuard,
+        cookieHeaderProvider,
+        document.vaultId,
+        document.hostId,
+        document.path,
+        vaultEntries,
+        aliasesByPath,
+        uiState.embeddedNoteContents,
+        uiState.failedEmbeddedNotePaths,
+        uiState.isTreeTruncated,
+        isOnline,
+        isLocked,
+        onNavigateEmbeddedNote,
+    ) {
+        NotesRichRenderContext(
+            baseUrlString = profile?.urlString,
+            originGuard = originGuard,
+            cookieHeaderProvider = cookieHeaderProvider,
+            vaultId = document.vaultId,
+            hostId = document.hostId,
+            sourcePath = document.path,
+            entries = vaultEntries,
+            aliasesByPath = aliasesByPath,
+            embeddedNoteContents = uiState.embeddedNoteContents,
+            failedEmbeddedNotePaths = uiState.failedEmbeddedNotePaths,
+            isTreeTruncated = uiState.isTreeTruncated,
+            isOnline = isOnline,
+            isLocked = isLocked,
+            embedDepth = 0,
+            visitedPaths = setOf(document.path.lowercase(java.util.Locale.US)),
+            onNavigateEmbeddedNote = { path, heading ->
+                onHaptic(NativeHapticStyle.LIGHT)
+                onNavigateEmbeddedNote?.invoke(path, heading)
+                    ?: onWikilinkTap(if (heading.isNullOrBlank()) path else "$path#$heading")
+            },
+            onOpenImagePreview = { target ->
+                if (!isLocked) {
+                    onHaptic(NativeHapticStyle.LIGHT)
+                    activeImagePreview = target
+                }
+            },
+        )
+    }
 
     LaunchedEffect(toggleBacklinksToken) {
         if (toggleBacklinksToken > 0 && supportsBacklinks && !isLocked) {
-            showBacklinks = !showBacklinks
+            val next = !showBacklinks
+            showBacklinks = next
+            if (next) showOutline = false
+        }
+    }
+
+    LaunchedEffect(toggleOutlineToken) {
+        if (toggleOutlineToken > 0 && !isLocked && NativeNotesPathPolicy.isMarkdownPath(document.path)) {
+            val next = !showOutline
+            showOutline = next
+            if (next) showBacklinks = false
+        }
+    }
+
+    LaunchedEffect(toggleFindToken) {
+        if (toggleFindToken > 0 && !isLocked) {
+            showFindBar = true
+            findFocusToken += 1
+        }
+    }
+
+    LaunchedEffect(findQuery) {
+        activeFindMatchIndex = 0
+    }
+
+    LaunchedEffect(showFindBar, activeReadFindMatch?.blockIndex, activeReadFindMatch?.index) {
+        val match = activeReadFindMatch
+        if (showFindBar && match != null) {
+            listState.animateScrollToItem(match.blockIndex + 1)
         }
     }
 
     // Scroll to heading anchor when navigating via `[[Note#Heading]]` or `[[#Heading]]`.
     LaunchedEffect(document.id, uiState.activeHeadingAnchor) {
         val anchor = uiState.activeHeadingAnchor ?: return@LaunchedEffect
-        val blockIdx = parsed.blocks.indexOfFirst { block ->
-            block is NativeNoteMarkdownBlock.Heading && block.anchorSlug == anchor
-        }
-        if (blockIdx >= 0) {
-            // +1 accounts for the document header item at index 0.
-            listState.animateScrollToItem(blockIdx + 1)
+        val blockIdx = parsed.blockIndexForAnchorSlug(anchor) ?: return@LaunchedEffect
+        highlightedBlockIndex = blockIdx
+        // +1 accounts for the document header item at index 0.
+        listState.animateScrollToItem(blockIdx + 1)
+        delay(2_000L)
+        if (highlightedBlockIndex == blockIdx) {
+            highlightedBlockIndex = null
         }
     }
 
@@ -297,8 +424,25 @@ fun NativeNoteReaderScreen(
         }
     }
 
+    fun jumpToOutlineHeading(heading: NativeNoteOutlineHeading) {
+        onHaptic(NativeHapticStyle.SELECTION)
+        val blockIdx = heading.blockIndex
+            ?: parsed.blockIndexForHeadingId(heading.id)
+            ?: parsed.blockIndexForLine(heading.lineNumber)
+            ?: return
+        scope.launch {
+            highlightedBlockIndex = blockIdx
+            listState.animateScrollToItem(blockIdx + 1)
+            delay(1_800L)
+            if (highlightedBlockIndex == blockIdx) {
+                highlightedBlockIndex = null
+            }
+        }
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
     Column(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
             .background(LocalPocketColors.current.Background)
             .testTag("notesReader.container"),
@@ -397,6 +541,41 @@ fun NativeNoteReaderScreen(
                 }
             }
 
+            IconButton(
+                onClick = {
+                    onHaptic(NativeHapticStyle.LIGHT)
+                    if (showFindBar) {
+                        showFindBar = false
+                        findQuery = ""
+                    } else {
+                        showFindBar = true
+                        findFocusToken += 1
+                    }
+                },
+                modifier = Modifier
+                    .size(48.dp)
+                    .testTag("notesReader.findButton"),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Search,
+                    contentDescription = "Find in note (Ctrl+F)",
+                    tint = if (showFindBar) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
+                )
+            }
+
+            if (NativeNotesPathPolicy.isMarkdownPath(document.path) && outlineHeadings.isNotEmpty()) {
+                NotesOutlineTriggerButton(
+                    headingCount = outlineHeadings.size,
+                    isActive = showOutline,
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        val next = !showOutline
+                        showOutline = next
+                        if (next) showBacklinks = false
+                    },
+                )
+            }
+
             if (supportsBacklinks) {
                 NotesBacklinksTriggerButton(
                     linkedCount = uiState.backlinksSnapshot?.linkedCount ?: 0,
@@ -406,7 +585,9 @@ fun NativeNoteReaderScreen(
                     isActive = showBacklinks,
                     onClick = {
                         onHaptic(NativeHapticStyle.LIGHT)
-                        showBacklinks = !showBacklinks
+                        val next = !showBacklinks
+                        showBacklinks = next
+                        if (next) showOutline = false
                     },
                 )
             }
@@ -507,6 +688,67 @@ fun NativeNoteReaderScreen(
         }
         HorizontalDivider(color = LocalPocketColors.current.Border)
 
+        // ---- Back / Forward History & Clickable Breadcrumbs (PA-457) ----
+        NotesBreadcrumbBar(
+            vaultName = document.vaultName ?: uiState.activeVault?.name,
+            notePath = document.path,
+            canNavigateBack = uiState.canNavigateBack,
+            canNavigateForward = uiState.canNavigateForward,
+            onNavigateBack = {
+                if (uiState.canNavigateBack) {
+                    onHaptic(NativeHapticStyle.LIGHT)
+                    onBack()
+                }
+            },
+            onNavigateForward = {
+                if (uiState.canNavigateForward) {
+                    onHaptic(NativeHapticStyle.LIGHT)
+                    onForward?.invoke()
+                }
+            },
+            onSelectFolderBreadcrumb = { folderPath ->
+                onHaptic(NativeHapticStyle.LIGHT)
+                onSelectBreadcrumbFolder?.invoke(folderPath)
+            },
+        )
+        HorizontalDivider(color = LocalPocketColors.current.Border)
+
+        // ---- In-Note Find Bar (Read Mode, PA-457) ----
+        if (showFindBar && !isLocked) {
+            NotesFindBar(
+                query = findQuery,
+                activeMatchIndex = clampedFindIndex,
+                matchCount = readFindMatches.size,
+                focusToken = findFocusToken,
+                onQueryChange = { findQuery = it },
+                onPrevious = {
+                    if (readFindMatches.isNotEmpty()) {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current = clampedFindIndex,
+                            matchCount = readFindMatches.size,
+                            delta = -1,
+                        )
+                    }
+                },
+                onNext = {
+                    if (readFindMatches.isNotEmpty()) {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current = clampedFindIndex,
+                            matchCount = readFindMatches.size,
+                            delta = 1,
+                        )
+                    }
+                },
+                onClose = {
+                    showFindBar = false
+                    findQuery = ""
+                },
+            )
+            HorizontalDivider(color = LocalPocketColors.current.Border)
+        }
+
         if (editorState != null &&
             editorState.hasUnsavedDraftOutside(document) &&
             onResumeUnsavedDraft != null &&
@@ -582,11 +824,16 @@ fun NativeNoteReaderScreen(
             )
         }
 
-        // ---- Scrollable Markdown Body + Adaptive Collapsible Backlinks Host (PA-458) ----
-        NotesReaderBacklinksHost(
+        // ---- Scrollable Markdown Body + Adaptive Outline / Backlinks Side-Panel Host (PA-457 / PA-458) ----
+        NotesReaderSidePanelsHost(
+            showOutline = showOutline,
             showBacklinks = showBacklinks && supportsBacklinks,
+            headings = outlineHeadings,
+            activeHeadingId = activeOutlineHeadingId,
             uiState = uiState,
             isLocked = isLocked,
+            onSelectOutlineHeading = ::jumpToOutlineHeading,
+            onCloseOutline = { showOutline = false },
             onSelectBacklinkMention = onSelectBacklinkMention,
             onRefreshBacklinks = onRefreshBacklinks,
             onCloseBacklinks = { showBacklinks = false },
@@ -730,9 +977,14 @@ fun NativeNoteReaderScreen(
                 } else {
                     itemsIndexed(
                         items = parsed.blocks,
-                        key = { idx, block -> "${document.id}:$idx:${block::class.simpleName}" },
+                        key = { idx, block -> "${document.id}:${block.id}:$idx:${block.segment::class.simpleName}" },
                     ) { idx, block ->
                         val isHighlighted = highlightedBlockIndex == idx
+                        val activeMatchForBlock = if (showFindBar && activeReadFindMatch?.blockIndex == idx) {
+                            activeReadFindMatch.startInBlock
+                        } else {
+                            null
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -749,10 +1001,14 @@ fun NativeNoteReaderScreen(
                                     },
                                 ),
                         ) {
-                            NativeMarkdownBlockView(
+                            NotesRichMarkdownBlockView(
                                 block = block,
+                                richContext = richContext,
                                 inFlightCheckboxLines = uiState.inFlightCheckboxLines,
+                                interactiveCheckboxes = true,
                                 annotations = activeAnnotations,
+                                findQuery = if (showFindBar) findQuery else "",
+                                activeFindStartInBlock = activeMatchForBlock,
                                 onToggleCheckbox = { line ->
                                     onHaptic(NativeHapticStyle.SELECTION)
                                     onToggleCheckbox(line)
@@ -767,8 +1023,8 @@ fun NativeNoteReaderScreen(
                                         tap(tag)
                                     }
                                 },
-                                onCopyCode = { code ->
-                                    copyTextToClipboard(context, code)
+                                onCopySource = { _, source ->
+                                    copyTextToClipboard(context, source)
                                     onHaptic(NativeHapticStyle.SUCCESS)
                                 },
                             )
@@ -843,6 +1099,17 @@ fun NativeNoteReaderScreen(
             onSubmit = onSubmitQuickAppend,
             onHaptic = onHaptic,
         )
+    }
+
+    NotesImagePreviewOverlay(
+        preview = activeImagePreview,
+        baseUrlString = profile?.urlString,
+        originGuard = originGuard,
+        quickLookTempStaging = quickLookTempStaging,
+        cookieHeaderProvider = cookieHeaderProvider,
+        isLocked = isLocked,
+        onDismiss = { activeImagePreview = null },
+    )
     }
 
     if (showAnnotationsSheet && annotationsState != null) {

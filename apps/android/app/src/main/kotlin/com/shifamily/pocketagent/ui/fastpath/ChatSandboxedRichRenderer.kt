@@ -582,7 +582,7 @@ object ChatSandboxedRichRenderer {
 
         val bitmap = outcome.bitmap
         val metrics = outcome.metrics
-        val pngBytes = if (kind == NativeRichRenderKind.MERMAID) {
+        val pngBytes = if (kind == NativeRichRenderKind.MERMAID || kind == NativeRichRenderKind.MATH_BLOCK) {
             withContext(Dispatchers.Default) {
                 encodeThemedMermaidPng(bitmap = bitmap, isDark = isDark, density = density)
             }

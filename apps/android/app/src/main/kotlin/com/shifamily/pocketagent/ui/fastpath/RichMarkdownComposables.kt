@@ -90,6 +90,7 @@ fun RichMathAndDiagramBlock(
     isLocked: Boolean,
     onCopySource: (label: String, source: String) -> Unit,
     onInspectDiagram: ((pngBytes: ByteArray, filename: String) -> Unit)? = null,
+    onInspectMath: ((pngBytes: ByteArray, filename: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     when (segment) {
@@ -113,6 +114,7 @@ fun RichMathAndDiagramBlock(
                 isStreaming = isStreaming,
                 isLocked = isLocked,
                 onCopySource = { onCopySource("LaTeX Source", segment.tex) },
+                onInspectMath = onInspectMath,
                 modifier = modifier,
             )
         }
@@ -371,6 +373,7 @@ fun RichMathBlockCard(
     isStreaming: Boolean,
     isLocked: Boolean,
     onCopySource: () -> Unit,
+    onInspectMath: ((pngBytes: ByteArray, filename: String) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -492,24 +495,68 @@ fun RichMathBlockCard(
 
             val snap = rendered
             if (snap != null && !isLocked) {
+                val pngBytes = snap.pngBytes
+                val canInspect = onInspectMath != null && pngBytes != null && !isLocked
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(start = 12.dp, end = 12.dp, bottom = 12.dp)
-                        .semantics { contentDescription = "Math expression: $tex" }
+                        .padding(start = 10.dp, end = 10.dp, bottom = 10.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .then(
+                            if (canInspect) {
+                                Modifier.clickable(role = Role.Button) {
+                                    onInspectMath(pngBytes, "equation.png")
+                                }
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .semantics {
+                            contentDescription = if (canInspect) {
+                                "Math expression: $tex. Tap to inspect and zoom."
+                            } else {
+                                "Math expression: $tex"
+                            }
+                        }
                         .testTag("rich.mathBlockImage.$blockId"),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Image(
-                        bitmap = snap.imageBitmap,
-                        contentDescription = "Math expression: $tex",
-                        contentScale = ContentScale.Fit,
-                        filterQuality = FilterQuality.High,
+                    Box(
                         modifier = Modifier
-                            .width(snap.logicalWidthDp.dp)
-                            .height(snap.logicalHeightDp.dp),
-                    )
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            bitmap = snap.imageBitmap,
+                            contentDescription = "Math expression: $tex",
+                            contentScale = ContentScale.Fit,
+                            filterQuality = FilterQuality.High,
+                            modifier = Modifier
+                                .width(snap.logicalWidthDp.dp)
+                                .height(snap.logicalHeightDp.dp),
+                        )
+                    }
+                    if (canInspect) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = colors.Background.copy(alpha = 0.85f),
+                            border = BorderStroke(1.dp, colors.Border),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ZoomIn,
+                                contentDescription = "Zoom equation",
+                                tint = colors.TextDim,
+                                modifier = Modifier
+                                    .padding(4.dp)
+                                    .size(16.dp),
+                            )
+                        }
+                    }
                 }
             } else {
                 SelectionContainer {
