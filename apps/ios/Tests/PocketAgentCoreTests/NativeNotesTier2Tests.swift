@@ -1710,7 +1710,7 @@ final class NativeNotesTier2Tests: XCTestCase {
         XCTAssertEqual(persistedStrokesByPage[1], ["old_s1", "new_s2", "newest_s3"])
         XCTAssertTrue(pendingStore.isEmpty)
 
-        // --- Part C: Genuine concurrent write while save #1 is in flight is still preserved ---
+        // --- Part C: Overlapping save #2 queues behind save #1 and retains its newer failed edit ---
         var resumeFirstSave: CheckedContinuation<Void, Never>?
         var callCount = 0
         svc.savePageHook = { _, _, _ in
@@ -1721,8 +1721,8 @@ final class NativeNotesTier2Tests: XCTestCase {
                     resumeFirstSave = cont
                 }
             } else {
-                // Save #2 runs concurrently while #1 is in flight and fails, storing newer strokes!
-                throw NativeNotesError.serverError(statusCode: 503, message: "Concurrent write failed")
+                // Save #2 runs AFTER #1 finishes via the FIFO queue, and fails, storing newer strokes!
+                throw NativeNotesError.serverError(statusCode: 503, message: "Later save failed")
             }
         }
         let firstTask = Task { @MainActor in
@@ -1741,25 +1741,33 @@ final class NativeNotesTier2Tests: XCTestCase {
         }
         XCTAssertNotNil(resumeFirstSave)
 
-        // Concurrent save #2 writes newer edit [s1, s2] into pendingStore while save #1 is suspended
-        _ = await store.saveDirectPdfSessionResult(
-            profile: profile,
-            vaultID: "v1",
-            hostID: nil,
-            pdfPath: "papers/lecture.pdf",
-            notebookPath: "papers/lecture.ink.md",
-            entries: [],
-            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [s1, s2])]
-        )
-        XCTAssertEqual(pendingStore.session(for: key)?.unsavedPages.first?.strokes.map(\.id), ["old_s1", "new_s2"])
+        // Queue overlapping save #2 while save #1 is still in flight
+        let secondTask = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile,
+                vaultID: "v1",
+                hostID: nil,
+                pdfPath: "papers/lecture.pdf",
+                notebookPath: "papers/lecture.ink.md",
+                entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [s1, s2])]
+            )
+        }
+        for _ in 0..<40 where (pendingStore.savingCountByScope[key.targetScope] ?? 0) < 2 {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(callCount, 1, "Save #2 must wait in FIFO queue while Save #1 is in flight")
+        XCTAssertTrue(pendingStore.isSaving(key: key))
 
-        // Now older save #1 succeeds -> MUST NOT delete concurrent save #2's newer unsaved strokes!
+        // Resume Save #1 (succeeds) -> Save #2 runs next and fails, retaining [old_s1, new_s2]!
         resumeFirstSave?.resume()
         _ = await firstTask.value
+        _ = await secondTask.value
+        XCTAssertFalse(pendingStore.isSaving(key: key))
         XCTAssertEqual(
             pendingStore.session(for: key)?.unsavedPages.first?.strokes.map(\.id),
             ["old_s1", "new_s2"],
-            "Older save completing must preserve a genuine concurrent newer edit written while it was in flight"
+            "Overlapping newer save #2 must retain its strokes cleanly after save #1 finishes"
         )
     }
 
@@ -2003,5 +2011,589 @@ final class NativeNotesTier2Tests: XCTestCase {
         XCTAssertNil(pendingStore.session(for: resolvedCompanionKey))
         XCTAssertEqual(persistedByNotebook["papers/orphan.ink.md"]?[1], ["stroke_orphan_p1"])
         XCTAssertEqual(persistedByNotebook["papers/orphan.ink.md"]?[2], ["stroke_orphan_p2"])
+    }
+
+    // MARK: - 10. Round-4 Rework Regression Tests (Lookup Failure, Serialized Queue, Edit-Seq Merge & State Machine)
+
+    @MainActor
+    func testStandaloneCompanionLookupFailureRecoversRetainedSessionAndUnseededEditMergesAdditively() async {
+        let svc = MockTier2Service()
+        let pendingStore = NativePendingPdfInkSessionStore()
+        let store = NativeNotesTier2Store(service: svc, pendingPdfStore: pendingStore)
+        let profile = makeProfile()
+
+        // Non-PDF collision at papers/paper.ink.md forces standalone companion to papers/paper (2).ink.md
+        svc.noteContentsByPath["papers/paper.ink.md"] = """
+        ---
+        type: ink-notebook
+        kind: paper
+        ---
+        """
+        svc.createCompanionCollisions = ["papers/paper.ink.md"]
+
+        let strokeA = makeTestStroke(id: "stroke_A")
+        let strokeB = makeTestStroke(id: "stroke_B")
+        let strokeOther = makeTestStroke(id: "stroke_other_nb")
+
+        // 1. Standalone save resolves companion "papers/paper (2).ink.md", then page 1 fails -> retained!
+        var failPage1 = true
+        var persistedByNotebook: [String: [Int: [String]]] = [:]
+        svc.savePageHook = { notebookPath, page, pageResult in
+            if failPage1 && page == 1 && notebookPath == "papers/paper (2).ink.md" {
+                throw NativeNotesError.serverError(statusCode: 503, message: "Timeout saving page 1")
+            }
+            var map = persistedByNotebook[notebookPath] ?? [:]
+            map[page] = pageResult.strokes.map(\.id)
+            persistedByNotebook[notebookPath] = map
+        }
+        let r1 = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/paper.pdf",
+            notebookPath: nil,
+            entries: [NativeVaultTreeEntry(path: "papers/paper.ink.md", name: "paper.ink.md", isDir: false)],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [strokeA])]
+        )
+        XCTAssertTrue(r1.hasFailures)
+        XCTAssertEqual(r1.notebookPath, "papers/paper (2).ink.md")
+
+        // Also seed an unrelated explicit notebook backed by the same PDF to ensure it's never picked!
+        svc.savePageHook = { notebookPath, _, _ in
+            if notebookPath == "papers/unrelated.ink.md" {
+                throw NativeNotesError.serverError(statusCode: 503, message: "Unrelated offline")
+            }
+        }
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/paper.pdf",
+            notebookPath: "papers/unrelated.ink.md",
+            entries: [],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [strokeOther])]
+        )
+
+        // 2. User taps papers/paper.pdf again, and companion lookup fails (verifiedNotebookPath == nil):
+        //    openContext MUST recover "papers/paper (2).ink.md" AND seed stroke_A (never "unrelated.ink.md")!
+        let recovered = pendingStore.openContext(
+            serverID: profile.id,
+            hostID: nil,
+            vaultID: "v1",
+            pdfPath: "papers/paper.pdf",
+            verifiedNotebookPath: nil,
+            isStandaloneLaunch: true
+        )
+        XCTAssertEqual(recovered.notebookPath, "papers/paper (2).ink.md")
+        XCTAssertEqual(recovered.seedPages.first?.strokes.map(\.id), ["stroke_A"])
+        XCTAssertNotNil(recovered.seededPageSequences[1])
+
+        // 3. Defense-in-depth: even if an unseeded export with ONLY stroke_B (`seededPageSequences: [:]`)
+        //    arrives for standalone papers/paper.pdf -> merges ADDITIVELY with stroke_A -> BOTH [stroke_A, stroke_B] save!
+        failPage1 = false
+        svc.savePageHook = { notebookPath, page, pageResult in
+            var map = persistedByNotebook[notebookPath] ?? [:]
+            map[page] = pageResult.strokes.map(\.id)
+            persistedByNotebook[notebookPath] = map
+        }
+        let r2 = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/paper.pdf",
+            notebookPath: nil,
+            entries: [
+                NativeVaultTreeEntry(path: "papers/paper.ink.md", name: "paper.ink.md", isDir: false),
+                NativeVaultTreeEntry(path: "papers/paper (2).ink.md", name: "paper (2).ink.md", isDir: false),
+            ],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [strokeB])],
+            adoptUnresolvedStandalone: true,
+            seededPageSequences: [:]
+        )
+        XCTAssertFalse(r2.hasFailures)
+        XCTAssertEqual(r2.notebookPath, "papers/paper (2).ink.md")
+        XCTAssertEqual(
+            persistedByNotebook["papers/paper (2).ink.md"]?[1],
+            ["stroke_A", "stroke_B"],
+            "Unseeded export must merge additively with retained page strokes and never drop stroke_A"
+        )
+        // Unrelated notebook must remain untouched!
+        let unrelatedKey = NativePendingPdfSessionKey(
+            serverID: profile.id,
+            hostID: nil,
+            vaultID: "v1",
+            pdfPath: "papers/paper.pdf",
+            notebookPath: "papers/unrelated.ink.md"
+        )
+        XCTAssertEqual(pendingStore.session(for: unrelatedKey)?.unsavedPages.first?.strokes.map(\.id), ["stroke_other_nb"])
+    }
+
+    @MainActor
+    func testOverlappingSavesSerializeInEditOrderWithRefCountedSavingAndIdempotentHighlights() async throws {
+        let svc = MockTier2Service()
+        let pendingStore = NativePendingPdfInkSessionStore()
+        let store = NativeNotesTier2Store(service: svc, pendingPdfStore: pendingStore)
+        let profile = makeProfile()
+        let pdfPath = "papers/queue.pdf"
+        let nbPath = "papers/queue.ink.md"
+        let key = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: pdfPath, notebookPath: nbPath)
+
+        let s1 = makeTestStroke(id: "s1_older")
+        let s2 = makeTestStroke(id: "s2_newer")
+        let h1 = NativePdfInkActionPayload(
+            kind: .highlightAnnotate,
+            page: 1,
+            selectedText: "Idempotent highlight",
+            createdAt: "2027-01-01T00:10:00Z"
+        )
+
+        // --- Ordering 1: #1 fails, then #2 succeeds (also verifies ref-counted isSaving stays true!) ---
+        var resume1: CheckedContinuation<Void, Never>?
+        var resume2: CheckedContinuation<Void, Never>?
+        var persistedStrokes: [String] = []
+        var networkCalls = 0
+        svc.savePageHook = { _, _, pageResult in
+            networkCalls += 1
+            if networkCalls == 1 {
+                await withCheckedContinuation { cont in resume1 = cont }
+                throw NativeNotesError.serverError(statusCode: 503, message: "#1 failed")
+            } else {
+                await withCheckedContinuation { cont in resume2 = cont }
+                persistedStrokes = pageResult.strokes.map(\.id)
+            }
+        }
+
+        let t1 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdfPath, notebookPath: nbPath, entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [s1])],
+                highlightAction: h1
+            )
+        }
+        for _ in 0..<40 where resume1 == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertNotNil(resume1)
+
+        // Start overlapping Save #2 (erases s1_older, draws s2_newer, also carries same h1!)
+        let t2 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdfPath, notebookPath: nbPath, entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, seedComplete: true, strokes: [s2], deletedStrokeIds: ["s1_older"])],
+                highlightAction: h1
+            )
+        }
+        for _ in 0..<40 where (pendingStore.savingCountByScope[key.targetScope] ?? 0) < 2 {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(networkCalls, 1, "FIFO queue must serialize Save #2 behind Save #1")
+        XCTAssertEqual(pendingStore.savingCountByScope[key.targetScope], 2)
+
+        // Let #1 finish failing -> #2 wakes up; isSaving MUST STAY TRUE until #2 also completes!
+        resume1?.resume()
+        _ = await t1.value
+        for _ in 0..<40 where resume2 == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertNotNil(resume2)
+        XCTAssertTrue(pendingStore.isSaving(key: key), "Ref-counted isSaving must remain true while #2 is still running")
+        XCTAssertEqual(pendingStore.savingCountByScope[key.targetScope], 1)
+
+        resume2?.resume()
+        let rep2 = await t2.value
+        XCTAssertFalse(rep2.hasFailures)
+        XCTAssertFalse(pendingStore.isSaving(key: key))
+        XCTAssertTrue(pendingStore.isEmpty, "After #1 fails and #2 succeeds, pending store must be empty (no stale #1 left)")
+        XCTAssertEqual(persistedStrokes, ["s2_newer"])
+        XCTAssertEqual(svc.savedHighlightActions.count, 1, "Highlight h1 must be posted at most once (idempotent)")
+
+        // --- Ordering 2: #1 fails, then #2 fails -> newest edit (#2) must be retained, not #1 ---
+        var resumeFail1: CheckedContinuation<Void, Never>?
+        var failCall = 0
+        svc.savePageHook = { _, _, _ in
+            failCall += 1
+            if failCall == 1 {
+                await withCheckedContinuation { cont in resumeFail1 = cont }
+            }
+            throw NativeNotesError.serverError(statusCode: 503, message: "Still offline")
+        }
+        let tf1 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdfPath, notebookPath: nbPath, entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [s1])]
+            )
+        }
+        for _ in 0..<40 where resumeFail1 == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        let tf2 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdfPath, notebookPath: nbPath, entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, seedComplete: true, strokes: [s2], deletedStrokeIds: ["s1_older"])]
+            )
+        }
+        for _ in 0..<40 where (pendingStore.savingCountByScope[key.targetScope] ?? 0) < 2 {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        resumeFail1?.resume()
+        _ = await tf1.value
+        _ = await tf2.value
+        XCTAssertEqual(
+            pendingStore.session(for: key)?.unsavedPages.first?.strokes.map(\.id),
+            ["s2_newer"],
+            "When #1 fails and #2 also fails, #2's newest edit must be retained (never overwritten by #1)"
+        )
+        pendingStore.discard(key: key)
+
+        // --- Ordering 3: #1 fails while #2 succeeds (out-of-order completion prevented by queue) ---
+        var resumeOrd3First: CheckedContinuation<Void, Never>?
+        var ord3Calls = 0
+        persistedStrokes = []
+        svc.savePageHook = { _, _, pageResult in
+            ord3Calls += 1
+            if ord3Calls == 1 {
+                await withCheckedContinuation { cont in resumeOrd3First = cont }
+                throw NativeNotesError.serverError(statusCode: 503, message: "Stale #1 fails")
+            } else {
+                persistedStrokes = pageResult.strokes.map(\.id)
+            }
+        }
+        let to1 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdfPath, notebookPath: nbPath, entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [s1])]
+            )
+        }
+        for _ in 0..<40 where resumeOrd3First == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        let to2 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdfPath, notebookPath: nbPath, entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [s2])]
+            )
+        }
+        for _ in 0..<40 where (pendingStore.savingCountByScope[key.targetScope] ?? 0) < 2 {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        resumeOrd3First?.resume()
+        _ = await to1.value
+        let repOrd3Second = await to2.value
+        XCTAssertFalse(repOrd3Second.hasFailures)
+        XCTAssertTrue(pendingStore.isEmpty)
+        XCTAssertEqual(persistedStrokes, ["s1_older", "s2_newer"], "Unseeded #2 combines #1's retained stroke additively and clears pending cleanly")
+
+        // --- Security wipe while #1 is in flight & #2 is queued wakes BOTH cleanly with zero leaks ---
+        var resumeWipe1: CheckedContinuation<Void, Never>?
+        var wipeNetworkCalls = 0
+        svc.savePageHook = { _, _, _ in
+            wipeNetworkCalls += 1
+            await withCheckedContinuation { cont in resumeWipe1 = cont }
+            throw NativeNotesError.serverError(statusCode: 503, message: "After lock")
+        }
+        let tw1 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdfPath, notebookPath: nbPath, entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [s1])]
+            )
+        }
+        for _ in 0..<40 where resumeWipe1 == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        let tw2 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdfPath, notebookPath: nbPath, entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [s2])]
+            )
+        }
+        for _ in 0..<40 where (pendingStore.savingCountByScope[key.targetScope] ?? 0) < 2 {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        pendingStore.setLocked(true)
+        resumeWipe1?.resume()
+        _ = await tw1.value
+        _ = await tw2.value
+        XCTAssertEqual(wipeNetworkCalls, 1, "Queued #2 must abort after security wipe without hitting network")
+        XCTAssertTrue(pendingStore.isEmpty)
+        XCTAssertFalse(pendingStore.isSavingAny)
+    }
+
+    @MainActor
+    func testOlderUnresolvedNilSessionMergesInEditSequenceOrderWithoutOverridingNewerNotebookInk() async {
+        let svc = MockTier2Service()
+        let pendingStore = NativePendingPdfInkSessionStore()
+        let store = NativeNotesTier2Store(service: svc, pendingPdfStore: pendingStore)
+        let profile = makeProfile()
+
+        let pdfPath = "papers/order.pdf"
+        let nbPath = "papers/order.ink.md"
+        let nilKey = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: pdfPath, notebookPath: nil)
+        let nbKey = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: pdfPath, notebookPath: nbPath)
+
+        let sOld = makeTestStroke(id: "s_from_older_nil")
+        let sNew = makeTestStroke(id: "s_from_newer_nb")
+        let sharedOlder = NativePdfInkStroke(
+            id: "shared_stroke",
+            inkType: "pen",
+            mappedTool: "pen",
+            color: "#111111",
+            opacity: 1.0,
+            widthPt: 2.0,
+            createdAt: "2027-01-01T00:00:01Z",
+            updatedAt: "2027-01-01T00:00:01Z",
+            points: [NativePdfInkPoint(x: 0.1, y: 0.1, xPt: 61.2, yPt: 79.2)]
+        )
+        let sharedNewer = NativePdfInkStroke(
+            id: "shared_stroke",
+            inkType: "pen",
+            mappedTool: "pen",
+            color: "#ff0000",
+            opacity: 1.0,
+            widthPt: 4.0,
+            createdAt: "2027-01-01T00:00:01Z",
+            updatedAt: "2027-01-01T00:05:00Z",
+            points: [NativePdfInkPoint(x: 0.5, y: 0.5, xPt: 306.0, yPt: 396.0)]
+        )
+
+        // 1. Standalone save fails BEFORE companion exists -> retained under nilKey with editSequence 1
+        svc.createCompanionError = NativeNotesError.serverError(statusCode: 503, message: "Offline")
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile, vaultID: "v1", hostID: nil,
+            pdfPath: pdfPath, notebookPath: nil, entries: [],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [sOld, sharedOlder])]
+        )
+        XCTAssertNotNil(pendingStore.session(for: nilKey))
+
+        // 2. Companion now exists on server. User opens order.ink.md directly, edits page 1 (editSequence 2), save fails!
+        svc.createCompanionError = nil
+        svc.noteContentsByPath[nbPath] = """
+        ---
+        type: ink-notebook
+        kind: pdf
+        pdf: \(pdfPath)
+        ---
+        """
+        var failNotebookSave = true
+        var uploadedStrokes: [NativePdfInkStroke] = []
+        svc.savePageHook = { _, _, pageResult in
+            if failNotebookSave {
+                throw NativeNotesError.serverError(statusCode: 503, message: "Notebook page save failed")
+            }
+            uploadedStrokes = pageResult.strokes
+        }
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile, vaultID: "v1", hostID: nil,
+            pdfPath: pdfPath, notebookPath: nbPath, entries: [],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [sNew, sharedNewer])]
+        )
+        XCTAssertNotNil(pendingStore.session(for: nbKey))
+
+        // 3. Check openContext on standalone .pdf BEFORE retry: combines in edit-sequence order (newer sharedNewer wins!)
+        let openCtx = pendingStore.openContext(
+            serverID: profile.id, hostID: nil, vaultID: "v1",
+            pdfPath: pdfPath, verifiedNotebookPath: nbPath, isStandaloneLaunch: true
+        )
+        let seedStrokes = openCtx.seedPages.first?.strokes ?? []
+        XCTAssertEqual(Set(seedStrokes.map(\.id)), Set(["s_from_older_nil", "shared_stroke", "s_from_newer_nb"]))
+        XCTAssertEqual(seedStrokes.first(where: { $0.id == "shared_stroke" })?.color, "#ff0000", "Newer notebook stroke must win over older nil stroke")
+
+        // 4. Retry nilKey banner while save STILL fails -> adopts into nbKey preserving BOTH and keeping newer sharedNewer!
+        let entries = [NativeVaultTreeEntry(path: nbPath, name: "order.ink.md", isDir: false)]
+        let retryFail = await store.retryPendingUnsavedPdfSession(key: nilKey, profile: profile, entries: entries)
+        XCTAssertTrue(retryFail?.hasFailures ?? false)
+        XCTAssertNil(pendingStore.session(for: nilKey))
+        let retainedAfterFail = pendingStore.session(for: nbKey)?.unsavedPages.first?.strokes ?? []
+        XCTAssertEqual(Set(retainedAfterFail.map(\.id)), Set(["s_from_older_nil", "shared_stroke", "s_from_newer_nb"]))
+        XCTAssertEqual(retainedAfterFail.first(where: { $0.id == "shared_stroke" })?.color, "#ff0000")
+
+        // 5. Now server comes online -> retry nbKey uploads ALL 3 strokes (with newer sharedNewer!) and clears cleanly!
+        failNotebookSave = false
+        let retryOk = await store.retryPendingUnsavedPdfSession(key: nbKey, profile: profile, entries: entries)
+        XCTAssertFalse(retryOk?.hasFailures ?? true)
+        XCTAssertTrue(pendingStore.isEmpty)
+        XCTAssertEqual(Set(uploadedStrokes.map(\.id)), Set(["s_from_older_nil", "shared_stroke", "s_from_newer_nb"]))
+        XCTAssertEqual(uploadedStrokes.first(where: { $0.id == "shared_stroke" })?.color, "#ff0000")
+    }
+
+    @MainActor
+    func testPendingPdfInkStateMachineInvariantsAcrossManyOrderings() async throws {
+        // Model-checking state-machine suite exercising standalone launches, lookup failures,
+        // two explicit notebooks on the same PDF, seeded erasures, unseeded edits, overlapping
+        // saves, retries, discards, and security wipes — verifying ZERO silent stroke loss and
+        // strict notebook isolation after every transition.
+        let tabStore = makeTestTabStore()
+        let pendingStore = tabStore.pendingPdfInkStore
+        let svc = MockTier2Service()
+        let store = NativeNotesTier2Store(service: svc, pendingPdfStore: pendingStore)
+        let profile = makeProfile()
+
+        let pdf = "papers/model.pdf"
+        let nbStandalone = "papers/model.ink.md"
+        let nbA = "papers/A.ink.md"
+        let nbB = "papers/B.ink.md"
+        for nb in [nbStandalone, nbA, nbB] {
+            svc.noteContentsByPath[nb] = """
+            ---
+            type: ink-notebook
+            kind: pdf
+            pdf: \(pdf)
+            ---
+            """
+        }
+        let entries = [
+            NativeVaultTreeEntry(path: pdf, name: "model.pdf", isDir: false),
+            NativeVaultTreeEntry(path: nbStandalone, name: "model.ink.md", isDir: false),
+            NativeVaultTreeEntry(path: nbA, name: "A.ink.md", isDir: false),
+            NativeVaultTreeEntry(path: nbB, name: "B.ink.md", isDir: false),
+        ]
+
+        // Simulated durable server state: notebook -> page -> Set<strokeID>
+        var serverStrokes: [String: [Int: Set<String>]] = [:]
+        // Oracle: notebook -> page -> Set<strokeID> that MUST exist in (server ∪ pending)
+        var oracleMustSurvive: [String: [Int: Set<String>]] = [:]
+        var offlineNotebooks: Set<String> = []
+
+        svc.savePageHook = { notebookPath, page, pageResult in
+            if offlineNotebooks.contains(notebookPath) {
+                throw NativeNotesError.serverError(statusCode: 503, message: "\(notebookPath) offline")
+            }
+            var pages = serverStrokes[notebookPath] ?? [:]
+            var current = pages[page] ?? []
+            if pageResult.seedComplete {
+                current.subtract(pageResult.deletedStrokeIds)
+            }
+            current.formUnion(pageResult.strokes.map(\.id))
+            pages[page] = current
+            serverStrokes[notebookPath] = pages
+        }
+
+        func assertInvariants(_ step: String) {
+            XCTAssertFalse(pendingStore.isSavingAny, "[\(step)] saving ref-counts must drain to 0")
+            for (nb, pages) in oracleMustSurvive {
+                let nbKey = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: pdf, notebookPath: nb)
+                let nilKey = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: pdf, notebookPath: nil)
+                for (page, requiredIDs) in pages {
+                    var actual = serverStrokes[nb]?[page] ?? []
+                    if let pendingPage = pendingStore.session(for: nbKey)?.unsavedPages.first(where: { $0.page == page }) {
+                        actual.formUnion(pendingPage.strokes.map(\.id))
+                    }
+                    if nb == nbStandalone,
+                       let nilPage = pendingStore.session(for: nilKey)?.unsavedPages.first(where: { $0.page == page }) {
+                        actual.formUnion(nilPage.strokes.map(\.id))
+                    }
+                    XCTAssertTrue(
+                        requiredIDs.isSubset(of: actual),
+                        "[\(step)] Lost strokes on \(nb) p.\(page): expected \(requiredIDs), actual \(actual)"
+                    )
+                }
+            }
+            // Strict notebook A vs B isolation: no A stroke ever in B, no B stroke ever in A
+            let aAllServer = (serverStrokes[nbA]?.values.flatMap { $0 } ?? [])
+            let bAllServer = (serverStrokes[nbB]?.values.flatMap { $0 } ?? [])
+            let keyA = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: pdf, notebookPath: nbA)
+            let keyB = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: pdf, notebookPath: nbB)
+            let aAllPending = pendingStore.session(for: keyA)?.unsavedPages.flatMap { $0.strokes.map(\.id) } ?? []
+            let bAllPending = pendingStore.session(for: keyB)?.unsavedPages.flatMap { $0.strokes.map(\.id) } ?? []
+            XCTAssertTrue(Set(aAllServer + aAllPending).allSatisfy { !$0.hasPrefix("B_") }, "[\(step)] B stroke leaked into A")
+            XCTAssertTrue(Set(bAllServer + bAllPending).allSatisfy { !$0.hasPrefix("A_") }, "[\(step)] A stroke leaked into B")
+        }
+
+        // Step 1: Standalone offline before companion resolves -> stored under nil
+        svc.createCompanionError = NativeNotesError.serverError(statusCode: 503, message: "Offline")
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile, vaultID: "v1", hostID: nil,
+            pdfPath: pdf, notebookPath: nil, entries: [],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [makeTestStroke(id: "S_1")])]
+        )
+        oracleMustSurvive[nbStandalone, default: [:]][1, default: []].insert("S_1")
+        assertInvariants("step1_standalone_nil_offline")
+
+        // Step 2: Notebook A offline fails on p.1, Notebook B online saves on p.1
+        svc.createCompanionError = nil
+        offlineNotebooks = [nbA, nbStandalone]
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile, vaultID: "v1", hostID: nil,
+            pdfPath: pdf, notebookPath: nbA, entries: entries,
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [makeTestStroke(id: "A_1")])]
+        )
+        oracleMustSurvive[nbA, default: [:]][1, default: []].insert("A_1")
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile, vaultID: "v1", hostID: nil,
+            pdfPath: pdf, notebookPath: nbB, entries: entries,
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [makeTestStroke(id: "B_1")])]
+        )
+        oracleMustSurvive[nbB, default: [:]][1, default: []].insert("B_1")
+        assertInvariants("step2_A_offline_B_online")
+
+        // Step 3: Standalone companion itself edited offline -> newer edit S_2 alongside older nil S_1!
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile, vaultID: "v1", hostID: nil,
+            pdfPath: pdf, notebookPath: nbStandalone, entries: entries,
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [makeTestStroke(id: "S_2")])]
+        )
+        oracleMustSurvive[nbStandalone, default: [:]][1, default: []].insert("S_2")
+        assertInvariants("step3_standalone_nb_offline_with_older_nil")
+
+        // Step 4: Standalone lookup fails (verifiedNotebookPath == nil), unseeded edit S_3 arrives online ->
+        //         MUST combine S_1 + S_2 + S_3 additively and save all three!
+        offlineNotebooks = [nbA]
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile, vaultID: "v1", hostID: nil,
+            pdfPath: pdf, notebookPath: nil, entries: entries,
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [makeTestStroke(id: "S_3")])],
+            adoptUnresolvedStandalone: true,
+            seededPageSequences: [:]
+        )
+        oracleMustSurvive[nbStandalone, default: [:]][1, default: []].insert("S_3")
+        assertInvariants("step4_unseeded_standalone_recovers_all_three")
+        XCTAssertEqual(serverStrokes[nbStandalone]?[1], Set(["S_1", "S_2", "S_3"]))
+
+        // Step 5: Reopen A seeded, erase A_1 and draw A_2, save online -> A_1 erased, A_2 saved, A pending cleared!
+        let ctxA = pendingStore.openContext(
+            serverID: profile.id, hostID: nil, vaultID: "v1",
+            pdfPath: pdf, verifiedNotebookPath: nbA, isStandaloneLaunch: false
+        )
+        XCTAssertEqual(ctxA.seedPages.first?.strokes.map(\.id), ["A_1"])
+        offlineNotebooks.removeAll()
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile, vaultID: "v1", hostID: nil,
+            pdfPath: pdf, notebookPath: nbA, entries: entries,
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, seedComplete: true, strokes: [makeTestStroke(id: "A_2")], deletedStrokeIds: ["A_1"])],
+            seededPageSequences: ctxA.seededPageSequences
+        )
+        oracleMustSurvive[nbA]?[1]?.remove("A_1")
+        oracleMustSurvive[nbA, default: [:]][1, default: []].insert("A_2")
+        assertInvariants("step5_A_seeded_erase_and_save")
+        XCTAssertTrue(pendingStore.isEmpty)
+
+        // Step 6: Overlapping saves on B (offline -> online) preserve B_2 and B_3 cleanly
+        offlineNotebooks = [nbB]
+        let ov1 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdf, notebookPath: nbB, entries: entries,
+                pages: [NativePdfInkPageResult(page: 2, widthPt: 612, heightPt: 792, strokes: [makeTestStroke(id: "B_2")])]
+            )
+        }
+        let ov2 = Task { @MainActor in
+            await store.saveDirectPdfSessionResult(
+                profile: profile, vaultID: "v1", hostID: nil,
+                pdfPath: pdf, notebookPath: nbB, entries: entries,
+                pages: [NativePdfInkPageResult(page: 2, widthPt: 612, heightPt: 792, strokes: [makeTestStroke(id: "B_3")])]
+            )
+        }
+        _ = await ov1.value
+        _ = await ov2.value
+        oracleMustSurvive[nbB, default: [:]][2, default: []].formUnion(["B_2", "B_3"])
+        assertInvariants("step6_B_overlapping_offline")
+
+        // Step 7: Security wipe (server switch) clears pendingStore, companion cache, and openContext
+        tabStore.handleServerSwitched()
+        XCTAssertTrue(pendingStore.isEmpty)
+        XCTAssertFalse(pendingStore.isSavingAny)
+        XCTAssertTrue(
+            pendingStore.openContext(
+                serverID: profile.id, hostID: nil, vaultID: "v1",
+                pdfPath: pdf, verifiedNotebookPath: nil, isStandaloneLaunch: true
+            ).seedPages.isEmpty
+        )
     }
 }
