@@ -65,6 +65,24 @@ enum class WideTabletPredictiveBackDecision {
 }
 
 /**
+ * Pure-JVM action for Predictive Back when leaving the single active detail tab to Home (`PA-454`).
+ *
+ * Ensures Back never silently destroys unsent drafts, staged/uploaded attachments, queued prompts,
+ * active streaming turns, or in-flight resume/launch prompts:
+ * - [PROMPT_DIRTY_NOTE]: active Notes tab has unsaved edits — prompt Save / Discard / Cancel.
+ * - [NAVIGATE_HOME_KEEP_TAB_POOLED]: active tab is protected in the pool — navigate Home while
+ *   keeping the tab and its live store, draft, attachments, queue, and running turn pooled.
+ * - [CLOSE_CLEAN_TAB]: active tab is clean and unprotected — close cleanly without wiping drafts.
+ * - [NAVIGATE_HOME_ONLY]: locked or no active tab — clear selection without mutating tabs.
+ */
+enum class SingleTabBackToHomeAction {
+    PROMPT_DIRTY_NOTE,
+    NAVIGATE_HOME_KEEP_TAB_POOLED,
+    CLOSE_CLEAN_TAB,
+    NAVIGATE_HOME_ONLY,
+}
+
+/**
  * Pure-JVM Android 14 Predictive Back routing & edge-gesture safety policy (PA-374).
  *
  * Mirrors `apps/web/src/agent/ios-navigation.ts` (`getRouteSwipeBackPolicy` /
@@ -286,13 +304,30 @@ object PredictiveBackPolicy {
         ) {
             return WideTabletPredictiveBackDecision.ABSORB_PROTECTED_WORKSPACE
         }
-        if (openTabCount >= 2) {
+        if (openTabCount >= 2 && hasSelectedTarget) {
             return WideTabletPredictiveBackDecision.SELECT_PREVIOUS_TAB
         }
-        if (hasSelectedTarget || openTabCount == 1) {
+        if (hasSelectedTarget) {
             return WideTabletPredictiveBackDecision.CLEAR_DETAIL_TO_HOME
         }
         return WideTabletPredictiveBackDecision.ALLOW_SYSTEM_BACK
+    }
+
+    /**
+     * Resolves what [WideTabletPredictiveBackDecision.CLEAR_DETAIL_TO_HOME] should do on the
+     * active tab so unsent drafts, attachments, queued prompts, running turns, and in-flight
+     * launches are never silently dropped while dirty Notes tabs still prompt (`PA-454`).
+     */
+    fun evaluateSingleTabBackToHome(
+        isLocked: Boolean,
+        hasActiveTab: Boolean,
+        hasUnsavedNote: Boolean,
+        isProtectedInPool: Boolean,
+    ): SingleTabBackToHomeAction {
+        if (isLocked || !hasActiveTab) return SingleTabBackToHomeAction.NAVIGATE_HOME_ONLY
+        if (hasUnsavedNote) return SingleTabBackToHomeAction.PROMPT_DIRTY_NOTE
+        if (isProtectedInPool) return SingleTabBackToHomeAction.NAVIGATE_HOME_KEEP_TAB_POOLED
+        return SingleTabBackToHomeAction.CLOSE_CLEAN_TAB
     }
 
     private fun extractStrippedHashPath(urlString: String?): String? {

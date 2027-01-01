@@ -295,6 +295,34 @@ data class SessionTabState(
     }
 
     /**
+     * Navigates to Home (`activeTabId = null`) while keeping open tabs and live pooled
+     * connections intact so Back on a protected tab never silently drops drafts, attachments,
+     * queued prompts, active turns, or in-flight resume/launch state (`PA-454`).
+     */
+    fun clearActiveSelection(
+        promoteActivePreviewToPermanent: Boolean = true,
+    ): Pair<SessionTabState, SessionTabMutationResult> {
+        if (isLocked || activeTabId == null) {
+            return this to SessionTabMutationResult(activeTabId, connectedTabIds)
+        }
+        val updatedTabs = if (promoteActivePreviewToPermanent) {
+            tabs.map { tab ->
+                if (tab.id == activeTabId && tab.isPreview) tab.copy(isPreview = false) else tab
+            }
+        } else {
+            tabs
+        }
+        val nextState = copy(
+            tabs = updatedTabs,
+            activeTabId = null,
+        )
+        return nextState to SessionTabMutationResult(
+            activeTabId = null,
+            connectedTabIds = nextState.connectedTabIds,
+        )
+    }
+
+    /**
      * Replaces an existing tab in place with [newTarget] (when continuing an ended coding
      * session or saved conversation spawns a live session).
      */

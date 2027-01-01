@@ -158,6 +158,20 @@ enum class SessionTabSecurityBoundaryReason(val wireValue: String) {
     SERVER_DELETE("serverDelete"),
 }
 
+/**
+ * Pure-JVM outcome returned by [SessionTabStore.navigateBackToHomeFromActiveTab] (`PA-454`).
+ */
+sealed class SingleTabBackToHomeOutcome {
+    data object NoOpLocked : SingleTabBackToHomeOutcome()
+    data object ClearedSelectionOnly : SingleTabBackToHomeOutcome()
+    data class PromptDirtyNote(
+        val dirtyTabId: String,
+        val unsavedNote: TabUnsavedNoteSnapshot,
+    ) : SingleTabBackToHomeOutcome()
+    data class KeptProtectedTabInPool(val tabId: String) : SingleTabBackToHomeOutcome()
+    data class ClosedCleanTab(val tabId: String) : SingleTabBackToHomeOutcome()
+}
+
 private data class PendingTabLaunchPrompt(
     val profileId: String,
     val text: String,
@@ -389,7 +403,21 @@ class SessionTabStore(
     val evictionProtectedTabIds: Set<String>
         get() = synchronized(lock) { evictionProtectedTabIdsLocked() }
 
-    private fun evictionProtectedTabIdsLocked(): Set<String> {
+    /**
+     * Tab IDs holding unsent drafts, staged/uploaded attachments, queued prompts, running turns,
+     * or in-flight resume/launch state that Predictive Back must never silently drop (`PA-454`).
+     * Always empty while locked.
+     */
+    val backProtectedTabIds: Set<String>
+        get() = synchronized(lock) { backProtectedTabIdsLocked() }
+
+    private fun evictionProtectedTabIdsLocked(): Set<String> =
+        protectedTabIdsLocked(includeActiveTurnDraftAndQueue = protectsActiveTurnDraftAndQueueFromEviction)
+
+    private fun backProtectedTabIdsLocked(): Set<String> =
+        protectedTabIdsLocked(includeActiveTurnDraftAndQueue = true)
+
+    private fun protectedTabIdsLocked(includeActiveTurnDraftAndQueue: Boolean): Set<String> {
         val curState = _state.value
         if (curState.isLocked) return emptySet()
         val protected = LinkedHashSet<String>(pendingLaunchPrompts.keys)
@@ -399,7 +427,7 @@ class SessionTabStore(
                 protected.add(tabId)
                 continue
             }
-            if (protectsActiveTurnDraftAndQueueFromEviction &&
+            if (includeActiveTurnDraftAndQueue &&
                 (st.isStreaming ||
                     st.draftText.trim().isNotEmpty() ||
                     st.stagedAttachments.isNotEmpty() ||
@@ -409,7 +437,7 @@ class SessionTabStore(
                 protected.add(tabId)
             }
         }
-        if (protectsActiveTurnDraftAndQueueFromEviction) {
+        if (includeActiveTurnDraftAndQueue) {
             for (targetId in promptQueueStore.protectedTargetIds()) {
                 if (curState.tab(targetId) != null) {
                     protected.add(targetId)
@@ -561,8 +589,74 @@ class SessionTabStore(
             evictionProtectedIds = evictionProtectedTabIdsLocked(),
         )
         _state.value = nextState
-        applyMutationLocked(result, profileIdForDraftCleanup = if (clearDraft) profileId else null)
+        applyMutationLocked(
+            result = result,
+            profileIdForDraftCleanup = if (clearDraft) profileId else null,
+            preserveClosedTabDrafts = !clearDraft,
+        )
         result
+    }
+
+    /**
+     * Handles Predictive Back from the single active detail tab to Home (`PA-454`):
+     * - Dirty Notes tab -> returns [SingleTabBackToHomeOutcome.PromptDirtyNote] (never closes silently).
+     * - Protected tab (unsent draft, staged/uploaded attachments, queued prompts, running turn, or
+     *   in-flight resume/launch) -> navigates Home (`activeTabId = null`) while keeping the tab and
+     *   its warm pooled store intact in memory.
+     * - Clean, unprotected tab -> closes cleanly with `clearDraft = false`.
+     * Security-boundary wipes (`App Lock`, `logout`, `server switch`, `URL edit`, `server delete`)
+     * continue to wipe parked tabs, pooled stores, and [promptQueueStore] completely.
+     */
+    fun navigateBackToHomeFromActiveTab(
+        unsavedNote: TabUnsavedNoteSnapshot?,
+        profileId: String? = null,
+    ): SingleTabBackToHomeOutcome = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized SingleTabBackToHomeOutcome.NoOpLocked
+        val active = cur.activeTab
+        val hasDirtyNote = active != null && SessionTabClosePlanner.tabMatchesUnsavedNote(active, unsavedNote)
+        val isProtected = active != null && active.id in backProtectedTabIdsLocked()
+        when (
+            PredictiveBackPolicy.evaluateSingleTabBackToHome(
+                isLocked = cur.isLocked,
+                hasActiveTab = active != null,
+                hasUnsavedNote = hasDirtyNote,
+                isProtectedInPool = isProtected,
+            )
+        ) {
+            SingleTabBackToHomeAction.NAVIGATE_HOME_ONLY ->
+                SingleTabBackToHomeOutcome.ClearedSelectionOnly
+
+            SingleTabBackToHomeAction.PROMPT_DIRTY_NOTE ->
+                SingleTabBackToHomeOutcome.PromptDirtyNote(
+                    dirtyTabId = active!!.id,
+                    unsavedNote = unsavedNote!!,
+                )
+
+            SingleTabBackToHomeAction.NAVIGATE_HOME_KEEP_TAB_POOLED -> {
+                val tabId = active!!.id
+                chatStores[tabId]?.detachViewKeepingStreamWarm(tabId)
+                val (nextState, _) = cur.clearActiveSelection(promoteActivePreviewToPermanent = true)
+                _state.value = nextState
+                bumpChromeRevision()
+                SingleTabBackToHomeOutcome.KeptProtectedTabInPool(tabId)
+            }
+
+            SingleTabBackToHomeAction.CLOSE_CLEAN_TAB -> {
+                val tabId = active!!.id
+                val (nextState, result) = cur.closeTab(
+                    id = tabId,
+                    evictionProtectedIds = evictionProtectedTabIdsLocked(),
+                )
+                _state.value = nextState
+                applyMutationLocked(
+                    result = result,
+                    profileIdForDraftCleanup = null,
+                    preserveClosedTabDrafts = true,
+                )
+                SingleTabBackToHomeOutcome.ClosedCleanTab(tabId)
+            }
+        }
     }
 
     fun closeOtherTabs(
@@ -947,6 +1041,7 @@ class SessionTabStore(
     private fun applyMutationLocked(
         result: SessionTabMutationResult,
         profileIdForDraftCleanup: String? = null,
+        preserveClosedTabDrafts: Boolean = false,
     ) {
         for (evictedId in result.evictedTabIds) {
             teardownPooledStoreLocked(
@@ -958,8 +1053,8 @@ class SessionTabStore(
         for (closedId in result.closedTabIds) {
             teardownPooledStoreLocked(
                 id = closedId,
-                preserveDraft = false,
-                profileIdForDraftCleanup = profileIdForDraftCleanup,
+                preserveDraft = preserveClosedTabDrafts,
+                profileIdForDraftCleanup = if (preserveClosedTabDrafts) null else profileIdForDraftCleanup,
             )
             pendingLaunchPrompts.remove(closedId)
             pendingJumpTargets.remove(closedId)

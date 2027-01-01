@@ -1,5 +1,6 @@
 package com.shifamily.pocketagent.core
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -120,10 +121,13 @@ class TabletWidePolishTest {
         error("Unexpected terminal WS")
     }
 
-    private fun makeTabStore(scope: CoroutineScope): SessionTabStore = SessionTabStore(
+    private fun makeTabStore(
+        scope: CoroutineScope,
+        chatService: NativeChatService = noopChatService,
+    ): SessionTabStore = SessionTabStore(
         chatStoreFactory = { locked, queueStore ->
             NativeChatStore(
-                service = noopChatService,
+                service = chatService,
                 initialLocked = locked,
                 promptQueueStore = queueStore,
                 scope = scope,
@@ -743,6 +747,338 @@ class TabletWidePolishTest {
                     ),
                 )
                 assertEquals(baseSig, TabChatChromeSignature.from(next))
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // ---- 5. Back on Only Tab: Draft / Attachment / Queue / Stream / Dirty-Note Protection (PA-454) ----
+
+    @Test
+    fun singleTabBackToHomePolicyDecisionsAndParkedHomeYieldsToSystemBack() {
+        assertEquals(
+            SingleTabBackToHomeAction.NAVIGATE_HOME_ONLY,
+            PredictiveBackPolicy.evaluateSingleTabBackToHome(
+                isLocked = true,
+                hasActiveTab = true,
+                hasUnsavedNote = true,
+                isProtectedInPool = true,
+            ),
+        )
+        assertEquals(
+            SingleTabBackToHomeAction.NAVIGATE_HOME_ONLY,
+            PredictiveBackPolicy.evaluateSingleTabBackToHome(
+                isLocked = false,
+                hasActiveTab = false,
+                hasUnsavedNote = false,
+                isProtectedInPool = false,
+            ),
+        )
+        assertEquals(
+            SingleTabBackToHomeAction.PROMPT_DIRTY_NOTE,
+            PredictiveBackPolicy.evaluateSingleTabBackToHome(
+                isLocked = false,
+                hasActiveTab = true,
+                hasUnsavedNote = true,
+                isProtectedInPool = true,
+            ),
+        )
+        assertEquals(
+            SingleTabBackToHomeAction.NAVIGATE_HOME_KEEP_TAB_POOLED,
+            PredictiveBackPolicy.evaluateSingleTabBackToHome(
+                isLocked = false,
+                hasActiveTab = true,
+                hasUnsavedNote = false,
+                isProtectedInPool = true,
+            ),
+        )
+        assertEquals(
+            SingleTabBackToHomeAction.CLOSE_CLEAN_TAB,
+            PredictiveBackPolicy.evaluateSingleTabBackToHome(
+                isLocked = false,
+                hasActiveTab = true,
+                hasUnsavedNote = false,
+                isProtectedInPool = false,
+            ),
+        )
+
+        // Once Back parked a protected tab on Home (openTabCount == 1, hasSelectedTarget == false),
+        // a subsequent Back must yield to Android Predictive Back instead of looping on Home.
+        assertEquals(
+            WideTabletPredictiveBackDecision.ALLOW_SYSTEM_BACK,
+            PredictiveBackPolicy.evaluateWideTablet(
+                isLocked = false,
+                hasNativeModal = false,
+                canDockSidebar = true,
+                isSidebarOpen = true,
+                isInspectorOpen = false,
+                isInspectorSheet = false,
+                isShowingFullWeb = false,
+                canReturnToNativeHome = false,
+                isShowingMissionControl = false,
+                activeSurface = TabletToolbarSurfaceKind.HOME,
+                openTabCount = 1,
+                hasSelectedTarget = false,
+            ),
+        )
+    }
+
+    @Test
+    fun backOnOnlyTabWithDraftAttachmentsQueueRunningTurnOrLaunchKeepsTabPooled() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val keepStreamOpen = CompletableDeferred<Unit>()
+        val streamingPlannerService = object : NativeChatService by noopChatService {
+            override suspend fun subscribePlannerEvents(
+                profile: ServerProfile,
+                chatId: String,
+                hostId: String?,
+                onEvent: (NativeChatEvent) -> Unit,
+            ) {
+                onEvent(NativeChatEvent.TextDelta(id = "turn-1", text = "generating..."))
+                keepStreamOpen.await()
+            }
+        }
+        try {
+            // 1) Unsent draft text typed on the only preview tab -> navigates Home, keeps tab & draft pooled
+            val draftTabs = makeTabStore(scope)
+            val chat1 = coding("draft-chat")
+            draftTabs.openPreview(chat1)
+            val originalStore = draftTabs.chatStore(chat1.id)
+            draftTabs.prefillDraftInMemory("unsent draft reply", profile.id, chat1.id)
+            originalStore.updateDraftText("unsent draft reply edited")
+
+            val draftOutcome = draftTabs.navigateBackToHomeFromActiveTab(
+                unsavedNote = null,
+                profileId = profile.id,
+            )
+            assertEquals(SingleTabBackToHomeOutcome.KeptProtectedTabInPool(chat1.id), draftOutcome)
+            assertNull(draftTabs.activeTab)
+            assertNull(draftTabs.activeTarget)
+            assertEquals(1, draftTabs.currentState.tabs.size)
+            assertFalse("Protected preview tab should be promoted to permanent", draftTabs.currentState.tabs.first().isPreview)
+            assertTrue(draftTabs.currentState.isConnected(chat1.id))
+            assertSame(originalStore, draftTabs.chatStore(chat1.id))
+            assertEquals("unsent draft reply edited", draftTabs.draftText(profile.id, chat1.id))
+
+            // Re-opening the parked tab from the sidebar restores the exact pooled store and draft
+            draftTabs.openPreview(chat1)
+            assertEquals(chat1.id, draftTabs.activeTab?.id)
+            assertSame(originalStore, draftTabs.chatStore(chat1.id))
+            assertEquals("unsent draft reply edited", draftTabs.draftText(profile.id, chat1.id))
+
+            // 2) Staged attachment -> keeps tab & staged attachment pooled
+            val stagedTabs = makeTabStore(scope)
+            val chat2 = coding("staged-att-chat")
+            stagedTabs.openPermanent(chat2)
+            val attachment = NativeChatComposerAttachment("att-staged", "spec.txt", "text/plain", "body".toByteArray())
+            stagedTabs.prefillStagedAttachmentsInMemory(listOf(attachment), profile.id, chat2.id)
+            assertEquals(
+                SingleTabBackToHomeOutcome.KeptProtectedTabInPool(chat2.id),
+                stagedTabs.navigateBackToHomeFromActiveTab(unsavedNote = null, profileId = profile.id),
+            )
+            assertNull(stagedTabs.activeTab)
+            assertEquals(1, stagedTabs.currentState.tabs.size)
+            assertEquals(listOf(attachment), stagedTabs.stagedAttachments(profile.id, chat2.id))
+
+            // 3) Pre-uploaded attachment ID -> keeps tab & uploaded ID pooled
+            val uploadedTabs = makeTabStore(scope)
+            val chat3 = coding("uploaded-att-chat")
+            uploadedTabs.openPermanent(chat3)
+            uploadedTabs.prefillUploadedAttachmentIdsInMemory(listOf("up-42"), profile.id, chat3.id)
+            assertEquals(
+                SingleTabBackToHomeOutcome.KeptProtectedTabInPool(chat3.id),
+                uploadedTabs.navigateBackToHomeFromActiveTab(unsavedNote = null, profileId = profile.id),
+            )
+            assertNull(uploadedTabs.activeTab)
+            assertEquals(listOf("up-42"), uploadedTabs.pendingUploadedAttachmentIds(profile.id, chat3.id))
+
+            // 4) Queued follow-up prompt -> keeps tab & queue pooled
+            val queuedTabs = makeTabStore(scope)
+            val chat4 = coding("queued-chat")
+            queuedTabs.openPermanent(chat4)
+            val qKey = NativePromptSessionKey(profile.id, chat4.id)
+            queuedTabs.promptQueueStore.enqueueSessionLocalFollowUp("follow up later", qKey)
+            assertEquals(
+                SingleTabBackToHomeOutcome.KeptProtectedTabInPool(chat4.id),
+                queuedTabs.navigateBackToHomeFromActiveTab(unsavedNote = null, profileId = profile.id),
+            )
+            assertNull(queuedTabs.activeTab)
+            assertEquals(1, queuedTabs.promptQueueStore.queuedCount(qKey))
+
+            // 5) Active running/streaming turn -> keeps tab & live streaming store pooled
+            val streamTabs = makeTabStore(scope, chatService = streamingPlannerService)
+            val planner = FastPathTargetSelection.PlannerChat(
+                chatId = "plan-1",
+                hostId = null,
+                title = "Planner",
+                workspaceName = "qa-repo",
+            )
+            streamTabs.openPermanent(planner)
+            val streamStore = streamTabs.chatStore(planner.id)
+            streamStore.open(target = planner, profile = profile)
+            assertTrue("Planner chat should be streaming", streamStore.currentState.isStreaming)
+            assertEquals(
+                SingleTabBackToHomeOutcome.KeptProtectedTabInPool(planner.id),
+                streamTabs.navigateBackToHomeFromActiveTab(unsavedNote = null, profileId = profile.id),
+            )
+            assertNull(streamTabs.activeTab)
+            assertTrue(streamTabs.currentState.isConnected(planner.id))
+            assertTrue(streamStore.currentState.isStreaming)
+
+            // 6) In-flight initial launch prompt -> keeps tab pooled
+            val launchTabs = makeTabStore(scope)
+            val chat5 = coding("launch-chat")
+            launchTabs.openPermanent(chat5)
+            launchTabs.queueInitialPromptForLaunch("initial prompt", profile.id, chat5.id)
+            assertEquals(
+                SingleTabBackToHomeOutcome.KeptProtectedTabInPool(chat5.id),
+                launchTabs.navigateBackToHomeFromActiveTab(unsavedNote = null, profileId = profile.id),
+            )
+            assertNull(launchTabs.activeTab)
+            assertEquals(1, launchTabs.currentState.tabs.size)
+        } finally {
+            keepStreamOpen.complete(Unit)
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun backOnOnlyTabWithDirtyNotePromptsAndDoesNotClose() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val tabStore = makeTabStore(scope)
+            val vault = FastPathTargetSelection.NotesVault(vaultId = "v-dirty", hostId = null, name = "Notes")
+            tabStore.openPermanent(vault)
+            val dirtySnapshot = TabUnsavedNoteSnapshot(
+                vaultId = "v-dirty",
+                hostId = null,
+                summary = "Daily Note.md",
+                canSave = true,
+                hasConflict = false,
+            )
+
+            val outcome = tabStore.navigateBackToHomeFromActiveTab(
+                unsavedNote = dirtySnapshot,
+                profileId = profile.id,
+            )
+            assertEquals(SingleTabBackToHomeOutcome.PromptDirtyNote(vault.id, dirtySnapshot), outcome)
+            assertEquals(vault.id, tabStore.activeTab?.id)
+            assertEquals(1, tabStore.currentState.tabs.size)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun backOnCleanEmptyTabClosesAndCloseTabClearDraftFalsePreservesDraft() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            // Clean empty tab closes on Back
+            val tabStore = makeTabStore(scope)
+            val cleanChat = coding("clean-chat")
+            tabStore.openPreview(cleanChat)
+            val outcome = tabStore.navigateBackToHomeFromActiveTab(
+                unsavedNote = null,
+                profileId = profile.id,
+            )
+            assertEquals(SingleTabBackToHomeOutcome.ClosedCleanTab(cleanChat.id), outcome)
+            assertNull(tabStore.activeTab)
+            assertTrue(tabStore.currentState.tabs.isEmpty())
+            assertEquals(0, tabStore.pooledChatStoreCount)
+
+            // Defensive check: closeTab(..., clearDraft = false) preserves shared draft store entries
+            val draftChat = coding("preserve-draft-chat")
+            tabStore.openPermanent(draftChat)
+            val key = NativePromptSessionKey(profile.id, draftChat.id)
+            tabStore.promptQueueStore.saveDraft("keep me on non-destructive close", key)
+            tabStore.closeTab(id = draftChat.id, profileId = profile.id, clearDraft = false)
+            assertTrue(tabStore.currentState.tabs.isEmpty())
+            assertEquals("keep me on non-destructive close", tabStore.promptQueueStore.draft(key))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun securityBoundaryWipesClearParkedProtectedTabAndAllDraftsAttachmentsAndQueues() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val registry = SessionTabStoreRegistry(
+                chatStoreFactory = { locked, queueStore ->
+                    NativeChatStore(
+                        service = noopChatService,
+                        initialLocked = locked,
+                        promptQueueStore = queueStore,
+                        scope = scope,
+                    )
+                },
+                terminalStoreFactory = { locked ->
+                    NativeTerminalStore(
+                        service = NativeTerminalClient(
+                            transport = noopHeadless,
+                            webSocketFactory = noopTerminalWs,
+                            cookieHeaderProvider = { null },
+                        ),
+                        initialLocked = locked,
+                        scope = scope,
+                    )
+                },
+                notesStoreFactory = { locked ->
+                    NativeNotesBrowserStore(
+                        service = NativeNotesClient(transport = noopHttp, cookieHeaderProvider = { null }),
+                        offlineCache = null,
+                        initialLocked = locked,
+                        scope = scope,
+                    )
+                },
+                annotationsStoreFactory = { locked ->
+                    NativeAnnotationsStore(
+                        service = NativeAnnotationsClient(transport = noopHttp, cookieHeaderProvider = { null }),
+                        initialLocked = locked,
+                    )
+                },
+                docWorkspacesStoreFactory = { locked ->
+                    NativeDocWorkspacesStore(
+                        service = NativeDocWorkspacesClient(transport = noopHttp, cookieHeaderProvider = { null }),
+                        initialLocked = locked,
+                        scope = scope,
+                    )
+                },
+                scope = scope,
+            )
+            val tabStore = registry.acquireStore("win-back-wipe")
+            val chat = coding("secret-parked-chat")
+            val key = NativePromptSessionKey(profile.id, chat.id)
+            val att = NativeChatComposerAttachment("a-sec", "secret.txt", "text/plain", "secret".toByteArray())
+
+            for (reason in SessionTabSecurityBoundaryReason.entries) {
+                registry.setLocked(false)
+                registry.setAuthenticated(true)
+
+                tabStore.openPreview(chat)
+                tabStore.prefillDraftInMemory("confidential draft", profile.id, chat.id)
+                tabStore.prefillStagedAttachmentsInMemory(listOf(att), profile.id, chat.id)
+                tabStore.prefillUploadedAttachmentIdsInMemory(listOf("up-secret"), profile.id, chat.id)
+                tabStore.promptQueueStore.enqueueSessionLocalFollowUp("secret follow-up", key)
+
+                // Back parks the protected tab on Home with activeTab == null
+                assertEquals(
+                    SingleTabBackToHomeOutcome.KeptProtectedTabInPool(chat.id),
+                    tabStore.navigateBackToHomeFromActiveTab(unsavedNote = null, profileId = profile.id),
+                )
+                assertNull(tabStore.activeTab)
+                assertEquals(1, tabStore.currentState.tabs.size)
+
+                // Security boundary MUST wipe parked tab, pooled store, draft, attachments, and queue
+                registry.wipeAllForSecurityBoundary(reason)
+
+                assertTrue("Parked tab must be wiped on $reason", tabStore.currentState.tabs.isEmpty())
+                assertEquals("Pooled store must be wiped on $reason", 0, tabStore.pooledChatStoreCount)
+                assertEquals("Draft must be cleared on $reason", "", tabStore.promptQueueStore.draft(key))
+                assertTrue("Staged attachments must be cleared on $reason", tabStore.promptQueueStore.stagedAttachments(key).isEmpty())
+                assertTrue("Uploaded attachment IDs must be cleared on $reason", tabStore.promptQueueStore.uploadedAttachmentIds(key).isEmpty())
+                assertEquals("Queued prompts must be cleared on $reason", 0, tabStore.promptQueueStore.queuedCount(key))
             }
         } finally {
             scope.cancel()

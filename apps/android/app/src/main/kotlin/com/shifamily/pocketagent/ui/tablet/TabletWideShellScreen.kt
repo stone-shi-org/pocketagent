@@ -131,6 +131,7 @@ import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.SessionTabClosePlanner
 import com.shifamily.pocketagent.core.SessionTabStore
+import com.shifamily.pocketagent.core.SingleTabBackToHomeOutcome
 import com.shifamily.pocketagent.core.TabCloseActionPlan
 import com.shifamily.pocketagent.core.TabUnsavedNoteSnapshot
 import com.shifamily.pocketagent.core.TabletChatScrollMemory
@@ -1360,11 +1361,39 @@ fun TabletWideShellScreen(
                     }
 
                     WideTabletPredictiveBackDecision.CLEAR_DETAIL_TO_HOME -> {
-                        val activeId = stores.tabStore.activeTab?.id
-                        if (activeId != null) {
-                            requestCloseTab(activeId)
-                        } else {
-                            callbacks.onSelectTarget(null)
+                        when (
+                            val outcome = stores.tabStore.navigateBackToHomeFromActiveTab(
+                                unsavedNote = currentUnsavedNoteSnapshot(),
+                                profileId = profile.id,
+                            )
+                        ) {
+                            SingleTabBackToHomeOutcome.NoOpLocked -> Unit
+                            SingleTabBackToHomeOutcome.ClearedSelectionOnly -> {
+                                callbacks.onSelectTarget(null)
+                            }
+
+                            is SingleTabBackToHomeOutcome.PromptDirtyNote -> {
+                                selectTabById(outcome.dirtyTabId)
+                                pendingTabClosePrompt = PendingTabClosePrompt(
+                                    dirtyTabId = outcome.dirtyTabId,
+                                    unsavedNote = outcome.unsavedNote,
+                                    mode = PendingTabClosePrompt.Mode.CloseTabs(
+                                        remainingAfterDirty = emptyList(),
+                                        keepFocusId = null,
+                                    ),
+                                )
+                            }
+
+                            is SingleTabBackToHomeOutcome.KeptProtectedTabInPool -> {
+                                // Navigate Home while keeping the protected tab and its live
+                                // pooled store, draft, attachments, queue, and scroll intact.
+                                syncRouterToActiveTab()
+                            }
+
+                            is SingleTabBackToHomeOutcome.ClosedCleanTab -> {
+                                stores.chatScrollMemory.clear(outcome.tabId)
+                                syncRouterToActiveTab()
+                            }
                         }
                     }
 
