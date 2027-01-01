@@ -117,6 +117,7 @@ import com.shifamily.pocketagent.core.StudyLearningStatusSnapshot
 import com.shifamily.pocketagent.core.StudyMasterySyncOutcome
 import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
+import com.shifamily.pocketagent.ui.fastpath.ChatSandboxedRichRenderer
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -528,6 +529,8 @@ class PocketAgentLogoutWipeTest {
         notesTreePrefs.setLastOpenedNotePath("secret-dir/secret.md", profile.id, null, "v1", isLocked = false)
         notesTreePrefs.setExpandedFolderPaths(setOf("other-dir"), "srv-other", null, "v1", isLocked = false)
 
+        val richGenBeforeLogout = ChatSandboxedRichRenderer.currentWipeGeneration
+        val imageGenBeforeLogout = ChatImageCache.currentWipeGeneration
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -591,6 +594,9 @@ class PocketAgentLogoutWipeTest {
 
         assertEquals(0, chatScrollMemory.count)
         assertNull(chatScrollMemory.position("coding:s-secret"))
+        assertEquals(richGenBeforeLogout + 1L, ChatSandboxedRichRenderer.currentWipeGeneration)
+        assertEquals(imageGenBeforeLogout + 1L, ChatImageCache.currentWipeGeneration)
+        assertEquals(0, ChatSandboxedRichRenderer.cachedEntryCount)
 
         assertFalse(notesStore.currentState.isAuthenticated)
         assertNull(notesStore.currentState.activeDocument)
@@ -600,6 +606,8 @@ class PocketAgentLogoutWipeTest {
         assertEquals(setOf("other-dir"), notesTreePrefs.load("srv-other", null, "v1", isLocked = false).expandedFolderPaths)
 
         // Full sign-out (loggedOutServerId == null) wipes all remaining servers' persisted tree prefs.
+        val richGenBeforeFullLogout = ChatSandboxedRichRenderer.currentWipeGeneration
+        val imageGenBeforeFullLogout = ChatImageCache.currentWipeGeneration
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
             attentionInboxStore = AttentionInboxStore(
                 service = AttentionInboxClient(transport = noopHttp, cookieHeaderProvider = noCookies),
@@ -660,6 +668,8 @@ class PocketAgentLogoutWipeTest {
             onDeviceSummaryManager = null,
         )
         assertEquals(0, notesTreePrefs.persistedVaultCount)
+        assertEquals(richGenBeforeFullLogout + 1L, ChatSandboxedRichRenderer.currentWipeGeneration)
+        assertEquals(imageGenBeforeFullLogout + 1L, ChatImageCache.currentWipeGeneration)
 
         assertFalse(studyStore.currentState.isAuthenticated)
         assertTrue(studyStore.currentState.cards.isEmpty())
@@ -742,5 +752,14 @@ class PocketAgentLogoutWipeTest {
         ChatImageCache.wipeAll()
         assertEquals(beforeGen + 1L, ChatImageCache.currentWipeGeneration)
         assertEquals(0, ChatImageCache.cachedEntryCount)
+    }
+
+    @Test
+    fun chatSandboxedRichRendererWipeAllBumpsGenerationAndClearsEntries() {
+        val beforeGen = ChatSandboxedRichRenderer.currentWipeGeneration
+        ChatSandboxedRichRenderer.wipeAll()
+        assertEquals(beforeGen + 1L, ChatSandboxedRichRenderer.currentWipeGeneration)
+        assertEquals(0, ChatSandboxedRichRenderer.cachedEntryCount)
+        assertEquals(0L, ChatSandboxedRichRenderer.totalCachedBytes)
     }
 }

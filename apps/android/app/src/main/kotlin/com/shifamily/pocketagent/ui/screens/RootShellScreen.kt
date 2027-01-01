@@ -322,6 +322,7 @@ import com.shifamily.pocketagent.ui.chrome.VoiceHUD
 import com.shifamily.pocketagent.fastpath.FastPathNetworkFactory
 import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
 import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
+import com.shifamily.pocketagent.ui.fastpath.ChatSandboxedRichRenderer
 import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
 import com.shifamily.pocketagent.ui.handoff.RouteHandoffQRDialog
 import com.shifamily.pocketagent.ui.inbox.AttentionInboxScreen
@@ -2931,6 +2932,7 @@ fun RootShellScreen(
             nativeHomeStore.handleServerSwitched()
             nativeChatStore.handleServerSwitched()
             ChatImageCache.wipeAll()
+            ChatSandboxedRichRenderer.wipeAll()
             nativeTerminalStore.handleServerSwitched()
             nativeBrowserStore.handleServerSwitched()
             nativeGlobalSearchStore.handleServerSwitched()

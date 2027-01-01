@@ -127,7 +127,8 @@ import com.shifamily.pocketagent.core.NativeMarkdownInlineSegment
 import com.shifamily.pocketagent.core.NativeMarkdownProseToken
 import com.shifamily.pocketagent.core.NativeMarkdownTableAlignment
 import com.shifamily.pocketagent.core.NativeNoteMarkdownBlock
-import com.shifamily.pocketagent.core.NativeNoteMarkdownParser
+import com.shifamily.pocketagent.core.NativeChatRichMarkdownSplitter
+import com.shifamily.pocketagent.core.NativeRichBlockSegment
 import com.shifamily.pocketagent.core.NativeTurnChangedFileEntry
 import com.shifamily.pocketagent.core.NativeTurnChangedFilesSummary
 import com.shifamily.pocketagent.core.NativeTurnUndoPolicy
@@ -1108,12 +1109,13 @@ private fun AssistantMessageRow(
     val scope = rememberCoroutineScope()
     var copiedKind by remember(item.id) { mutableStateOf<String?>(null) }
 
-    val blocks = remember(item.text) {
-        NativeNoteMarkdownParser.parse(
-            item.text,
+    val segments = remember(item.text, item.isStreaming) {
+        NativeChatRichMarkdownSplitter.parseBlocks(
+            markdown = item.text,
+            isStreaming = item.isStreaming,
             parseFrontmatter = false,
             parseObsidianInline = false,
-        ).blocks
+        )
     }
     val baseColor = if (item.isInterim) LocalPocketColors.current.TextDim else LocalPocketColors.current.Text
     val baseFontSize = if (item.isInterim) 13.5.sp else 15.sp
@@ -1124,25 +1126,50 @@ private fun AssistantMessageRow(
             .fillMaxWidth()
             .testTag("fastpath.chat.assistantMessage"),
     ) {
-        blocks.forEachIndexed { idx, block ->
-            val prev = if (idx > 0) blocks[idx - 1] else null
-            val topGap = chatMarkdownTopGapDp(block, prev)
+        segments.forEachIndexed { idx, segment ->
+            val prev = if (idx > 0) segments[idx - 1] else null
+            val topGap = chatRichSegmentTopGapDp(segment, prev)
             if (topGap > 0) {
                 Spacer(modifier = Modifier.height(topGap.dp))
             }
-            ChatMarkdownBlock(
-                block = block,
-                baseColor = baseColor,
-                baseFontSize = baseFontSize,
-                baseLineHeight = baseLineHeight,
-                target = target,
-                baseUrlString = profile.urlString,
-                originGuard = originGuard,
-                cookieHeaderProvider = cookieHeaderProvider,
-                isLocked = isLocked,
-                onCopyCode = { code -> onCopyText("Code", code) },
-                onOpenImagePreview = onOpenImagePreview,
-            )
+            when (segment) {
+                is NativeRichBlockSegment.Markdown -> {
+                    ChatMarkdownBlock(
+                        block = segment.block,
+                        baseColor = baseColor,
+                        baseFontSize = baseFontSize,
+                        baseLineHeight = baseLineHeight,
+                        target = target,
+                        baseUrlString = profile.urlString,
+                        originGuard = originGuard,
+                        cookieHeaderProvider = cookieHeaderProvider,
+                        isStreaming = item.isStreaming,
+                        isLocked = isLocked,
+                        onCopyCode = { code -> onCopyText("Code", code) },
+                        onOpenImagePreview = onOpenImagePreview,
+                    )
+                }
+
+                is NativeRichBlockSegment.MermaidDiagram,
+                is NativeRichBlockSegment.MathBlock,
+                -> {
+                    RichMathAndDiagramBlock(
+                        blockId = "${item.id}:$idx",
+                        segment = segment,
+                        isStreaming = item.isStreaming,
+                        isLocked = isLocked,
+                        onCopySource = onCopyText,
+                        onInspectDiagram = { pngBytes, filename ->
+                            onOpenImagePreview(
+                                ChatImagePreviewTarget.RenderedImage(
+                                    pngBytes = pngBytes,
+                                    filename = filename,
+                                ),
+                            )
+                        },
+                    )
+                }
+            }
         }
 
         if (item.isStreaming) {
@@ -2235,6 +2262,22 @@ private fun isChatListBlock(block: NativeNoteMarkdownBlock): Boolean =
         block is NativeNoteMarkdownBlock.NumberedItem ||
         block is NativeNoteMarkdownBlock.ChecklistItem
 
+private fun chatRichSegmentTopGapDp(
+    segment: NativeRichBlockSegment,
+    prev: NativeRichBlockSegment?,
+): Int {
+    if (prev == null) return 0
+    return when (segment) {
+        is NativeRichBlockSegment.MermaidDiagram,
+        is NativeRichBlockSegment.MathBlock,
+        -> 10
+        is NativeRichBlockSegment.Markdown -> when (prev) {
+            is NativeRichBlockSegment.Markdown -> chatMarkdownTopGapDp(segment.block, prev.block)
+            else -> 10
+        }
+    }
+}
+
 private fun chatMarkdownTopGapDp(block: NativeNoteMarkdownBlock, prev: NativeNoteMarkdownBlock?): Int {
     if (prev == null) return 0
     return when (block) {
@@ -2268,19 +2311,22 @@ private fun ChatProseWithInlineImages(
     baseUrlString: String,
     originGuard: OriginGuard?,
     cookieHeaderProvider: ((Origin) -> String?)?,
+    isStreaming: Boolean,
     isLocked: Boolean,
     onOpenImagePreview: (ChatImagePreviewTarget) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val tokens = remember(raw) { NativeChatImageRefParser.splitMarkdownProseAndImages(raw) }
     if (tokens.size == 1 && tokens[0] is NativeMarkdownProseToken.Text) {
-        SelectionContainer(modifier = modifier) {
-            Text(
-                text = rememberInlineMarkdown(raw),
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = baseFontSize, lineHeight = baseLineHeight),
-                color = baseColor,
-            )
-        }
+        RichMarkdownParagraph(
+            raw = raw,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = baseFontSize, lineHeight = baseLineHeight),
+            color = baseColor,
+            isStreaming = isStreaming,
+            isLocked = isLocked,
+            appendInlineMarkdown = { text, colors -> appendInlineMarkdown(text, colors) },
+            modifier = modifier,
+        )
         return
     }
 
@@ -2292,16 +2338,17 @@ private fun ChatProseWithInlineImages(
             when (token) {
                 is NativeMarkdownProseToken.Text -> {
                     if (token.text.isNotBlank()) {
-                        SelectionContainer {
-                            Text(
-                                text = rememberInlineMarkdown(token.text),
-                                style = MaterialTheme.typography.bodyMedium.copy(
-                                    fontSize = baseFontSize,
-                                    lineHeight = baseLineHeight,
-                                ),
-                                color = baseColor,
-                            )
-                        }
+                        RichMarkdownParagraph(
+                            raw = token.text,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = baseFontSize,
+                                lineHeight = baseLineHeight,
+                            ),
+                            color = baseColor,
+                            isStreaming = isStreaming,
+                            isLocked = isLocked,
+                            appendInlineMarkdown = { text, colors -> appendInlineMarkdown(text, colors) },
+                        )
                     }
                 }
 
@@ -2347,6 +2394,7 @@ private fun ChatMarkdownBlock(
     baseUrlString: String,
     originGuard: OriginGuard?,
     cookieHeaderProvider: ((Origin) -> String?)?,
+    isStreaming: Boolean,
     isLocked: Boolean,
     onCopyCode: (String) -> Unit,
     onOpenImagePreview: (ChatImagePreviewTarget) -> Unit,
@@ -2360,17 +2408,18 @@ private fun ChatMarkdownBlock(
                 else -> 14.5.sp
             }
             val weight = if (block.level <= 2) FontWeight.Bold else FontWeight.SemiBold
-            SelectionContainer {
-                Text(
-                    text = rememberInlineMarkdown(block.text),
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontSize = size,
-                        fontWeight = weight,
-                        lineHeight = (size.value + 6).sp,
-                    ),
-                    color = LocalPocketColors.current.Text,
-                )
-            }
+            RichMarkdownParagraph(
+                raw = block.text,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontSize = size,
+                    fontWeight = weight,
+                    lineHeight = (size.value + 6).sp,
+                ),
+                color = LocalPocketColors.current.Text,
+                isStreaming = isStreaming,
+                isLocked = isLocked,
+                appendInlineMarkdown = { text, colors -> appendInlineMarkdown(text, colors) },
+            )
         }
 
         is NativeNoteMarkdownBlock.Paragraph -> {
@@ -2384,6 +2433,7 @@ private fun ChatMarkdownBlock(
                 baseUrlString = baseUrlString,
                 originGuard = originGuard,
                 cookieHeaderProvider = cookieHeaderProvider,
+                isStreaming = isStreaming,
                 isLocked = isLocked,
                 onOpenImagePreview = onOpenImagePreview,
             )
@@ -2416,6 +2466,7 @@ private fun ChatMarkdownBlock(
                     baseUrlString = baseUrlString,
                     originGuard = originGuard,
                     cookieHeaderProvider = cookieHeaderProvider,
+                    isStreaming = isStreaming,
                     isLocked = isLocked,
                     onOpenImagePreview = onOpenImagePreview,
                     modifier = Modifier.weight(1f),
@@ -2453,6 +2504,7 @@ private fun ChatMarkdownBlock(
                     baseUrlString = baseUrlString,
                     originGuard = originGuard,
                     cookieHeaderProvider = cookieHeaderProvider,
+                    isStreaming = isStreaming,
                     isLocked = isLocked,
                     onOpenImagePreview = onOpenImagePreview,
                     modifier = Modifier.weight(1f),
@@ -2477,17 +2529,19 @@ private fun ChatMarkdownBlock(
                         .padding(top = 2.dp)
                         .size(16.dp),
                 )
-                SelectionContainer(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = rememberInlineMarkdown(raw),
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = baseFontSize,
-                            lineHeight = baseLineHeight,
-                            textDecoration = if (block.checked) TextDecoration.LineThrough else TextDecoration.None,
-                        ),
-                        color = if (block.checked) LocalPocketColors.current.TextDim else baseColor,
-                    )
-                }
+                RichMarkdownParagraph(
+                    raw = raw,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = baseFontSize,
+                        lineHeight = baseLineHeight,
+                        textDecoration = if (block.checked) TextDecoration.LineThrough else TextDecoration.None,
+                    ),
+                    color = if (block.checked) LocalPocketColors.current.TextDim else baseColor,
+                    isStreaming = isStreaming,
+                    isLocked = isLocked,
+                    appendInlineMarkdown = { text, colors -> appendInlineMarkdown(text, colors) },
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
 
@@ -2506,17 +2560,19 @@ private fun ChatMarkdownBlock(
                         .fillMaxHeight()
                         .background(LocalPocketColors.current.BorderStrong, RoundedCornerShape(2.dp)),
                 )
-                SelectionContainer(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = rememberInlineMarkdown(raw),
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = baseFontSize,
-                            lineHeight = baseLineHeight,
-                            fontStyle = FontStyle.Italic,
-                        ),
-                        color = LocalPocketColors.current.TextDim,
-                    )
-                }
+                RichMarkdownParagraph(
+                    raw = raw,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = baseFontSize,
+                        lineHeight = baseLineHeight,
+                        fontStyle = FontStyle.Italic,
+                    ),
+                    color = LocalPocketColors.current.TextDim,
+                    isStreaming = isStreaming,
+                    isLocked = isLocked,
+                    appendInlineMarkdown = { text, colors -> appendInlineMarkdown(text, colors) },
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
 
@@ -2539,20 +2595,25 @@ private fun ChatMarkdownBlock(
                         color = LocalPocketColors.current.Accent,
                     )
                     if (body.isNotEmpty()) {
-                        SelectionContainer {
-                            Text(
-                                text = rememberInlineMarkdown(body),
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp, lineHeight = 20.sp),
-                                color = baseColor,
-                            )
-                        }
+                        RichMarkdownParagraph(
+                            raw = body,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.5.sp, lineHeight = 20.sp),
+                            color = baseColor,
+                            isStreaming = isStreaming,
+                            isLocked = isLocked,
+                            appendInlineMarkdown = { text, colors -> appendInlineMarkdown(text, colors) },
+                        )
                     }
                 }
             }
         }
 
         is NativeNoteMarkdownBlock.Table -> {
-            ChatMarkdownTable(block = block)
+            ChatMarkdownTable(
+                block = block,
+                isStreaming = isStreaming,
+                isLocked = isLocked,
+            )
         }
 
         is NativeNoteMarkdownBlock.Divider -> {
@@ -2570,7 +2631,11 @@ private fun ChatMarkdownBlock(
 }
 
 @Composable
-private fun ChatMarkdownTable(block: NativeNoteMarkdownBlock.Table) {
+private fun ChatMarkdownTable(
+    block: NativeNoteMarkdownBlock.Table,
+    isStreaming: Boolean,
+    isLocked: Boolean,
+) {
     val colCount = maxOf(block.headers.size, block.alignments.size)
     val widths = remember(block) {
         (0 until colCount).map { col ->
@@ -2600,14 +2665,18 @@ private fun ChatMarkdownTable(block: NativeNoteMarkdownBlock.Table) {
                 Row(modifier = Modifier.background(LocalPocketColors.current.Elevated)) {
                     for (col in 0 until colCount) {
                         val cell = if (col < block.headers.size) plainMarkdownText(block.headers[col]) else ""
-                        Text(
-                            text = rememberInlineMarkdown(cell),
+                        RichMarkdownParagraph(
+                            raw = cell,
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.SemiBold,
                                 lineHeight = 18.sp,
                             ),
                             color = LocalPocketColors.current.Text,
+                            isStreaming = isStreaming,
+                            isLocked = isLocked,
+                            appendInlineMarkdown = { text, colors -> appendInlineMarkdown(text, colors) },
                             textAlign = textAlign(col),
+                            selectable = false,
                             modifier = Modifier
                                 .width(widths[col])
                                 .padding(horizontal = 9.dp, vertical = 7.dp),
@@ -2620,11 +2689,15 @@ private fun ChatMarkdownTable(block: NativeNoteMarkdownBlock.Table) {
                     Row(modifier = Modifier.background(rowBg)) {
                         for (col in 0 until colCount) {
                             val cell = if (col < row.size) plainMarkdownText(row[col]) else ""
-                            Text(
-                                text = rememberInlineMarkdown(cell),
+                            RichMarkdownParagraph(
+                                raw = cell,
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
                                 color = LocalPocketColors.current.Text,
+                                isStreaming = isStreaming,
+                                isLocked = isLocked,
+                                appendInlineMarkdown = { text, colors -> appendInlineMarkdown(text, colors) },
                                 textAlign = textAlign(col),
+                                selectable = false,
                                 modifier = Modifier
                                     .width(widths[col])
                                     .padding(horizontal = 9.dp, vertical = 7.dp),
@@ -2636,16 +2709,6 @@ private fun ChatMarkdownTable(block: NativeNoteMarkdownBlock.Table) {
             }
         }
     }
-}
-
-@Composable
-private fun rememberInlineMarkdown(raw: String): AnnotatedString {
-    val colors = LocalPocketColors.current
-    return remember(raw, colors) { buildInlineMarkdown(raw, colors) }
-}
-
-private fun buildInlineMarkdown(raw: String, colors: PocketColorPalette): AnnotatedString = buildAnnotatedString {
-    appendInlineMarkdown(raw, colors)
 }
 
 private fun AnnotatedString.Builder.appendInlineMarkdown(text: String, colors: PocketColorPalette) {

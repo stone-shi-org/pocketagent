@@ -89,6 +89,26 @@ sealed class ChatImagePreviewTarget {
         val inlineData: NativeInlineImageData,
         val filename: String,
     ) : ChatImagePreviewTarget()
+
+    /** Rendered offline Mermaid diagram PNG bytes inspected in [com.shifamily.pocketagent.viewer.NativeArtifactViewerScreen]. */
+    data class RenderedImage(
+        val pngBytes: ByteArray,
+        val filename: String,
+        val mimeType: String = "image/png",
+    ) : ChatImagePreviewTarget() {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is RenderedImage) return false
+            return filename == other.filename && mimeType == other.mimeType && pngBytes.contentEquals(other.pngBytes)
+        }
+
+        override fun hashCode(): Int {
+            var result = pngBytes.contentHashCode()
+            result = 31 * result + filename.hashCode()
+            result = 31 * result + mimeType.hashCode()
+            return result
+        }
+    }
 }
 
 /**

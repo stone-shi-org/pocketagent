@@ -147,6 +147,7 @@ import com.shifamily.pocketagent.ui.chrome.TabletopControlDeck
 import com.shifamily.pocketagent.ui.code.NativeCodeReaderScreen
 import com.shifamily.pocketagent.ui.diff.NativeDiffViewerScreen
 import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
+import com.shifamily.pocketagent.ui.fastpath.ChatSandboxedRichRenderer
 import com.shifamily.pocketagent.ui.fastpath.NativeChatScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeHomeScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeNewSessionSheet
@@ -493,6 +494,7 @@ internal fun deliverAskAgentPayload(
 
 internal fun wipeAllNativeStoresOnServerDeleted(services: RootShellOverlayServices) {
     ChatImageCache.wipeAll()
+    ChatSandboxedRichRenderer.wipeAll()
     services.chatScrollMemory.clearAll()
     services.attentionInboxStore.handleServerDeleted()
     services.diffViewerStoreRegistry.handleServerDeleted()

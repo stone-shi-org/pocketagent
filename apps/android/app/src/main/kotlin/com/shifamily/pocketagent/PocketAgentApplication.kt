@@ -106,6 +106,7 @@ import com.shifamily.pocketagent.shortcuts.PocketAgentEntityCoordinator
 import com.shifamily.pocketagent.sync.EncryptedTerminalMacroPersistence
 import com.shifamily.pocketagent.sync.ProfileBackupManager
 import com.shifamily.pocketagent.ui.fastpath.ChatImageCache
+import com.shifamily.pocketagent.ui.fastpath.ChatSandboxedRichRenderer
 import com.shifamily.pocketagent.watch.WatchDataLayerBridge
 import com.shifamily.pocketagent.widget.PocketAgentWidgetCoordinator
 import kotlinx.coroutines.CoroutineScope
@@ -314,6 +315,7 @@ class PocketAgentApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        ChatSandboxedRichRenderer.bindApplication(this)
         // Initialize optional Firebase Cloud Messaging ONLY when build-time Firebase
         // client config was provided; strict no-op in default credential-free builds.
         FcmPushManager.initializeIfConfigured(this)
@@ -864,6 +866,7 @@ class PocketAgentApplication : Application() {
                     workspaceInspectorRegistry.setLocked(state.isLocked)
                     nativeWorktreeManagerStore.setLocked(state.isLocked)
                     if (state.isLocked) {
+                        ChatSandboxedRichRenderer.wipeAll()
                         tabletChatScrollMemory.clearAll()
                     }
                     onDeviceSummaryManager.setLocked(state.isLocked)
@@ -953,6 +956,7 @@ class PocketAgentApplication : Application() {
                     currentActiveUrl != previousActiveUrl
                 if (switched || deleted || activeUrlChanged) {
                     ChatImageCache.wipeAll()
+                    ChatSandboxedRichRenderer.wipeAll()
                     appLockManager.clearExpectedExternalActivityLease()
                     if (switched || activeUrlChanged) {
                         entityCoordinator.onServerSwitched()
@@ -1048,6 +1052,7 @@ class PocketAgentApplication : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         ChatImageCache.wipeAll()
+        ChatSandboxedRichRenderer.wipeAll()
         tabletChatScrollMemory.clearAll()
     }
 
@@ -1133,6 +1138,7 @@ class PocketAgentApplication : Application() {
         ) {
             attentionInboxStore.setAuthenticated(false)
             ChatImageCache.wipeAll()
+            ChatSandboxedRichRenderer.wipeAll()
             tabletChatScrollMemory?.clearAll()
             diffViewerStoreRegistry.handleLogout()
             fastPathRouter.handleAuthenticatedChanged(false)
@@ -1213,6 +1219,7 @@ class PocketAgentApplication : Application() {
             lockManager.effectiveLockState.collect { effectivelyLocked ->
                 if (effectivelyLocked) {
                     ChatImageCache.wipeAll()
+                    ChatSandboxedRichRenderer.wipeAll()
                     tabletChatScrollMemory?.clearAll()
                     liveUpdateManager?.clearAll()
                     diffViewerStoreRegistry?.setLocked(true)

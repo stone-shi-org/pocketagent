@@ -306,30 +306,39 @@ fun NativeChatScreen(
         }
     }
 
-    // Stage inline image bytes into isolated QuickLook temp dir only while the viewer modal is open.
+    // Stage inline or rendered diagram image bytes into isolated QuickLook temp dir only while the viewer modal is open.
     LaunchedEffect(activeImagePreview, isLocked) {
         val preview = activeImagePreview
-        if (isLocked || preview !is ChatImagePreviewTarget.InlineImage) {
+        val bytesAndMeta: Triple<ByteArray, String, String>? = when {
+            isLocked -> null
+            preview is ChatImagePreviewTarget.InlineImage -> withContext(Dispatchers.IO) {
+                preview.inlineData.decodedBytes()?.let { Triple(it, preview.filename, preview.inlineData.mediaType) }
+            }
+            preview is ChatImagePreviewTarget.RenderedImage ->
+                Triple(preview.pngBytes, preview.filename, preview.mimeType)
+            else -> null
+        }
+        if (bytesAndMeta == null) {
             cleanupInlinePreviewStaging()
             return@LaunchedEffect
         }
         val staging = quickLookTempStaging ?: return@LaunchedEffect
+        val (bytes, filename, mimeType) = bytesAndMeta
         val staged = withContext(Dispatchers.IO) {
-            val bytes = preview.inlineData.decodedBytes() ?: return@withContext null
             runCatching {
                 staging.stage(
                     bytes = bytes,
-                    filename = preview.filename,
-                    mimeType = preview.inlineData.mediaType,
+                    filename = filename,
+                    mimeType = mimeType,
                 )
             }.getOrNull()
         }
         if (staged != null && !isLocked && activeImagePreview === preview) {
             val req = QuickLookRequest(
                 requestId = "inline-${UUID.randomUUID()}",
-                url = "${profile.urlString.trimEnd('/')}/inline/${preview.filename}",
-                filename = preview.filename,
-                mimeType = preview.inlineData.mediaType,
+                url = "${profile.urlString.trimEnd('/')}/inline/$filename",
+                filename = filename,
+                mimeType = mimeType,
                 allowMarkup = false,
             )
             preStagedInlinePreview = req to staged
@@ -1061,7 +1070,9 @@ fun NativeChatScreen(
                     mimeType = preview.mimeType,
                     allowMarkup = false,
                 ) to null
-                is ChatImagePreviewTarget.InlineImage -> preStagedInlinePreview
+                is ChatImagePreviewTarget.InlineImage,
+                is ChatImagePreviewTarget.RenderedImage,
+                -> preStagedInlinePreview
             }
             if (viewerReqAndStage != null) {
                 NativeArtifactViewerScreen(
