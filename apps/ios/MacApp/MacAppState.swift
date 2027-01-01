@@ -1813,7 +1813,8 @@ public final class MacAppState: ObservableObject {
             openNotesInWindow(MacNotesOpenRequest(
                 vaultID: parsedNote.vaultID,
                 hostID: parsedNote.hostID,
-                notePath: parsedNote.notePath
+                notePath: parsedNote.notePath,
+                openTodayDailyNote: parsedNote.isDailyNoteQuery
             ))
             return
         }

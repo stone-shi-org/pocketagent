@@ -14,6 +14,7 @@ public struct MacNoteMarkdownView: View {
     public let inFlightCheckboxLines: Set<Int>
     public let isInteractiveCheckboxesEnabled: Bool
     public let isLocked: Bool
+    public let highlightedLine: Int?
     public let onToggleCheckbox: ((Int) -> Void)?
     public let onTapWikilink: ((String) -> Void)?
     public let onTapTag: ((String) -> Void)?
@@ -23,6 +24,7 @@ public struct MacNoteMarkdownView: View {
         inFlightCheckboxLines: Set<Int> = [],
         isInteractiveCheckboxesEnabled: Bool = true,
         isLocked: Bool = false,
+        highlightedLine: Int? = nil,
         onToggleCheckbox: ((Int) -> Void)? = nil,
         onTapWikilink: ((String) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil
@@ -31,6 +33,7 @@ public struct MacNoteMarkdownView: View {
         self.inFlightCheckboxLines = inFlightCheckboxLines
         self.isInteractiveCheckboxesEnabled = isInteractiveCheckboxesEnabled
         self.isLocked = isLocked
+        self.highlightedLine = highlightedLine
         self.onToggleCheckbox = onToggleCheckbox
         self.onTapWikilink = onTapWikilink
         self.onTapTag = onTapTag
@@ -42,6 +45,7 @@ public struct MacNoteMarkdownView: View {
             inFlightCheckboxLines: inFlightCheckboxLines,
             isInteractiveCheckboxesEnabled: isInteractiveCheckboxesEnabled,
             isLocked: isLocked,
+            highlightedLine: highlightedLine,
             onToggleCheckbox: onToggleCheckbox,
             onTapWikilink: onTapWikilink,
             onTapTag: onTapTag
@@ -81,6 +85,7 @@ public struct MacNoteReaderView: View {
     public let onStartFlashcardStudy: (() -> Void)?
 
     @State private var showAnnotationsPanel: Bool = false
+    @State private var showBacklinksPanel: Bool = false
     @State private var dictationBaseText: String = ""
     @State private var pendingQuickEditDocument: NativeNoteDocument?
     @State private var showOnDeviceSummary: Bool = false
@@ -178,19 +183,25 @@ public struct MacNoteReaderView: View {
             }
         }
         .accessibilityIdentifier("macNotes.readerView")
-        .task(id: "\(profile.id.uuidString):\(notesStore.activeDocument?.id ?? ""):\(notesStore.activeDocument?.version ?? "")") {
+        .task(id: "\(profile.id.uuidString):\(notesStore.activeDocument?.id ?? ""):\(notesStore.activeDocument?.version ?? ""):\(isOnline)") {
             guard !appState.isLocked,
                   let doc = notesStore.activeDocument,
                   !doc.isOfflineFallback else {
                 annotationsStore.clearAll()
                 return
             }
-            await annotationsStore.load(
+            async let annTask: Void = annotationsStore.load(
                 profile: profile,
                 vaultID: doc.vaultID,
                 path: doc.path,
                 hostID: doc.hostID
             )
+            async let blTask: Void = notesStore.loadBacklinksAndLinks(
+                profile: profile,
+                notePath: doc.path,
+                isOnline: isOnline
+            )
+            _ = await (annTask, blTask)
         }
         .onAppear {
             dictation.onTranscriptUpdate = { recognized in
@@ -374,6 +385,7 @@ public struct MacNoteReaderView: View {
         dictationBaseText = ""
         pendingQuickEditDocument = nil
         showAnnotationsPanel = false
+        showBacklinksPanel = false
         showOnDeviceSummary = false
         summaryManager.clearAll()
         if isEmbeddedInShell {
@@ -397,6 +409,7 @@ public struct MacNoteReaderView: View {
 
             GeometryReader { proxy in
                 let dockAnnotationsSide = showAnnotationsPanel && proxy.size.width >= 760
+                let dockBacklinksSide = showBacklinksPanel && !dockAnnotationsSide && proxy.size.width >= 760
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
                         ScrollViewReader { scrollProxy in
@@ -481,6 +494,23 @@ public struct MacNoteReaderView: View {
                                                 .keyboardShortcut("a", modifiers: [.command, .shift])
                                                 .help("Toggle Annotations panel (⌘⇧A)")
                                                 .accessibilityIdentifier("macNotes.toggleAnnotationsButton")
+
+                                                if !doc.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(doc.path) {
+                                                    SharedNotesBacklinksTriggerButton(
+                                                        linkedCount: notesStore.backlinksSnapshot?.linkedCount ?? 0,
+                                                        unlinkedCount: notesStore.backlinksSnapshot?.unlinkedCount ?? 0,
+                                                        outgoingCount: notesStore.localLinksSnapshot?.outgoingCount ?? 0,
+                                                        isLoading: notesStore.isLoadingBacklinks,
+                                                        isActive: showBacklinksPanel,
+                                                        isLocked: appState.isLocked,
+                                                        action: {
+                                                            withAnimation(.easeInOut(duration: 0.16)) {
+                                                                showBacklinksPanel.toggle()
+                                                            }
+                                                        }
+                                                    )
+                                                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                                                }
                                             }
                                         }
                                     }
@@ -495,6 +525,7 @@ public struct MacNoteReaderView: View {
                                         isInteractiveCheckboxesEnabled: !appState.isLocked
                                             && !NativeNotesPathPolicy.isForbiddenSystemPath(doc.path),
                                         isLocked: appState.isLocked,
+                                        highlightedLine: notesStore.activeScrollTargetLine,
                                         onToggleCheckbox: { line in
                                             Task { @MainActor in
                                                 _ = await notesStore.toggleCheckbox(line: line, profile: profile)
@@ -512,6 +543,16 @@ public struct MacNoteReaderView: View {
                                             .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
                                     )
 
+                                    if showBacklinksPanel && !dockBacklinksSide {
+                                        backlinksPanelView(for: doc)
+                                            .frame(minHeight: 220, maxHeight: 360)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                                            )
+                                    }
+
                                     if showAnnotationsPanel && !dockAnnotationsSide {
                                         annotationsPanelView(for: doc, isSidePanel: false)
                                     }
@@ -525,7 +566,7 @@ public struct MacNoteReaderView: View {
                                             tabID: "note:\(doc.vaultID):\(doc.hostID ?? "local"):\(doc.path)",
                                             initialScrollState: initialScrollState,
                                             isContentReady: !notesStore.isLoadingNote,
-                                            hasActiveJumpTarget: notesStore.activeHeadingAnchor != nil,
+                                            hasActiveJumpTarget: notesStore.activeHeadingAnchor != nil || notesStore.activeScrollTargetLine != nil,
                                             onScrollStateChanged: { next in
                                                 onScrollStateChanged?(next)
                                             }
@@ -542,11 +583,23 @@ public struct MacNoteReaderView: View {
                                     }
                                 }
                             }
+                            .onChange(of: notesStore.scrollTargetNonce) { _, _ in
+                                scrollToTargetLineIfNeeded(doc: doc, proxy: scrollProxy)
+                            }
+                            .onChange(of: doc.id) { _, _ in
+                                scrollToTargetLineIfNeeded(doc: doc, proxy: scrollProxy)
+                            }
                         }
 
                         quickAppendBar(for: doc)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if dockBacklinksSide {
+                        Divider()
+                        backlinksPanelView(for: doc)
+                            .frame(width: 288)
+                    }
 
                     if dockAnnotationsSide {
                         Divider()
@@ -555,6 +608,51 @@ public struct MacNoteReaderView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func backlinksPanelView(for doc: NativeNoteDocument) -> some View {
+        SharedNotesBacklinksPanel(
+            backlinks: notesStore.backlinksSnapshot,
+            localLinks: notesStore.localLinksSnapshot,
+            isLoading: notesStore.isLoadingBacklinks,
+            errorMessage: notesStore.backlinksErrorMessage,
+            isLocked: appState.isLocked,
+            isSheet: false,
+            onSelectMention: { sourcePath, line in
+                Task { @MainActor in
+                    await notesStore.openNoteAtLine(
+                        profile: profile,
+                        path: sourcePath,
+                        line: line,
+                        pushHistory: true,
+                        isOnline: isOnline
+                    )
+                }
+            },
+            onRefresh: {
+                Task { @MainActor in
+                    await notesStore.loadBacklinksAndLinks(
+                        profile: profile,
+                        notePath: doc.path,
+                        isOnline: isOnline
+                    )
+                }
+            },
+            onClose: {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showBacklinksPanel = false
+                }
+            }
+        )
+    }
+
+    private func scrollToTargetLineIfNeeded(doc: NativeNoteDocument, proxy: ScrollViewProxy) {
+        guard let targetLine = notesStore.activeScrollTargetLine else { return }
+        let parsed = NativeNoteMarkdownParser.parse(doc.content)
+        guard let blockIdx = parsed.blockIndex(forLine: targetLine) else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            proxy.scrollTo("note-block-\(blockIdx)", anchor: .center)
         }
     }
 
@@ -682,6 +780,23 @@ public struct MacNoteReaderView: View {
                 .keyboardShortcut("e", modifiers: [.command])
                 .help("Edit this Markdown note natively (⌘E)")
                 .accessibilityIdentifier("macNotes.quickEditButton")
+            }
+
+            if !doc.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(doc.path) {
+                SharedNotesBacklinksTriggerButton(
+                    linkedCount: notesStore.backlinksSnapshot?.linkedCount ?? 0,
+                    unlinkedCount: notesStore.backlinksSnapshot?.unlinkedCount ?? 0,
+                    outgoingCount: notesStore.localLinksSnapshot?.outgoingCount ?? 0,
+                    isLoading: notesStore.isLoadingBacklinks,
+                    isActive: showBacklinksPanel,
+                    isLocked: appState.isLocked,
+                    action: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showBacklinksPanel.toggle()
+                        }
+                    }
+                )
+                .keyboardShortcut("b", modifiers: [.command, .shift])
             }
 
             Button {

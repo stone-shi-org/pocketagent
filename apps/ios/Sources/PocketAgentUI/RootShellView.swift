@@ -4583,6 +4583,16 @@ public struct RootShellView: View {
             guard let resolved = DeepLinkRouter.resolve(rawRoute: rawRoute, context: context, hostID: hostID) else {
                 return
             }
+            if fastPathRouter.isFastPathEnabled,
+               let parsedNote = MacNotesPolicy.parseNotesHashRoute(resolved.hashRoute),
+               parsedNote.isDailyNoteQuery,
+               tryOpenNativeDailyNoteInFastPath(
+                   profile: profile,
+                   requestedVaultID: parsedNote.vaultID,
+                   requestedHostID: parsedNote.hostID ?? hostID
+               ) {
+                return
+            }
             dispatchResolvedRoute(
                 resolved,
                 profile: profile,
@@ -4612,6 +4622,14 @@ public struct RootShellView: View {
                 openVoiceModeOverlay(for: profile, hostID: hostID, triggerWebStart: true)
                 return
             }
+            if action == .openDailyNote,
+               tryOpenNativeDailyNoteInFastPath(
+                   profile: profile,
+                   requestedVaultID: nil,
+                   requestedHostID: hostID
+               ) {
+                return
+            }
             if action == .openAgents,
                fastPathRouter.isFastPathEnabled,
                AppLockPolicy.allowsMissionControlPresentation(isLocked: appLock.isLocked) {
@@ -4627,6 +4645,42 @@ public struct RootShellView: View {
                 notificationTag: notificationTag
             )
         }
+    }
+
+    /// PA-458: Routes `pocketagent://daily-note` (and `#/notes/<id>?date=today`) directly
+    /// into Native Notes when Fast-Path is enabled and a vault is known, instead of forcing WebView.
+    private func tryOpenNativeDailyNoteInFastPath(
+        profile: ServerProfile,
+        requestedVaultID: String?,
+        requestedHostID: String?
+    ) -> Bool {
+        let hints = SharedContainerCoordinator.shared.hintsStore.load(forProfileID: profile.id)
+        let activeVault = nativeNotesStore.activeVault
+        guard let target = NativeDailyNoteRoutingPolicy.resolveNativeTarget(
+            isFastPathEnabled: fastPathRouter.isFastPathEnabled,
+            isLocked: appLock.isLocked,
+            requestedVaultID: requestedVaultID,
+            requestedHostID: requestedHostID,
+            activeVault: activeVault,
+            availableVaults: nativeHomeStore.vaults,
+            hints: hints,
+            isHub: profile.kind == .hub
+        ) else {
+            return false
+        }
+        dismissAllNativeSheets(dismissVoiceMode: true)
+        let vaultSelection = FastPathTargetSelection.notesVault(
+            vaultID: target.vaultID,
+            hostID: target.hostID,
+            name: target.vaultName
+        )
+        let targetStore = sessionTabStore.resolveNotesStore(
+            for: vaultSelection,
+            useTabPool: usesSessionTabPool
+        )
+        targetStore.requestDailyNoteOnAppear(vaultID: target.vaultID, hostID: target.hostID)
+        fastPathRouter.selectNativeTarget(vaultSelection)
+        return true
     }
 
     private func deepLinkContext(for profile: ServerProfile) -> DeepLinkContext {

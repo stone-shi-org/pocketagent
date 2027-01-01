@@ -462,7 +462,7 @@ public enum NativeVaultEvent: Equatable, Sendable {
     case vaultResync(vaultID: String, changedAt: Int64, reason: String)
     case annotationsChanged(vaultID: String, path: String, version: String?, changedAt: Int64)
     case watcherStatus(vaultID: String)
-    case syncStatus(vaultID: String)
+    case syncStatus(vaultID: String, status: NativeVaultSyncStatus?)
     case other(type: String, vaultID: String?)
 }
 
@@ -588,7 +588,8 @@ public struct NativeVaultSSEParser: Sendable {
             return .watcherStatus(vaultID: vaultID)
 
         case "sync_status":
-            return .syncStatus(vaultID: vaultID)
+            let parsedStatus = NativeVaultSyncStatusDTO.decode(from: obj["status"])
+            return .syncStatus(vaultID: vaultID, status: parsedStatus)
 
         default:
             return .other(type: type, vaultID: vaultID.isEmpty ? nil : vaultID)
@@ -2810,7 +2811,13 @@ public extension NativeNotesBrowserStore {
                 onRemoteAnnotationsChanged?(vault.vaultID, vault.hostID, path)
             }
 
-        case .watcherStatus, .syncStatus, .other:
+        case .syncStatus(let eventVaultID, let status):
+            guard eventVaultID.isEmpty || eventVaultID == vault.vaultID else { return }
+            if let status {
+                applyLiveSyncStatus(status, profile: profile)
+            }
+
+        case .watcherStatus, .other:
             break
         }
     }
@@ -2838,6 +2845,12 @@ public extension NativeNotesBrowserStore {
             entries = snapshot.entries
             treeNodes = NativeVaultTreeBuilder.buildTree(from: snapshot.entries)
             aliasesByPath = snapshot.aliasesByPath
+            if !snapshot.indexNotes.isEmpty {
+                vaultIndexNotes = snapshot.indexNotes
+            }
+            if let snapshotSync = snapshot.vault.syncStatus {
+                syncStatus = snapshotSync
+            }
             isOfflineMode = false
             isTreeTruncated = snapshot.truncated
         } catch let err as NativeNotesError where err == .unauthorized {
@@ -3091,6 +3104,11 @@ public extension NativeNotesBrowserStore {
                 NativeNotesTreePathHelper.remapPathOnRename($0, fromPath: fromPath, toPath: toPath)
             }
         }
+        if !recentNotePaths.isEmpty {
+            recentNotePaths = recentNotePaths.compactMap {
+                NativeNotesTreePathHelper.remapPathOnRename($0, fromPath: fromPath, toPath: toPath)
+            }
+        }
         if let notice = remoteUpdateNotice,
            let remapped = NativeNotesTreePathHelper.remapPathOnRename(notice.path, fromPath: fromPath, toPath: toPath),
            remapped != notice.path {
@@ -3114,6 +3132,11 @@ public extension NativeNotesBrowserStore {
         }
         if !navigationBackstack.isEmpty {
             navigationBackstack.removeAll {
+                NativeNotesTreePathHelper.isPathEqualOrDescendant($0, of: deletedPath)
+            }
+        }
+        if !recentNotePaths.isEmpty {
+            recentNotePaths.removeAll {
                 NativeNotesTreePathHelper.isPathEqualOrDescendant($0, of: deletedPath)
             }
         }

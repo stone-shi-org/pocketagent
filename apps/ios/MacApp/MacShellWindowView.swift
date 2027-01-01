@@ -4746,7 +4746,8 @@ public struct MacShellWindowView: View {
             presentNotes(MacNotesOpenRequest(
                 vaultID: parsedNote.vaultID,
                 hostID: parsedNote.hostID,
-                notePath: parsedNote.notePath
+                notePath: parsedNote.notePath,
+                openTodayDailyNote: parsedNote.isDailyNoteQuery
             ))
             return
         }
@@ -4886,17 +4887,27 @@ public struct MacShellWindowView: View {
                 vaultID: resolvedVaultID,
                 hostID: resolvedHostID,
                 name: resolvedVaultName,
-                initialNotePath: request.notePath
+                initialNotePath: request.openTodayDailyNote ? nil : request.notePath
             )
-            tabStore.notesStore(for: vaultTarget.id).bumpOpenNoteRequestNonce()
+            let targetStore = tabStore.notesStore(for: vaultTarget.id)
+            if request.openTodayDailyNote {
+                targetStore.requestDailyNoteOnAppear(vaultID: resolvedVaultID, hostID: resolvedHostID)
+            } else {
+                targetStore.bumpOpenNoteRequestNonce()
+            }
             openPermanentTab(vaultTarget)
         } else {
-            tabStore.fallbackNotesStore.bumpOpenNoteRequestNonce()
+            if request.openTodayDailyNote {
+                tabStore.fallbackNotesStore.requestDailyNoteOnAppear(vaultID: resolvedVaultID, hostID: resolvedHostID)
+            } else {
+                tabStore.fallbackNotesStore.bumpOpenNoteRequestNonce()
+            }
             notesBrowserSheetRequest = MacNotesOpenRequest(
                 vaultID: resolvedVaultID,
                 hostID: resolvedHostID,
                 vaultName: resolvedVaultName,
-                notePath: request.notePath
+                notePath: request.openTodayDailyNote ? nil : request.notePath,
+                openTodayDailyNote: request.openTodayDailyNote
             )
         }
     }

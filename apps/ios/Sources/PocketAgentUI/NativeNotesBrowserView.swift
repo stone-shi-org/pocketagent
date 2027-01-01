@@ -53,6 +53,8 @@ public struct NativeNotesBrowserView: View {
     @State private var showingTrashSheet: Bool = false
     @State private var pendingDeleteNode: NativeVaultTreeNode?
     @State private var undoConflictRetryCount: Int = 0
+    @State private var showingQuickSwitcher: Bool = false
+    @State private var showingGitSyncSheet: Bool = false
 
     public init(
         notesStore: NativeNotesBrowserStore,
@@ -181,6 +183,34 @@ public struct NativeNotesBrowserView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    guard !appLock.isLocked else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    openQuickSwitcher()
+                } label: {
+                    Label("Quick Switcher", systemImage: "magnifyingglass.circle")
+                }
+                .keyboardShortcut("o", modifiers: [.command])
+                .disabled(appLock.isLocked)
+                .accessibilityLabel("Vault Quick Switcher")
+                .accessibilityIdentifier("nativeNotes.toolbarQuickSwitcherButton")
+
+                Button {
+                    guard !appLock.isLocked else { return }
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    openTodayDailyNoteFromUI()
+                } label: {
+                    if notesStore.isOpeningDailyNote {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label("Today", systemImage: "calendar")
+                    }
+                }
+                .keyboardShortcut("j", modifiers: [.command])
+                .disabled(appLock.isLocked || notesStore.isOpeningDailyNote || notesStore.isOfflineMode)
+                .accessibilityLabel("Open Today's Daily Note")
+                .accessibilityIdentifier("nativeNotes.toolbarDailyNoteButton")
+
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                     withAnimation(.easeInOut(duration: 0.18)) {
@@ -384,6 +414,61 @@ public struct NativeNotesBrowserView: View {
                     onClose: { showingTrashSheet = false }
                 )
                 .presentationDetents([.medium, .large])
+            }
+            .sheet(isPresented: Binding(
+                get: { showingQuickSwitcher && !appLock.isLocked },
+                set: { showingQuickSwitcher = appLock.isLocked ? false : $0 }
+            )) {
+                SharedNotesQuickSwitcherSheet(
+                    vaultName: notesStore.activeVault?.name ?? vaultName,
+                    notes: notesStore.effectiveQuickSwitcherNotes,
+                    recentPaths: notesStore.recentNotePaths,
+                    isLoading: notesStore.isLoadingIndexNotes,
+                    isLocked: appLock.isLocked,
+                    onSelectNote: { path in
+                        openFile(path: path)
+                    },
+                    onDismiss: { showingQuickSwitcher = false }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: Binding(
+                get: { showingGitSyncSheet && !appLock.isLocked },
+                set: { showingGitSyncSheet = appLock.isLocked ? false : $0 }
+            )) {
+                SharedNotesGitSyncDetailSheet(
+                    vault: notesStore.activeVault,
+                    syncStatus: notesStore.syncStatus,
+                    conflicts: notesStore.syncConflicts,
+                    isSyncing: notesStore.isSyncingVault,
+                    isUpdatingPause: notesStore.isUpdatingSyncPause,
+                    isLoadingStatus: notesStore.isLoadingSyncStatus,
+                    actionError: notesStore.syncActionError,
+                    isOnline: networkObserver.isOnline && !notesStore.isOfflineMode,
+                    isLocked: appLock.isLocked,
+                    onSyncNow: {
+                        Task {
+                            _ = await notesStore.triggerSyncNow(profile: profile, isOnline: networkObserver.isOnline)
+                        }
+                    },
+                    onTogglePause: {
+                        Task {
+                            _ = await notesStore.toggleSyncPaused(profile: profile, isOnline: networkObserver.isOnline)
+                        }
+                    },
+                    onRefreshStatus: {
+                        Task {
+                            await notesStore.refreshSyncStatus(profile: profile, isOnline: networkObserver.isOnline)
+                        }
+                    },
+                    onOpenFullWebConflicts: {
+                        onOpenFullWebView(FastPathRouteBuilder.notesVaultHash(vaultID: vaultID, hostID: hostID))
+                    },
+                    onDismiss: { showingGitSyncSheet = false }
+                )
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
             }
     }
 
@@ -607,9 +692,11 @@ public struct NativeNotesBrowserView: View {
                 },
                 onShareRouteQR: onShareRouteQR,
                 onTapTag: { tag in
-                    notesStore.searchQuery = "#\(tag)"
                     showingReaderInSinglePane = false
                     setShowTreeSidebar(true, persist: true)
+                    Task {
+                        await notesStore.jumpToTagFilter(tag, profile: profile, isOnline: networkObserver.isOnline)
+                    }
                 },
                 onAskVaultAI: onAskVaultAI
             )
@@ -620,6 +707,123 @@ public struct NativeNotesBrowserView: View {
 
     private var treeSidebarPane: some View {
         VStack(spacing: 0) {
+            // Segmented Files | Tags switcher + Today Daily Note + Quick Switcher
+            HStack(spacing: 6) {
+                SharedNotesSidebarModePicker(
+                    selection: Binding(
+                        get: { notesStore.sidebarMode },
+                        set: { next in
+                            notesStore.setSidebarMode(next)
+                            if next == .tags && notesStore.vaultTags.isEmpty {
+                                Task {
+                                    await notesStore.loadVaultTags(profile: profile, isOnline: networkObserver.isOnline)
+                                }
+                            }
+                        }
+                    ),
+                    tagCount: notesStore.vaultTags.count,
+                    isLocked: appLock.isLocked
+                )
+
+                Button {
+                    guard !appLock.isLocked else { return }
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    openTodayDailyNoteFromUI()
+                } label: {
+                    if notesStore.isOpeningDailyNote {
+                        ProgressView().controlSize(.mini)
+                            .frame(minWidth: 38, minHeight: 38)
+                    } else {
+                        Image(systemName: "calendar")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(PocketTheme.accent)
+                            .frame(minWidth: 38, minHeight: 38)
+                            .background(PocketTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(appLock.isLocked || notesStore.isOpeningDailyNote || notesStore.isOfflineMode)
+                .accessibilityLabel("Today's Daily Note")
+                .accessibilityIdentifier("nativeNotes.sidebarDailyNoteButton")
+
+                Button {
+                    guard !appLock.isLocked else { return }
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    openQuickSwitcher()
+                } label: {
+                    Image(systemName: "sparkle.magnifyingglass")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(PocketTheme.accent)
+                        .frame(minWidth: 38, minHeight: 38)
+                        .background(PocketTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(appLock.isLocked)
+                .accessibilityLabel("Vault Quick Switcher")
+                .accessibilityIdentifier("nativeNotes.sidebarQuickSwitcherButton")
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+
+            // Git Sync status pill (shown for git-backed vaults)
+            if notesStore.activeVault?.isGitRepo == true {
+                SharedNotesGitSyncPill(
+                    vault: notesStore.activeVault,
+                    syncStatus: notesStore.syncStatus,
+                    isSyncing: notesStore.isSyncingVault,
+                    isOnline: networkObserver.isOnline && !notesStore.isOfflineMode,
+                    isLocked: appLock.isLocked,
+                    onTapPill: {
+                        showingGitSyncSheet = true
+                        Task {
+                            await notesStore.refreshSyncStatus(profile: profile, isOnline: networkObserver.isOnline)
+                        }
+                    },
+                    onSyncNow: {
+                        Task {
+                            _ = await notesStore.triggerSyncNow(profile: profile, isOnline: networkObserver.isOnline)
+                        }
+                    }
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
+            }
+
+            if notesStore.sidebarMode == .tags {
+                SharedNotesTagsTreeView(
+                    nodes: notesStore.filteredTagTree,
+                    totalTagCount: notesStore.vaultTags.count,
+                    filterQuery: $notesStore.tagFilterQuery,
+                    sortMode: notesStore.tagSortMode,
+                    selectedTag: notesStore.selectedTagFilter,
+                    matchingPaths: notesStore.selectedTagMatchingPaths,
+                    activeDocumentPath: notesStore.activeDocument?.path,
+                    isLoadingTags: notesStore.isLoadingTags,
+                    isLoadingMatches: notesStore.isLoadingTagMatches,
+                    errorMessage: notesStore.tagsErrorMessage,
+                    isLocked: appLock.isLocked,
+                    onToggleSortMode: {
+                        notesStore.setTagSortMode(notesStore.tagSortMode == .count ? .name : .count)
+                    },
+                    onSelectTag: { tag in
+                        Task {
+                            await notesStore.selectTagFilter(tag, profile: profile, isOnline: networkObserver.isOnline)
+                        }
+                    },
+                    onClearTag: {
+                        notesStore.clearTagFilter()
+                    },
+                    onOpenNotePath: openFile(path:),
+                    onRefresh: {
+                        let locked = await MainActor.run { appLock.isLocked }
+                        guard !locked else { return }
+                        let online = await MainActor.run { networkObserver.isOnline }
+                        await notesStore.loadVaultTags(profile: profile, isOnline: online)
+                    }
+                )
+            } else {
             // Instant search field
             SharedNotesSearchField(
                 query: $notesStore.searchQuery,
@@ -627,7 +831,6 @@ public struct NativeNotesBrowserView: View {
                 isSearchingOnline: notesStore.isSearchingOnline
             )
             .padding(.horizontal, 12)
-            .padding(.top, 10)
             .padding(.bottom, 8)
 
             // Filter pills (All / Starred / Pinned), CRUD actions (+ Note, + Folder, Trash) & Live SSE dot
@@ -856,8 +1059,33 @@ public struct NativeNotesBrowserView: View {
                     }
                 )
             }
+            }
         }
         .background(PocketTheme.elevated)
+    }
+
+    private func openQuickSwitcher() {
+        guard !appLock.isLocked else { return }
+        showingQuickSwitcher = true
+        Task {
+            await notesStore.loadVaultIndexNotes(profile: profile, isOnline: networkObserver.isOnline)
+        }
+    }
+
+    private func openTodayDailyNoteFromUI() {
+        guard !appLock.isLocked else { return }
+        Task {
+            if let opened = await notesStore.openTodayDailyNote(
+                profile: profile,
+                isOnline: networkObserver.isOnline,
+                treePreferences: treePreferences
+            ) {
+                expandAncestors(of: opened.path, persist: true)
+                lastObservedActiveDocPath = opened.path
+                showingReaderInSinglePane = true
+                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+            }
+        }
     }
 
     private func openFile(path: String) {
@@ -922,10 +1150,13 @@ public struct NativeNotesBrowserView: View {
             ? (initialScrollState?.activeNotePath ?? initialNotePath)
             : initialNotePath
 
+        let pendingDaily = notesStore.consumePendingDailyNote(vaultID: vaultID, hostID: hostID)
+
         let alreadyLoadedSameVault = isManagedByTabPool
             && notesStore.activeVault?.vaultID == vaultID
             && notesStore.activeVault?.hostID == hostID
             && !notesStore.entries.isEmpty
+            && !pendingDaily
             && lastLoadedOpenNoteNonce == notesStore.openNoteRequestNonce
             && (explicitTargetNotePath == nil || notesStore.activeDocument?.path == explicitTargetNotePath)
         wireVaultSSECallbacks()
@@ -946,7 +1177,7 @@ public struct NativeNotesBrowserView: View {
             vaultID: vaultID,
             vaultName: vaultName,
             hostID: hostID,
-            initialNotePath: explicitTargetNotePath,
+            initialNotePath: pendingDaily ? nil : explicitTargetNotePath,
             isOnline: networkObserver.isOnline
         )
         guard !appLock.isLocked else {
@@ -955,6 +1186,23 @@ public struct NativeNotesBrowserView: View {
         }
         if scenePhase == .active && networkObserver.isOnline {
             notesStore.startVaultEvents(profile: profile, isOnline: true)
+        }
+        if notesStore.activeVault?.isGitRepo == true && networkObserver.isOnline {
+            Task {
+                await notesStore.refreshSyncStatus(profile: profile, isOnline: true)
+            }
+        }
+        if pendingDaily {
+            if let opened = await notesStore.openTodayDailyNote(
+                profile: profile,
+                isOnline: networkObserver.isOnline,
+                treePreferences: treePreferences
+            ) {
+                expandAncestors(of: opened.path, persist: true)
+                lastObservedActiveDocPath = opened.path
+                showingReaderInSinglePane = true
+            }
+            return
         }
 
         let resolution = NativeNotesInitialNoteResolver.resolve(
@@ -1116,6 +1364,8 @@ public struct NativeNotesBrowserView: View {
         showingTrashSheet = false
         pendingDeleteNode = nil
         undoConflictRetryCount = 0
+        showingQuickSwitcher = false
+        showingGitSyncSheet = false
     }
 
     private var emptyVaultState: some View {

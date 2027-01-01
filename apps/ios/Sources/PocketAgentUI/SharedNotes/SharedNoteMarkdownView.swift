@@ -20,6 +20,7 @@ public struct SharedNoteMarkdownView: View {
     public let inFlightCheckboxLines: Set<Int>
     public let isInteractiveCheckboxesEnabled: Bool
     public let isLocked: Bool
+    public let highlightedLine: Int?
     public let onToggleCheckbox: ((Int) -> Void)?
     public let onTapWikilink: ((String) -> Void)?
     public let onTapTag: ((String) -> Void)?
@@ -33,6 +34,7 @@ public struct SharedNoteMarkdownView: View {
         inFlightCheckboxLines: Set<Int> = [],
         isInteractiveCheckboxesEnabled: Bool = true,
         isLocked: Bool = false,
+        highlightedLine: Int? = nil,
         onToggleCheckbox: ((Int) -> Void)? = nil,
         onTapWikilink: ((String) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil
@@ -41,6 +43,7 @@ public struct SharedNoteMarkdownView: View {
         self.inFlightCheckboxLines = inFlightCheckboxLines
         self.isInteractiveCheckboxesEnabled = isInteractiveCheckboxesEnabled
         self.isLocked = isLocked
+        self.highlightedLine = highlightedLine
         self.onToggleCheckbox = onToggleCheckbox
         self.onTapWikilink = onTapWikilink
         self.onTapTag = onTapTag
@@ -48,9 +51,20 @@ public struct SharedNoteMarkdownView: View {
 
     public var body: some View {
         let parsed = NativeNoteMarkdownParser.parse(markdown)
+        let highlightedBlockIndex = highlightedLine.flatMap { parsed.blockIndex(forLine: $0) }
         VStack(alignment: .leading, spacing: 11) {
             ForEach(Array(parsed.blocks.enumerated()), id: \.offset) { idx, block in
+                let isHighlighted = highlightedBlockIndex == idx
                 renderBlock(block, blockIndex: idx)
+                    .padding(.vertical, isHighlighted ? 4 : 0)
+                    .padding(.horizontal, isHighlighted ? 6 : 0)
+                    .background(
+                        isHighlighted
+                            ? NotesPlatformColor.accent.opacity(0.11)
+                            : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .id("note-block-\(idx)")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

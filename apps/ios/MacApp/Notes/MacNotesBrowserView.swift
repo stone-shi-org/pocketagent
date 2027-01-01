@@ -57,6 +57,8 @@ public struct MacNotesBrowserView: View {
     @State private var showingTrashSheet: Bool = false
     @State private var pendingDeleteNode: NativeVaultTreeNode?
     @State private var undoConflictRetryCount: Int = 0
+    @State private var showingQuickSwitcher: Bool = false
+    @State private var showingGitSyncPopover: Bool = false
 
     public init(
         appState: MacAppState,
@@ -203,8 +205,10 @@ public struct MacNotesBrowserView: View {
                         onOpenInNewWindow: onOpenInNewWindow,
                         onShareRouteQR: onShareRouteQR,
                         onTapTag: { tag in
-                            notesStore.searchQuery = "#\(tag)"
                             setShowTreeSidebar(true, persist: true)
+                            Task { @MainActor in
+                                await notesStore.jumpToTagFilter(tag, profile: profile, isOnline: isOnline)
+                            }
                         },
                         onAskVaultAI: onAskVaultAI,
                         onStartFlashcardStudy: onStartFlashcardStudy.map { handler in
@@ -377,6 +381,22 @@ public struct MacNotesBrowserView: View {
                     onClose: { showingTrashSheet = false }
                 )
             }
+            .sheet(isPresented: Binding(
+                get: { showingQuickSwitcher && !appState.isLocked },
+                set: { showingQuickSwitcher = appState.isLocked ? false : $0 }
+            )) {
+                SharedNotesQuickSwitcherSheet(
+                    vaultName: notesStore.activeVault?.name ?? vaultName,
+                    notes: notesStore.effectiveQuickSwitcherNotes,
+                    recentPaths: notesStore.recentNotePaths,
+                    isLoading: notesStore.isLoadingIndexNotes,
+                    isLocked: appState.isLocked,
+                    onSelectNote: { path in
+                        openFile(path: path)
+                    },
+                    onDismiss: { showingQuickSwitcher = false }
+                )
+            }
     }
 
     private func attachBrowserAlerts<Content: View>(to content: Content) -> some View {
@@ -537,6 +557,8 @@ public struct MacNotesBrowserView: View {
         showingTrashSheet = false
         pendingDeleteNode = nil
         undoConflictRetryCount = 0
+        showingQuickSwitcher = false
+        showingGitSyncPopover = false
         if !isPresentedAsSheet {
             bridgeController.clearNotesBrowserSurfaceActions()
         }
@@ -582,16 +604,65 @@ public struct MacNotesBrowserView: View {
                 }
             }
 
-            if notesStore.activeVault?.isGitRepo == true,
-               let branch = notesStore.activeVault?.gitBranch,
-               !branch.isEmpty {
-                Label(branch, systemImage: "arrow.triangle.branch")
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            if notesStore.activeVault?.isGitRepo == true {
+                SharedNotesGitSyncPill(
+                    vault: notesStore.activeVault,
+                    syncStatus: notesStore.syncStatus,
+                    isSyncing: notesStore.isSyncingVault,
+                    isOnline: isOnline && !notesStore.isOfflineMode,
+                    isLocked: appState.isLocked,
+                    onTapPill: {
+                        showingGitSyncPopover = true
+                        Task { @MainActor in
+                            await notesStore.refreshSyncStatus(profile: profile, isOnline: isOnline)
+                        }
+                    },
+                    onSyncNow: {
+                        Task { @MainActor in
+                            _ = await notesStore.triggerSyncNow(profile: profile, isOnline: isOnline)
+                        }
+                    }
+                )
+                .popover(
+                    isPresented: Binding(
+                        get: { showingGitSyncPopover && !appState.isLocked },
+                        set: { showingGitSyncPopover = appState.isLocked ? false : $0 }
+                    ),
+                    arrowEdge: .bottom
+                ) {
+                    macGitSyncDetailPopover
+                }
             }
 
             Spacer(minLength: 4)
+
+            Button {
+                openQuickSwitcher()
+            } label: {
+                Label("Switch", systemImage: "magnifyingglass.circle")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(appState.isLocked)
+            .help("Open Vault Quick Switcher (⌘O)")
+            .accessibilityIdentifier("macNotes.toolbarQuickSwitcherButton")
+
+            Button {
+                openTodayDailyNoteFromUI()
+            } label: {
+                if notesStore.isOpeningDailyNote {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Label("Today", systemImage: "calendar")
+                        .font(.caption.weight(.medium))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(appState.isLocked || notesStore.isOpeningDailyNote || notesStore.isOfflineMode)
+            .help("Open or create Today's Daily Note (⌘J)")
+            .accessibilityIdentifier("macNotes.toolbarDailyNoteButton")
 
             Button {
                 guard !appState.isLocked else { return }
@@ -732,12 +803,127 @@ public struct MacNotesBrowserView: View {
 
     private var treeSidebarPane: some View {
         VStack(spacing: 0) {
+            // Segmented Files | Tags switcher + Today Daily Note (⌘J) + Quick Switcher (⌘O)
+            HStack(spacing: 6) {
+                SharedNotesSidebarModePicker(
+                    selection: Binding(
+                        get: { notesStore.sidebarMode },
+                        set: { next in
+                            notesStore.setSidebarMode(next)
+                            if next == .tags && notesStore.vaultTags.isEmpty {
+                                Task { @MainActor in
+                                    await notesStore.loadVaultTags(profile: profile, isOnline: isOnline)
+                                }
+                            }
+                        }
+                    ),
+                    tagCount: notesStore.vaultTags.count,
+                    isLocked: appState.isLocked
+                )
+
+                Button {
+                    openTodayDailyNoteFromUI()
+                } label: {
+                    if notesStore.isOpeningDailyNote {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "calendar")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .keyboardShortcut("j", modifiers: [.command])
+                .disabled(appState.isLocked || notesStore.isOpeningDailyNote || notesStore.isOfflineMode)
+                .help("Open or create Today's Daily Note (⌘J)")
+                .accessibilityLabel("Today's Daily Note")
+                .accessibilityIdentifier("macNotes.sidebarDailyNoteButton")
+
+                Button {
+                    openQuickSwitcher()
+                } label: {
+                    Image(systemName: "sparkle.magnifyingglass")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .keyboardShortcut("o", modifiers: [.command])
+                .disabled(appState.isLocked)
+                .help("Vault Quick Switcher (⌘O)")
+                .accessibilityLabel("Vault Quick Switcher")
+                .accessibilityIdentifier("macNotes.sidebarQuickSwitcherButton")
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+
+            if !isPresentedAsSheet && notesStore.activeVault?.isGitRepo == true {
+                SharedNotesGitSyncPill(
+                    vault: notesStore.activeVault,
+                    syncStatus: notesStore.syncStatus,
+                    isSyncing: notesStore.isSyncingVault,
+                    isOnline: isOnline && !notesStore.isOfflineMode,
+                    isLocked: appState.isLocked,
+                    onTapPill: {
+                        showingGitSyncPopover = true
+                        Task { @MainActor in
+                            await notesStore.refreshSyncStatus(profile: profile, isOnline: isOnline)
+                        }
+                    },
+                    onSyncNow: {
+                        Task { @MainActor in
+                            _ = await notesStore.triggerSyncNow(profile: profile, isOnline: isOnline)
+                        }
+                    }
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
+                .popover(
+                    isPresented: Binding(
+                        get: { showingGitSyncPopover && !appState.isLocked },
+                        set: { showingGitSyncPopover = appState.isLocked ? false : $0 }
+                    ),
+                    arrowEdge: .bottom
+                ) {
+                    macGitSyncDetailPopover
+                }
+            }
+
+            if notesStore.sidebarMode == .tags {
+                SharedNotesTagsTreeView(
+                    nodes: notesStore.filteredTagTree,
+                    totalTagCount: notesStore.vaultTags.count,
+                    filterQuery: $notesStore.tagFilterQuery,
+                    sortMode: notesStore.tagSortMode,
+                    selectedTag: notesStore.selectedTagFilter,
+                    matchingPaths: notesStore.selectedTagMatchingPaths,
+                    activeDocumentPath: notesStore.activeDocument?.path,
+                    isLoadingTags: notesStore.isLoadingTags,
+                    isLoadingMatches: notesStore.isLoadingTagMatches,
+                    errorMessage: notesStore.tagsErrorMessage,
+                    isLocked: appState.isLocked,
+                    onToggleSortMode: {
+                        notesStore.setTagSortMode(notesStore.tagSortMode == .count ? .name : .count)
+                    },
+                    onSelectTag: { tag in
+                        Task { @MainActor in
+                            await notesStore.selectTagFilter(tag, profile: profile, isOnline: isOnline)
+                        }
+                    },
+                    onClearTag: {
+                        notesStore.clearTagFilter()
+                    },
+                    onOpenNotePath: openFile(path:)
+                )
+            } else {
             SharedNotesSearchField(
                 query: $notesStore.searchQuery,
                 placeholder: "Search vault notes…",
                 isSearchingOnline: notesStore.isSearchingOnline
             )
-            .padding(10)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
 
             SharedNotesBrowserActionBar(
                 selectedFilter: notesStore.treeFilter,
@@ -897,8 +1083,69 @@ public struct MacNotesBrowserView: View {
                     }
                 )
             }
+            }
         }
         .background(Color(nsColor: .controlBackgroundColor))
+    }
+
+    private var macGitSyncDetailPopover: some View {
+        SharedNotesGitSyncDetailSheet(
+            vault: notesStore.activeVault,
+            syncStatus: notesStore.syncStatus,
+            conflicts: notesStore.syncConflicts,
+            isSyncing: notesStore.isSyncingVault,
+            isUpdatingPause: notesStore.isUpdatingSyncPause,
+            isLoadingStatus: notesStore.isLoadingSyncStatus,
+            actionError: notesStore.syncActionError,
+            isOnline: isOnline && !notesStore.isOfflineMode,
+            isLocked: appState.isLocked,
+            onSyncNow: {
+                Task { @MainActor in
+                    _ = await notesStore.triggerSyncNow(profile: profile, isOnline: isOnline)
+                }
+            },
+            onTogglePause: {
+                Task { @MainActor in
+                    _ = await notesStore.toggleSyncPaused(profile: profile, isOnline: isOnline)
+                }
+            },
+            onRefreshStatus: {
+                Task { @MainActor in
+                    await notesStore.refreshSyncStatus(profile: profile, isOnline: isOnline)
+                }
+            },
+            onOpenFullWebConflicts: {
+                let vaultRoute = MacNotesPolicy.resolveHandoffWebRoute(
+                    vaultID: vaultID,
+                    hostID: hostID,
+                    notePath: nil
+                )
+                onOpenFullWebView(vaultRoute)
+            },
+            onDismiss: { showingGitSyncPopover = false }
+        )
+    }
+
+    private func openQuickSwitcher() {
+        guard !appState.isLocked else { return }
+        showingQuickSwitcher = true
+        Task { @MainActor in
+            await notesStore.loadVaultIndexNotes(profile: profile, isOnline: isOnline)
+        }
+    }
+
+    private func openTodayDailyNoteFromUI() {
+        guard !appState.isLocked else { return }
+        Task { @MainActor in
+            if let opened = await notesStore.openTodayDailyNote(
+                profile: profile,
+                isOnline: isOnline,
+                treePreferences: appState.notesTreePreferences
+            ) {
+                expandAncestors(of: opened.path, persist: true)
+                lastObservedActiveDocPath = opened.path
+            }
+        }
     }
 
     private func openFile(path: String) {
@@ -973,10 +1220,13 @@ public struct MacNotesBrowserView: View {
             ? (initialScrollState?.activeNotePath ?? initialNotePath)
             : initialNotePath
 
+        let pendingDaily = notesStore.consumePendingDailyNote(vaultID: vaultID, hostID: hostID)
+
         let alreadyLoadedSameVault = isManagedByTabPool
             && notesStore.activeVault?.vaultID == vaultID
             && notesStore.activeVault?.hostID == hostID
             && !notesStore.entries.isEmpty
+            && !pendingDaily
             && lastLoadedOpenNoteNonce == notesStore.openNoteRequestNonce
             && (explicitTargetNotePath == nil || notesStore.activeDocument?.path == explicitTargetNotePath)
         wireVaultSSECallbacks()
@@ -997,7 +1247,7 @@ public struct MacNotesBrowserView: View {
             vaultID: vaultID,
             vaultName: vaultName,
             hostID: hostID,
-            initialNotePath: explicitTargetNotePath,
+            initialNotePath: pendingDaily ? nil : explicitTargetNotePath,
             isOnline: isOnline
         )
         guard !appState.isLocked else {
@@ -1006,6 +1256,22 @@ public struct MacNotesBrowserView: View {
         }
         if isOnline {
             notesStore.startVaultEvents(profile: profile, isOnline: true)
+        }
+        if notesStore.activeVault?.isGitRepo == true && isOnline {
+            Task { @MainActor in
+                await notesStore.refreshSyncStatus(profile: profile, isOnline: true)
+            }
+        }
+        if pendingDaily {
+            if let opened = await notesStore.openTodayDailyNote(
+                profile: profile,
+                isOnline: isOnline,
+                treePreferences: appState.notesTreePreferences
+            ) {
+                expandAncestors(of: opened.path, persist: true)
+                lastObservedActiveDocPath = opened.path
+            }
+            return
         }
 
         let resolution = NativeNotesInitialNoteResolver.resolve(
