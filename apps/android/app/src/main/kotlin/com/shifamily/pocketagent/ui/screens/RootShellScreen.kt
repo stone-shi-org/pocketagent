@@ -140,6 +140,7 @@ import com.shifamily.pocketagent.core.PdfAnnotationStoreRegistry
 import com.shifamily.pocketagent.core.PdfAnnotatorCancelReason
 import com.shifamily.pocketagent.core.PdfAnnotatorResultPayload
 import com.shifamily.pocketagent.core.NativeChatStore
+import com.shifamily.pocketagent.core.NativeDailyNoteRoutingPolicy
 import com.shifamily.pocketagent.core.NativeDeviceApprovalClient
 import com.shifamily.pocketagent.core.NativeDeviceApprovalStore
 import com.shifamily.pocketagent.core.NativeDocWorkspacesClient
@@ -1333,6 +1334,53 @@ fun RootShellScreen(
         return true
     }
 
+    fun tryOpenNativeDailyNoteInFastPath(
+        requestedVaultId: String? = null,
+        requestedHostId: String? = null,
+    ): Boolean {
+        val profile = latestActiveProfile ?: return false
+        val isHub = chromeStore.dock.nav.isHub || profile.kind == ServerKind.HUB
+        val ctx = lastRouteStore.contextFor(profile)
+        val availableVaults = nativeHomeStore.currentState.vaults.ifEmpty {
+            NativeVaultTreeBuilder.syntheticFleetVaults(offlineNotesCoordinator.uiState.value.cachedNotes)
+        }
+        val target = NativeDailyNoteRoutingPolicy.resolveNativeTarget(
+            isFastPathEnabled = fastPathRouter.currentState.isFastPathEnabled,
+            isLocked = appLockManager.isLocked,
+            requestedVaultId = requestedVaultId,
+            requestedHostId = requestedHostId,
+            activeVault = nativeNotesStore.currentState.activeVault,
+            availableVaults = availableVaults,
+            defaultVaultIdHint = ctx.defaultVaultId,
+            defaultHostIdHint = ctx.defaultHostId,
+            isHub = isHub,
+        ) ?: return false
+
+        showingSwitcher = false
+        showingDiagnostics = false
+        showingShortcutHud = false
+        showingCommandPalette = false
+        showingOfflineReader = false
+        activeFlashcardStudyRequest = null
+        showingQuickCapture = false
+        showingAttentionInbox = false
+        showingMacroEditor = false
+        activeRouteHandoffPayload = null
+        showingOnDeviceSummary = false
+        inAppSheetUrl = null
+
+        nativeChatStore.closeActiveTarget()
+        nativeNotesStore.requestDailyNoteOnAppear(vaultId = target.vaultId, hostId = target.hostId)
+        fastPathRouter.selectNativeTarget(
+            FastPathTargetSelection.NotesVault(
+                vaultId = target.vaultId,
+                hostId = target.hostId,
+                name = target.vaultName,
+            ),
+        )
+        return true
+    }
+
     fun tryOpenNativeAgentsTabInFastPath(hostId: String? = null): Boolean {
         if (!fastPathRouter.currentState.isFastPathEnabled ||
             !AppLockPolicy.allowsMissionControlPresentation(isLocked = appLockManager.isLocked)
@@ -1724,6 +1772,26 @@ fun RootShellScreen(
                     tryOpenNativeAgentsTabInFastPath(hostId = link.hostId)
                 ) {
                     return
+                }
+                if (link is PocketAgentDeepLink.RunQuickAction &&
+                    link.action == QuickAction.OPEN_DAILY_NOTE &&
+                    tryOpenNativeDailyNoteInFastPath(
+                        requestedVaultId = link.vaultId,
+                        requestedHostId = link.hostId,
+                    )
+                ) {
+                    return
+                }
+                if (link is PocketAgentDeepLink.OpenRoute) {
+                    val dailyTarget = NativeDailyNoteRoutingPolicy.parseDailyNoteHashRoute(link.rawRoute)
+                    if (dailyTarget != null &&
+                        tryOpenNativeDailyNoteInFastPath(
+                            requestedVaultId = dailyTarget.first,
+                            requestedHostId = dailyTarget.second ?: link.hostId,
+                        )
+                    ) {
+                        return
+                    }
                 }
                 val profile = latestActiveProfile ?: return
                 val ctx = lastRouteStore.contextFor(profile)

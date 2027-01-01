@@ -249,6 +249,7 @@ data class NativeNoteVault(
     val pinned: Boolean = false,
     val isGitRepo: Boolean = false,
     val gitBranch: String? = null,
+    val syncStatus: NativeVaultSyncStatus? = null,
     val isOfflineFallback: Boolean = false,
 ) {
     val id: String = "${hostId ?: "local"}:$vaultId"
@@ -555,6 +556,7 @@ data class NativeVaultTreeSnapshot(
     val vault: NativeNoteVault,
     val entries: List<NativeVaultTreeEntry>,
     val aliasesByPath: Map<String, List<String>> = emptyMap(),
+    val indexNotes: List<NativeVaultIndexNote> = emptyList(),
     val truncated: Boolean = false,
     val isOfflineFallback: Boolean = false,
 )
@@ -1003,7 +1005,26 @@ sealed class NativeNoteMarkdownBlock {
 data class ParsedNativeMarkdownDocument(
     val frontmatter: NativeNoteFrontmatter,
     val blocks: List<NativeNoteMarkdownBlock>,
-)
+    /** 1-based inclusive line range for each block in [blocks] (empty if constructed directly). */
+    val blockLineRanges: List<IntRange> = emptyList(),
+) {
+    /** Returns the block index in [blocks] covering 1-based [line] (or the nearest preceding block). */
+    fun blockIndexForLine(line: Int): Int? {
+        if (line < 1 || blocks.isEmpty()) return null
+        if (blockLineRanges.size != blocks.size) return null
+        val exact = blockLineRanges.indexOfFirst { line in it }
+        if (exact >= 0) return exact
+        var nearestBefore: Int? = null
+        for ((idx, range) in blockLineRanges.withIndex()) {
+            if (range.first <= line) {
+                nearestBefore = idx
+            } else {
+                break
+            }
+        }
+        return nearestBefore ?: 0
+    }
+}
 
 object NativeNoteMarkdownParser {
     private data class FenceHeader(val char: Char, val length: Int, val language: String?)
@@ -1154,13 +1175,23 @@ object NativeNoteMarkdownParser {
             if (parseObsidianInline) parseInlineSegments(text) else listOf(NativeMarkdownInlineSegment.Text(text))
 
         val blocks = ArrayList<NativeNoteMarkdownBlock>()
+        val blockLineRanges = ArrayList<IntRange>()
         val paragraphBuffer = ArrayList<String>()
+        var paragraphStartLine = 1
+        var paragraphEndLine = 1
+
+        fun addBlock(block: NativeNoteMarkdownBlock, startLine: Int, endLine: Int) {
+            val safeStart = maxOf(1, startLine)
+            val safeEnd = maxOf(safeStart, endLine)
+            blocks.add(block)
+            blockLineRanges.add(safeStart..safeEnd)
+        }
 
         fun flushParagraph() {
             if (paragraphBuffer.isEmpty()) return
             val joined = paragraphBuffer.joinToString("\n").trim()
             if (joined.isNotEmpty()) {
-                blocks.add(NativeNoteMarkdownBlock.Paragraph(inline(joined)))
+                addBlock(NativeNoteMarkdownBlock.Paragraph(inline(joined)), paragraphStartLine, paragraphEndLine)
             }
             paragraphBuffer.clear()
         }
@@ -1169,11 +1200,13 @@ object NativeNoteMarkdownParser {
         while (idx < lines.size) {
             val rawLine = lines[idx]
             val trimmed = rawLine.trim()
+            val currentLine = idx + 1
 
             // 1. Fenced code block (``` or ~~~)
             val fence = openingCodeFence(trimmed)
             if (fence != null) {
                 flushParagraph()
+                val startLine = currentLine
                 val codeLines = ArrayList<String>()
                 idx += 1
                 while (idx < lines.size) {
@@ -1185,7 +1218,11 @@ object NativeNoteMarkdownParser {
                     codeLines.add(candidate)
                     idx += 1
                 }
-                blocks.add(NativeNoteMarkdownBlock.CodeBlock(fence.language, codeLines.joinToString("\n")))
+                addBlock(
+                    NativeNoteMarkdownBlock.CodeBlock(fence.language, codeLines.joinToString("\n")),
+                    startLine,
+                    maxOf(startLine, idx),
+                )
                 continue
             }
 
@@ -1199,7 +1236,7 @@ object NativeNoteMarkdownParser {
             // 3. Horizontal rule
             if (isHorizontalRule(trimmed)) {
                 flushParagraph()
-                blocks.add(NativeNoteMarkdownBlock.Divider)
+                addBlock(NativeNoteMarkdownBlock.Divider, currentLine, currentLine)
                 idx += 1
                 continue
             }
@@ -1208,12 +1245,14 @@ object NativeNoteMarkdownParser {
             val heading = parseHeading(trimmed)
             if (heading != null) {
                 flushParagraph()
-                blocks.add(
+                addBlock(
                     NativeNoteMarkdownBlock.Heading(
                         level = heading.first,
                         text = heading.second,
                         anchorSlug = NativeWikilinkResolver.headingSlug(heading.second),
                     ),
+                    currentLine,
+                    currentLine,
                 )
                 idx += 1
                 continue
@@ -1226,6 +1265,7 @@ object NativeNoteMarkdownParser {
                     val headerCells = splitTableRow(rawLine)
                     if (headerCells.isNotEmpty() && headerCells.size == alignments.size) {
                         flushParagraph()
+                        val startLine = currentLine
                         val parsedHeaders = headerCells.map { inline(it) }
                         val parsedRows = ArrayList<List<List<NativeMarkdownInlineSegment>>>()
                         idx += 2
@@ -1241,7 +1281,11 @@ object NativeNoteMarkdownParser {
                             parsedRows.add(normalizedCells)
                             idx += 1
                         }
-                        blocks.add(NativeNoteMarkdownBlock.Table(parsedHeaders, alignments, parsedRows))
+                        addBlock(
+                            NativeNoteMarkdownBlock.Table(parsedHeaders, alignments, parsedRows),
+                            startLine,
+                            maxOf(startLine, idx),
+                        )
                         continue
                     }
                 }
@@ -1251,6 +1295,7 @@ object NativeNoteMarkdownParser {
             val calloutHeader = parseCalloutHeader(trimmed)
             if (calloutHeader != null) {
                 flushParagraph()
+                val startLine = currentLine
                 val bodyLines = ArrayList<String>()
                 idx += 1
                 while (idx < lines.size) {
@@ -1264,7 +1309,7 @@ object NativeNoteMarkdownParser {
                         break
                     }
                 }
-                blocks.add(
+                addBlock(
                     NativeNoteMarkdownBlock.Callout(
                         kind = calloutHeader.kind,
                         title = calloutHeader.title,
@@ -1272,6 +1317,8 @@ object NativeNoteMarkdownParser {
                         initiallyCollapsed = calloutHeader.initiallyCollapsed,
                         bodyLines = bodyLines,
                     ),
+                    startLine,
+                    maxOf(startLine, idx),
                 )
                 continue
             }
@@ -1279,6 +1326,7 @@ object NativeNoteMarkdownParser {
             // 7. Blockquote
             if (trimmed.startsWith(">")) {
                 flushParagraph()
+                val startLine = currentLine
                 val quoteLines = ArrayList<String>()
                 while (idx < lines.size) {
                     val qt = lines[idx].trim()
@@ -1291,16 +1339,16 @@ object NativeNoteMarkdownParser {
                 }
                 val joined = quoteLines.joinToString("\n").trim()
                 if (joined.isNotEmpty()) {
-                    blocks.add(NativeNoteMarkdownBlock.Blockquote(inline(joined)))
+                    addBlock(NativeNoteMarkdownBlock.Blockquote(inline(joined)), startLine, maxOf(startLine, idx))
                 }
                 continue
             }
 
             // 8. Checklist item — exact 1-based line number
-            val task = parseChecklistLine(rawLine, lineNumber = idx + 1)
+            val task = parseChecklistLine(rawLine, lineNumber = currentLine)
             if (task != null) {
                 flushParagraph()
-                blocks.add(
+                addBlock(
                     NativeNoteMarkdownBlock.ChecklistItem(
                         line = task.line,
                         statusChar = task.statusChar,
@@ -1308,6 +1356,8 @@ object NativeNoteMarkdownParser {
                         segments = inline(task.text),
                         indentLevel = task.indentLevel,
                     ),
+                    currentLine,
+                    currentLine,
                 )
                 idx += 1
                 continue
@@ -1317,7 +1367,11 @@ object NativeNoteMarkdownParser {
             val bullet = parseBulletLine(rawLine)
             if (bullet != null) {
                 flushParagraph()
-                blocks.add(NativeNoteMarkdownBlock.BulletItem(inline(bullet.first), bullet.second))
+                addBlock(
+                    NativeNoteMarkdownBlock.BulletItem(inline(bullet.first), bullet.second),
+                    currentLine,
+                    currentLine,
+                )
                 idx += 1
                 continue
             }
@@ -1326,24 +1380,34 @@ object NativeNoteMarkdownParser {
             val numbered = parseNumberedLine(rawLine)
             if (numbered != null) {
                 flushParagraph()
-                blocks.add(
+                addBlock(
                     NativeNoteMarkdownBlock.NumberedItem(
                         number = numbered.first,
                         segments = inline(numbered.second),
                         indentLevel = numbered.third,
                     ),
+                    currentLine,
+                    currentLine,
                 )
                 idx += 1
                 continue
             }
 
             // 11. Paragraph
+            if (paragraphBuffer.isEmpty()) {
+                paragraphStartLine = currentLine
+            }
+            paragraphEndLine = currentLine
             paragraphBuffer.add(rawLine)
             idx += 1
         }
 
         flushParagraph()
-        return ParsedNativeMarkdownDocument(frontmatter = frontmatter, blocks = blocks)
+        return ParsedNativeMarkdownDocument(
+            frontmatter = frontmatter,
+            blocks = blocks,
+            blockLineRanges = blockLineRanges,
+        )
     }
 
     /**
@@ -2014,6 +2078,97 @@ interface NativeNotesService {
     ) {
         delay(60_000L)
     }
+
+    // ---- PA-458: Backlinks, Local Links, Tags Tree, Index Notes, Daily Note & Git Sync ----
+
+    suspend fun fetchBacklinks(
+        profile: ServerProfile,
+        vaultId: String,
+        notePath: String,
+        includeUnlinked: Boolean = true,
+        hostId: String? = null,
+    ): NativeNoteBacklinksSnapshot = NativeNoteBacklinksSnapshot(
+        vaultId = vaultId,
+        targetPath = notePath,
+        targetTitle = NativeNotesPathPolicy.displayTitle(notePath),
+        linkedCount = 0,
+        linkedFileCount = 0,
+        unlinkedCount = 0,
+        unlinkedFileCount = 0,
+        linked = emptyList(),
+        unlinked = emptyList(),
+    )
+
+    suspend fun fetchLocalLinks(
+        profile: ServerProfile,
+        vaultId: String,
+        notePath: String,
+        hostId: String? = null,
+    ): NativeNoteLocalLinksSnapshot = NativeNoteLocalLinksSnapshot(
+        vaultId = vaultId,
+        targetPath = notePath,
+        targetTitle = NativeNotesPathPolicy.displayTitle(notePath),
+        incoming = emptyList(),
+        outgoing = emptyList(),
+    )
+
+    suspend fun fetchVaultTags(
+        profile: ServerProfile,
+        vaultId: String,
+        filterTag: String? = null,
+        hostId: String? = null,
+    ): NativeVaultTagsSnapshot = NativeVaultTagsSnapshot(
+        vaultId = vaultId,
+        tags = emptyList(),
+        filteredTag = filterTag,
+        matchingPaths = emptyList(),
+    )
+
+    suspend fun fetchVaultIndexNotes(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String? = null,
+    ): List<NativeVaultIndexNote> = emptyList()
+
+    suspend fun openPeriodicNote(
+        profile: ServerProfile,
+        vaultId: String,
+        kind: NativePeriodicNoteKind = NativePeriodicNoteKind.DAILY,
+        date: String,
+        createIfMissing: Boolean = true,
+        timeZone: String? = TimeZone.getDefault().id,
+        timezoneOffsetMinutes: Int? = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000,
+        hostId: String? = null,
+    ): NativePeriodicNoteResult = throw NativeNotesError.ServerError(501, "Periodic notes not implemented.")
+
+    suspend fun fetchVaultSyncStatus(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String? = null,
+    ): NativeVaultSyncStatus = throw NativeNotesError.ServerError(501, "Git sync not implemented.")
+
+    suspend fun triggerVaultSyncNow(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String? = null,
+    ): NativeVaultSyncStatus = throw NativeNotesError.ServerError(501, "Git sync trigger not implemented.")
+
+    suspend fun setVaultSyncPaused(
+        profile: ServerProfile,
+        vaultId: String,
+        paused: Boolean,
+        hostId: String? = null,
+    ): NativeNoteVault = throw NativeNotesError.ServerError(501, "Git sync pause toggle not implemented.")
+
+    suspend fun fetchVaultSyncConflicts(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String? = null,
+    ): NativeVaultSyncConflictsSnapshot = NativeVaultSyncConflictsSnapshot(
+        vaultId = vaultId,
+        conflict = null,
+        files = emptyList(),
+    )
 }
 
 @Serializable
@@ -2137,6 +2292,7 @@ private data class NativeVaultInfoDto(
     val pinned: Boolean? = null,
     val isGitRepo: Boolean? = null,
     val gitBranch: String? = null,
+    val syncStatus: NativeVaultSyncStatusDto? = null,
 )
 
 @Serializable
@@ -2165,7 +2321,11 @@ private data class NativeVaultTreeDto(
 @Serializable
 private data class NativeIndexNoteItemDto(
     val path: String,
+    val title: String? = null,
     val aliases: List<String>? = null,
+    val tags: List<String>? = null,
+    val isMarkdown: Boolean? = null,
+    val mtimeMs: Double? = null,
 )
 
 @Serializable
@@ -2256,6 +2416,7 @@ class NativeNotesClient(
                 pinned = dto.pinned ?: false,
                 isGitRepo = dto.isGitRepo ?: false,
                 gitBranch = dto.gitBranch,
+                syncStatus = dto.syncStatus?.toDomain(),
             )
         }
     }
@@ -2287,8 +2448,9 @@ class NativeNotesClient(
             )
         }
 
-        // Best-effort alias index fetch for Obsidian frontmatter alias wikilink resolution.
+        // Best-effort alias & Quick Switcher index fetch (`GET .../index/notes`).
         val aliasesByPath = LinkedHashMap<String, List<String>>()
+        val indexNotes = ArrayList<NativeVaultIndexNote>()
         val idxReq = NativeNotesRequestBuilder.vaultIndexNotesRequest(profile.urlString, hostId, vaultId, cookie)
         if (idxReq != null) {
             try {
@@ -2297,10 +2459,23 @@ class NativeNotesClient(
                     val idxDecoded = json.decodeFromString<NativeIndexNotesDto>(idxResp.body.toString(Charsets.UTF_8))
                     for (item in idxDecoded.notes) {
                         val safePath = NativeNotesPathPolicy.normalizeSafeVaultPath(item.path) ?: continue
-                        val aliases = item.aliases?.filter { it.isNotBlank() }
-                        if (!aliases.isNullOrEmpty()) {
+                        val aliases = item.aliases?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+                        if (aliases.isNotEmpty()) {
                             aliasesByPath[safePath] = aliases
                         }
+                        val cleanTitle = item.title?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: NativeNotesPathPolicy.displayTitle(safePath)
+                        val cleanTags = item.tags.orEmpty().mapNotNull(NativeTagTreeBuilder::normalizeTag)
+                        indexNotes.add(
+                            NativeVaultIndexNote(
+                                path = safePath,
+                                title = cleanTitle,
+                                aliases = aliases,
+                                tags = cleanTags,
+                                isMarkdown = item.isMarkdown ?: NativeNotesPathPolicy.isMarkdownPath(safePath),
+                                mtimeMs = item.mtimeMs ?: 0.0,
+                            ),
+                        )
                     }
                 }
             } catch (ce: CancellationException) {
@@ -2317,11 +2492,13 @@ class NativeNotesClient(
             pinned = decoded.vault.pinned ?: false,
             isGitRepo = decoded.vault.isGitRepo ?: false,
             gitBranch = decoded.vault.gitBranch,
+            syncStatus = decoded.vault.syncStatus?.toDomain(),
         )
         return NativeVaultTreeSnapshot(
             vault = vault,
             entries = entries,
             aliasesByPath = aliasesByPath,
+            indexNotes = indexNotes,
             truncated = decoded.truncated ?: false,
             isOfflineFallback = false,
         )
@@ -2984,6 +3161,338 @@ class NativeNotesClient(
         }
     }
 
+    // ---- PA-458: Backlinks, Local Links, Tags Tree, Index Notes, Daily Note & Git Sync ----
+
+    override suspend fun fetchBacklinks(
+        profile: ServerProfile,
+        vaultId: String,
+        notePath: String,
+        includeUnlinked: Boolean,
+        hostId: String?,
+    ): NativeNoteBacklinksSnapshot {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(notePath)
+            ?: throw NativeNotesError.ForbiddenPath(notePath)
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesPKMRequestBuilder.backlinksRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            notePath = cleanPath,
+            includeUnlinked = includeUnlinked,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ForbiddenPath(notePath)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeBacklinksResponseDto>(resp.body, "Could not decode backlinks response.")
+        val linked = dto.linked.orEmpty().mapNotNull { group ->
+            val safeSource = NativeNotesPathPolicy.normalizeSafeVaultPath(group.sourcePath) ?: return@mapNotNull null
+            val matches = group.matches.orEmpty().mapIndexed { idx, m ->
+                val start = maxOf(0, m.matchStart ?: 0)
+                NativeNoteBacklinkMatch(
+                    line = maxOf(1, m.line ?: 1),
+                    context = m.context.orEmpty(),
+                    matchStart = start,
+                    matchEnd = maxOf(start, m.matchEnd ?: start),
+                    rawText = m.rawText.orEmpty(),
+                    syntax = NativeNoteBacklinkSyntax.fromWire(m.syntax),
+                    isEmbed = m.isEmbed ?: false,
+                    heading = m.heading,
+                    blockRef = m.blockRef,
+                    displayText = m.displayText,
+                    occurrenceIndex = idx,
+                )
+            }
+            NativeNoteBacklinkFileGroup(
+                sourcePath = safeSource,
+                sourceTitle = group.sourceTitle?.takeIf { it.isNotBlank() }
+                    ?: NativeNotesPathPolicy.displayTitle(safeSource),
+                sourceVersion = group.sourceVersion.orEmpty(),
+                matches = matches,
+            )
+        }
+        val unlinked = dto.unlinked.orEmpty().mapNotNull { group ->
+            val safeSource = NativeNotesPathPolicy.normalizeSafeVaultPath(group.sourcePath) ?: return@mapNotNull null
+            val matches = group.matches.orEmpty().mapIndexed { idx, m ->
+                val start = maxOf(0, m.matchStart ?: 0)
+                NativeNoteUnlinkedMentionMatch(
+                    line = maxOf(1, m.line ?: 1),
+                    context = m.context.orEmpty(),
+                    matchStart = start,
+                    matchEnd = maxOf(start, m.matchEnd ?: start),
+                    matchedText = m.matchedText.orEmpty(),
+                    matchedTerm = m.matchedTerm.orEmpty(),
+                    occurrenceIndex = idx,
+                )
+            }
+            NativeNoteUnlinkedMentionFileGroup(
+                sourcePath = safeSource,
+                sourceTitle = group.sourceTitle?.takeIf { it.isNotBlank() }
+                    ?: NativeNotesPathPolicy.displayTitle(safeSource),
+                sourceVersion = group.sourceVersion.orEmpty(),
+                matches = matches,
+            )
+        }
+        return NativeNoteBacklinksSnapshot(
+            vaultId = dto.vaultId ?: vaultId,
+            targetPath = dto.targetPath ?: cleanPath,
+            targetTitle = dto.targetTitle ?: NativeNotesPathPolicy.displayTitle(cleanPath),
+            aliases = dto.aliases.orEmpty(),
+            linkedCount = maxOf(0, dto.linkedCount ?: linked.sumOf { it.matches.size }),
+            linkedFileCount = maxOf(0, dto.linkedFileCount ?: linked.size),
+            unlinkedCount = maxOf(0, dto.unlinkedCount ?: unlinked.sumOf { it.matches.size }),
+            unlinkedFileCount = maxOf(0, dto.unlinkedFileCount ?: unlinked.size),
+            linked = linked,
+            unlinked = unlinked,
+        )
+    }
+
+    override suspend fun fetchLocalLinks(
+        profile: ServerProfile,
+        vaultId: String,
+        notePath: String,
+        hostId: String?,
+    ): NativeNoteLocalLinksSnapshot {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(notePath)
+            ?: throw NativeNotesError.ForbiddenPath(notePath)
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesPKMRequestBuilder.localLinksRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            notePath = cleanPath,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ForbiddenPath(notePath)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeLocalLinksResponseDto>(resp.body, "Could not decode local links response.")
+        val incoming = dto.incoming.orEmpty().mapNotNull { n ->
+            val safe = NativeNotesPathPolicy.normalizeSafeVaultPath(n.path) ?: return@mapNotNull null
+            NativeNoteLocalLinkNode(
+                path = safe,
+                title = n.title?.takeIf { it.isNotBlank() } ?: NativeNotesPathPolicy.displayTitle(safe),
+                count = maxOf(1, n.count ?: 1),
+            )
+        }
+        val outgoing = dto.outgoing.orEmpty().mapNotNull { n ->
+            val safe = NativeNotesPathPolicy.normalizeSafeVaultPath(n.path) ?: return@mapNotNull null
+            NativeNoteLocalLinkNode(
+                path = safe,
+                title = n.title?.takeIf { it.isNotBlank() } ?: NativeNotesPathPolicy.displayTitle(safe),
+                count = maxOf(1, n.count ?: 1),
+            )
+        }
+        return NativeNoteLocalLinksSnapshot(
+            vaultId = dto.vaultId ?: vaultId,
+            targetPath = dto.targetPath ?: cleanPath,
+            targetTitle = dto.targetTitle ?: NativeNotesPathPolicy.displayTitle(cleanPath),
+            incoming = incoming,
+            outgoing = outgoing,
+        )
+    }
+
+    override suspend fun fetchVaultTags(
+        profile: ServerProfile,
+        vaultId: String,
+        filterTag: String?,
+        hostId: String?,
+    ): NativeVaultTagsSnapshot {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesPKMRequestBuilder.tagsRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            filterTag = filterTag,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeVaultTagsResponseDto>(resp.body, "Could not decode vault tags response.")
+        val tags = dto.tags.orEmpty().mapNotNull { item ->
+            val clean = NativeTagTreeBuilder.normalizeTag(item.tag) ?: return@mapNotNull null
+            NativeVaultTagItem(
+                tag = clean,
+                count = maxOf(0, item.count ?: 0),
+                directCount = maxOf(0, item.directCount ?: 0),
+                occurrenceCount = maxOf(0, item.occurrenceCount ?: 0),
+            )
+        }
+        val matchingPaths = dto.matchingPaths.orEmpty().mapNotNull(NativeNotesPathPolicy::normalizeSafeVaultPath)
+        return NativeVaultTagsSnapshot(
+            vaultId = dto.vaultId ?: vaultId,
+            tags = tags,
+            filteredTag = dto.filteredTag?.let(NativeTagTreeBuilder::normalizeTag),
+            matchingPaths = matchingPaths,
+        )
+    }
+
+    override suspend fun fetchVaultIndexNotes(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+    ): List<NativeVaultIndexNote> {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesPKMRequestBuilder.indexNotesRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeIndexNotesDto>(resp.body, "Could not decode vault index notes.")
+        return dto.notes.mapNotNull { item ->
+            val safePath = NativeNotesPathPolicy.normalizeSafeVaultPath(item.path) ?: return@mapNotNull null
+            val cleanTitle = item.title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: NativeNotesPathPolicy.displayTitle(safePath)
+            val cleanAliases = item.aliases.orEmpty().map { it.trim() }.filter { it.isNotEmpty() }
+            val cleanTags = item.tags.orEmpty().mapNotNull(NativeTagTreeBuilder::normalizeTag)
+            NativeVaultIndexNote(
+                path = safePath,
+                title = cleanTitle,
+                aliases = cleanAliases,
+                tags = cleanTags,
+                isMarkdown = item.isMarkdown ?: NativeNotesPathPolicy.isMarkdownPath(safePath),
+                mtimeMs = item.mtimeMs ?: 0.0,
+            )
+        }
+    }
+
+    override suspend fun openPeriodicNote(
+        profile: ServerProfile,
+        vaultId: String,
+        kind: NativePeriodicNoteKind,
+        date: String,
+        createIfMissing: Boolean,
+        timeZone: String?,
+        timezoneOffsetMinutes: Int?,
+        hostId: String?,
+    ): NativePeriodicNoteResult {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesPKMRequestBuilder.openPeriodicNoteRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            kind = kind,
+            date = date,
+            createIfMissing = createIfMissing,
+            timeZone = timeZone,
+            timezoneOffsetMinutes = timezoneOffsetMinutes,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativePeriodicNoteResponseDto>(resp.body, "Could not decode periodic note response.")
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(dto.path)
+            ?: throw NativeNotesError.ForbiddenPath(dto.path)
+        return NativePeriodicNoteResult(
+            kind = NativePeriodicNoteKind.fromWire(dto.kind ?: kind.wire),
+            date = dto.date ?: date,
+            path = cleanPath,
+            exists = dto.exists ?: true,
+            created = dto.created ?: false,
+            createdFromTemplate = dto.createdFromTemplate ?: false,
+            version = dto.version,
+        )
+    }
+
+    override suspend fun fetchVaultSyncStatus(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+    ): NativeVaultSyncStatus {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesPKMRequestBuilder.syncStatusRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeVaultSyncStatusDto>(resp.body, "Could not decode git sync status.")
+        return dto.toDomain()
+    }
+
+    override suspend fun triggerVaultSyncNow(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+    ): NativeVaultSyncStatus {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesPKMRequestBuilder.triggerSyncRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeTriggerSyncResponseDto>(resp.body, "Could not decode git sync trigger response.")
+        return dto.syncStatus.toDomain()
+    }
+
+    override suspend fun setVaultSyncPaused(
+        profile: ServerProfile,
+        vaultId: String,
+        paused: Boolean,
+        hostId: String?,
+    ): NativeNoteVault {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesPKMRequestBuilder.updateSyncPausedRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            syncPaused = paused,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeVaultInfoDto>(resp.body, "Could not decode updated vault info.")
+        return NativeNoteVault(
+            vaultId = dto.id,
+            name = dto.name,
+            hostId = hostId,
+            inboxDir = dto.inboxDir ?: "inbox",
+            pinned = dto.pinned ?: false,
+            isGitRepo = dto.isGitRepo ?: false,
+            gitBranch = dto.gitBranch,
+            syncStatus = dto.syncStatus?.toDomain(),
+            isOfflineFallback = false,
+        )
+    }
+
+    override suspend fun fetchVaultSyncConflicts(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+    ): NativeVaultSyncConflictsSnapshot {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesPKMRequestBuilder.syncConflictsRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeVaultSyncConflictsResponseDto>(resp.body, "Could not decode git sync conflicts.")
+        val files = dto.files.orEmpty().mapNotNull { f ->
+            val safePath = NativeNotesPathPolicy.normalizeSafeVaultPath(f.path) ?: return@mapNotNull null
+            NativeVaultSyncConflictFileDetail(
+                path = safePath,
+                localStatus = NativeVaultSyncConflictFileStatus.fromWire(f.localStatus),
+                remoteStatus = NativeVaultSyncConflictFileStatus.fromWire(f.remoteStatus),
+                isBinary = f.isBinary ?: false,
+                truncated = f.truncated ?: false,
+            )
+        }
+        return NativeVaultSyncConflictsSnapshot(
+            vaultId = dto.vaultId ?: vaultId,
+            conflict = dto.conflict?.toDomain(),
+            files = files,
+        )
+    }
+
     private fun authContext(profile: ServerProfile): Pair<OriginGuard, String> {
         val origin = profile.origin ?: throw NativeNotesError.NotConfigured
         val guard = OriginGuard.fromUrlString(profile.urlString) ?: throw NativeNotesError.NotConfigured
@@ -3086,6 +3595,33 @@ data class NativeNotesUiState(
     val sseState: NativeVaultSSEState = NativeVaultSSEState.Disconnected,
     val remoteUpdateNotice: NativeRemoteNoteUpdateNotice? = null,
     val isLoadingRemoteCompare: Boolean = false,
+    // PA-458: Backlinks, Tags Tree, Quick Switcher, Daily Note & Git Sync (all strictly memory-only)
+    val sidebarMode: NativeNotesSidebarMode = NativeNotesSidebarMode.FILES,
+    val backlinksSnapshot: NativeNoteBacklinksSnapshot? = null,
+    val localLinksSnapshot: NativeNoteLocalLinksSnapshot? = null,
+    val isLoadingBacklinks: Boolean = false,
+    val backlinksErrorMessage: String? = null,
+    val activeScrollTargetLine: Int? = null,
+    val scrollTargetNonce: Long = 0L,
+    val vaultTags: List<NativeVaultTagItem> = emptyList(),
+    val tagFilterQuery: String = "",
+    val tagSortMode: NativeTagSortMode = NativeTagSortMode.COUNT,
+    val selectedTagFilter: String? = null,
+    val selectedTagMatchingPaths: List<String> = emptyList(),
+    val isLoadingTags: Boolean = false,
+    val isLoadingTagMatches: Boolean = false,
+    val tagsErrorMessage: String? = null,
+    val vaultIndexNotes: List<NativeVaultIndexNote> = emptyList(),
+    val isLoadingIndexNotes: Boolean = false,
+    val recentNotePaths: List<String> = emptyList(),
+    val isOpeningDailyNote: Boolean = false,
+    val syncStatus: NativeVaultSyncStatus? = null,
+    val syncConflicts: NativeVaultSyncConflictsSnapshot? = null,
+    val isLoadingSyncStatus: Boolean = false,
+    val isSyncingVault: Boolean = false,
+    val isUpdatingSyncPause: Boolean = false,
+    val isLoadingSyncConflicts: Boolean = false,
+    val syncActionError: String? = null,
 ) {
     val starredCount: Int
         get() = if (isLocked) 0 else entries.count { !it.isDir && it.starred }
@@ -3095,6 +3631,19 @@ data class NativeNotesUiState(
 
     val filteredTreeNodes: List<NativeVaultTreeNode>
         get() = if (isLocked) emptyList() else NativeVaultTreeBuilder.filteredNodes(entries, treeNodes, treeFilter)
+
+    val builtTagTree: List<NativeTagTreeNode>
+        get() = if (isLocked) emptyList() else NativeTagTreeBuilder.buildTree(vaultTags, tagSortMode)
+
+    val filteredTagTree: List<NativeTagTreeNode>
+        get() = if (isLocked) emptyList() else NativeTagTreeBuilder.filterTree(builtTagTree, tagFilterQuery)
+
+    val effectiveQuickSwitcherNotes: List<NativeVaultIndexNote>
+        get() = when {
+            isLocked -> emptyList()
+            vaultIndexNotes.isNotEmpty() -> vaultIndexNotes
+            else -> NativeNotesFuzzyMatcher.syntheticIndexNotes(entries, aliasesByPath)
+        }
     /** Instant local filtering over vault tree entries + aliases (zero network wait). */
     val localFilteredResults: List<NativeNoteSearchResult>
         get() {
@@ -3203,6 +3752,7 @@ class NativeNotesBrowserStore(
     private var sseGeneration: Long = 0L
     private var sseJob: Job? = null
     private var sseTreeRefreshJob: Job? = null
+    private var pendingDailyNoteVaultKey: String? = null
 
     fun clearAll() = synchronized(lock) {
         stopVaultEventsLocked()
@@ -3210,6 +3760,7 @@ class NativeNotesBrowserStore(
         noteLoadToken += 1
         searchJob?.cancel()
         searchJob = null
+        pendingDailyNoteVaultKey = null
         val cur = _state.value
         _state.value = NativeNotesUiState(
             isLocked = cur.isLocked,
@@ -3224,6 +3775,7 @@ class NativeNotesBrowserStore(
             noteLoadToken += 1
             searchJob?.cancel()
             searchJob = null
+            pendingDailyNoteVaultKey = null
             _state.value = NativeNotesUiState(
                 isLocked = true,
                 isAuthenticated = _state.value.isAuthenticated,
@@ -3240,6 +3792,7 @@ class NativeNotesBrowserStore(
             noteLoadToken += 1
             searchJob?.cancel()
             searchJob = null
+            pendingDailyNoteVaultKey = null
             _state.value = NativeNotesUiState(
                 isLocked = _state.value.isLocked,
                 isAuthenticated = false,
@@ -3383,6 +3936,21 @@ class NativeNotesBrowserStore(
                 trashEntries = if (sameVault) cur.trashEntries else emptyList(),
                 trashErrorMessage = if (sameVault) cur.trashErrorMessage else null,
                 remoteUpdateNotice = if (sameVault) cur.remoteUpdateNotice else null,
+                sidebarMode = if (sameVault) cur.sidebarMode else NativeNotesSidebarMode.FILES,
+                backlinksSnapshot = if (sameVault) cur.backlinksSnapshot else null,
+                localLinksSnapshot = if (sameVault) cur.localLinksSnapshot else null,
+                backlinksErrorMessage = if (sameVault) cur.backlinksErrorMessage else null,
+                activeScrollTargetLine = if (sameVault) cur.activeScrollTargetLine else null,
+                vaultTags = if (sameVault) cur.vaultTags else emptyList(),
+                tagFilterQuery = if (sameVault) cur.tagFilterQuery else "",
+                selectedTagFilter = if (sameVault) cur.selectedTagFilter else null,
+                selectedTagMatchingPaths = if (sameVault) cur.selectedTagMatchingPaths else emptyList(),
+                tagsErrorMessage = if (sameVault) cur.tagsErrorMessage else null,
+                vaultIndexNotes = if (sameVault) cur.vaultIndexNotes else emptyList(),
+                recentNotePaths = if (sameVault) cur.recentNotePaths else emptyList(),
+                syncStatus = if (sameVault) cur.syncStatus else null,
+                syncConflicts = if (sameVault) cur.syncConflicts else null,
+                syncActionError = if (sameVault) cur.syncActionError else null,
                 isLoadingTree = true,
                 errorMessage = null,
                 conflictBannerMessage = null,
@@ -3410,6 +3978,13 @@ class NativeNotesBrowserStore(
                     entries = snapshot.entries,
                     treeNodes = tree,
                     aliasesByPath = snapshot.aliasesByPath,
+                    vaultIndexNotes = if (snapshot.indexNotes.isNotEmpty()) {
+                        snapshot.indexNotes
+                    } else {
+                        NativeNotesFuzzyMatcher.syntheticIndexNotes(snapshot.entries, snapshot.aliasesByPath)
+                    },
+                    syncStatus = snapshot.vault.syncStatus ?: if (!snapshot.vault.isGitRepo) null else cur.syncStatus,
+                    syncConflicts = if (!snapshot.vault.isGitRepo) null else cur.syncConflicts,
                     isOfflineMode = false,
                     isTreeTruncated = snapshot.truncated,
                     isLoadingTree = false,
@@ -3499,6 +4074,10 @@ class NativeNotesBrowserStore(
                 errorMessage = null,
                 conflictBannerMessage = null,
                 activeHeadingAnchor = headingAnchor?.let { NativeWikilinkResolver.headingSlug(it) },
+                activeScrollTargetLine = null,
+                backlinksSnapshot = null,
+                localLinksSnapshot = null,
+                backlinksErrorMessage = null,
             )
             Triple(stateGeneration, token, activeVault)
         }
@@ -3511,6 +4090,7 @@ class NativeNotesBrowserStore(
                 if (cur.isLocked || stateGeneration != startGen || noteLoadToken != myToken) return
                 _state.value = cur.copy(
                     activeDocument = makeDocument(cachedFallback),
+                    recentNotePaths = updatedRecentPaths(cur.recentNotePaths, cleanPath),
                     isOfflineMode = !isOnline || cur.isOfflineMode,
                     isLoadingNote = isOnline,
                 )
@@ -3548,6 +4128,7 @@ class NativeNotesBrowserStore(
                 if (cur.isLocked || stateGeneration != startGen || noteLoadToken != myToken) return
                 _state.value = cur.copy(
                     activeDocument = doc,
+                    recentNotePaths = updatedRecentPaths(cur.recentNotePaths, doc.path),
                     isOfflineMode = false,
                     isLoadingNote = false,
                 )
@@ -5052,8 +5633,13 @@ class NativeNotesBrowserStore(
                 }
             }
 
+            is NativeVaultEvent.SyncStatus -> {
+                if ((event.vaultId.isEmpty() || event.vaultId == vault.vaultId) && event.status != null) {
+                    applyLiveSyncStatus(event.status, profile = profile, coroutineScope = coroutineScope)
+                }
+            }
+
             is NativeVaultEvent.WatcherStatus,
-            is NativeVaultEvent.SyncStatus,
             is NativeVaultEvent.Other,
             -> Unit
         }
@@ -5087,6 +5673,8 @@ class NativeNotesBrowserStore(
                     entries = snapshot.entries,
                     treeNodes = tree,
                     aliasesByPath = snapshot.aliasesByPath,
+                    vaultIndexNotes = if (snapshot.indexNotes.isNotEmpty()) snapshot.indexNotes else cur.vaultIndexNotes,
+                    syncStatus = snapshot.vault.syncStatus ?: cur.syncStatus,
                     isOfflineMode = false,
                     isTreeTruncated = snapshot.truncated,
                 )
@@ -5414,6 +6002,9 @@ class NativeNotesBrowserStore(
         val remappedBackstack = cur.navigationBackstack.mapNotNull {
             NativeNotesTreePathHelper.remapPathOnRename(it, fromPath, toPath)
         }
+        val remappedRecents = cur.recentNotePaths.mapNotNull {
+            NativeNotesTreePathHelper.remapPathOnRename(it, fromPath, toPath)
+        }
         val remappedNotice = cur.remoteUpdateNotice?.let { notice ->
             val nextPath = NativeNotesTreePathHelper.remapPathOnRename(notice.path, fromPath, toPath)
             if (nextPath != null && nextPath != notice.path) notice.copy(path = nextPath) else notice
@@ -5421,6 +6012,7 @@ class NativeNotesBrowserStore(
         _state.value = cur.copy(
             activeDocument = remappedDoc,
             navigationBackstack = remappedBackstack,
+            recentNotePaths = remappedRecents,
             remoteUpdateNotice = remappedNotice,
         )
     }
@@ -5434,10 +6026,14 @@ class NativeNotesBrowserStore(
         val nextBackstack = cur.navigationBackstack.filterNot {
             NativeNotesTreePathHelper.isPathEqualOrDescendant(it, deletedPath)
         }
+        val nextRecents = cur.recentNotePaths.filterNot {
+            NativeNotesTreePathHelper.isPathEqualOrDescendant(it, deletedPath)
+        }
         _state.value = cur.copy(
             activeDocument = nextDoc,
             remoteUpdateNotice = nextNotice,
             navigationBackstack = nextBackstack,
+            recentNotePaths = nextRecents,
         )
     }
 
@@ -5447,11 +6043,788 @@ class NativeNotesBrowserStore(
         noteLoadToken += 1
         searchJob?.cancel()
         searchJob = null
+        pendingDailyNoteVaultKey = null
         _state.value = NativeNotesUiState(
             isLocked = _state.value.isLocked,
             isAuthenticated = authenticated,
             errorMessage = errorMessage,
         )
+    }
+
+    // ---- PA-458: Backlinks, Tags Tree, Quick Switcher, Daily Note & Git Sync Store Methods ----
+
+    fun setSidebarMode(mode: NativeNotesSidebarMode) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        _state.value = cur.copy(sidebarMode = mode)
+    }
+
+    fun setTagSortMode(mode: NativeTagSortMode) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        _state.value = cur.copy(tagSortMode = mode)
+    }
+
+    fun updateTagFilterQuery(query: String) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        _state.value = cur.copy(tagFilterQuery = query)
+    }
+
+    fun clearTagFilter() = synchronized(lock) {
+        _state.value = _state.value.copy(
+            selectedTagFilter = null,
+            selectedTagMatchingPaths = emptyList(),
+            isLoadingTagMatches = false,
+            tagsErrorMessage = null,
+        )
+    }
+
+    suspend fun loadVaultTags(profile: ServerProfile?, isOnline: Boolean = true) {
+        val (resolvedProfile, vault, startGen, selectedTag) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                !isOnline ||
+                cur.isOfflineMode ||
+                profile == null ||
+                cur.activeVault == null
+            ) {
+                return
+            }
+            _state.value = cur.copy(isLoadingTags = true, tagsErrorMessage = null)
+            Quadruple(profile, cur.activeVault, stateGeneration, cur.selectedTagFilter)
+        }
+        try {
+            val snap = service.fetchVaultTags(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                filterTag = selectedTag,
+                hostId = vault.hostId,
+            )
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId
+                ) {
+                    return
+                }
+                _state.value = cur.copy(
+                    vaultTags = snap.tags,
+                    selectedTagMatchingPaths = if (cur.selectedTagFilter != null) snap.matchingPaths else cur.selectedTagMatchingPaths,
+                    isLoadingTags = false,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(isLoadingTags = false, tagsErrorMessage = err.userMessage)
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(isLoadingTags = false, tagsErrorMessage = err.message ?: "Could not load tags.")
+                }
+            }
+        }
+    }
+
+    suspend fun selectTagFilter(rawTag: String?, profile: ServerProfile?, isOnline: Boolean = true) {
+        val cleanTag = rawTag?.let(NativeTagTreeBuilder::normalizeTag)
+        if (cleanTag == null) {
+            clearTagFilter()
+            return
+        }
+        val (resolvedProfile, vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked) return
+            val localMatches = localTagMatchingPathsLocked(cur, cleanTag)
+            val canFetch = AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) &&
+                cur.isAuthenticated &&
+                isOnline &&
+                !cur.isOfflineMode &&
+                profile != null &&
+                cur.activeVault != null
+            _state.value = cur.copy(
+                selectedTagFilter = cleanTag,
+                selectedTagMatchingPaths = localMatches,
+                isLoadingTagMatches = canFetch,
+                tagsErrorMessage = null,
+            )
+            if (!canFetch) return
+            Triple(profile, cur.activeVault, stateGeneration)
+        }
+        try {
+            val snap = service.fetchVaultTags(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                filterTag = cleanTag,
+                hostId = vault.hostId,
+            )
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId ||
+                    cur.selectedTagFilter != cleanTag
+                ) {
+                    return
+                }
+                _state.value = cur.copy(
+                    vaultTags = if (snap.tags.isNotEmpty() || cur.vaultTags.isEmpty()) snap.tags else cur.vaultTags,
+                    selectedTagMatchingPaths = snap.matchingPaths,
+                    isLoadingTagMatches = false,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(isLoadingTagMatches = false, tagsErrorMessage = err.userMessage)
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(isLoadingTagMatches = false, tagsErrorMessage = err.message ?: "Could not filter tag.")
+                }
+            }
+        }
+    }
+
+    suspend fun jumpToTagFilter(rawTag: String, profile: ServerProfile?, isOnline: Boolean = true) {
+        val clean = NativeTagTreeBuilder.normalizeTag(rawTag) ?: return
+        setSidebarMode(NativeNotesSidebarMode.TAGS)
+        selectTagFilter(clean, profile = profile, isOnline = isOnline)
+    }
+
+    suspend fun loadBacklinksAndLinks(
+        profile: ServerProfile?,
+        notePath: String,
+        isOnline: Boolean = true,
+    ) {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(notePath)
+        val (resolvedProfile, vault, startGen, safePath) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                !isOnline ||
+                cur.isOfflineMode ||
+                profile == null ||
+                cur.activeVault == null ||
+                cleanPath == null ||
+                !NativeNotesPathPolicy.isMarkdownPath(cleanPath)
+            ) {
+                _state.value = cur.copy(
+                    backlinksSnapshot = null,
+                    localLinksSnapshot = null,
+                    isLoadingBacklinks = false,
+                    backlinksErrorMessage = null,
+                )
+                return
+            }
+            _state.value = cur.copy(isLoadingBacklinks = true, backlinksErrorMessage = null)
+            Quadruple(profile, cur.activeVault, stateGeneration, cleanPath)
+        }
+
+        try {
+            val bl = service.fetchBacklinks(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                notePath = safePath,
+                includeUnlinked = true,
+                hostId = vault.hostId,
+            )
+            val ll = try {
+                service.fetchLocalLinks(
+                    profile = resolvedProfile,
+                    vaultId = vault.vaultId,
+                    notePath = safePath,
+                    hostId = vault.hostId,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
+            }
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId ||
+                    cur.activeDocument?.path != safePath
+                ) {
+                    return
+                }
+                _state.value = cur.copy(
+                    backlinksSnapshot = bl,
+                    localLinksSnapshot = ll,
+                    isLoadingBacklinks = false,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(isLoadingBacklinks = false, backlinksErrorMessage = err.userMessage)
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(
+                        isLoadingBacklinks = false,
+                        backlinksErrorMessage = err.message ?: "Could not load backlinks.",
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun openNoteAtLine(
+        profile: ServerProfile?,
+        path: String,
+        line: Int?,
+        pushHistory: Boolean = true,
+        isOnline: Boolean = true,
+    ) {
+        val targetLine = line?.takeIf { it >= 1 }
+        val sameDoc = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked) return
+            cur.activeDocument?.path == path
+        }
+        if (sameDoc && targetLine != null) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked) {
+                    _state.value = cur.copy(
+                        activeScrollTargetLine = targetLine,
+                        scrollTargetNonce = cur.scrollTargetNonce + 1L,
+                    )
+                }
+            }
+            return
+        }
+        openNote(profile = profile, path = path, headingAnchor = null, pushHistory = pushHistory, isOnline = isOnline)
+        if (targetLine != null) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && cur.activeDocument?.path == path) {
+                    _state.value = cur.copy(
+                        activeScrollTargetLine = targetLine,
+                        scrollTargetNonce = cur.scrollTargetNonce + 1L,
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearScrollTargetLine() = synchronized(lock) {
+        _state.value = _state.value.copy(activeScrollTargetLine = null)
+    }
+
+    suspend fun loadVaultIndexNotes(profile: ServerProfile?, isOnline: Boolean = true) {
+        val (resolvedProfile, vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked) return
+            if (!isOnline || cur.isOfflineMode) {
+                if (cur.vaultIndexNotes.isEmpty()) {
+                    _state.value = cur.copy(
+                        vaultIndexNotes = NativeNotesFuzzyMatcher.syntheticIndexNotes(cur.entries, cur.aliasesByPath),
+                    )
+                }
+                return
+            }
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.activeVault == null
+            ) {
+                return
+            }
+            _state.value = cur.copy(isLoadingIndexNotes = true)
+            Triple(profile, cur.activeVault, stateGeneration)
+        }
+        try {
+            val notes = service.fetchVaultIndexNotes(resolvedProfile, vault.vaultId, vault.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId
+                ) {
+                    return
+                }
+                val nextAliases = LinkedHashMap<String, List<String>>()
+                for (n in notes) {
+                    if (n.aliases.isNotEmpty()) nextAliases[n.path] = n.aliases
+                }
+                _state.value = cur.copy(
+                    vaultIndexNotes = notes,
+                    aliasesByPath = if (nextAliases.isNotEmpty()) nextAliases else cur.aliasesByPath,
+                    isLoadingIndexNotes = false,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(
+                            isLoadingIndexNotes = false,
+                            vaultIndexNotes = cur.vaultIndexNotes.ifEmpty {
+                                NativeNotesFuzzyMatcher.syntheticIndexNotes(cur.entries, cur.aliasesByPath)
+                            },
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(
+                        isLoadingIndexNotes = false,
+                        vaultIndexNotes = cur.vaultIndexNotes.ifEmpty {
+                            NativeNotesFuzzyMatcher.syntheticIndexNotes(cur.entries, cur.aliasesByPath)
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    fun requestDailyNoteOnAppear(vaultId: String, hostId: String?) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        pendingDailyNoteVaultKey = "${hostId ?: "local"}:$vaultId"
+        _state.value = cur.copy(openNoteRequestNonce = cur.openNoteRequestNonce + 1L)
+    }
+
+    fun consumePendingDailyNote(vaultId: String, hostId: String?): Boolean = synchronized(lock) {
+        val key = "${hostId ?: "local"}:$vaultId"
+        if (pendingDailyNoteVaultKey != key) return@synchronized false
+        pendingDailyNoteVaultKey = null
+        true
+    }
+
+    suspend fun openTodayDailyNote(
+        profile: ServerProfile?,
+        epochMs: Long = clockMs(),
+        timeZone: TimeZone = TimeZone.getDefault(),
+        isOnline: Boolean = true,
+        treePreferences: NativeNotesTreePreferences? = null,
+    ): NativePeriodicNoteResult? {
+        val (resolvedProfile, vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked)) {
+                _state.value = cur.copy(errorMessage = NativeNotesError.AppLocked.userMessage)
+                return null
+            }
+            if (!cur.isAuthenticated || profile == null || cur.activeVault == null) return null
+            if (!isOnline || cur.isOfflineMode) {
+                _state.value = cur.copy(
+                    statusBannerMessage = "Offline — reconnect to create or open today's Daily Note.",
+                )
+                return null
+            }
+            _state.value = cur.copy(isOpeningDailyNote = true, errorMessage = null)
+            Triple(profile, cur.activeVault, stateGeneration)
+        }
+        val isoDate = NativeDailyNoteDateFormatter.isoDateString(epochMs, timeZone)
+        val offsetMin = timeZone.getOffset(epochMs) / 60_000
+        return try {
+            val result = service.openPeriodicNote(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                kind = NativePeriodicNoteKind.DAILY,
+                date = isoDate,
+                createIfMissing = true,
+                timeZone = timeZone.id,
+                timezoneOffsetMinutes = offsetMin,
+                hostId = vault.hostId,
+            )
+            val stillValid = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId
+                ) {
+                    false
+                } else {
+                    _state.value = cur.copy(isOpeningDailyNote = false)
+                    true
+                }
+            }
+            if (!stillValid) return null
+            if (result.created) {
+                refreshTreeSilently(resolvedProfile)
+            }
+            openNote(
+                profile = resolvedProfile,
+                path = result.path,
+                headingAnchor = null,
+                pushHistory = true,
+                isOnline = true,
+            )
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    treePreferences?.setLastOpenedNotePath(
+                        notePath = result.path,
+                        serverId = resolvedProfile.id,
+                        hostId = vault.hostId,
+                        vaultId = vault.vaultId,
+                        isLocked = cur.isLocked,
+                    )
+                    if (result.created) {
+                        _state.value = cur.copy(
+                            statusBannerMessage = if (result.createdFromTemplate) {
+                                "Created today's Daily Note from template."
+                            } else {
+                                "Created today's Daily Note ($isoDate)."
+                            },
+                        )
+                    }
+                }
+            }
+            result
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            synchronized(lock) { _state.value = _state.value.copy(isOpeningDailyNote = false) }
+            handleMutationError(err, startGen)
+            null
+        } catch (err: Exception) {
+            synchronized(lock) { _state.value = _state.value.copy(isOpeningDailyNote = false) }
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            null
+        }
+    }
+
+    suspend fun refreshSyncStatus(profile: ServerProfile?, isOnline: Boolean = true) {
+        val (resolvedProfile, vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                !isOnline ||
+                cur.isOfflineMode ||
+                profile == null ||
+                cur.activeVault == null ||
+                !cur.activeVault.isGitRepo
+            ) {
+                return
+            }
+            _state.value = cur.copy(isLoadingSyncStatus = true, syncActionError = null)
+            Triple(profile, cur.activeVault, stateGeneration)
+        }
+        try {
+            val status = service.fetchVaultSyncStatus(resolvedProfile, vault.vaultId, vault.hostId)
+            val shouldLoadConflicts = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId
+                ) {
+                    return
+                }
+                _state.value = cur.copy(
+                    syncStatus = status,
+                    syncConflicts = if (status.hasConflicts) cur.syncConflicts else null,
+                    isLoadingSyncStatus = false,
+                )
+                status.hasConflicts
+            }
+            if (shouldLoadConflicts) {
+                loadSyncConflicts(resolvedProfile, isOnline = isOnline)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(isLoadingSyncStatus = false, syncActionError = err.userMessage)
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(isLoadingSyncStatus = false, syncActionError = err.message ?: "Could not check git sync.")
+                }
+            }
+        }
+    }
+
+    suspend fun triggerSyncNow(profile: ServerProfile?, isOnline: Boolean = true): NativeVaultSyncStatus? {
+        val (resolvedProfile, vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                !isOnline ||
+                cur.isOfflineMode ||
+                profile == null ||
+                cur.activeVault == null ||
+                !cur.activeVault.isGitRepo ||
+                cur.isSyncingVault
+            ) {
+                return null
+            }
+            _state.value = cur.copy(isSyncingVault = true, syncActionError = null)
+            Triple(profile, cur.activeVault, stateGeneration)
+        }
+        return try {
+            val updated = service.triggerVaultSyncNow(resolvedProfile, vault.vaultId, vault.hostId)
+            val valid = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId
+                ) {
+                    false
+                } else {
+                    _state.value = cur.copy(
+                        syncStatus = updated,
+                        syncConflicts = if (updated.hasConflicts) cur.syncConflicts else null,
+                        isSyncingVault = false,
+                    )
+                    true
+                }
+            }
+            if (!valid) return null
+            if (updated.hasConflicts) {
+                loadSyncConflicts(resolvedProfile, isOnline = true)
+            } else {
+                refreshTreeSilently(resolvedProfile)
+            }
+            updated
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(isSyncingVault = false, syncActionError = err.userMessage)
+                    }
+                }
+            }
+            null
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(isSyncingVault = false, syncActionError = err.message ?: "Sync failed.")
+                }
+            }
+            null
+        }
+    }
+
+    suspend fun toggleSyncPaused(profile: ServerProfile?, isOnline: Boolean = true): NativeVaultSyncStatus? {
+        val (resolvedProfile, vault, startGen, nextPaused) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                !isOnline ||
+                cur.isOfflineMode ||
+                profile == null ||
+                cur.activeVault == null ||
+                !cur.activeVault.isGitRepo ||
+                cur.isUpdatingSyncPause
+            ) {
+                return null
+            }
+            val targetPaused = !(cur.syncStatus?.paused ?: false)
+            _state.value = cur.copy(isUpdatingSyncPause = true, syncActionError = null)
+            Quadruple(profile, cur.activeVault, stateGeneration, targetPaused)
+        }
+        return try {
+            val updatedVault = service.setVaultSyncPaused(resolvedProfile, vault.vaultId, nextPaused, vault.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId
+                ) {
+                    return null
+                }
+                val resolvedSync = updatedVault.syncStatus ?: cur.syncStatus?.copy(
+                    state = if (nextPaused) {
+                        NativeVaultSyncState.PAUSED
+                    } else if (cur.syncStatus.hasConflicts) {
+                        NativeVaultSyncState.CONFLICT
+                    } else {
+                        NativeVaultSyncState.IDLE
+                    },
+                    paused = nextPaused,
+                )
+                _state.value = cur.copy(
+                    activeVault = updatedVault,
+                    syncStatus = resolvedSync,
+                    isUpdatingSyncPause = false,
+                )
+                resolvedSync
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(isUpdatingSyncPause = false, syncActionError = err.userMessage)
+                    }
+                }
+            }
+            null
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(isUpdatingSyncPause = false, syncActionError = err.message ?: "Could not update pause state.")
+                }
+            }
+            null
+        }
+    }
+
+    suspend fun loadSyncConflicts(profile: ServerProfile?, isOnline: Boolean = true) {
+        val (resolvedProfile, vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                !isOnline ||
+                cur.isOfflineMode ||
+                profile == null ||
+                cur.activeVault == null ||
+                !cur.activeVault.isGitRepo
+            ) {
+                return
+            }
+            _state.value = cur.copy(isLoadingSyncConflicts = true)
+            Triple(profile, cur.activeVault, stateGeneration)
+        }
+        try {
+            val snap = service.fetchVaultSyncConflicts(resolvedProfile, vault.vaultId, vault.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId
+                ) {
+                    return
+                }
+                _state.value = cur.copy(syncConflicts = snap, isLoadingSyncConflicts = false)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    if (!_state.value.isLocked && stateGeneration == startGen) {
+                        _state.value = _state.value.copy(isLoadingSyncConflicts = false)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            synchronized(lock) {
+                if (!_state.value.isLocked && stateGeneration == startGen) {
+                    _state.value = _state.value.copy(isLoadingSyncConflicts = false)
+                }
+            }
+        }
+    }
+
+    fun applyLiveSyncStatus(
+        status: NativeVaultSyncStatus,
+        profile: ServerProfile?,
+        coroutineScope: CoroutineScope? = scope,
+    ) {
+        val shouldFetchConflicts = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked) return
+            _state.value = cur.copy(
+                syncStatus = status,
+                syncConflicts = if (status.hasConflicts) cur.syncConflicts else null,
+            )
+            status.hasConflicts
+        }
+        if (shouldFetchConflicts && profile != null) {
+            coroutineScope?.launch {
+                loadSyncConflicts(profile, isOnline = true)
+            }
+        }
+    }
+
+    private fun updatedRecentPaths(existing: List<String>, rawPath: String): List<String> {
+        val clean = NativeNotesPathPolicy.normalizeSafeVaultPath(rawPath) ?: return existing
+        val next = ArrayList<String>(minOf(50, existing.size + 1))
+        next.add(clean)
+        for (p in existing) {
+            if (p != clean) {
+                next.add(p)
+                if (next.size >= 50) break
+            }
+        }
+        return next
+    }
+
+    private fun localTagMatchingPathsLocked(state: NativeNotesUiState, normalizedTag: String): List<String> {
+        val prefix = "$normalizedTag/"
+        return state.vaultIndexNotes
+            .filter { note -> note.tags.any { it == normalizedTag || it.startsWith(prefix) } }
+            .map { it.path }
+            .sortedBy { it.lowercase() }
     }
 
     private fun applyOfflineTreeFallback(

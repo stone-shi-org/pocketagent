@@ -1,5 +1,6 @@
 package com.shifamily.pocketagent.ui.notes
 
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -65,6 +66,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,6 +75,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -97,10 +100,12 @@ import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesInitialNoteResolution
 import com.shifamily.pocketagent.core.NativeNotesInitialNoteResolver
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
+import com.shifamily.pocketagent.core.NativeNotesSidebarMode
 import com.shifamily.pocketagent.core.NativeNotesTreePathHelper
 import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeNotesUiState
 import com.shifamily.pocketagent.core.NativeNotesVaultTreeState
+import com.shifamily.pocketagent.core.NativeTagSortMode
 import com.shifamily.pocketagent.core.NativeVaultTreeFilter
 import com.shifamily.pocketagent.core.NativeVaultTreeNode
 import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
@@ -207,6 +212,15 @@ fun NativeNotesBrowserScreen(
     }
     var pendingUndoConflictCount by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
         mutableStateOf<Int?>(null)
+    }
+    var showQuickSwitcher by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf(false)
+    }
+    var showGitSyncDialog by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf(false)
+    }
+    var toggleBacklinksToken by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableIntStateOf(0)
     }
     val lifecycleOwner = LocalLifecycleOwner.current
     var isForegrounded by remember {
@@ -346,15 +360,31 @@ fun NativeNotesBrowserScreen(
             expandedDirs = savedPrefs.expandedFolderPaths
             showsTreeSidebar = savedPrefs.showsTreeSidebar ?: true
             editorStore?.handleVaultScopeChanged(vaultId = vaultId, hostId = hostId)
+            val openDailyOnAppear = notesStore.consumePendingDailyNote(vaultId = vaultId, hostId = hostId)
             notesStore.openVault(
                 profile = profile,
                 vaultId = vaultId,
                 vaultName = vaultName,
                 hostId = hostId,
-                initialNotePath = initialNotePath,
+                initialNotePath = if (openDailyOnAppear) null else initialNotePath,
                 isOnline = isOnline,
             )
             if (isLocked) return@LaunchedEffect
+            if (isOnline && notesStore.currentState.activeVault?.isGitRepo == true) {
+                notesStore.refreshSyncStatus(profile = profile, isOnline = true)
+            }
+            if (openDailyOnAppear) {
+                val daily = notesStore.openTodayDailyNote(
+                    profile = profile,
+                    isOnline = isOnline,
+                    treePreferences = treePreferences,
+                )
+                daily?.path?.let { path ->
+                    expandAncestorsAndPersist(path)
+                    lastObservedActiveDocPath = path
+                }
+                return@LaunchedEffect
+            }
             val latest = notesStore.currentState
             when (
                 val resolution = NativeNotesInitialNoteResolver.resolve(
@@ -444,6 +474,14 @@ fun NativeNotesBrowserScreen(
             annStore.clearAll()
         } else {
             annStore.load(profile = profile, vaultId = doc.vaultId, path = doc.path, hostId = doc.hostId)
+        }
+    }
+
+    // Load Backlinks + local links whenever the active online Markdown note or its version changes (`PA-458`).
+    LaunchedEffect(profile.id, activeDocForAnnotations?.id, activeDocForAnnotations?.version, isOnline, isLocked) {
+        val doc = activeDocForAnnotations
+        if (!isLocked && doc != null && !doc.isOfflineFallback && isOnline && NativeNotesPathPolicy.isMarkdownPath(doc.path)) {
+            notesStore.loadBacklinksAndLinks(profile = profile, notePath = doc.path, isOnline = true)
         }
     }
 
@@ -547,6 +585,74 @@ fun NativeNotesBrowserScreen(
             }
         } else {
             onResumeDraftTarget?.invoke(dVault, dName, ed.hostId, dPath)
+        }
+    }
+
+    fun openQuickSwitcherNow() {
+        if (isLocked) return
+        showQuickSwitcher = true
+        scope.launch {
+            notesStore.loadVaultIndexNotes(profile = profile, isOnline = isOnline)
+        }
+    }
+
+    fun openTodayDailyNoteNow() {
+        if (isLocked) return
+        guardUnsavedDraft(targetPath = null) {
+            if (editorState != null && editorState.isEditing && !editorState.hasUnsavedChanges) {
+                editorStore.exitEditMode()
+            }
+            scope.launch {
+                val res = notesStore.openTodayDailyNote(
+                    profile = profile,
+                    isOnline = isOnline,
+                    treePreferences = treePreferences,
+                )
+                if (res != null) {
+                    expandAncestorsAndPersist(res.path)
+                    onHaptic(NativeHapticStyle.SUCCESS)
+                }
+            }
+        }
+    }
+
+    fun openBacklinkMention(path: String, line: Int?) {
+        if (isLocked) return
+        guardUnsavedDraft(targetPath = path) {
+            if (editorState != null && editorState.isEditing && !editorState.hasUnsavedChanges && !editorState.matches(vaultId, hostId, path)) {
+                editorStore.exitEditMode()
+            }
+            scope.launch {
+                notesStore.openNoteAtLine(
+                    profile = profile,
+                    path = path,
+                    line = line,
+                    pushHistory = true,
+                    isOnline = isOnline,
+                )
+                expandAncestorsAndPersist(path)
+            }
+        }
+    }
+
+    fun handleInlineTagTap(tag: String, isDualPaneLayout: Boolean) {
+        if (isLocked) return
+        scope.launch {
+            notesStore.jumpToTagFilter(tag, profile = profile, isOnline = isOnline)
+        }
+        if (isDualPaneLayout) {
+            if (!showsTreeSidebar) {
+                showsTreeSidebar = true
+                treePreferences?.setShowsTreeSidebar(
+                    shows = true,
+                    serverId = profile.id,
+                    hostId = hostId,
+                    vaultId = vaultId,
+                    isLocked = isLocked,
+                )
+            }
+        } else {
+            notesStore.closeActiveDocument()
         }
     }
 
@@ -705,6 +811,32 @@ fun NativeNotesBrowserScreen(
         modifier = modifier
             .fillMaxSize()
             .background(LocalPocketColors.current.Background)
+            .onPreviewKeyEvent { keyEvent ->
+                val native = keyEvent.nativeKeyEvent
+                if (native.action != AndroidKeyEvent.ACTION_DOWN || isLocked) return@onPreviewKeyEvent false
+                val hasPrimaryMod = native.isCtrlPressed || native.isMetaPressed
+                if (!hasPrimaryMod || native.isAltPressed) return@onPreviewKeyEvent false
+                when {
+                    native.keyCode == AndroidKeyEvent.KEYCODE_O && !native.isShiftPressed -> {
+                        openQuickSwitcherNow()
+                        true
+                    }
+                    native.keyCode == AndroidKeyEvent.KEYCODE_J && !native.isShiftPressed -> {
+                        openTodayDailyNoteNow()
+                        true
+                    }
+                    native.keyCode == AndroidKeyEvent.KEYCODE_B && native.isShiftPressed -> {
+                        val doc = uiState.activeDocument
+                        if (doc != null && !doc.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(doc.path)) {
+                            toggleBacklinksToken += 1
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    else -> false
+                }
+            }
             .testTag("notesBrowser.container"),
     ) {
         val isDualPane = maxWidth >= 680.dp
@@ -796,7 +928,31 @@ fun NativeNotesBrowserScreen(
                 } else {
                     null
                 },
+                onTagTap = { tag -> handleInlineTagTap(tag, isDualPaneLayout = false) },
+                onSelectBacklinkMention = ::openBacklinkMention,
+                onRefreshBacklinks = {
+                    scope.launch { notesStore.loadBacklinksAndLinks(profile, activeDoc.path, isOnline) }
+                },
+                toggleBacklinksToken = toggleBacklinksToken,
                 onHaptic = onHaptic,
+            )
+            NotesBrowserPkmDialogsHost(
+                vaultName = activeVaultName,
+                uiState = uiState,
+                isOnline = isOnline,
+                isLocked = isLocked,
+                showQuickSwitcher = showQuickSwitcher,
+                showGitSyncDialog = showGitSyncDialog,
+                onDismissQuickSwitcher = { showQuickSwitcher = false },
+                onSelectQuickSwitcherPath = ::openEntry,
+                onDismissGitSyncDialog = { showGitSyncDialog = false },
+                onSyncNow = { scope.launch { notesStore.triggerSyncNow(profile, isOnline) } },
+                onToggleSyncPause = { scope.launch { notesStore.toggleSyncPaused(profile, isOnline) } },
+                onRefreshSyncStatus = { scope.launch { notesStore.refreshSyncStatus(profile, isOnline) } },
+                onOpenFullWebConflicts = {
+                    showGitSyncDialog = false
+                    onOpenFullWebView(vaultWebRoute)
+                },
             )
             return@BoxWithConstraints
         }
@@ -811,11 +967,45 @@ fun NativeNotesBrowserScreen(
                     showBackButton = showBackButton,
                     showCollapseSidebarButton = isDualPane,
                     embeddedInWideShell = embeddedInWideShell,
+                    isOnline = isOnline,
                     isLocked = isLocked,
                     showBottomQuickAppend = !isDualPane || activeDoc == null,
                     audioFocusManager = audioFocusManager,
                     onBack = onBack,
                     onToggleSidebar = if (isDualPane) ::toggleTreeSidebar else null,
+                    onOpenTodayDailyNote = ::openTodayDailyNoteNow,
+                    onOpenQuickSwitcher = ::openQuickSwitcherNow,
+                    onSelectSidebarMode = { mode ->
+                        notesStore.setSidebarMode(mode)
+                        if (mode == NativeNotesSidebarMode.TAGS && uiState.vaultTags.isEmpty() && isOnline) {
+                            scope.launch { notesStore.loadVaultTags(profile, isOnline = true) }
+                        }
+                    },
+                    onTagFilterQueryChange = { notesStore.updateTagFilterQuery(it) },
+                    onToggleTagSortMode = {
+                        val next = if (uiState.tagSortMode == NativeTagSortMode.COUNT) {
+                            NativeTagSortMode.NAME
+                        } else {
+                            NativeTagSortMode.COUNT
+                        }
+                        notesStore.setTagSortMode(next)
+                    },
+                    onSelectTag = { tag ->
+                        scope.launch { notesStore.selectTagFilter(tag, profile, isOnline) }
+                    },
+                    onClearTag = { notesStore.clearTagFilter() },
+                    onTapGitSyncPill = {
+                        showGitSyncDialog = true
+                        scope.launch { notesStore.refreshSyncStatus(profile, isOnline) }
+                    },
+                    onSyncNow = {
+                        scope.launch {
+                            val res = notesStore.triggerSyncNow(profile, isOnline)
+                            if (res != null && !res.hasConflicts && res.lastError == null) {
+                                onHaptic(NativeHapticStyle.SUCCESS)
+                            }
+                        }
+                    },
                     onRefresh = {
                         onHaptic(NativeHapticStyle.LIGHT)
                         scope.launch {
@@ -979,6 +1169,12 @@ fun NativeNotesBrowserScreen(
                             } else {
                                 null
                             },
+                            onTagTap = { tag -> handleInlineTagTap(tag, isDualPaneLayout = true) },
+                            onSelectBacklinkMention = ::openBacklinkMention,
+                            onRefreshBacklinks = {
+                                scope.launch { notesStore.loadBacklinksAndLinks(profile, activeDoc.path, isOnline) }
+                            },
+                            toggleBacklinksToken = toggleBacklinksToken,
                             onHaptic = onHaptic,
                         )
                     } else {
@@ -1103,6 +1299,25 @@ fun NativeNotesBrowserScreen(
             }
         },
     )
+
+    NotesBrowserPkmDialogsHost(
+        vaultName = activeVaultName,
+        uiState = uiState,
+        isOnline = isOnline,
+        isLocked = isLocked,
+        showQuickSwitcher = showQuickSwitcher,
+        showGitSyncDialog = showGitSyncDialog,
+        onDismissQuickSwitcher = { showQuickSwitcher = false },
+        onSelectQuickSwitcherPath = ::openEntry,
+        onDismissGitSyncDialog = { showGitSyncDialog = false },
+        onSyncNow = { scope.launch { notesStore.triggerSyncNow(profile, isOnline) } },
+        onToggleSyncPause = { scope.launch { notesStore.toggleSyncPaused(profile, isOnline) } },
+        onRefreshSyncStatus = { scope.launch { notesStore.refreshSyncStatus(profile, isOnline) } },
+        onOpenFullWebConflicts = {
+            showGitSyncDialog = false
+            onOpenFullWebView(vaultWebRoute)
+        },
+    )
 }
 
 @Composable
@@ -1114,11 +1329,21 @@ private fun NotesTreeSidebarPane(
     showBackButton: Boolean,
     showCollapseSidebarButton: Boolean = false,
     embeddedInWideShell: Boolean = false,
+    isOnline: Boolean = true,
     isLocked: Boolean,
     showBottomQuickAppend: Boolean,
     audioFocusManager: AudioFocusManager?,
     onBack: (() -> Unit)?,
     onToggleSidebar: (() -> Unit)? = null,
+    onOpenTodayDailyNote: () -> Unit,
+    onOpenQuickSwitcher: () -> Unit,
+    onSelectSidebarMode: (NativeNotesSidebarMode) -> Unit,
+    onTagFilterQueryChange: (String) -> Unit,
+    onToggleTagSortMode: () -> Unit,
+    onSelectTag: (String) -> Unit,
+    onClearTag: () -> Unit,
+    onTapGitSyncPill: () -> Unit,
+    onSyncNow: () -> Unit,
     onRefresh: () -> Unit,
     onOpenFullWeb: () -> Unit,
     onStartFlashcardStudy: () -> Unit,
@@ -1262,6 +1487,39 @@ private fun NotesTreeSidebarPane(
             )
         }
 
+        // ---- PA-458: Today, Quick Switcher, Files|Tags Switcher & Git Sync Pill ----
+        NotesPkmQuickActionsStrip(
+            uiState = uiState,
+            isOnline = isOnline,
+            isLocked = isLocked,
+            onOpenTodayDailyNote = onOpenTodayDailyNote,
+            onOpenQuickSwitcher = onOpenQuickSwitcher,
+            onSelectSidebarMode = onSelectSidebarMode,
+            onTapGitSyncPill = onTapGitSyncPill,
+            onSyncNow = onSyncNow,
+            onHaptic = onHaptic,
+        )
+
+        if (uiState.sidebarMode == NativeNotesSidebarMode.TAGS) {
+            NotesTagsTreeView(
+                nodes = uiState.filteredTagTree,
+                totalTagCount = uiState.vaultTags.size,
+                filterQuery = uiState.tagFilterQuery,
+                sortMode = uiState.tagSortMode,
+                selectedTag = uiState.selectedTagFilter,
+                matchingPaths = uiState.selectedTagMatchingPaths,
+                activeDocumentPath = selectedPath,
+                isLoadingTags = uiState.isLoadingTags,
+                isLoadingMatches = uiState.isLoadingTagMatches,
+                errorMessage = uiState.tagsErrorMessage,
+                onFilterQueryChange = onTagFilterQueryChange,
+                onToggleSortMode = onToggleTagSortMode,
+                onSelectTag = onSelectTag,
+                onClearTag = onClearTag,
+                onOpenNotePath = onSelectPath,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+        } else {
         // ---- Search Bar ----
         OutlinedTextField(
             value = uiState.searchQuery,
@@ -1442,6 +1700,8 @@ private fun NotesTreeSidebarPane(
                     }
                 }
             }
+        }
+
         }
 
         if (showBottomQuickAppend) {

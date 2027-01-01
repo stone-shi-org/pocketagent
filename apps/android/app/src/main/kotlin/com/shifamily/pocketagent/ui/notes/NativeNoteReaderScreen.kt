@@ -90,6 +90,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -201,6 +202,10 @@ fun NativeNoteReaderScreen(
     onOverwriteRemoteUpdate: ((serverVersion: String) -> Unit)? = null,
     onDismissRemoteUpdate: (() -> Unit)? = null,
     onUploadAttachment: (suspend (NotesPickedAttachment) -> String?)? = null,
+    onTagTap: ((String) -> Unit)? = null,
+    onSelectBacklinkMention: ((sourcePath: String, line: Int?) -> Unit)? = null,
+    onRefreshBacklinks: (() -> Unit)? = null,
+    toggleBacklinksToken: Int = 0,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -242,6 +247,12 @@ fun NativeNoteReaderScreen(
 
     val context = LocalContext.current
     var showAnnotationsSheet by remember(document.id) { mutableStateOf(false) }
+    var showBacklinks by remember(document.id, isLocked) { mutableStateOf(false) }
+    var highlightedBlockIndex by remember(document.id) { mutableStateOf<Int?>(null) }
+    val supportsBacklinks = !document.isOfflineFallback &&
+        !uiState.isOfflineMode &&
+        NativeNotesPathPolicy.isMarkdownPath(document.path) &&
+        onSelectBacklinkMention != null
     val activeAnnotations = remember(annotationsState, document.id) {
         if (annotationsState != null &&
             annotationsState.matches(document.vaultId, document.hostId, document.path)
@@ -256,6 +267,12 @@ fun NativeNoteReaderScreen(
     }
     val listState = rememberLazyListState()
 
+    LaunchedEffect(toggleBacklinksToken) {
+        if (toggleBacklinksToken > 0 && supportsBacklinks && !isLocked) {
+            showBacklinks = !showBacklinks
+        }
+    }
+
     // Scroll to heading anchor when navigating via `[[Note#Heading]]` or `[[#Heading]]`.
     LaunchedEffect(document.id, uiState.activeHeadingAnchor) {
         val anchor = uiState.activeHeadingAnchor ?: return@LaunchedEffect
@@ -265,6 +282,18 @@ fun NativeNoteReaderScreen(
         if (blockIdx >= 0) {
             // +1 accounts for the document header item at index 0.
             listState.animateScrollToItem(blockIdx + 1)
+        }
+    }
+
+    // Scroll to line match when navigating from a Backlinks mention (`PA-458`).
+    LaunchedEffect(document.id, uiState.activeScrollTargetLine, uiState.scrollTargetNonce) {
+        val targetLine = uiState.activeScrollTargetLine ?: return@LaunchedEffect
+        val blockIdx = parsed.blockIndexForLine(targetLine) ?: return@LaunchedEffect
+        highlightedBlockIndex = blockIdx
+        listState.animateScrollToItem(blockIdx + 1)
+        delay(2_400L)
+        if (highlightedBlockIndex == blockIdx) {
+            highlightedBlockIndex = null
         }
     }
 
@@ -366,6 +395,20 @@ fun NativeNoteReaderScreen(
                         tint = LocalPocketColors.current.TextDim,
                     )
                 }
+            }
+
+            if (supportsBacklinks) {
+                NotesBacklinksTriggerButton(
+                    linkedCount = uiState.backlinksSnapshot?.linkedCount ?: 0,
+                    unlinkedCount = uiState.backlinksSnapshot?.unlinkedCount ?: 0,
+                    outgoingCount = uiState.localLinksSnapshot?.outgoingCount ?: 0,
+                    isLoading = uiState.isLoadingBacklinks,
+                    isActive = showBacklinks,
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        showBacklinks = !showBacklinks
+                    },
+                )
             }
 
             if (annotationsState != null && !document.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(document.path)) {
@@ -539,210 +582,252 @@ fun NativeNoteReaderScreen(
             )
         }
 
-        // ---- Scrollable Markdown Body ----
-        LazyColumn(
-            state = listState,
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .testTag("notesReader.body"),
-        ) {
-            item(key = "header:${document.id}") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = document.title,
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = LocalPocketColors.current.Text,
-                    )
+        // ---- Scrollable Markdown Body + Adaptive Collapsible Backlinks Host (PA-458) ----
+        NotesReaderBacklinksHost(
+            showBacklinks = showBacklinks && supportsBacklinks,
+            uiState = uiState,
+            isLocked = isLocked,
+            onSelectBacklinkMention = onSelectBacklinkMention,
+            onRefreshBacklinks = onRefreshBacklinks,
+            onCloseBacklinks = { showBacklinks = false },
+            modifier = Modifier.weight(1f),
+        ) { bodyModifier ->
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = bodyModifier
+                    .fillMaxWidth()
+                    .testTag("notesReader.body"),
+            ) {
+                item(key = "header:${document.id}") {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = document.title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = LocalPocketColors.current.Text,
+                        )
 
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        document.vaultName?.takeIf { it.isNotBlank() }?.let { vName ->
-                            ReaderMetaPill(text = vName, color = LocalPocketColors.current.Accent)
-                        }
-                        if (document.isStudyLesson) {
-                            val mastery = document.mastery ?: 0
-                            ReaderMetaPill(
-                                text = "L$mastery ${OfflineCachedNote.masteryDisplayName(mastery)}",
-                                color = if (mastery >= 3) LocalPocketColors.current.Ok else LocalPocketColors.current.Accent,
-                                icon = Icons.Rounded.School,
-                            )
-                            (document.trackTitle ?: document.track)?.takeIf { it.isNotBlank() }?.let { track ->
-                                ReaderMetaPill(text = track, color = LocalPocketColors.current.TextDim)
-                            }
-                            document.nextReview?.let { nr ->
-                                ReaderMetaPill(text = "Review $nr", color = LocalPocketColors.current.TextDim)
-                            }
-                        }
-                        for (tag in parsed.frontmatter.tags.take(8)) {
-                            ReaderMetaPill(text = "#$tag", color = LocalPocketColors.current.TextDim)
-                        }
-                    }
-
-                    if (parsed.frontmatter.properties.isNotEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = LocalPocketColors.current.Elevated,
-                            border = BorderStroke(1.dp, LocalPocketColors.current.Border),
-                            modifier = Modifier.fillMaxWidth(),
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            document.vaultName?.takeIf { it.isNotBlank() }?.let { vName ->
+                                ReaderMetaPill(text = vName, color = LocalPocketColors.current.Accent)
+                            }
+                            if (document.isStudyLesson) {
+                                val mastery = document.mastery ?: 0
+                                ReaderMetaPill(
+                                    text = "L$mastery ${OfflineCachedNote.masteryDisplayName(mastery)}",
+                                    color = if (mastery >= 3) LocalPocketColors.current.Ok else LocalPocketColors.current.Accent,
+                                    icon = Icons.Rounded.School,
+                                )
+                                (document.trackTitle ?: document.track)?.takeIf { it.isNotBlank() }?.let { track ->
+                                    ReaderMetaPill(text = track, color = LocalPocketColors.current.TextDim)
+                                }
+                                document.nextReview?.let { nr ->
+                                    ReaderMetaPill(text = "Review $nr", color = LocalPocketColors.current.TextDim)
+                                }
+                            }
+                            for (tag in parsed.frontmatter.tags.take(8)) {
+                                ReaderMetaPill(
+                                    text = "#$tag",
+                                    color = if (onTagTap != null) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
+                                    onClick = onTagTap?.let { tap ->
+                                        {
+                                            onHaptic(NativeHapticStyle.LIGHT)
+                                            tap(tag)
+                                        }
+                                    },
+                                )
+                            }
+                        }
+
+                        if (parsed.frontmatter.properties.isNotEmpty()) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = LocalPocketColors.current.Elevated,
+                                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                for (prop in parsed.frontmatter.properties.take(6)) {
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        Text(
-                                            text = "${prop.key}:",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = LocalPocketColors.current.TextDim,
-                                        )
-                                        Text(
-                                            text = prop.value,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = LocalPocketColors.current.Text,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    for (prop in parsed.frontmatter.properties.take(6)) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(
+                                                text = "${prop.key}:",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = LocalPocketColors.current.TextDim,
+                                            )
+                                            Text(
+                                                text = prop.value,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = LocalPocketColors.current.Text,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
 
-                    if (showSummarizeAction &&
-                        onSummarizeNote != null &&
-                        document.content.trim().length >= OnDeviceSummaryConfig.MIN_INPUT_CHARS
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                onHaptic(NativeHapticStyle.LIGHT)
-                                onSummarizeNote(document.content, document.title)
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.5f)),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            modifier = Modifier.testTag("notesReader.summarizeButton"),
+                        if (showSummarizeAction &&
+                            onSummarizeNote != null &&
+                            document.content.trim().length >= OnDeviceSummaryConfig.MIN_INPUT_CHARS
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoAwesome,
-                                contentDescription = null,
-                                tint = LocalPocketColors.current.Accent,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Summarize on Device",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = LocalPocketColors.current.Accent,
-                            )
-                        }
-                    }
-
-                    if (document.truncated) {
-                        NotesStatusBanner(
-                            icon = Icons.Rounded.Info,
-                            tint = LocalPocketColors.current.Warn,
-                            background = LocalPocketColors.current.Warn.copy(alpha = 0.10f),
-                            text = "Long note truncated for offline cache. Reconnect or tap Full Editor / Ink to view all.",
-                        )
-                    }
-
-                    HorizontalDivider(color = LocalPocketColors.current.Border)
-                }
-            }
-
-            if (parsed.blocks.isEmpty()) {
-                item(key = "empty:${document.id}") {
-                    Text(
-                        text = "This note is empty. Tap Full Editor / Ink to start writing.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = LocalPocketColors.current.TextDim,
-                        modifier = Modifier.padding(vertical = 24.dp),
-                    )
-                }
-            } else {
-                itemsIndexed(
-                    items = parsed.blocks,
-                    key = { idx, block -> "${document.id}:$idx:${block::class.simpleName}" },
-                ) { _, block ->
-                    NativeMarkdownBlockView(
-                        block = block,
-                        inFlightCheckboxLines = uiState.inFlightCheckboxLines,
-                        annotations = activeAnnotations,
-                        onToggleCheckbox = { line ->
-                            onHaptic(NativeHapticStyle.SELECTION)
-                            onToggleCheckbox(line)
-                        },
-                        onWikilinkTap = { inner ->
-                            onHaptic(NativeHapticStyle.LIGHT)
-                            onWikilinkTap(inner)
-                        },
-                        onCopyCode = { code ->
-                            copyTextToClipboard(context, code)
-                            onHaptic(NativeHapticStyle.SUCCESS)
-                        },
-                    )
-                }
-            }
-
-            if (activeAnnotations.isNotEmpty() && annotationsState != null) {
-                item(key = "annotations-header:${document.id}") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        HorizontalDivider(color = LocalPocketColors.current.Border, modifier = Modifier.padding(top = 8.dp))
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Icon(Icons.Rounded.BorderColor, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(16.dp))
-                            Text(
-                                text = "Highlights & Remarks (${activeAnnotations.size})",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = LocalPocketColors.current.Text,
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(
-                                onClick = { showAnnotationsSheet = true },
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            OutlinedButton(
+                                onClick = {
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    onSummarizeNote(document.content, document.title)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.5f)),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("notesReader.summarizeButton"),
                             ) {
-                                Text("Manage", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Accent)
-                            }
-                        }
-                    }
-                }
-                itemsIndexed(
-                    items = activeAnnotations,
-                    key = { _, ann -> "ann:${document.id}:${ann.id}" },
-                ) { _, ann ->
-                    AnnotationItemCard(
-                        annotation = ann,
-                        canMutate = annotationsState.canMutateAnnotations,
-                        onEdit = { showAnnotationsSheet = true },
-                        onDelete = { onDeleteAnnotation?.invoke(ann.id) },
-                        onAskVaultAI = onAskVaultAI?.let { cb ->
-                            {
-                                cb(
-                                    NativeAnnotationsAskAIFormatter.formatQuotedPrompt(
-                                        noteTitle = document.title,
-                                        notePath = document.path,
-                                        annotation = ann,
-                                    ),
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = LocalPocketColors.current.Accent,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Summarize on Device",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = LocalPocketColors.current.Accent,
                                 )
                             }
-                        },
-                    )
-                }
-            }
+                        }
 
-            item(key = "footer-spacer") {
-                Spacer(Modifier.height(12.dp))
+                        if (document.truncated) {
+                            NotesStatusBanner(
+                                icon = Icons.Rounded.Info,
+                                tint = LocalPocketColors.current.Warn,
+                                background = LocalPocketColors.current.Warn.copy(alpha = 0.10f),
+                                text = "Long note truncated for offline cache. Reconnect or tap Full Editor / Ink to view all.",
+                            )
+                        }
+
+                        HorizontalDivider(color = LocalPocketColors.current.Border)
+                    }
+                }
+
+                if (parsed.blocks.isEmpty()) {
+                    item(key = "empty:${document.id}") {
+                        Text(
+                            text = "This note is empty. Tap Full Editor / Ink to start writing.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = LocalPocketColors.current.TextDim,
+                            modifier = Modifier.padding(vertical = 24.dp),
+                        )
+                    }
+                } else {
+                    itemsIndexed(
+                        items = parsed.blocks,
+                        key = { idx, block -> "${document.id}:$idx:${block::class.simpleName}" },
+                    ) { idx, block ->
+                        val isHighlighted = highlightedBlockIndex == idx
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(
+                                    if (isHighlighted) {
+                                        Modifier
+                                            .background(
+                                                LocalPocketColors.current.Accent.copy(alpha = 0.12f),
+                                                RoundedCornerShape(8.dp),
+                                            )
+                                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
+                        ) {
+                            NativeMarkdownBlockView(
+                                block = block,
+                                inFlightCheckboxLines = uiState.inFlightCheckboxLines,
+                                annotations = activeAnnotations,
+                                onToggleCheckbox = { line ->
+                                    onHaptic(NativeHapticStyle.SELECTION)
+                                    onToggleCheckbox(line)
+                                },
+                                onWikilinkTap = { inner ->
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    onWikilinkTap(inner)
+                                },
+                                onTagTap = onTagTap?.let { tap ->
+                                    { tag ->
+                                        onHaptic(NativeHapticStyle.LIGHT)
+                                        tap(tag)
+                                    }
+                                },
+                                onCopyCode = { code ->
+                                    copyTextToClipboard(context, code)
+                                    onHaptic(NativeHapticStyle.SUCCESS)
+                                },
+                            )
+                        }
+                    }
+                }
+
+                if (activeAnnotations.isNotEmpty() && annotationsState != null) {
+                    item(key = "annotations-header:${document.id}") {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            HorizontalDivider(color = LocalPocketColors.current.Border, modifier = Modifier.padding(top = 8.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(Icons.Rounded.BorderColor, contentDescription = null, tint = LocalPocketColors.current.Accent, modifier = Modifier.size(16.dp))
+                                Text(
+                                    text = "Highlights & Remarks (${activeAnnotations.size})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = LocalPocketColors.current.Text,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { showAnnotationsSheet = true },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) {
+                                    Text("Manage", style = MaterialTheme.typography.labelSmall, color = LocalPocketColors.current.Accent)
+                                }
+                            }
+                        }
+                    }
+                    itemsIndexed(
+                        items = activeAnnotations,
+                        key = { _, ann -> "ann:${document.id}:${ann.id}" },
+                    ) { _, ann ->
+                        AnnotationItemCard(
+                            annotation = ann,
+                            canMutate = annotationsState.canMutateAnnotations,
+                            onEdit = { showAnnotationsSheet = true },
+                            onDelete = { onDeleteAnnotation?.invoke(ann.id) },
+                            onAskVaultAI = onAskVaultAI?.let { cb ->
+                                {
+                                    cb(
+                                        NativeAnnotationsAskAIFormatter.formatQuotedPrompt(
+                                            noteTitle = document.title,
+                                            notePath = document.path,
+                                            annotation = ann,
+                                        ),
+                                    )
+                                }
+                            },
+                        )
+                    }
+                }
+
+                item(key = "footer-spacer") {
+                    Spacer(Modifier.height(12.dp))
+                }
             }
         }
 
@@ -813,6 +898,7 @@ internal fun NativeMarkdownBlockView(
     onCopyCode: (String) -> Unit,
     interactiveCheckboxes: Boolean = true,
     annotations: List<NativeNoteAnnotation> = emptyList(),
+    onTagTap: ((String) -> Unit)? = null,
 ) {
     when (block) {
         is NativeNoteMarkdownBlock.Heading -> {
@@ -840,6 +926,7 @@ internal fun NativeMarkdownBlockView(
                     color = LocalPocketColors.current.Text,
                     annotations = annotations,
                     onWikilinkTap = onWikilinkTap,
+                    onTagTap = onTagTap,
                 )
             }
         }
@@ -858,6 +945,7 @@ internal fun NativeMarkdownBlockView(
                 alignments = block.alignments,
                 rows = block.rows,
                 onWikilinkTap = onWikilinkTap,
+                onTagTap = onTagTap,
             )
         }
 
@@ -865,6 +953,7 @@ internal fun NativeMarkdownBlockView(
             MarkdownCalloutCard(
                 callout = block,
                 onWikilinkTap = onWikilinkTap,
+                onTagTap = onTagTap,
             )
         }
 
@@ -891,6 +980,7 @@ internal fun NativeMarkdownBlockView(
                         color = LocalPocketColors.current.TextDim,
                         annotations = annotations,
                         onWikilinkTap = onWikilinkTap,
+                        onTagTap = onTagTap,
                         modifier = Modifier.padding(vertical = 2.dp),
                     )
                 }
@@ -939,6 +1029,7 @@ internal fun NativeMarkdownBlockView(
                     color = if (block.checked) LocalPocketColors.current.TextDim else LocalPocketColors.current.Text,
                     annotations = annotations,
                     onWikilinkTap = onWikilinkTap,
+                    onTagTap = onTagTap,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -966,6 +1057,7 @@ internal fun NativeMarkdownBlockView(
                         color = LocalPocketColors.current.Text,
                         annotations = annotations,
                         onWikilinkTap = onWikilinkTap,
+                        onTagTap = onTagTap,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -993,6 +1085,7 @@ internal fun NativeMarkdownBlockView(
                         color = LocalPocketColors.current.Text,
                         annotations = annotations,
                         onWikilinkTap = onWikilinkTap,
+                        onTagTap = onTagTap,
                         modifier = Modifier.weight(1f),
                     )
                 }
@@ -1090,6 +1183,7 @@ private fun MarkdownTableCard(
     alignments: List<NativeMarkdownTableAlignment>,
     rows: List<List<List<NativeMarkdownInlineSegment>>>,
     onWikilinkTap: (String) -> Unit,
+    onTagTap: ((String) -> Unit)? = null,
 ) {
     val colWidths = remember(headers, rows) {
         fun plainLen(segs: List<NativeMarkdownInlineSegment>): Int = segs.sumOf {
@@ -1139,6 +1233,7 @@ private fun MarkdownTableCard(
                             ),
                             color = LocalPocketColors.current.Text,
                             onWikilinkTap = onWikilinkTap,
+                            onTagTap = onTagTap,
                             modifier = colMod.padding(horizontal = 12.dp),
                         )
                     }
@@ -1165,6 +1260,7 @@ private fun MarkdownTableCard(
                                 ),
                                 color = LocalPocketColors.current.Text,
                                 onWikilinkTap = onWikilinkTap,
+                                onTagTap = onTagTap,
                                 modifier = colMod.padding(horizontal = 12.dp),
                             )
                         }
@@ -1188,6 +1284,7 @@ private fun NativeMarkdownTableAlignment?.toTextAlign(): TextAlign = when (this)
 private fun MarkdownCalloutCard(
     callout: NativeNoteMarkdownBlock.Callout,
     onWikilinkTap: (String) -> Unit,
+    onTagTap: ((String) -> Unit)? = null,
 ) {
     var collapsed by remember(callout.kind, callout.title, callout.initiallyCollapsed) {
         mutableStateOf(callout.initiallyCollapsed)
@@ -1242,6 +1339,7 @@ private fun MarkdownCalloutCard(
                             style = MaterialTheme.typography.bodySmall.copy(lineHeight = 19.sp),
                             color = LocalPocketColors.current.Text,
                             onWikilinkTap = onWikilinkTap,
+                            onTagTap = onTagTap,
                         )
                     }
                 }
@@ -1270,9 +1368,13 @@ internal fun RichInlineSegmentsText(
     onWikilinkTap: (String) -> Unit,
     modifier: Modifier = Modifier,
     annotations: List<NativeNoteAnnotation> = emptyList(),
+    onTagTap: ((String) -> Unit)? = null,
 ) {
     val colors = LocalPocketColors.current
-    val annotated = remember(segments, color, annotations, colors) {
+    val currentOnWikilinkTap by rememberUpdatedState(onWikilinkTap)
+    val currentOnTagTap by rememberUpdatedState(onTagTap)
+    val tagsClickable = onTagTap != null
+    val annotated = remember(segments, color, annotations, colors, tagsClickable) {
         buildAnnotatedString {
             for (seg in segments) {
                 when (seg) {
@@ -1289,22 +1391,32 @@ internal fun RichInlineSegmentsText(
                         val link = LinkAnnotation.Clickable(
                             tag = "wikilink",
                             styles = linkStyles,
-                            linkInteractionListener = { onWikilinkTap(seg.rawInner) },
+                            linkInteractionListener = { currentOnWikilinkTap(seg.rawInner) },
                         )
                         withLink(link) {
                             append(if (seg.isEmbed) "↗ ${seg.displayText}" else seg.displayText)
                         }
                     }
                     is NativeMarkdownInlineSegment.Tag -> {
-                        withStyle(
-                            SpanStyle(
-                                color = colors.Accent,
-                                background = colors.Accent.copy(alpha = 0.10f),
-                                fontWeight = FontWeight.Medium,
-                                fontSize = 12.sp,
-                            ),
-                        ) {
-                            append(" #${seg.value} ")
+                        val tagSpanStyle = SpanStyle(
+                            color = colors.Accent,
+                            background = colors.Accent.copy(alpha = 0.10f),
+                            fontWeight = FontWeight.Medium,
+                            fontSize = 12.sp,
+                        )
+                        if (tagsClickable) {
+                            val tagLink = LinkAnnotation.Clickable(
+                                tag = "tag",
+                                styles = TextLinkStyles(style = tagSpanStyle),
+                                linkInteractionListener = { currentOnTagTap?.invoke(seg.value) },
+                            )
+                            withLink(tagLink) {
+                                append(" #${seg.value} ")
+                            }
+                        } else {
+                            withStyle(tagSpanStyle) {
+                                append(" #${seg.value} ")
+                            }
                         }
                     }
                 }
@@ -1446,11 +1558,9 @@ internal fun ReaderMetaPill(
     text: String,
     color: Color,
     icon: ImageVector? = null,
+    onClick: (() -> Unit)? = null,
 ) {
-    Surface(
-        shape = CircleShape,
-        color = color.copy(alpha = 0.11f),
-    ) {
+    val content: @Composable () -> Unit = {
         Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1468,6 +1578,20 @@ internal fun ReaderMetaPill(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+    if (onClick != null) {
+        Surface(
+            onClick = onClick,
+            shape = CircleShape,
+            color = color.copy(alpha = 0.11f),
+            content = content,
+        )
+    } else {
+        Surface(
+            shape = CircleShape,
+            color = color.copy(alpha = 0.11f),
+            content = content,
+        )
     }
 }
 

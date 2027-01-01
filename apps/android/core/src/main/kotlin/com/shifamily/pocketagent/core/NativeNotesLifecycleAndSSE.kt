@@ -276,7 +276,7 @@ sealed class NativeVaultEvent {
     ) : NativeVaultEvent()
 
     data class WatcherStatus(val vaultId: String) : NativeVaultEvent()
-    data class SyncStatus(val vaultId: String) : NativeVaultEvent()
+    data class SyncStatus(val vaultId: String, val status: NativeVaultSyncStatus? = null) : NativeVaultEvent()
     data class Other(val type: String, val vaultId: String?) : NativeVaultEvent()
 }
 
@@ -403,7 +403,10 @@ class NativeVaultSSEParser {
                 }
 
                 "watcher_status" -> NativeVaultEvent.WatcherStatus(vaultId = vaultId)
-                "sync_status" -> NativeVaultEvent.SyncStatus(vaultId = vaultId)
+                "sync_status" -> NativeVaultEvent.SyncStatus(
+                    vaultId = vaultId,
+                    status = NativeVaultSyncStatusDto.decodeFromJsonElement(obj["status"]),
+                )
                 else -> NativeVaultEvent.Other(type = type, vaultId = vaultId.ifEmpty { null })
             }
         }
