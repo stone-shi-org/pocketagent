@@ -869,6 +869,18 @@ class NativeChatStore(
     @Volatile
     var onUnauthorized: (() -> Unit)? = null
 
+    /**
+     * Strictly memory-only visible note/selection context attached by Embedded Native Vault
+     * Chat (`PA-459`). Appended to outgoing prompt text on the wire without mutating composer
+     * draft/history, and wiped immediately on `clearLocked`.
+     */
+    @Volatile
+    var activeNotePromptContext: NativeNotePromptContext? = null
+
+    /** Fired when a prompt is sent with [activeNotePromptContext] attached so one-shot selection chips clear. */
+    @Volatile
+    var onDidSendWithNoteContext: (() -> Unit)? = null
+
     @Volatile
     var onRequiresFullView: ((hashRoute: String) -> Unit)? = null
 
@@ -2176,6 +2188,13 @@ class NativeChatStore(
             val preUploadedIds = launchPrompt?.attachmentIds ?: cur.pendingUploadedAttachmentIds
             if (trimmed.isEmpty() && attachmentsToSend.isEmpty() && preUploadedIds.isEmpty()) return
 
+            val attachedNoteCtx = activeNotePromptContext?.takeIf { it.hasAnyActiveChip }
+            val wireText = if (attachedNoteCtx != null && trimmed.isNotEmpty()) {
+                NativeNotePromptContextFormatter.appendNoteContext(trimmed, attachedNoteCtx)
+            } else {
+                trimmed
+            }
+
             val needsResume = when (cur.target) {
                 is FastPathTargetSelection.CodingSession -> !cur.sessionIsLive
                 is FastPathTargetSelection.Conversation -> true
@@ -2219,6 +2238,8 @@ class NativeChatStore(
             SendSnapshot(
                 target = cur.target,
                 text = trimmed,
+                wireText = wireText,
+                hadNoteContext = attachedNoteCtx != null,
                 attachments = attachmentsToSend,
                 preUploadedIds = preUploadedIds,
                 resumeDescriptor = resumeDescriptor,
@@ -2228,6 +2249,8 @@ class NativeChatStore(
 
         val target = snapshot.target
         val text = snapshot.text
+        val wireText = snapshot.wireText
+        val hadNoteContext = snapshot.hadNoteContext
         val attachmentsToSend = snapshot.attachments
         val preUploadedIds = snapshot.preUploadedIds
         val resumeDescriptor = snapshot.resumeDescriptor
@@ -2354,7 +2377,8 @@ class NativeChatStore(
                 )
                 val resumedCb = onSessionResumed
                 if (resumedCb != null) {
-                    resumedCb(oldTargetId, newTarget, text, uploadedIds)
+                    resumedCb(oldTargetId, newTarget, wireText, uploadedIds)
+                    if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                     resumeFlightGuard.finish()
                     synchronized(lock) {
                         if (stateGeneration == capturedGen) {
@@ -2363,11 +2387,12 @@ class NativeChatStore(
                     }
                 } else {
                     queueInitialPromptForLaunch(
-                        prompt = text,
+                        prompt = wireText,
                         profileId = profile.id,
                         targetId = newTarget.id,
                         attachmentIds = uploadedIds,
                     )
+                    if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                     resumeFlightGuard.finish()
                     synchronized(lock) {
                         if (stateGeneration == capturedGen) {
@@ -2440,9 +2465,10 @@ class NativeChatStore(
                             profile = profile!!,
                             chatId = target.chatId,
                             hostId = target.hostId,
-                            content = text,
+                            content = wireText,
                             attachmentIds = uploadedIds,
                         )
+                        if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                         synchronized(lock) {
                             val cur = _state.value
                             if (cur.isLocked || stateGeneration != capturedGen) return
@@ -2513,15 +2539,17 @@ class NativeChatStore(
                             profile = profile!!,
                             chatId = target.chatId,
                             hostId = target.hostId,
-                            content = text,
+                            content = wireText,
                             attachmentIds = uploadedIds,
                             onEvent = { ev ->
+                                var notifyNoteCtx = false
                                 synchronized(lock) {
                                     val cur = _state.value
                                     if (cur.isLocked || stateGeneration != capturedGen) return@synchronized
                                     didConfirmDelivery = true
                                     if (!clearedComposer) {
                                         clearedComposer = true
+                                        notifyNoteCtx = hadNoteContext
                                         recordSentPromptHistoryLocked(text)
                                         activeSessionKeyLocked()?.let {
                                             promptQueueStore.clearDraft(it)
@@ -2540,6 +2568,7 @@ class NativeChatStore(
                                     }
                                     applyEventLocked(ev, NativeChatStreamSource.ACTIVE_TURN)
                                 }
+                                if (notifyNoteCtx) onDidSendWithNoteContext?.invoke()
                             },
                         )
                         synchronized(lock) {
@@ -2585,9 +2614,10 @@ class NativeChatStore(
                                         profile = profile!!,
                                         chatId = target.chatId,
                                         hostId = target.hostId,
-                                        content = text,
+                                        content = wireText,
                                         attachmentIds = uploadedIds,
                                     )
+                                    if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                                     synchronized(lock) {
                                         val cur = _state.value
                                         if (!cur.isLocked && stateGeneration == capturedGen) {
@@ -2692,10 +2722,11 @@ class NativeChatStore(
                         val cur = _state.value
                         if (cur.isLocked || stateGeneration != capturedGen) return
                         runCatching {
-                            promptQueueStore.enqueueSessionLocalFollowUp(text, sessionKey)
+                            promptQueueStore.enqueueSessionLocalFollowUp(wireText, sessionKey)
                         }.isSuccess
                     }
                     if (queuedLocally) {
+                        if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                         synchronized(lock) {
                             val cur = _state.value
                             if (!cur.isLocked && stateGeneration == capturedGen) {
@@ -2718,7 +2749,8 @@ class NativeChatStore(
                     }
                 }
                 try {
-                    socket.sendPrompt(text = text, attachmentIds = uploadedIds)
+                    socket.sendPrompt(text = wireText, attachmentIds = uploadedIds)
+                    if (hadNoteContext) onDidSendWithNoteContext?.invoke()
                     synchronized(lock) {
                         val cur = _state.value
                         if (!cur.isLocked && stateGeneration == capturedGen) {
@@ -5995,6 +6027,7 @@ class NativeChatStore(
         isStreamClosedForSessionEnd = false
         pendingAskAgentPrefill = null
         pendingLaunchInitialPrompt = null
+        activeNotePromptContext = null
         inFlightLaunchOpenJob?.cancel()
         inFlightLaunchOpenJob = null
         inFlightLaunchOpenKey = null
@@ -6061,6 +6094,8 @@ class NativeChatStore(
     private data class SendSnapshot(
         val target: FastPathTargetSelection,
         val text: String,
+        val wireText: String,
+        val hadNoteContext: Boolean,
         val attachments: List<NativeChatComposerAttachment>,
         val preUploadedIds: List<String>,
         val resumeDescriptor: NativeChatResumeDescriptor?,

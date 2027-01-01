@@ -1,9 +1,13 @@
 package com.shifamily.pocketagent.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
@@ -703,6 +707,8 @@ data class NativeNoteEditorUiState(
     val draftText: String = "",
     val isSaving: Boolean = false,
     val isReloadingConflict: Boolean = false,
+    val isAutosaveEnabled: Boolean = false,
+    val isAutosavePending: Boolean = false,
     val parkedConflict: NativeNoteEditorConflict? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
@@ -786,6 +792,89 @@ class NativeNoteEditorStore(
     var onUnauthorized: (() -> Unit)? = null
 
     private var stateGeneration: Long = 0L
+    private var autosaveJob: Job? = null
+
+    fun setAutosaveEnabled(enabled: Boolean) = synchronized(lock) {
+        if (!enabled) {
+            autosaveJob?.cancel()
+            autosaveJob = null
+        }
+        _state.value = _state.value.copy(
+            isAutosaveEnabled = enabled,
+            isAutosavePending = if (enabled) _state.value.isAutosavePending else false,
+        )
+    }
+
+    fun cancelPendingAutosave() = synchronized(lock) {
+        autosaveJob?.cancel()
+        autosaveJob = null
+        if (_state.value.isAutosavePending) {
+            _state.value = _state.value.copy(isAutosavePending = false)
+        }
+    }
+
+    /**
+     * Schedules an opt-in debounced autosave when `isAutosaveEnabled == true`.
+     * Strictly respects `baseVersion` conflict detection (stops cleanly on 409 conflict,
+     * manual save, App Lock, logout, server switch, or edit exit — never silently overwrites).
+     */
+    fun scheduleAutosaveIfEnabled(
+        scope: CoroutineScope,
+        profile: ServerProfile?,
+        debounceMs: Long = 1_500L,
+        onSaved: ((NativeNoteSavedSnapshot) -> Unit)? = null,
+    ) {
+        val startGen = synchronized(lock) {
+            autosaveJob?.cancel()
+            autosaveJob = null
+            val cur = _state.value
+            if (!cur.isAutosaveEnabled ||
+                cur.isLocked ||
+                !cur.isAuthenticated ||
+                !cur.isEditing ||
+                !cur.isDirty ||
+                cur.parkedConflict != null ||
+                cur.baseVersion.isEmpty() ||
+                profile == null
+            ) {
+                if (cur.isAutosavePending) {
+                    _state.value = cur.copy(isAutosavePending = false)
+                }
+                return
+            }
+            _state.value = cur.copy(isAutosavePending = true)
+            stateGeneration
+        }
+
+        val job = scope.launch {
+            if (debounceMs > 0L) delay(debounceMs)
+            val shouldRun = synchronized(lock) {
+                val cur = _state.value
+                val ok = !cur.isLocked &&
+                    cur.isAuthenticated &&
+                    stateGeneration == startGen &&
+                    cur.isAutosaveEnabled &&
+                    cur.isEditing &&
+                    cur.isDirty &&
+                    cur.parkedConflict == null &&
+                    !cur.isSaving
+                _state.value = cur.copy(isAutosavePending = false)
+                ok
+            }
+            if (!shouldRun) return@launch
+            val outcome = save(profile)
+            if (outcome is NativeNoteSaveOutcome.Saved) {
+                onSaved?.invoke(outcome.snapshot)
+            }
+        }
+        synchronized(lock) {
+            if (stateGeneration == startGen) {
+                autosaveJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
 
     fun clearAll() = synchronized(lock) {
         clearLocked()
@@ -793,6 +882,8 @@ class NativeNoteEditorStore(
 
     fun setLocked(locked: Boolean) = synchronized(lock) {
         if (locked) {
+            autosaveJob?.cancel()
+            autosaveJob = null
             stateGeneration += 1L
             _state.value = NativeNoteEditorUiState(
                 isLocked = true,
@@ -805,6 +896,8 @@ class NativeNoteEditorStore(
 
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
         if (!authenticated) {
+            autosaveJob?.cancel()
+            autosaveJob = null
             stateGeneration += 1L
             _state.value = NativeNoteEditorUiState(
                 isLocked = _state.value.isLocked,
@@ -1198,9 +1291,11 @@ class NativeNoteEditorStore(
 
     private suspend fun performSave(params: SaveParams): NativeNoteSaveOutcome {
         val startGen = synchronized(lock) {
+            autosaveJob?.cancel()
+            autosaveJob = null
             val cur = _state.value
             if (cur.isLocked) return NativeNoteSaveOutcome.Failed("Unlock PocketAgent before saving edits.")
-            _state.value = cur.copy(isSaving = true, errorMessage = null, statusMessage = null)
+            _state.value = cur.copy(isSaving = true, isAutosavePending = false, errorMessage = null, statusMessage = null)
             stateGeneration
         }
 
@@ -1317,6 +1412,8 @@ class NativeNoteEditorStore(
     }
 
     private fun clearLocked(authenticated: Boolean = _state.value.isAuthenticated) {
+        autosaveJob?.cancel()
+        autosaveJob = null
         stateGeneration += 1L
         _state.value = NativeNoteEditorUiState(
             isLocked = _state.value.isLocked,

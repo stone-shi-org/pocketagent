@@ -3907,6 +3907,43 @@ class NativeNotesBrowserStore(
         persistToOptInCacheIfEnabled(updatedDoc, profile)
     }
 
+    /** Updates the active document's mastery metadata and version in place after `PATCH .../learning/mastery` (`PA-459`). */
+    fun applyMasteryUpdate(
+        vaultId: String,
+        hostId: String?,
+        path: String,
+        version: String,
+        mastery: Int,
+        lastReviewed: String?,
+        nextReview: String?,
+        profile: ServerProfile,
+    ) {
+        val updatedDoc = synchronized(lock) {
+            val cur = _state.value
+            val current = cur.activeDocument ?: return
+            if (cur.isLocked ||
+                current.vaultId != vaultId ||
+                current.hostId != hostId ||
+                current.path != path
+            ) {
+                return
+            }
+            val next = current.copy(
+                version = version.ifBlank { current.version },
+                mastery = mastery,
+                lastReviewed = lastReviewed ?: current.lastReviewed,
+                nextReview = nextReview ?: current.nextReview,
+                isOfflineFallback = false,
+            )
+            _state.value = cur.copy(
+                activeDocument = next,
+                statusBannerMessage = "Updated mastery to ${NativeMasteryLevelMeta.meta(mastery).badge}.",
+            )
+            next
+        }
+        persistToOptInCacheIfEnabled(updatedDoc, profile)
+    }
+
     suspend fun openVault(
         profile: ServerProfile?,
         vaultId: String,
