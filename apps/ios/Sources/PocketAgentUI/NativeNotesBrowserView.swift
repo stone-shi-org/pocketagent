@@ -402,7 +402,10 @@ public struct NativeNotesBrowserView: View {
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
-                    if !appLock.isLocked && networkObserver.isOnline && notesStore.activeVault?.vaultID == vaultID {
+                    if !appLock.isLocked
+                        && networkObserver.isOnline
+                        && notesStore.activeVault?.vaultID == vaultID
+                        && notesStore.activeVault?.hostID == hostID {
                         notesStore.startVaultEvents(profile: profile, isOnline: true)
                     }
                 } else {

@@ -2618,7 +2618,6 @@ public extension NativeNotesBrowserStore {
         let targetVaultID = vault.vaultID
         let targetHostID = vault.hostID
         sseGeneration &+= 1
-        sseConnectCount = 0
         let mySSEGen = sseGeneration
         sseState = .connecting
 
@@ -2656,12 +2655,18 @@ public extension NativeNotesBrowserStore {
                                       !self.isLocked,
                                       self.stateGeneration == startGen,
                                       self.sseGeneration == mySSEGen else { return }
-                                if case .connected = event {
+                                if case .connected(let eventVaultID) = event {
+                                    guard eventVaultID.isEmpty || eventVaultID == targetVaultID else { return }
                                     self.sseState = .connected
-                                    if self.sseConnectCount > 0 {
+                                    let vaultKey = Self.sseVaultKey(
+                                        profileID: profile.id,
+                                        hostID: targetHostID,
+                                        vaultID: targetVaultID
+                                    )
+                                    let hadConnectedBefore = !self.sseConnectedVaultKeys.insert(vaultKey).inserted
+                                    if hadConnectedBefore {
                                         self.handleVaultSSEReconnected(profile: profile)
                                     }
-                                    self.sseConnectCount += 1
                                 }
                                 self.handleVaultEvent(event, profile: profile)
                             }
@@ -2708,9 +2713,10 @@ public extension NativeNotesBrowserStore {
     }
 
     /// Immediately terminates the vault SSE stream and any pending debounced tree refresh.
+    /// Deliberately preserves `sseConnectedVaultKeys` so re-subscribing after backgrounding,
+    /// sleep, hide, or offline gaps triggers a reconciliation resync.
     func stopVaultEvents() {
         sseGeneration &+= 1
-        sseConnectCount = 0
         sseTask?.cancel()
         sseTask = nil
         sseTreeRefreshTask?.cancel()
@@ -2954,15 +2960,19 @@ public extension NativeNotesBrowserStore {
 
     // MARK: - Private Lifecycle & SSE Helpers
 
+    private static func sseVaultKey(profileID: UUID, hostID: String?, vaultID: String) -> String {
+        "\(profileID.uuidString.lowercased())|\(hostID ?? "")|\(vaultID)"
+    }
+
     private func handleVaultSSEReconnected(profile: ServerProfile) {
         scheduleSilentTreeRefresh(profile: profile, delayMs: 80)
-        guard let vault = activeVault, let active = activeDocument else { return }
-        let isDirty = isActiveNoteDirtyProvider?(vault.vaultID, vault.hostID, active.path) ?? false
-        if !isDirty {
-            let activePath = active.path
-            Task { @MainActor [weak self] in
-                await self?.reloadActiveNotePreservingScroll(profile: profile, path: activePath)
-            }
+        guard let active = activeDocument else { return }
+        // Check both clean and dirty open notes: clean notes reload in place preserving
+        // scroll position; changed dirty notes raise the non-destructive "Updated remotely"
+        // banner without clobbering the user's draft.
+        let activePath = active.path
+        Task { @MainActor [weak self] in
+            await self?.reloadActiveNotePreservingScroll(profile: profile, path: activePath)
         }
     }
 
@@ -3018,27 +3028,53 @@ public extension NativeNotesBrowserStore {
             }
             // Re-check dirty state right before applying in case user started typing during fetch.
             if isActiveNoteDirtyProvider?(vault.vaultID, vault.hostID, path) == true {
-                if latest.version != activeDocument?.version {
+                let currentDoc = activeDocument
+                let remoteChanged = latest.version != currentDoc?.version
+                    || (latest.version.isEmpty && latest.content != currentDoc?.content)
+                if remoteChanged {
+                    let trimmedActor = latest.lastActor?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let actorLabel = (trimmedActor?.isEmpty == false) ? trimmedActor! : "another client"
                     remoteUpdateNotice = NativeRemoteNoteUpdateNotice(
                         vaultID: vault.vaultID,
                         hostID: vault.hostID,
                         path: path,
                         version: latest.version,
-                        actorLabel: latest.lastActor ?? "another client",
+                        actorLabel: actorLabel,
                         changedAt: latest.lastUpdatedAt ?? Int64(Date().timeIntervalSince1970 * 1000),
                         serverContent: latest.content
                     )
                 }
                 return
             }
-            activeDocument = latest
+            let needsDocumentUpdate = activeDocument?.version != latest.version
+                || activeDocument?.content != latest.content
+                || activeDocument?.isOfflineFallback == true
             isOfflineMode = false
             remoteUpdateNotice = nil
-            persistToOptInCacheIfEnabledInternal(latest, profile: profile)
-            onCleanActiveNoteReloaded?(latest)
+            if needsDocumentUpdate {
+                activeDocument = latest
+                persistToOptInCacheIfEnabledInternal(latest, profile: profile)
+                onCleanActiveNoteReloaded?(latest)
+            }
         } catch let err as NativeNotesError where err == .unauthorized {
             if !isLocked && stateGeneration == startGen {
                 handleUnauthorizedInternal(err)
+            }
+        } catch let err as NativeNotesError {
+            if case .serverError(let code, _) = err, code == 404,
+               !isLocked,
+               stateGeneration == startGen,
+               activeVault?.vaultID == vault.vaultID,
+               activeVault?.hostID == vault.hostID,
+               let active = activeDocument,
+               active.path == path {
+                if isActiveNoteDirtyProvider?(vault.vaultID, vault.hostID, path) == true {
+                    conflictBannerMessage = "This note was deleted remotely. Your unsaved draft is still in memory."
+                } else {
+                    activeDocument = nil
+                    remoteUpdateNotice = nil
+                    statusBannerMessage = "\"\(active.title)\" was deleted remotely."
+                }
             }
         } catch {
             // Leave the current note visible on transient reload errors.

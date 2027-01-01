@@ -609,6 +609,135 @@ final class NativeNotesLifecycleAndSSETests: XCTestCase {
         XCTAssertEqual(store.sseState, .disconnected)
         XCTAssertNil(store.activeVault)
     }
+
+    @MainActor
+    func testVaultSSEReconnectAfterGapResyncsTreeCleanNoteAndDirtyBannerWithoutSpuriousFirstConnectResync() async {
+        let service = FakeLifecycleNotesService()
+        let store = NativeNotesBrowserStore(service: service)
+        let editorService = FakeNoteEditorService()
+        let editorStore = NativeNoteEditorStore(service: editorService)
+
+        service.entries = [
+            NativeVaultTreeEntry(path: "Projects/spec.md", isDir: false),
+        ]
+        service.noteByPath["Projects/spec.md"] = NativeNoteDocument(
+            vaultID: "v1",
+            vaultName: "Docs",
+            hostID: nil,
+            path: "Projects/spec.md",
+            content: "# Spec v1",
+            version: "ver_11111111"
+        )
+        await store.openVault(
+            profile: profile,
+            vaultID: "v1",
+            vaultName: "Docs",
+            hostID: nil,
+            initialNotePath: "Projects/spec.md",
+            isOnline: true
+        )
+        store.isActiveNoteDirtyProvider = { [weak editorStore] v, h, p in
+            guard let editorStore else { return false }
+            return editorStore.matches(vaultID: v, hostID: h, path: p) && editorStore.hasUnsavedChanges
+        }
+        store.onCleanActiveNoteReloaded = { [weak editorStore] doc in
+            editorStore?.syncCleanExternalUpdate(document: doc)
+        }
+        XCTAssertTrue(editorStore.beginEditing(document: store.activeDocument!))
+
+        // 1. First SSE connect for this vault must NOT spuriously resync tree or open note.
+        let treeFetchesAfterOpen = service.treeFetchCount
+        let readsAfterOpen = service.readCount
+        store.startVaultEvents(profile: profile, isOnline: true)
+        try? await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertEqual(store.sseState, .connected)
+        XCTAssertEqual(service.treeFetchCount, treeFetchesAfterOpen)
+        XCTAssertEqual(service.readCount, readsAfterOpen)
+
+        // 2. Simulate backgrounding / sleep gap (`stopVaultEvents`), external edits while SSE is down,
+        //    then foreground / wake (`startVaultEvents`): tree refreshes and clean note reloads preserving scroll.
+        store.stopVaultEvents()
+        XCTAssertEqual(store.sseState, .disconnected)
+
+        service.entries.append(NativeVaultTreeEntry(path: "Inbox/missed-while-asleep.md", isDir: false))
+        service.noteByPath["Projects/spec.md"] = NativeNoteDocument(
+            vaultID: "v1",
+            vaultName: "Docs",
+            hostID: nil,
+            path: "Projects/spec.md",
+            content: "# Spec v2 edited while backgrounded",
+            version: "ver_22222222",
+            lastActor: "Agent"
+        )
+
+        store.startVaultEvents(profile: profile, isOnline: true)
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(store.sseState, .connected)
+        XCTAssertEqual(service.treeFetchCount, treeFetchesAfterOpen + 1)
+        XCTAssertEqual(service.readCount, readsAfterOpen + 1)
+        XCTAssertTrue(store.entries.contains { $0.path == "Inbox/missed-while-asleep.md" })
+        XCTAssertFalse(store.isLoadingNote)
+        XCTAssertEqual(store.activeDocument?.content, "# Spec v2 edited while backgrounded")
+        XCTAssertEqual(store.activeDocument?.version, "ver_22222222")
+        XCTAssertEqual(editorStore.draftText, "# Spec v2 edited while backgrounded")
+        XCTAssertFalse(editorStore.isDirty)
+        XCTAssertNil(store.remoteUpdateNotice)
+
+        // 3. Reconnect gap with a dirty draft and NO remote edit -> no false banner, draft intact.
+        editorStore.draftText = "# Local unsaved draft"
+        XCTAssertTrue(editorStore.isDirty)
+        store.stopVaultEvents()
+        store.startVaultEvents(profile: profile, isOnline: true)
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(editorStore.draftText, "# Local unsaved draft")
+        XCTAssertNil(store.remoteUpdateNotice)
+
+        // 4. Reconnect gap with a dirty draft AND remote edit while SSE was down ->
+        //    tree refreshes and non-destructive "Updated remotely" banner appears without clobbering draft.
+        store.stopVaultEvents()
+        service.entries.append(NativeVaultTreeEntry(path: "Inbox/second-gap.md", isDir: false))
+        service.noteByPath["Projects/spec.md"] = NativeNoteDocument(
+            vaultID: "v1",
+            vaultName: "Docs",
+            hostID: nil,
+            path: "Projects/spec.md",
+            content: "# Spec v3 from Obsidian during sleep",
+            version: "ver_33333333",
+            lastActor: "Obsidian"
+        )
+
+        store.startVaultEvents(profile: profile, isOnline: true)
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertTrue(store.entries.contains { $0.path == "Inbox/second-gap.md" })
+        XCTAssertEqual(editorStore.draftText, "# Local unsaved draft")
+        XCTAssertTrue(editorStore.isDirty)
+        XCTAssertEqual(store.activeDocument?.content, "# Spec v2 edited while backgrounded")
+        XCTAssertEqual(store.remoteUpdateNotice?.actorLabel, "Obsidian")
+        XCTAssertEqual(store.remoteUpdateNotice?.version, "ver_33333333")
+        XCTAssertEqual(store.remoteUpdateNotice?.serverContent, "# Spec v3 from Obsidian during sleep")
+
+        // 5. First connect on a different vault ("v2") does NOT spuriously resync.
+        await store.openVault(profile: profile, vaultID: "v2", vaultName: "Other", hostID: nil, isOnline: true)
+        let treeFetchesAfterV2Open = service.treeFetchCount
+        store.startVaultEvents(profile: profile, isOnline: true)
+        try? await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertEqual(store.sseState, .connected)
+        XCTAssertEqual(service.treeFetchCount, treeFetchesAfterV2Open)
+
+        // 6. Security boundary (App Lock) wipes remembered connected vaults so fresh connect post-unlock does not spuriously resync.
+        store.setLocked(true)
+        XCTAssertEqual(store.sseState, .disconnected)
+        store.setLocked(false)
+        await store.openVault(profile: profile, vaultID: "v1", vaultName: "Docs", hostID: nil, initialNotePath: "Projects/spec.md", isOnline: true)
+        let treeFetchesAfterUnlock = service.treeFetchCount
+        let readsAfterUnlock = service.readCount
+        store.startVaultEvents(profile: profile, isOnline: true)
+        try? await Task.sleep(nanoseconds: 160_000_000)
+        XCTAssertEqual(store.sseState, .connected)
+        XCTAssertEqual(service.treeFetchCount, treeFetchesAfterUnlock)
+        XCTAssertEqual(service.readCount, readsAfterUnlock)
+        store.stopVaultEvents()
+    }
 }
 
 // MARK: - Test Doubles
@@ -619,6 +748,7 @@ private final class FakeLifecycleNotesService: NativeNotesService, @unchecked Se
     var trashItems: [NativeTrashEntry] = []
     var undoRequireConfirm = false
     var restoreRequiresOverwrite = false
+    var treeFetchCount = 0
     var readCount = 0
 
     func fetchVaults(profile: ServerProfile, hostID: String?) async throws -> [NativeNoteVault] {
@@ -626,7 +756,8 @@ private final class FakeLifecycleNotesService: NativeNotesService, @unchecked Se
     }
 
     func fetchVaultTree(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> NativeVaultTreeSnapshot {
-        NativeVaultTreeSnapshot(
+        treeFetchCount += 1
+        return NativeVaultTreeSnapshot(
             vault: NativeNoteVault(vaultID: vaultID, name: "Docs", hostID: hostID),
             entries: entries
         )

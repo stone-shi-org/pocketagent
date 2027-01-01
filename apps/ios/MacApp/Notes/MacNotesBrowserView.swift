@@ -163,7 +163,9 @@ public struct MacNotesBrowserView: View {
     public var body: some View {
         attachBrowserAlerts(
             to: attachCRUDSheets(
-                to: attachLifecycleObservers(to: browserMainContent)
+                to: attachSecurityLifecycleObservers(
+                    to: attachLifecycleObservers(to: browserMainContent)
+                )
             )
         )
     }
@@ -359,13 +361,28 @@ public struct MacNotesBrowserView: View {
                 notesStore.stopVaultEvents()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
-                if !appState.isLocked && isOnline && notesStore.activeVault?.vaultID == vaultID {
+                if !appState.isLocked
+                    && isOnline
+                    && notesStore.activeVault?.vaultID == vaultID
+                    && notesStore.activeVault?.hostID == hostID {
                     notesStore.startVaultEvents(profile: profile, isOnline: true)
                 }
             }
             .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) { _ in
                 notesStore.stopVaultEvents()
             }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                if !appState.isLocked
+                    && isOnline
+                    && notesStore.activeVault?.vaultID == vaultID
+                    && notesStore.activeVault?.hostID == hostID {
+                    notesStore.startVaultEvents(profile: profile, isOnline: true)
+                }
+            }
+    }
+
+    private func attachSecurityLifecycleObservers<Content: View>(to content: Content) -> some View {
+        content
             .onChange(of: profile.id) { _, _ in
                 clearTransientBrowserState()
             }

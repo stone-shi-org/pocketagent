@@ -3760,12 +3760,17 @@ class NativeNotesBrowserStore(
     private var noteLoadToken: Long = 0L
     private var searchJob: Job? = null
     private var sseGeneration: Long = 0L
+    // Strictly in-memory set of "(serverId|hostId|vaultId)" scopes that have connected to
+    // Vault SSE during this session. Kept across stopVaultEvents() (background/offline) so
+    // re-subscribing reconciles edits missed during the gap, and wiped on security boundaries.
+    private val sseConnectedVaultKeys = HashSet<String>()
     private var sseJob: Job? = null
     private var sseTreeRefreshJob: Job? = null
     private var pendingDailyNoteVaultKey: String? = null
 
     fun clearAll() = synchronized(lock) {
         stopVaultEventsLocked()
+        sseConnectedVaultKeys.clear()
         stateGeneration += 1
         noteLoadToken += 1
         searchJob?.cancel()
@@ -3781,6 +3786,7 @@ class NativeNotesBrowserStore(
     fun setLocked(locked: Boolean) = synchronized(lock) {
         if (locked) {
             stopVaultEventsLocked()
+            sseConnectedVaultKeys.clear()
             stateGeneration += 1
             noteLoadToken += 1
             searchJob?.cancel()
@@ -3798,6 +3804,7 @@ class NativeNotesBrowserStore(
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
         if (!authenticated) {
             stopVaultEventsLocked()
+            sseConnectedVaultKeys.clear()
             stateGeneration += 1
             noteLoadToken += 1
             searchJob?.cancel()
@@ -5605,7 +5612,6 @@ class NativeNotesBrowserStore(
         val job = targetScope.launch {
             val delaysMs = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
             var attempt = 0
-            var connectCount = 0
 
             while (true) {
                 val stillActive = synchronized(lock) {
@@ -5642,23 +5648,23 @@ class NativeNotesBrowserStore(
                             }
                             if (!valid) return@subscribeVaultEvents
                             if (event is NativeVaultEvent.Connected) {
-                                synchronized(lock) {
-                                    if (stateGeneration == startGen && sseGeneration == mySseGen) {
-                                        _state.value = _state.value.copy(sseState = NativeVaultSSEState.Connected)
-                                    }
+                                if (event.vaultId.isNotEmpty() && event.vaultId != vault.vaultId) {
+                                    return@subscribeVaultEvents
                                 }
-                                if (connectCount > 0) {
-                                    scheduleSilentTreeRefresh(resolvedProfile, delayMs = 80L)
-                                    val activeDoc = _state.value.activeDocument
-                                    if (activeDoc != null &&
-                                        isActiveNoteDirtyProvider?.invoke(vault.vaultId, vault.hostId, activeDoc.path) != true
+                                val hadConnectedBefore = synchronized(lock) {
+                                    if (_state.value.isLocked ||
+                                        stateGeneration != startGen ||
+                                        sseGeneration != mySseGen
                                     ) {
-                                        targetScope.launch {
-                                            reloadActiveNotePreservingScroll(resolvedProfile, activeDoc.path)
-                                        }
+                                        return@subscribeVaultEvents
                                     }
+                                    _state.value = _state.value.copy(sseState = NativeVaultSSEState.Connected)
+                                    val vaultKey = sseVaultKey(resolvedProfile.id, vault.hostId, vault.vaultId)
+                                    !sseConnectedVaultKeys.add(vaultKey)
                                 }
-                                connectCount += 1
+                                if (hadConnectedBefore) {
+                                    handleVaultSSEReconnected(resolvedProfile, coroutineScope = targetScope)
+                                }
                             }
                             handleVaultEvent(event, resolvedProfile, coroutineScope = targetScope)
                         },
@@ -6063,6 +6069,26 @@ class NativeNotesBrowserStore(
         }
     }
 
+    private fun sseVaultKey(serverId: String, hostId: String?, vaultId: String): String =
+        "${serverId.trim().lowercase()}|${hostId.orEmpty()}|$vaultId"
+
+    private fun handleVaultSSEReconnected(
+        profile: ServerProfile,
+        coroutineScope: CoroutineScope? = scope,
+    ) {
+        scheduleSilentTreeRefresh(profile, delayMs = 80L, coroutineScope = coroutineScope)
+        val activePath = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || !cur.isAuthenticated || cur.activeVault == null) null
+            else cur.activeDocument?.path
+        } ?: return
+        // Check both clean and dirty open notes: clean notes reload in place preserving scroll;
+        // changed dirty notes raise the non-destructive "Updated remotely" banner without clobbering.
+        coroutineScope?.launch {
+            reloadActiveNotePreservingScroll(profile, activePath)
+        }
+    }
+
     /** Reloads active note in place WITHOUT setting `isLoadingNote = true`, preserving scroll position. */
     private suspend fun reloadActiveNotePreservingScroll(profile: ServerProfile, path: String) {
         val (vault, startGen) = synchronized(lock) {
@@ -6089,14 +6115,17 @@ class NativeNotesBrowserStore(
                     return
                 }
                 if (isDirtyNow) {
-                    if (latest.version != cur.activeDocument.version) {
+                    val remoteChanged = latest.version != cur.activeDocument.version ||
+                        (latest.version.isEmpty() && latest.content != cur.activeDocument.content)
+                    if (remoteChanged) {
+                        val actorLabel = latest.lastActor?.trim()?.takeIf { it.isNotEmpty() } ?: "another client"
                         _state.value = cur.copy(
                             remoteUpdateNotice = NativeRemoteNoteUpdateNotice(
                                 vaultId = vault.vaultId,
                                 hostId = vault.hostId,
                                 path = path,
                                 version = latest.version,
-                                actorLabel = latest.lastActor ?: "another client",
+                                actorLabel = actorLabel,
                                 changedAt = latest.lastUpdatedAt ?: clockMs(),
                                 serverContent = latest.content,
                             ),
@@ -6104,12 +6133,23 @@ class NativeNotesBrowserStore(
                     }
                     false
                 } else {
-                    _state.value = cur.copy(
-                        activeDocument = latest,
-                        isOfflineMode = false,
-                        remoteUpdateNotice = null,
-                    )
-                    true
+                    val needsUpdate = cur.activeDocument.version != latest.version ||
+                        cur.activeDocument.content != latest.content ||
+                        cur.activeDocument.isOfflineFallback
+                    if (needsUpdate) {
+                        _state.value = cur.copy(
+                            activeDocument = latest,
+                            isOfflineMode = false,
+                            remoteUpdateNotice = null,
+                        )
+                        true
+                    } else {
+                        _state.value = cur.copy(
+                            isOfflineMode = false,
+                            remoteUpdateNotice = null,
+                        )
+                        false
+                    }
                 }
             }
             if (applied) {
@@ -6121,6 +6161,30 @@ class NativeNotesBrowserStore(
         } catch (err: NativeNotesError) {
             if (err == NativeNotesError.Unauthorized) {
                 handleUnauthorizedFromMutation(err, startGen)
+            } else if (err is NativeNotesError.ServerError && err.statusCode == 404) {
+                val isDirtyNow = isActiveNoteDirtyProvider?.invoke(vault.vaultId, vault.hostId, path) == true
+                synchronized(lock) {
+                    val cur = _state.value
+                    val active = cur.activeDocument
+                    if (!cur.isLocked &&
+                        stateGeneration == startGen &&
+                        cur.activeVault?.vaultId == vault.vaultId &&
+                        cur.activeVault.hostId == vault.hostId &&
+                        active?.path == path
+                    ) {
+                        _state.value = if (isDirtyNow) {
+                            cur.copy(
+                                conflictBannerMessage = "This note was deleted remotely. Your unsaved draft is still in memory.",
+                            )
+                        } else {
+                            cur.copy(
+                                activeDocument = null,
+                                remoteUpdateNotice = null,
+                                statusBannerMessage = "\"${active.title}\" was deleted remotely.",
+                            )
+                        }
+                    }
+                }
             }
         } catch (_: Exception) {
         }
@@ -6300,6 +6364,7 @@ class NativeNotesBrowserStore(
 
     private fun clearAllLocked(authenticated: Boolean = _state.value.isAuthenticated, errorMessage: String? = null) {
         stopVaultEventsLocked()
+        sseConnectedVaultKeys.clear()
         stateGeneration += 1
         noteLoadToken += 1
         searchJob?.cancel()

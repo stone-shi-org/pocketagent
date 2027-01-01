@@ -1,5 +1,6 @@
 package com.shifamily.pocketagent.core
 
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -519,19 +520,150 @@ class NativeNotesLifecycleAndSSETest {
         assertNull(store.currentState.activeVault)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun vaultSSEReconnectAfterGapResyncsTreeCleanNoteAndDirtyBannerWithoutSpuriousFirstConnectResync() = runTest {
+        val service = FakeLifecycleNotesService()
+        val store = NativeNotesBrowserStore(service = service, scope = backgroundScope)
+        val editorStore = NativeNoteEditorStore(service = FakeNoteEditorService())
+
+        service.entries = mutableListOf(NativeVaultTreeEntry(path = "Projects/spec.md", isDir = false))
+        service.noteByPath["Projects/spec.md"] = NativeNoteDocument.fromRaw(
+            vaultId = "v1",
+            vaultName = "Docs",
+            hostId = null,
+            path = "Projects/spec.md",
+            content = "# Spec v1",
+            version = "ver_11111111",
+        )
+        store.openVault(profile, "v1", "Docs", null, initialNotePath = "Projects/spec.md", isOnline = true)
+
+        store.isActiveNoteDirtyProvider = { v, h, p ->
+            val ed = editorStore.currentState
+            ed.matches(v, h, p) && ed.hasUnsavedChanges
+        }
+        store.onCleanActiveNoteReloaded = { doc -> editorStore.syncCleanExternalUpdate(doc) }
+        assertTrue(editorStore.beginEditing(store.currentState.activeDocument!!))
+
+        // 1. First SSE connect for this vault must NOT spuriously resync tree or open note.
+        val treeFetchesAfterOpen = service.treeFetchCount
+        val readsAfterOpen = service.readCount
+        store.startVaultEvents(profile, isOnline = true, coroutineScope = backgroundScope)
+        testScheduler.advanceTimeBy(200L)
+        testScheduler.runCurrent()
+        assertEquals(NativeVaultSSEState.Connected, store.currentState.sseState)
+        assertEquals(treeFetchesAfterOpen, service.treeFetchCount)
+        assertEquals(readsAfterOpen, service.readCount)
+
+        // 2. Simulate backgrounding gap (`stopVaultEvents`), external edits while SSE is down,
+        //    then foreground (`startVaultEvents`): tree refreshes and clean note reloads preserving scroll.
+        store.stopVaultEvents()
+        assertEquals(NativeVaultSSEState.Disconnected, store.currentState.sseState)
+
+        service.entries.add(NativeVaultTreeEntry(path = "Inbox/missed-while-backgrounded.md", isDir = false))
+        service.noteByPath["Projects/spec.md"] = NativeNoteDocument.fromRaw(
+            vaultId = "v1",
+            vaultName = "Docs",
+            hostId = null,
+            path = "Projects/spec.md",
+            content = "# Spec v2 edited while backgrounded",
+            version = "ver_22222222",
+            lastActor = "Agent",
+        )
+
+        store.startVaultEvents(profile, isOnline = true, coroutineScope = backgroundScope)
+        testScheduler.advanceTimeBy(200L)
+        testScheduler.runCurrent()
+        assertEquals(NativeVaultSSEState.Connected, store.currentState.sseState)
+        assertEquals(treeFetchesAfterOpen + 1, service.treeFetchCount)
+        assertEquals(readsAfterOpen + 1, service.readCount)
+        assertTrue(store.currentState.entries.any { it.path == "Inbox/missed-while-backgrounded.md" })
+        assertFalse(store.currentState.isLoadingNote)
+        assertEquals("# Spec v2 edited while backgrounded", store.currentState.activeDocument?.content)
+        assertEquals("ver_22222222", store.currentState.activeDocument?.version)
+        assertEquals("# Spec v2 edited while backgrounded", editorStore.currentState.draftText)
+        assertFalse(editorStore.currentState.isDirty)
+        assertNull(store.currentState.remoteUpdateNotice)
+
+        // 3. Reconnect gap with a dirty draft and NO remote edit -> no false banner, draft intact.
+        editorStore.updateDraftText("# Local unsaved draft")
+        assertTrue(editorStore.currentState.isDirty)
+        store.stopVaultEvents()
+        store.startVaultEvents(profile, isOnline = true, coroutineScope = backgroundScope)
+        testScheduler.advanceTimeBy(200L)
+        testScheduler.runCurrent()
+        assertEquals("# Local unsaved draft", editorStore.currentState.draftText)
+        assertNull(store.currentState.remoteUpdateNotice)
+
+        // 4. Reconnect gap with a dirty draft AND remote edit while SSE was down ->
+        //    tree refreshes and non-destructive "Updated remotely" banner appears without clobbering draft.
+        store.stopVaultEvents()
+        service.entries.add(NativeVaultTreeEntry(path = "Inbox/second-gap.md", isDir = false))
+        service.noteByPath["Projects/spec.md"] = NativeNoteDocument.fromRaw(
+            vaultId = "v1",
+            vaultName = "Docs",
+            hostId = null,
+            path = "Projects/spec.md",
+            content = "# Spec v3 from Obsidian during gap",
+            version = "ver_33333333",
+            lastActor = "Obsidian",
+        )
+
+        store.startVaultEvents(profile, isOnline = true, coroutineScope = backgroundScope)
+        testScheduler.advanceTimeBy(200L)
+        testScheduler.runCurrent()
+        assertTrue(store.currentState.entries.any { it.path == "Inbox/second-gap.md" })
+        assertEquals("# Local unsaved draft", editorStore.currentState.draftText)
+        assertTrue(editorStore.currentState.isDirty)
+        assertEquals("# Spec v2 edited while backgrounded", store.currentState.activeDocument?.content)
+        assertEquals("Obsidian", store.currentState.remoteUpdateNotice?.actorLabel)
+        assertEquals("ver_33333333", store.currentState.remoteUpdateNotice?.version)
+        assertEquals("# Spec v3 from Obsidian during gap", store.currentState.remoteUpdateNotice?.serverContent)
+
+        // 5. First connect on a different vault ("v2") does NOT spuriously resync.
+        store.openVault(profile, "v2", "Other", null, isOnline = true)
+        val treeFetchesAfterV2Open = service.treeFetchCount
+        store.startVaultEvents(profile, isOnline = true, coroutineScope = backgroundScope)
+        testScheduler.advanceTimeBy(200L)
+        testScheduler.runCurrent()
+        assertEquals(NativeVaultSSEState.Connected, store.currentState.sseState)
+        assertEquals(treeFetchesAfterV2Open, service.treeFetchCount)
+
+        // 6. Security boundary (App Lock) wipes remembered connected vaults so fresh connect post-unlock does not spuriously resync.
+        store.setLocked(true)
+        assertEquals(NativeVaultSSEState.Disconnected, store.currentState.sseState)
+        store.setLocked(false)
+        store.openVault(profile, "v1", "Docs", null, initialNotePath = "Projects/spec.md", isOnline = true)
+        val treeFetchesAfterUnlock = service.treeFetchCount
+        val readsAfterUnlock = service.readCount
+        store.startVaultEvents(profile, isOnline = true, coroutineScope = backgroundScope)
+        testScheduler.advanceTimeBy(200L)
+        testScheduler.runCurrent()
+        assertEquals(NativeVaultSSEState.Connected, store.currentState.sseState)
+        assertEquals(treeFetchesAfterUnlock, service.treeFetchCount)
+        assertEquals(readsAfterUnlock, service.readCount)
+        store.stopVaultEvents()
+    }
+
     private class FakeLifecycleNotesService : NativeNotesService {
         var entries = mutableListOf<NativeVaultTreeEntry>()
         val noteByPath = mutableMapOf<String, NativeNoteDocument>()
         val trashItems = mutableListOf<NativeTrashEntry>()
         var undoRequireConfirm = false
         var restoreRequiresOverwrite = false
+        var treeFetchCount = 0
         var readCount = 0
 
         override suspend fun fetchVaults(profile: ServerProfile, hostId: String?) =
             listOf(NativeNoteVault(vaultId = "v1", name = "Docs", hostId = hostId))
 
-        override suspend fun fetchVaultTree(profile: ServerProfile, vaultId: String, hostId: String?) =
-            NativeVaultTreeSnapshot(NativeNoteVault(vaultId = vaultId, name = "Docs", hostId = hostId), entries.toList())
+        override suspend fun fetchVaultTree(profile: ServerProfile, vaultId: String, hostId: String?): NativeVaultTreeSnapshot {
+            treeFetchCount += 1
+            return NativeVaultTreeSnapshot(
+                NativeNoteVault(vaultId = vaultId, name = "Docs", hostId = hostId),
+                entries.toList(),
+            )
+        }
 
         override suspend fun readNote(profile: ServerProfile, vaultId: String, vaultName: String?, path: String, hostId: String?): NativeNoteDocument {
             readCount += 1

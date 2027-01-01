@@ -2672,7 +2672,11 @@ public final class NativeNotesBrowserStore: ObservableObject {
     var noteLoadToken: UInt64 = 0
     var searchTask: Task<Void, Never>?
     var sseGeneration: UInt64 = 0
-    var sseConnectCount: Int = 0
+    /// Strictly in-memory set of `(serverID|hostID|vaultID)` scopes that have established
+    /// an SSE connection in this session. Persists across `stopVaultEvents()` (backgrounding,
+    /// sleep, hide, offline) so re-subscribing reconciles edits missed while SSE was down,
+    /// and wipes immediately on `clearAll()` (App Lock, logout, server switch/delete, 401).
+    var sseConnectedVaultKeys: Set<String> = []
     var sseTask: Task<Void, Never>?
     var sseTreeRefreshTask: Task<Void, Never>?
 
@@ -2754,6 +2758,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
 
     public func clearAll() {
         stopVaultEvents()
+        sseConnectedVaultKeys.removeAll()
         stateGeneration &+= 1
         noteLoadToken &+= 1
         searchTask?.cancel()
