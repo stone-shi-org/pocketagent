@@ -698,97 +698,44 @@ public struct NativeNoteEditorView: View {
     }
 
     private func conflictComparisonSheet(_ conflict: NativeNoteEditorConflict) -> some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    Text("This note was updated on the server while you were editing. Choose whether to reload the server's latest copy or explicitly overwrite it with your edits.")
-                        .font(.footnote)
-                        .foregroundStyle(PocketTheme.textDim)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Your Local Draft")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(PocketTheme.accent)
-                        Text(conflict.localDraft)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(PocketTheme.text)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(PocketTheme.border, lineWidth: 1))
+        SharedNoteConflictComparisonSheet(
+            conflict: conflict,
+            isReloading: editorStore.isReloadingConflict,
+            onClose: {
+                showingConflictCompareSheet = false
+            },
+            onReloadServer: {
+                showingConflictCompareSheet = false
+                Task {
+                    if let latest = await editorStore.resolveConflictReloadServer(profile: profile) {
+                        onSaved(NativeNoteSavedSnapshot(
+                            vaultID: latest.vaultID,
+                            hostID: latest.hostID,
+                            path: latest.path,
+                            content: latest.content,
+                            version: latest.version,
+                            size: latest.size,
+                            mtimeMs: latest.mtimeMs,
+                            unchanged: false
+                        ))
+                        HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
                     }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Latest Server Version\(conflict.actorLabel.map { " (\($0))" } ?? "")")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(PocketTheme.warn)
-                        Text(conflict.serverContent ?? "(Unable to preview server content — tap Reload Server to refresh)")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(PocketTheme.text)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(PocketTheme.border, lineWidth: 1))
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            showingConflictCompareSheet = false
-                            Task {
-                                if let latest = await editorStore.resolveConflictReloadServer(profile: profile) {
-                                    onSaved(NativeNoteSavedSnapshot(
-                                        vaultID: latest.vaultID,
-                                        hostID: latest.hostID,
-                                        path: latest.path,
-                                        content: latest.content,
-                                        version: latest.version,
-                                        size: latest.size,
-                                        mtimeMs: latest.mtimeMs,
-                                        unchanged: false
-                                    ))
-                                    HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
-                                }
-                            }
-                        } label: {
-                            Label("Reload Server", systemImage: "arrow.clockwise")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button(role: .destructive) {
-                            showingConflictCompareSheet = false
-                            Task {
-                                let outcome = await editorStore.resolveConflictKeepMine(
-                                    profile: profile,
-                                    explicitConfirmation: true
-                                )
-                                if case .saved(let snapshot) = outcome {
-                                    onSaved(snapshot)
-                                    HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
-                                }
-                            }
-                        } label: {
-                            Label("Overwrite with Mine", systemImage: "exclamationmark.triangle")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(PocketTheme.warn)
-                    }
-                    .padding(.top, 4)
                 }
-                .padding(16)
-            }
-            .background(PocketTheme.elevated)
-            .navigationTitle("Resolve Version Conflict")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") {
-                        showingConflictCompareSheet = false
+            },
+            onOverwriteWithMine: {
+                showingConflictCompareSheet = false
+                Task {
+                    let outcome = await editorStore.resolveConflictKeepMine(
+                        profile: profile,
+                        explicitConfirmation: true
+                    )
+                    if case .saved(let snapshot) = outcome {
+                        onSaved(snapshot)
+                        HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
                     }
                 }
             }
-        }
+        )
     }
 
     private func statusStrip(icon: String, tint: Color, text: String) -> some View {

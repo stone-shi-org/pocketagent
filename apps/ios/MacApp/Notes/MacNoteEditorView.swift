@@ -884,88 +884,29 @@ public struct MacNoteEditorView: View {
     }
 
     private func conflictComparisonSheet(_ conflict: NativeNoteEditorConflict) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Resolve Version Conflict")
-                        .font(.headline)
-                    Text("This note changed on the server while you were editing. Choose whether to reload the server copy or explicitly overwrite it with your edits.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Close") {
-                    showingConflictCompareSheet = false
-                }
-                .keyboardShortcut(.escape, modifiers: [])
-            }
-
-            HSplitView {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Your Local Draft")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(Color.accentColor)
-                    ScrollView {
-                        Text(conflict.localDraft)
-                            .font(.system(size: 12, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .padding(10)
+        SharedNoteConflictComparisonSheet(
+            conflict: conflict,
+            isReloading: editorStore.isReloadingConflict,
+            onClose: {
+                showingConflictCompareSheet = false
+            },
+            onReloadServer: {
+                showingConflictCompareSheet = false
+                reloadFromServer()
+            },
+            onOverwriteWithMine: {
+                showingConflictCompareSheet = false
+                Task { @MainActor in
+                    let outcome = await editorStore.resolveConflictKeepMine(
+                        profile: profile,
+                        explicitConfirmation: true
+                    )
+                    if case .saved(let snapshot) = outcome {
+                        onSaved(snapshot)
                     }
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
                 }
-                .frame(minWidth: 260)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Latest Server Version\(conflict.actorLabel.map { " (\($0))" } ?? "")")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.orange)
-                    ScrollView {
-                        Text(conflict.serverContent ?? "(Unable to preview server content — click Reload Server to refresh)")
-                            .font(.system(size: 12, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .padding(10)
-                    }
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
-                }
-                .frame(minWidth: 260)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            HStack(spacing: 10) {
-                Spacer()
-                Button {
-                    showingConflictCompareSheet = false
-                    reloadFromServer()
-                } label: {
-                    Label("Reload Server", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .disabled(editorStore.isReloadingConflict)
-
-                Button(role: .destructive) {
-                    showingConflictCompareSheet = false
-                    Task { @MainActor in
-                        let outcome = await editorStore.resolveConflictKeepMine(
-                            profile: profile,
-                            explicitConfirmation: true
-                        )
-                        if case .saved(let snapshot) = outcome {
-                            onSaved(snapshot)
-                        }
-                    }
-                } label: {
-                    Label("Overwrite with Mine", systemImage: "exclamationmark.triangle")
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-            }
-        }
-        .padding(16)
-        .frame(minWidth: 700, idealWidth: 860, minHeight: 460, idealHeight: 580)
+        )
     }
 
     private func statusStrip(icon: String, tint: Color, text: String) -> some View {

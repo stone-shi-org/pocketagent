@@ -496,77 +496,33 @@ public struct MacNotesBrowserView: View {
                     || (draftVaultID != nil && onResumeUnsavedDraft != nil)
             )
 
-        return HStack(spacing: 8) {
-            Image(systemName: hasConflict ? "exclamationmark.triangle.fill" : "pencil.and.ellipsis.rectangle")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.orange)
-
-            Text(hasConflict ? "Conflict in \(draftSummary)" : "Unsaved draft in \(draftSummary)")
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            Spacer(minLength: 4)
-
-            if canResume, let draftPath, let draftVaultID {
-                Button("Resume") {
-                    guard !appState.isLocked else { return }
-                    if draftVaultID == vaultID && draftHostID == hostID {
-                        performOpenFile(path: draftPath)
-                    } else {
-                        onResumeUnsavedDraft?(draftVaultID, draftHostID, draftVaultName, draftPath)
-                    }
+        return SharedNotesHiddenDraftBanner(
+            draftSummary: draftSummary,
+            hasConflict: hasConflict,
+            canResume: canResume,
+            isLocked: appState.isLocked,
+            onResume: {
+                guard let draftPath, let draftVaultID else { return }
+                if draftVaultID == vaultID && draftHostID == hostID {
+                    performOpenFile(path: draftPath)
+                } else {
+                    onResumeUnsavedDraft?(draftVaultID, draftHostID, draftVaultName, draftPath)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
-                .accessibilityIdentifier("macNotes.resumeUnsavedDraftButton")
-            }
-
-            Button("Discard", role: .destructive) {
+            },
+            onRequestDiscard: {
                 showingDiscardExternalDraftAlert = true
             }
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .accessibilityIdentifier("macNotes.discardUnsavedDraftButton")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(Color.orange.opacity(0.12))
-        .overlay(Divider(), alignment: .bottom)
-        .accessibilityIdentifier("macNotes.hiddenUnsavedDraftBanner")
+        )
     }
 
     // MARK: - Folder Tree & Search Rail
 
     private var treeSidebarPane: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("Search vault notes…", text: $notesStore.searchQuery)
-                    .textFieldStyle(.plain)
-                    .font(.subheadline)
-                    .accessibilityIdentifier("macNotes.searchField")
-                if notesStore.isSearchingOnline {
-                    ProgressView().controlSize(.mini)
-                } else if !notesStore.searchQuery.isEmpty {
-                    Button {
-                        notesStore.searchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 7))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+            SharedNotesSearchField(
+                query: $notesStore.searchQuery,
+                placeholder: "Search vault notes…",
+                isSearchingOnline: notesStore.isSearchingOnline
             )
             .padding(10)
 
@@ -606,99 +562,31 @@ public struct MacNotesBrowserView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !notesStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                searchResultsList
+                SharedNotesSearchResultsList(
+                    query: notesStore.searchQuery,
+                    results: notesStore.mergedSearchResults,
+                    activeDocumentPath: notesStore.activeDocument?.path,
+                    onSelectPath: openFile(path:)
+                )
             } else if notesStore.treeNodes.isEmpty {
                 emptyVaultState
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(notesStore.treeNodes) { node in
-                            treeNodeView(node, depth: 0)
-                        }
-                    }
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 6)
-                }
-            }
-        }
-        .background(Color(nsColor: .controlBackgroundColor))
-    }
-
-    private var searchResultsList: some View {
-        let results = notesStore.mergedSearchResults
-        return Group {
-            if results.isEmpty {
-                VStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                    Text("No notes match \"\(notesStore.searchQuery)\"")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(16)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(results) { hit in
-                            let isSelected = notesStore.activeDocument?.path == hit.path
-                            Button {
-                                openFile(path: hit.path)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: fileIcon(for: hit.path))
-                                            .font(.caption)
-                                            .foregroundStyle(isSelected ? Color.white : Color.accentColor)
-                                        Text(hit.title)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(isSelected ? Color.white : Color.primary)
-                                            .lineLimit(1)
-                                        Spacer()
-                                    }
-                                    Text(hit.path)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    if !hit.snippet.isEmpty && hit.snippet != NativeNotesPathPolicy.parentDir(of: hit.path) {
-                                        Text(hit.snippet)
-                                            .font(.caption2)
-                                            .foregroundStyle(isSelected ? Color.white.opacity(0.8) : Color.secondary)
-                                            .lineLimit(2)
-                                    }
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    isSelected ? Color.accentColor : Color(nsColor: .textBackgroundColor),
-                                    in: RoundedRectangle(cornerRadius: 6)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("macNotes.searchResult.\(hit.path)")
-                        }
-                    }
-                    .padding(6)
-                }
-            }
-        }
-    }
-
-    private func treeNodeView(_ node: NativeVaultTreeNode, depth: Int) -> AnyView {
-        if node.isDir {
-            let isExpanded = expandedFolderPaths.contains(node.path)
-            return AnyView(
-                VStack(alignment: .leading, spacing: 1) {
-                    Button {
+                SharedNotesTreeListView(
+                    nodes: notesStore.treeNodes,
+                    expandedFolderPaths: expandedFolderPaths,
+                    activeDocumentPath: notesStore.activeDocument?.path,
+                    dirtyDocumentPath: (editorStore.hasUnsavedChanges
+                        && editorStore.vaultID == vaultID
+                        && editorStore.hostID == hostID) ? editorStore.notePath : nil,
+                    isLocked: appState.isLocked,
+                    hasFolderContextMenu: false,
+                    hasFileContextMenu: true,
+                    onToggleFolder: { folderPath in
                         withAnimation(.easeInOut(duration: 0.14)) {
-                            if isExpanded {
-                                expandedFolderPaths.remove(node.path)
+                            if expandedFolderPaths.contains(folderPath) {
+                                expandedFolderPaths.remove(folderPath)
                             } else {
-                                expandedFolderPaths.insert(node.path)
+                                expandedFolderPaths.insert(folderPath)
                             }
                         }
                         appState.notesTreePreferences.setExpandedFolderPaths(
@@ -708,117 +596,40 @@ public struct MacNotesBrowserView: View {
                             vaultID: vaultID,
                             isLocked: appState.isLocked
                         )
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 11)
-                            Image(systemName: isExpanded ? "folder.fill" : "folder")
-                                .font(.caption)
-                                .foregroundStyle(Color.accentColor)
-                            Text(node.name)
-                                .font(.subheadline.weight(.medium))
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text("\(node.children.count)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                    },
+                    onSelectFile: openFile(path:),
+                    folderContextMenu: { _ in EmptyView() },
+                    fileContextMenu: { node in
+                        let prefersWeb = NativeNotesPathPolicy.prefersFullWebEditor(node.path)
+                        let route = MacNotesPolicy.resolveHandoffWebRoute(
+                            vaultID: vaultID,
+                            hostID: hostID,
+                            notePath: node.path
+                        )
+                        if !prefersWeb {
+                            Button {
+                                openFile(path: node.path)
+                            } label: {
+                                Label("Open in Native Reader", systemImage: "doc.text")
+                            }
                         }
-                        .padding(.leading, CGFloat(depth) * 14 + 6)
-                        .padding(.trailing, 6)
-                        .padding(.vertical, 5)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("macNotes.folder.\(node.path)")
-
-                    if isExpanded {
-                        ForEach(node.children) { child in
-                            treeNodeView(child, depth: depth + 1)
+                        Button {
+                            onOpenFullWebView(route)
+                        } label: {
+                            Label("Open in Full Web", systemImage: "safari")
+                        }
+                        if let onOpenInNewWindow {
+                            Button {
+                                onOpenInNewWindow(route)
+                            } label: {
+                                Label("Open in New Window", systemImage: "rectangle.badge.plus")
+                            }
                         }
                     }
-                }
-            )
+                )
+            }
         }
-
-        let isSelected = notesStore.activeDocument?.path == node.path
-        let prefersWeb = NativeNotesPathPolicy.prefersFullWebEditor(node.path)
-        let isDirtyHere = editorStore.hasUnsavedChanges
-            && editorStore.matches(vaultID: vaultID, hostID: hostID, path: node.path)
-
-        return AnyView(
-            Button {
-                openFile(path: node.path)
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: fileIcon(for: node.path))
-                        .font(.caption)
-                        .foregroundStyle(isSelected ? Color.white : (prefersWeb ? Color.orange : Color.accentColor))
-                        .frame(width: 14)
-
-                    if node.entry?.pinned == true {
-                        Image(systemName: "pin.fill")
-                            .font(.caption2)
-                            .foregroundStyle(isSelected ? Color.white : Color.accentColor)
-                    }
-
-                    Text(NativeNotesPathPolicy.displayTitle(for: node.path))
-                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? Color.white : Color.primary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    if isDirtyHere {
-                        Circle()
-                            .fill(isSelected ? Color.white : Color.orange)
-                            .frame(width: 6, height: 6)
-                    } else if prefersWeb {
-                        Text("Web")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
-                    }
-                }
-                .padding(.leading, CGFloat(depth) * 14 + 20)
-                .padding(.trailing, 8)
-                .padding(.vertical, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    isSelected ? Color.accentColor : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .contextMenu {
-                let route = MacNotesPolicy.resolveHandoffWebRoute(
-                    vaultID: vaultID,
-                    hostID: hostID,
-                    notePath: node.path
-                )
-                if !prefersWeb {
-                    Button {
-                        openFile(path: node.path)
-                    } label: {
-                        Label("Open in Native Reader", systemImage: "doc.text")
-                    }
-                }
-                Button {
-                    onOpenFullWebView(route)
-                } label: {
-                    Label("Open in Full Web", systemImage: "safari")
-                }
-                if let onOpenInNewWindow {
-                    Button {
-                        onOpenInNewWindow(route)
-                    } label: {
-                        Label("Open in New Window", systemImage: "rectangle.badge.plus")
-                    }
-                }
-            }
-            .accessibilityIdentifier("macNotes.file.\(node.path)")
-        )
+        .background(Color(nsColor: .controlBackgroundColor))
     }
 
     private func openFile(path: String) {
@@ -1020,36 +831,15 @@ public struct MacNotesBrowserView: View {
         onShowsSidebarChanged?(shown)
     }
 
-    private func fileIcon(for path: String) -> String {
-        let lower = path.lowercased()
-        if lower.hasSuffix(".ink") { return "pencil.tip.crop.circle" }
-        if lower.hasSuffix(".excalidraw") || lower.hasSuffix(".excalidraw.md") { return "scribble.variable" }
-        if lower.hasSuffix(".pdf") { return "doc.richtext" }
-        if NativeNotesPathPolicy.isImagePath(path) { return "photo" }
-        return "doc.text"
-    }
-
     private var emptyVaultState: some View {
-        VStack(spacing: 8) {
-            Image(systemName: notesStore.isOfflineMode ? "wifi.slash" : "folder")
-                .font(.system(size: 28))
-                .foregroundStyle(.secondary)
-            Text(notesStore.isOfflineMode ? "No cached notes offline" : "No notes found")
-                .font(.subheadline.weight(.semibold))
-            if let status = notesStore.statusBannerMessage ?? notesStore.errorMessage {
-                Text(status)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            Button("Open in Full Web") {
+        SharedNotesEmptyVaultView(
+            isOfflineMode: notesStore.isOfflineMode,
+            title: notesStore.isOfflineMode ? "No cached notes offline" : "No notes found",
+            message: notesStore.statusBannerMessage ?? notesStore.errorMessage,
+            onOpenFullWeb: {
                 onOpenFullWebView(currentWebRoute)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
     }
 }
 #endif

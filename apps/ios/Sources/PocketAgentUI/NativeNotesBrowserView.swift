@@ -288,49 +288,23 @@ public struct NativeNotesBrowserView: View {
                 || (draftVaultID != nil && onResumeUnsavedDraft != nil)
             )
 
-        return HStack(spacing: 8) {
-            Image(systemName: hasConflict ? "exclamationmark.triangle.fill" : "pencil.and.ellipsis.rectangle")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(PocketTheme.warn)
-
-            Text(hasConflict ? "Conflict in \(draftSummary)" : "Unsaved draft in \(draftSummary)")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(PocketTheme.text)
-                .lineLimit(1)
-                .truncationMode(.middle)
-
-            Spacer(minLength: 4)
-
-            if canResume, let draftPath, let draftVaultID {
-                Button("Resume") {
-                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
-                    if draftVaultID == vaultID && draftHostID == hostID {
-                        performOpenFile(path: draftPath)
-                    } else {
-                        onResumeUnsavedDraft?(draftVaultID, draftHostID, draftVaultName, draftPath)
-                    }
+        return SharedNotesHiddenDraftBanner(
+            draftSummary: draftSummary,
+            hasConflict: hasConflict,
+            canResume: canResume,
+            isLocked: appLock.isLocked,
+            onResume: {
+                guard let draftPath, let draftVaultID else { return }
+                if draftVaultID == vaultID && draftHostID == hostID {
+                    performOpenFile(path: draftPath)
+                } else {
+                    onResumeUnsavedDraft?(draftVaultID, draftHostID, draftVaultName, draftPath)
                 }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.borderedProminent)
-                .controlSize(.mini)
-                .tint(PocketTheme.accent)
-                .accessibilityIdentifier("nativeNotes.resumeUnsavedDraftButton")
-            }
-
-            Button("Discard", role: .destructive) {
-                HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+            },
+            onRequestDiscard: {
                 showingDiscardExternalDraftAlert = true
             }
-            .font(.caption.weight(.semibold))
-            .buttonStyle(.bordered)
-            .controlSize(.mini)
-            .accessibilityIdentifier("nativeNotes.discardUnsavedDraftButton")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(PocketTheme.warn.opacity(0.12))
-        .overlay(Divider(), alignment: .bottom)
-        .accessibilityIdentifier("nativeNotes.hiddenUnsavedDraftBanner")
+        )
     }
 
     // MARK: - Wide Two-Pane Layout (iPad Landscape or Full-Width Portrait)
@@ -429,34 +403,10 @@ public struct NativeNotesBrowserView: View {
     private var treeSidebarPane: some View {
         VStack(spacing: 0) {
             // Instant search field
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.footnote)
-                    .foregroundStyle(PocketTheme.textDim)
-                TextField("Search notes & titles…", text: $notesStore.searchQuery)
-                    .font(.subheadline)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                    .accessibilityIdentifier("nativeNotes.searchField")
-                if notesStore.isSearchingOnline {
-                    ProgressView().controlSize(.mini)
-                } else if !notesStore.searchQuery.isEmpty {
-                    Button {
-                        notesStore.searchQuery = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(PocketTheme.textDim)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(PocketTheme.border, lineWidth: 1)
+            SharedNotesSearchField(
+                query: $notesStore.searchQuery,
+                placeholder: "Search notes & titles…",
+                isSearchingOnline: notesStore.isSearchingOnline
             )
             .padding(.horizontal, 12)
             .padding(.top, 10)
@@ -555,110 +505,31 @@ public struct NativeNotesBrowserView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !notesStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                searchResultsList
+                SharedNotesSearchResultsList(
+                    query: notesStore.searchQuery,
+                    results: notesStore.mergedSearchResults,
+                    activeDocumentPath: notesStore.activeDocument?.path,
+                    onSelectPath: openFile(path:)
+                )
             } else if notesStore.treeNodes.isEmpty {
                 emptyVaultState
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(notesStore.treeNodes) { node in
-                            treeNodeView(node, depth: 0)
-                        }
-                    }
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 8)
-                }
-                .refreshable {
-                    guard !appLock.isLocked else { return }
-                    await notesStore.openVault(
-                        profile: profile,
-                        vaultID: vaultID,
-                        vaultName: vaultName,
-                        hostID: hostID,
-                        initialNotePath: nil,
-                        isOnline: networkObserver.isOnline
-                    )
-                }
-            }
-        }
-        .background(PocketTheme.elevated)
-    }
-
-    private var searchResultsList: some View {
-        let results = notesStore.mergedSearchResults
-        return Group {
-            if results.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.title3)
-                        .foregroundStyle(PocketTheme.textDim)
-                    Text("No notes match \"\(notesStore.searchQuery)\"")
-                        .font(.caption)
-                        .foregroundStyle(PocketTheme.textDim)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(20)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 4) {
-                        ForEach(results) { hit in
-                            Button {
-                                openFile(path: hit.path)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: fileIcon(for: hit.path))
-                                            .font(.caption)
-                                            .foregroundStyle(PocketTheme.accent)
-                                        Text(hit.title)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(PocketTheme.text)
-                                            .lineLimit(1)
-                                        Spacer()
-                                    }
-                                    Text(hit.path)
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(PocketTheme.textDim)
-                                        .lineLimit(1)
-                                    if !hit.snippet.isEmpty && hit.snippet != NativeNotesPathPolicy.parentDir(of: hit.path) {
-                                        Text(hit.snippet)
-                                            .font(.caption2)
-                                            .foregroundStyle(PocketTheme.textDim)
-                                            .lineLimit(2)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 7)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    notesStore.activeDocument?.path == hit.path
-                                        ? PocketTheme.accent.opacity(0.12)
-                                        : PocketTheme.background,
-                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("nativeNotes.searchResult.\(hit.path)")
-                        }
-                    }
-                    .padding(8)
-                }
-            }
-        }
-    }
-
-    private func treeNodeView(_ node: NativeVaultTreeNode, depth: Int) -> AnyView {
-        if node.isDir {
-            let isExpanded = expandedFolderPaths.contains(node.path)
-            return AnyView(
-                VStack(alignment: .leading, spacing: 2) {
-                    Button {
-                        HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                SharedNotesTreeListView(
+                    nodes: notesStore.treeNodes,
+                    expandedFolderPaths: expandedFolderPaths,
+                    activeDocumentPath: notesStore.activeDocument?.path,
+                    dirtyDocumentPath: (editorStore.hasUnsavedChanges
+                        && editorStore.vaultID == vaultID
+                        && editorStore.hostID == hostID) ? editorStore.notePath : nil,
+                    isLocked: appLock.isLocked,
+                    hasFolderContextMenu: false,
+                    hasFileContextMenu: false,
+                    onToggleFolder: { folderPath in
                         withAnimation(.easeInOut(duration: 0.16)) {
-                            if isExpanded {
-                                expandedFolderPaths.remove(node.path)
+                            if expandedFolderPaths.contains(folderPath) {
+                                expandedFolderPaths.remove(folderPath)
                             } else {
-                                expandedFolderPaths.insert(node.path)
+                                expandedFolderPaths.insert(folderPath)
                             }
                         }
                         treePreferences.setExpandedFolderPaths(
@@ -668,87 +539,30 @@ public struct NativeNotesBrowserView: View {
                             vaultID: vaultID,
                             isLocked: appLock.isLocked
                         )
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(PocketTheme.textDim)
-                                .frame(width: 12)
-                            Image(systemName: isExpanded ? "folder.fill" : "folder")
-                                .font(.footnote)
-                                .foregroundStyle(PocketTheme.accent)
-                            Text(node.name)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(PocketTheme.text)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Text("\(node.children.count)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(PocketTheme.textDim)
+                    },
+                    onSelectFile: openFile(path:),
+                    onRefresh: {
+                        await MainActor.run {
+                            guard !appLock.isLocked else { return }
                         }
-                        .padding(.leading, CGFloat(depth) * 14 + 8)
-                        .padding(.trailing, 8)
-                        .padding(.vertical, 7)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("nativeNotes.folder.\(node.path)")
-
-                    if isExpanded {
-                        ForEach(node.children) { child in
-                            treeNodeView(child, depth: depth + 1)
-                        }
-                    }
-                }
-            )
-        }
-
-        let isSelected = notesStore.activeDocument?.path == node.path
-        let prefersWeb = NativeNotesPathPolicy.prefersFullWebEditor(node.path)
-        return AnyView(
-            Button {
-                openFile(path: node.path)
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: fileIcon(for: node.path))
-                        .font(.footnote)
-                        .foregroundStyle(isSelected ? .white : (prefersWeb ? PocketTheme.warn : PocketTheme.accent))
-                        .frame(width: 16)
-
-                    if node.entry?.pinned == true {
-                        Image(systemName: "pin.fill")
-                            .font(.caption2)
-                            .foregroundStyle(isSelected ? .white : PocketTheme.accent)
-                    }
-
-                    Text(NativeNotesPathPolicy.displayTitle(for: node.path))
-                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? .white : PocketTheme.text)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    if prefersWeb {
-                        Text("Web")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(isSelected ? .white.opacity(0.9) : PocketTheme.textDim)
-                    }
-                }
-                .padding(.leading, CGFloat(depth) * 14 + 22)
-                .padding(.trailing, 10)
-                .padding(.vertical, 7)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .background(
-                    isSelected ? PocketTheme.accent : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        let locked = await MainActor.run { appLock.isLocked }
+                        guard !locked else { return }
+                        let online = await MainActor.run { networkObserver.isOnline }
+                        await notesStore.openVault(
+                            profile: profile,
+                            vaultID: vaultID,
+                            vaultName: vaultName,
+                            hostID: hostID,
+                            initialNotePath: nil,
+                            isOnline: online
+                        )
+                    },
+                    folderContextMenu: { _ in EmptyView() },
+                    fileContextMenu: { _ in EmptyView() }
                 )
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .pocketPointerEffect(.highlight, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .accessibilityIdentifier("nativeNotes.file.\(node.path)")
-        )
+        }
+        .background(PocketTheme.elevated)
     }
 
     private func openFile(path: String) {
@@ -944,37 +758,14 @@ public struct NativeNotesBrowserView: View {
         showingDiscardExternalDraftAlert = false
     }
 
-    private func fileIcon(for path: String) -> String {
-        let lower = path.lowercased()
-        if lower.hasSuffix(".ink") { return "pencil.tip.crop.circle" }
-        if lower.hasSuffix(".excalidraw") || lower.hasSuffix(".excalidraw.md") { return "scribble.variable" }
-        if lower.hasSuffix(".pdf") { return "doc.richtext" }
-        if NativeNotesPathPolicy.isImagePath(path) { return "photo" }
-        return "doc.text"
-    }
-
     private var emptyVaultState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: notesStore.isOfflineMode ? "wifi.slash" : "folder")
-                .font(.system(size: 32))
-                .foregroundStyle(PocketTheme.textDim)
-            Text(notesStore.isOfflineMode ? "No cached notes offline" : "No notes found in this vault")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(PocketTheme.text)
-            if let status = notesStore.statusBannerMessage ?? notesStore.errorMessage {
-                Text(status)
-                    .font(.caption)
-                    .foregroundStyle(PocketTheme.textDim)
-                    .multilineTextAlignment(.center)
-            }
-            Button("Open Full Editor in WebView") {
+        SharedNotesEmptyVaultView(
+            isOfflineMode: notesStore.isOfflineMode,
+            message: notesStore.statusBannerMessage ?? notesStore.errorMessage,
+            onOpenFullWeb: {
                 onOpenFullWebView(currentWebRoute)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
     }
 }
 #endif
