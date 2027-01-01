@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Style
+import androidx.compose.material.icons.rounded.Tab
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -101,6 +102,7 @@ internal fun TabletSidebarRowSurface(
     enabled: Boolean = true,
     indent: Dp = 0.dp,
     onClick: () -> Unit,
+    onDoubleClick: (() -> Unit)? = null,
     onContextMenu: (() -> Unit)? = null,
     content: @Composable RowScope.() -> Unit,
 ) {
@@ -125,13 +127,20 @@ internal fun TabletSidebarRowSurface(
                     enabled = enabled,
                 )
                 .then(
-                    if (onContextMenu != null) {
+                    if (onContextMenu != null || onDoubleClick != null) {
                         Modifier
-                            .pocketSecondaryClick(enabled = enabled, onSecondaryClick = onContextMenu)
+                            .then(
+                                if (onContextMenu != null) {
+                                    Modifier.pocketSecondaryClick(enabled = enabled, onSecondaryClick = onContextMenu)
+                                } else {
+                                    Modifier
+                                },
+                            )
                             .combinedClickable(
                                 enabled = enabled,
                                 role = Role.Button,
                                 onClick = onClick,
+                                onDoubleClick = onDoubleClick,
                                 onLongClick = onContextMenu,
                             )
                     } else {
@@ -349,6 +358,10 @@ internal fun TabletSidebarPlannerChatRow(
                     callbacks.onHaptic(NativeHapticStyle.SELECTION)
                     callbacks.onSelectTarget(target)
                 },
+                onDoubleClick = {
+                    callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                    callbacks.onOpenTargetInNewTab(target)
+                },
                 onContextMenu = {
                     callbacks.onHaptic(NativeHapticStyle.LIGHT)
                     showMenu = true
@@ -383,6 +396,11 @@ internal fun TabletSidebarPlannerChatRow(
                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null, tint = colors.Text) },
                 text = { Text("Open Native Chat", color = colors.Text) },
                 onClick = { showMenu = false; callbacks.onSelectTarget(target) },
+            )
+            DropdownMenuItem(
+                leadingIcon = { Icon(Icons.Rounded.Tab, contentDescription = null, tint = colors.Text) },
+                text = { Text("Open in New Tab", color = colors.Text) },
+                onClick = { showMenu = false; callbacks.onOpenTargetInNewTab(target) },
             )
             DropdownMenuItem(
                 leadingIcon = { Icon(Icons.Rounded.Language, contentDescription = null, tint = colors.Text) },
@@ -443,6 +461,10 @@ internal fun TabletSidebarDocWorkspaceRow(
                 callbacks.onHaptic(NativeHapticStyle.SELECTION)
                 callbacks.onSelectTarget(target)
             },
+            onDoubleClick = {
+                callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                callbacks.onOpenTargetInNewTab(target)
+            },
             onContextMenu = {
                 callbacks.onHaptic(NativeHapticStyle.LIGHT)
                 showMenu = true
@@ -476,6 +498,11 @@ internal fun TabletSidebarDocWorkspaceRow(
                 leadingIcon = { Icon(Icons.Rounded.Description, contentDescription = null, tint = colors.Text) },
                 text = { Text("Browse Documents", color = colors.Text) },
                 onClick = { showMenu = false; callbacks.onSelectTarget(target) },
+            )
+            DropdownMenuItem(
+                leadingIcon = { Icon(Icons.Rounded.Tab, contentDescription = null, tint = colors.Text) },
+                text = { Text("Open in New Tab", color = colors.Text) },
+                onClick = { showMenu = false; callbacks.onOpenTargetInNewTab(target) },
             )
             DropdownMenuItem(
                 leadingIcon = { Icon(Icons.Rounded.Language, contentDescription = null, tint = colors.Text) },
@@ -545,6 +572,14 @@ internal fun TabletSidebarTerminalRow(
                         callbacks.onOpenWebRoute(shell.hashRoute, WebViewHandoffReason.TERMINAL)
                     }
                 },
+                onDoubleClick = if (useNativeTerminal && nativeTarget != null) {
+                    {
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                        callbacks.onOpenTargetInNewTab(nativeTarget)
+                    }
+                } else {
+                    null
+                },
                 onContextMenu = {
                     callbacks.onHaptic(NativeHapticStyle.LIGHT)
                     showMenu = true
@@ -580,6 +615,11 @@ internal fun TabletSidebarTerminalRow(
                     leadingIcon = { Icon(Icons.Rounded.Terminal, contentDescription = null, tint = colors.Text) },
                     text = { Text("Open Native Terminal", color = colors.Text) },
                     onClick = { showMenu = false; callbacks.onSelectTarget(nativeTarget) },
+                )
+                DropdownMenuItem(
+                    leadingIcon = { Icon(Icons.Rounded.Tab, contentDescription = null, tint = colors.Text) },
+                    text = { Text("Open in New Tab", color = colors.Text) },
+                    onClick = { showMenu = false; callbacks.onOpenTargetInNewTab(nativeTarget) },
                 )
             }
             DropdownMenuItem(
@@ -660,6 +700,10 @@ internal fun TabletSidebarVaultRow(
                 callbacks.onHaptic(NativeHapticStyle.SELECTION)
                 callbacks.onSelectTarget(target)
             },
+            onDoubleClick = {
+                callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                callbacks.onOpenTargetInNewTab(target)
+            },
             onContextMenu = {
                 callbacks.onHaptic(NativeHapticStyle.LIGHT)
                 showMenu = true
@@ -690,6 +734,11 @@ internal fun TabletSidebarVaultRow(
                 leadingIcon = { Icon(Icons.AutoMirrored.Rounded.MenuBook, contentDescription = null, tint = colors.Text) },
                 text = { Text("Open Native Notes Reader", color = colors.Text) },
                 onClick = { showMenu = false; callbacks.onSelectTarget(target) },
+            )
+            DropdownMenuItem(
+                leadingIcon = { Icon(Icons.Rounded.Tab, contentDescription = null, tint = colors.Text) },
+                text = { Text("Open in New Tab", color = colors.Text) },
+                onClick = { showMenu = false; callbacks.onOpenTargetInNewTab(target) },
             )
             DropdownMenuItem(
                 leadingIcon = { Icon(Icons.Rounded.Style, contentDescription = null, tint = colors.Text) },
@@ -919,6 +968,14 @@ internal fun TabletSidebarCodingSessionRow(
                         callbacks.onOpenWebRoute(session.hashRoute, WebViewHandoffReason.FULL_WEB_VIEW)
                     }
                 },
+                onDoubleClick = if (target != null) {
+                    {
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                        callbacks.onOpenTargetInNewTab(target)
+                    }
+                } else {
+                    null
+                },
                 onContextMenu = {
                     callbacks.onHaptic(NativeHapticStyle.LIGHT)
                     showMenu = true
@@ -948,6 +1005,11 @@ internal fun TabletSidebarCodingSessionRow(
                     leadingIcon = { Icon(Icons.AutoMirrored.Rounded.Chat, contentDescription = null, tint = colors.Text) },
                     text = { Text("Open Native Chat", color = colors.Text) },
                     onClick = { showMenu = false; callbacks.onSelectTarget(target) },
+                )
+                DropdownMenuItem(
+                    leadingIcon = { Icon(Icons.Rounded.Tab, contentDescription = null, tint = colors.Text) },
+                    text = { Text("Open in New Tab", color = colors.Text) },
+                    onClick = { showMenu = false; callbacks.onOpenTargetInNewTab(target) },
                 )
             }
             DropdownMenuItem(
@@ -1041,6 +1103,14 @@ internal fun TabletSidebarProjectChatRefRow(
                     )
                 }
             },
+            onDoubleClick = if (target != null) {
+                {
+                    callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                    callbacks.onOpenTargetInNewTab(target)
+                }
+            } else {
+                null
+            },
             onContextMenu = {
                 callbacks.onHaptic(NativeHapticStyle.LIGHT)
                 showMenu = true
@@ -1082,6 +1152,11 @@ internal fun TabletSidebarProjectChatRefRow(
                     },
                     text = { Text(if (ref.isTerminal) "Open Native Terminal" else "Open Native Chat", color = colors.Text) },
                     onClick = { showMenu = false; callbacks.onSelectTarget(target) },
+                )
+                DropdownMenuItem(
+                    leadingIcon = { Icon(Icons.Rounded.Tab, contentDescription = null, tint = colors.Text) },
+                    text = { Text("Open in New Tab", color = colors.Text) },
+                    onClick = { showMenu = false; callbacks.onOpenTargetInNewTab(target) },
                 )
             }
             DropdownMenuItem(

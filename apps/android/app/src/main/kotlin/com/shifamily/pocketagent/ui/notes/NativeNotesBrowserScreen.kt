@@ -161,6 +161,10 @@ fun NativeNotesBrowserScreen(
     onAskVaultAI: ((vaultId: String, promptText: String, hostId: String?) -> Unit)? = null,
     onResumeDraftTarget: ((vaultId: String, vaultName: String, hostId: String?, notePath: String) -> Unit)? = null,
     embeddedInWideShell: Boolean = false,
+    isManagedByTabPool: Boolean = false,
+    initialShowsSidebar: Boolean? = null,
+    onActiveNotePathChanged: ((String?) -> Unit)? = null,
+    onShowsSidebarChanged: ((Boolean) -> Unit)? = null,
     toggleTreeSidebarToken: Int = 0,
     refreshToken: Int = 0,
     onHaptic: (NativeHapticStyle) -> Unit = {},
@@ -186,12 +190,14 @@ fun NativeNotesBrowserScreen(
     }
     var showsTreeSidebar by remember(profile.id, vaultId, hostId, isLocked) {
         mutableStateOf(
-            treePreferences?.load(
-                serverId = profile.id,
-                hostId = hostId,
-                vaultId = vaultId,
-                isLocked = isLocked,
-            )?.showsTreeSidebar ?: true,
+            initialShowsSidebar
+                ?: treePreferences?.load(
+                    serverId = profile.id,
+                    hostId = hostId,
+                    vaultId = vaultId,
+                    isLocked = isLocked,
+                )?.showsTreeSidebar
+                ?: true,
         )
     }
     var lastObservedActiveDocPath by remember(profile.id, vaultId, hostId, isLocked) {
@@ -340,6 +346,7 @@ fun NativeNotesBrowserScreen(
         onHaptic(NativeHapticStyle.LIGHT)
         val next = !showsTreeSidebar
         showsTreeSidebar = next
+        onShowsSidebarChanged?.invoke(next)
         treePreferences?.setShowsTreeSidebar(
             shows = next,
             serverId = profile.id,
@@ -349,7 +356,7 @@ fun NativeNotesBrowserScreen(
         )
     }
 
-    LaunchedEffect(profile.id, vaultId, hostId, initialNotePath, isLocked, uiState.openNoteRequestNonce) {
+    LaunchedEffect(profile.id, vaultId, hostId, initialNotePath, isLocked, uiState.openNoteRequestNonce, isManagedByTabPool) {
         if (!isLocked) {
             val savedPrefs = treePreferences?.load(
                 serverId = profile.id,
@@ -358,9 +365,25 @@ fun NativeNotesBrowserScreen(
                 isLocked = isLocked,
             ) ?: NativeNotesVaultTreeState.EMPTY
             expandedDirs = savedPrefs.expandedFolderPaths
-            showsTreeSidebar = savedPrefs.showsTreeSidebar ?: true
+            showsTreeSidebar = initialShowsSidebar ?: savedPrefs.showsTreeSidebar ?: true
             editorStore?.handleVaultScopeChanged(vaultId = vaultId, hostId = hostId)
             val openDailyOnAppear = notesStore.consumePendingDailyNote(vaultId = vaultId, hostId = hostId)
+            val currentNotesState = notesStore.currentState
+            val alreadyWarmInPool = isManagedByTabPool &&
+                !openDailyOnAppear &&
+                initialNotePath == null &&
+                uiState.openNoteRequestNonce == 0L &&
+                currentNotesState.activeVault?.vaultId == vaultId &&
+                currentNotesState.activeVault?.hostId == hostId &&
+                currentNotesState.entries.isNotEmpty()
+            if (alreadyWarmInPool) {
+                currentNotesState.activeDocument?.path?.let { activePath ->
+                    expandAncestorsAndPersist(activePath)
+                    lastObservedActiveDocPath = activePath
+                    onActiveNotePathChanged?.invoke(activePath)
+                }
+                return@LaunchedEffect
+            }
             notesStore.openVault(
                 profile = profile,
                 vaultId = vaultId,
@@ -452,6 +475,7 @@ fun NativeNotesBrowserScreen(
     LaunchedEffect(profile.id, vaultId, hostId, activeDocForPrefs?.path, isLocked) {
         if (isLocked || activeDocForPrefs == null) return@LaunchedEffect
         if (activeDocForPrefs.vaultId != vaultId || activeDocForPrefs.hostId != hostId) return@LaunchedEffect
+        onActiveNotePathChanged?.invoke(activeDocForPrefs.path)
         treePreferences?.setLastOpenedNotePath(
             notePath = activeDocForPrefs.path,
             serverId = profile.id,

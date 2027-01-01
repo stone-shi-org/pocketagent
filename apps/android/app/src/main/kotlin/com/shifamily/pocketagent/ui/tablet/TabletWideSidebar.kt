@@ -132,6 +132,7 @@ import kotlinx.coroutines.launch
 data class TabletWideSidebarCallbacks(
     val onToggleSidebar: () -> Unit,
     val onSelectTarget: (FastPathTargetSelection) -> Unit,
+    val onOpenTargetInNewTab: (FastPathTargetSelection) -> Unit = onSelectTarget,
     val onOpenAttentionInbox: (AttentionInboxSection?) -> Unit,
     val onOpenActivity: () -> Unit,
     val onOpenWebRoute: (String, WebViewHandoffReason) -> Unit,
@@ -195,7 +196,9 @@ private enum class TabletSidebarSection {
 fun TabletWideSidebar(
     profile: ServerProfile,
     homeStore: NativeHomeStore,
-    chatStore: NativeChatStore,
+    activeChatSessionMetadata: com.shifamily.pocketagent.core.NativeChatSessionMetadata? = null,
+    activeChatPlannerMetadata: com.shifamily.pocketagent.core.NativeChatPlannerMetadata? = null,
+    activeChatObservedSpend: com.shifamily.pocketagent.core.NativeUsageSpendBreakdown? = null,
     noteEditorStore: NativeNoteEditorStore,
     docWorkspacesStore: NativeDocWorkspacesStore,
     usageStore: NativeUsageStore,
@@ -215,7 +218,6 @@ fun TabletWideSidebar(
 ) {
     val colors = LocalPocketColors.current
     val homeState by homeStore.state.collectAsState()
-    val chatState by chatStore.state.collectAsState()
     val editorState by noteEditorStore.state.collectAsState()
     val docsState by docWorkspacesStore.state.collectAsState()
     val inboxState by attentionInboxStore.state.collectAsState()
@@ -351,8 +353,8 @@ fun TabletWideSidebar(
     val openChatUsageContext = remember(
         isLocked,
         selectedTarget,
-        chatState.sessionMetadata,
-        chatState.plannerMetadata,
+        activeChatSessionMetadata,
+        activeChatPlannerMetadata,
         homeState.sessions,
         homeState.shells,
         homeState.plannerChats,
@@ -360,8 +362,8 @@ fun TabletWideSidebar(
         resolveOpenChatUsageContext(
             isLocked = isLocked,
             selectedTarget = selectedTarget,
-            sessionMetadata = chatState.sessionMetadata,
-            plannerMetadata = chatState.plannerMetadata,
+            sessionMetadata = activeChatSessionMetadata,
+            plannerMetadata = activeChatPlannerMetadata,
             sessions = homeState.sessions,
             shells = homeState.shells,
             plannerChats = homeState.plannerChats,
@@ -976,7 +978,7 @@ fun TabletWideSidebar(
                 openChatAgentId = openChatUsageContext.agentId,
                 openChatModelId = openChatUsageContext.modelId,
                 knownHosts = homeState.hosts,
-                observedSessionSpend = chatState.observedSessionSpend,
+                observedSessionSpend = activeChatObservedSpend,
                 reducedMotion = reducedMotion,
                 onHaptic = callbacks.onHaptic,
             )

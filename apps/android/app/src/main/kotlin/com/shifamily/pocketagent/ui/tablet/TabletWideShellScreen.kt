@@ -53,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -100,22 +101,28 @@ import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
+import com.shifamily.pocketagent.core.NativeNoteSaveOutcome
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeOpsConsoleTab
 import com.shifamily.pocketagent.core.NativeSessionLaunchKind
 import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeTerminalStore
+import com.shifamily.pocketagent.core.NativeToastKind
 import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.Origin
 import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
+import com.shifamily.pocketagent.core.PendingTabClosePrompt
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.RouteHandoffQRBuilder
 import com.shifamily.pocketagent.core.RouteHandoffQRResult
 import com.shifamily.pocketagent.core.ServerKind
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.core.SessionTabClosePlanner
 import com.shifamily.pocketagent.core.SessionTabStore
+import com.shifamily.pocketagent.core.TabCloseActionPlan
+import com.shifamily.pocketagent.core.TabUnsavedNoteSnapshot
 import com.shifamily.pocketagent.core.TabletChatScrollMemory
 import com.shifamily.pocketagent.core.TabletSidebarVisibilityState
 import com.shifamily.pocketagent.core.TabletToolbarModel
@@ -124,6 +131,8 @@ import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.TerminalMacroStore
 import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.core.WindowTitlePayload
+import com.shifamily.pocketagent.core.WorkspaceInspectorDeferredAction
+import com.shifamily.pocketagent.core.WorkspaceInspectorTab
 import com.shifamily.pocketagent.core.WorkspaceInspectorWindowHandle
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.meeting.MeetingRecorderUiState
@@ -131,11 +140,11 @@ import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.ui.docs.NativeDocWorkspacesScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeChatScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeMissionControlScreen
-import com.shifamily.pocketagent.ui.fastpath.buildWorkspaceSplitContext
 import com.shifamily.pocketagent.ui.notes.NativeNotesBrowserScreen
 import com.shifamily.pocketagent.ui.terminal.NativeTerminalScreen
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.workspace.NativeWorkspaceSplitScreen
+import com.shifamily.pocketagent.ui.workspace.WorkspaceSplitStyle
 import kotlinx.coroutines.launch
 
 /** Stable bundle of long-lived stores passed into [TabletWideShellScreen] (DEX hygiene). */
@@ -250,10 +259,11 @@ fun TabletWideShellScreen(
     val density = LocalDensity.current
 
     val homeState by stores.homeStore.state.collectAsState()
-    val chatState by stores.chatStore.state.collectAsState()
-    val terminalState by stores.terminalStore.state.collectAsState()
-    val notesState by stores.notesStore.state.collectAsState()
-    val docsState by stores.docWorkspacesStore.state.collectAsState()
+    val tabState by stores.tabStore.state.collectAsState()
+    // Observe filtered chromeRevision instead of raw chat/terminal state so high-frequency
+    // streaming ticks and 120 Hz PTY frames never trigger outer shell/toolbar/tab-bar recompositions.
+    val chromeRevision by stores.tabStore.chromeRevision.collectAsState()
+    val noteEditorState by stores.noteEditorStore.state.collectAsState()
     val usageState by stores.usageStore.state.collectAsState()
     val inspectorState by stores.workspaceInspectorHandle.inspectorStore.state.collectAsState()
 
@@ -267,6 +277,8 @@ fun TabletWideShellScreen(
     var sessionPendingStop by remember { mutableStateOf<FleetSessionItem?>(null) }
     var confirmingStopActiveSession by remember { mutableStateOf(false) }
     var showingDiscardNoteDraftDialog by remember { mutableStateOf(false) }
+    var pendingTabClosePrompt by remember { mutableStateOf<PendingTabClosePrompt?>(null) }
+    var isInspectorDocked by remember { mutableStateOf(false) }
 
     // One-shot coordination tokens forwarded from the unified toolbar More menu into embedded screens
     var chatCopyTranscriptToken by remember { mutableIntStateOf(0) }
@@ -283,10 +295,262 @@ fun TabletWideShellScreen(
 
     val isShowingFullWeb = !fastPathState.shouldShowNativeSurface
     val isShowingNativeFastPath = fastPathState.shouldShowNativeSurface
-    val selectedTarget = fastPathState.selectedTarget
+    val routerSelectedTarget = fastPathState.selectedTarget
+    val activeNativeTarget = if (isLocked) null else (tabState.activeTarget ?: routerSelectedTarget)
+    val selectedTarget = activeNativeTarget
     val isShowingMissionControl = fastPathState.isShowingMissionControl
     val useNativeTerminal = fastPathState.shouldUseNativeTerminal
     val webHandoffReason = (fastPathState.activeSurface as? FastPathSurface.WebView)?.reason
+
+    val activeChatStore = remember(stores.tabStore, activeNativeTarget?.id, chromeRevision) {
+        stores.tabStore.resolveChatStore(activeNativeTarget, useTabPool = true)
+    }
+    val activeTerminalStore = remember(stores.tabStore, activeNativeTarget?.id, chromeRevision) {
+        stores.tabStore.resolveTerminalStore(activeNativeTarget, useTabPool = true)
+    }
+    val activeNotesStore = remember(stores.tabStore, activeNativeTarget?.id, chromeRevision) {
+        stores.tabStore.resolveNotesStore(activeNativeTarget, useTabPool = true)
+    }
+    val activeDocsStore = remember(stores.tabStore, activeNativeTarget?.id, chromeRevision) {
+        stores.tabStore.resolveDocWorkspacesStore(activeNativeTarget, useTabPool = true)
+    }
+    val chatState = remember(activeChatStore, chromeRevision) { activeChatStore.currentState }
+    val terminalState = remember(activeTerminalStore, chromeRevision) { activeTerminalStore.currentState }
+    val notesState = remember(activeNotesStore, chromeRevision) { activeNotesStore.currentState }
+    val docsState = remember(activeDocsStore, chromeRevision) { activeDocsStore.currentState }
+
+    // Wire Full View handoff & approval haptics on the active pooled chat store.
+    DisposableEffect(activeChatStore) {
+        activeChatStore.onRequiresFullView = { route ->
+            callbacks.onOpenWebRoute(route, WebViewHandoffReason.FULL_WEB_VIEW)
+        }
+        activeChatStore.onApprovalHaptic = { style ->
+            callbacks.onHaptic(style)
+        }
+        onDispose {
+            activeChatStore.onRequiresFullView = null
+            activeChatStore.onApprovalHaptic = null
+        }
+    }
+
+    // Reconcile external router selections (deep links, global search, inbox, new session) into tabStore.
+    LaunchedEffect(routerSelectedTarget, isLocked, isShowingMissionControl, isShowingFullWeb) {
+        if (isLocked) return@LaunchedEffect
+        if (routerSelectedTarget != null) {
+            if (stores.tabStore.activeTarget != routerSelectedTarget) {
+                stores.tabStore.openPermanent(routerSelectedTarget)
+            }
+        } else if (!isShowingMissionControl && !isShowingFullWeb) {
+            val activeTabTarget = stores.tabStore.activeTarget
+            if (activeTabTarget != null) {
+                callbacks.onSelectTarget(activeTabTarget)
+            }
+        }
+    }
+
+    // Auto-pin an active preview Notes tab the moment the user starts editing a note.
+    LaunchedEffect(noteEditorState.isEditing, noteEditorState.vaultId, noteEditorState.hostId, isLocked) {
+        if (!noteEditorState.isEditing || isLocked) return@LaunchedEffect
+        val activeTab = stores.tabStore.activeTab ?: return@LaunchedEffect
+        val vaultTarget = activeTab.target as? FastPathTargetSelection.NotesVault ?: return@LaunchedEffect
+        if (activeTab.isPreview &&
+            vaultTarget.vaultId == noteEditorState.vaultId &&
+            vaultTarget.hostId == noteEditorState.hostId
+        ) {
+            stores.tabStore.pinPreviewTab(activeTab.id)
+        }
+    }
+
+    fun currentUnsavedNoteSnapshot(): TabUnsavedNoteSnapshot? {
+        val ed = stores.noteEditorStore.currentState
+        val vId = ed.vaultId
+        if (isLocked || !ed.hasUnsavedChanges || vId.isNullOrBlank()) return null
+        return TabUnsavedNoteSnapshot(
+            vaultId = vId,
+            hostId = ed.hostId,
+            summary = ed.unsavedDraftSummary ?: "unsaved note",
+            canSave = ed.canSave,
+            hasConflict = ed.parkedConflict != null,
+        )
+    }
+
+    fun syncRouterToActiveTab() {
+        callbacks.onSelectTarget(stores.tabStore.activeTarget)
+    }
+
+    fun openPreviewTarget(target: FastPathTargetSelection) {
+        if (isLocked) return
+        val unsaved = currentUnsavedNoteSnapshot()
+        val protectedPreviewIds = if (unsaved != null) {
+            stores.tabStore.currentState.tabs
+                .filter { SessionTabClosePlanner.tabMatchesUnsavedNote(it, unsaved) }
+                .mapTo(HashSet()) { it.id }
+        } else {
+            emptySet()
+        }
+        stores.tabStore.openPreview(target = target, protectedPreviewIds = protectedPreviewIds)
+        callbacks.onSelectTarget(target)
+    }
+
+    fun openPermanentTarget(target: FastPathTargetSelection) {
+        if (isLocked) return
+        stores.tabStore.openPermanent(target = target)
+        callbacks.onSelectTarget(target)
+    }
+
+    fun selectTabById(tabId: String) {
+        if (isLocked) return
+        stores.tabStore.selectTab(tabId)
+        stores.tabStore.activeTarget?.let { callbacks.onSelectTarget(it) }
+    }
+
+    fun requestCloseTab(tabId: String) {
+        if (isLocked) return
+        when (
+            val plan = SessionTabClosePlanner.planClose(
+                candidateTabIds = listOf(tabId),
+                state = stores.tabStore.currentState,
+                unsavedNote = currentUnsavedNoteSnapshot(),
+            )
+        ) {
+            is TabCloseActionPlan.CloseImmediately -> {
+                plan.tabIds.forEach { closeId ->
+                    stores.chatScrollMemory.clear(closeId)
+                    stores.tabStore.closeTab(id = closeId, profileId = profile.id, clearDraft = true)
+                }
+                syncRouterToActiveTab()
+            }
+
+            is TabCloseActionPlan.CloseCleanThenPrompt -> {
+                plan.cleanTabIds.forEach { closeId ->
+                    stores.chatScrollMemory.clear(closeId)
+                    stores.tabStore.closeTab(id = closeId, profileId = profile.id, clearDraft = true)
+                }
+                selectTabById(plan.dirtyTabId)
+                pendingTabClosePrompt = PendingTabClosePrompt(
+                    dirtyTabId = plan.dirtyTabId,
+                    unsavedNote = plan.unsavedNote,
+                    mode = PendingTabClosePrompt.Mode.CloseTabs(
+                        remainingAfterDirty = plan.remainingAfterDirty,
+                        keepFocusId = null,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun requestCloseOtherTabs(keepingId: String) {
+        if (isLocked) return
+        val candidates = stores.tabStore.currentState.closeableOtherTabIds(keepingId)
+        when (
+            val plan = SessionTabClosePlanner.planClose(
+                candidateTabIds = candidates,
+                state = stores.tabStore.currentState,
+                unsavedNote = currentUnsavedNoteSnapshot(),
+            )
+        ) {
+            is TabCloseActionPlan.CloseImmediately -> {
+                candidates.forEach { stores.chatScrollMemory.clear(it) }
+                stores.tabStore.closeOtherTabs(keepingId = keepingId, profileId = profile.id)
+                syncRouterToActiveTab()
+            }
+
+            is TabCloseActionPlan.CloseCleanThenPrompt -> {
+                plan.cleanTabIds.forEach { closeId ->
+                    stores.chatScrollMemory.clear(closeId)
+                    stores.tabStore.closeTab(id = closeId, profileId = profile.id, clearDraft = true)
+                }
+                selectTabById(plan.dirtyTabId)
+                pendingTabClosePrompt = PendingTabClosePrompt(
+                    dirtyTabId = plan.dirtyTabId,
+                    unsavedNote = plan.unsavedNote,
+                    mode = PendingTabClosePrompt.Mode.CloseTabs(
+                        remainingAfterDirty = plan.remainingAfterDirty,
+                        keepFocusId = keepingId,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun requestOpenTabInNewWindow(tabId: String) {
+        if (isLocked || !layoutProfile.supportsMultiWindow) return
+        val tab = stores.tabStore.currentState.tab(tabId) ?: return
+        callbacks.onOpenInNewWindow(tab.effectiveFullWebHashRoute)
+    }
+
+    fun continueAfterResolvedDirtyTab(prompt: PendingTabClosePrompt) {
+        if (isLocked) return
+        when (val mode = prompt.mode) {
+            is PendingTabClosePrompt.Mode.CloseTabs -> {
+                stores.chatScrollMemory.clear(prompt.dirtyTabId)
+                stores.tabStore.closeTab(id = prompt.dirtyTabId, profileId = profile.id, clearDraft = true)
+                mode.remainingAfterDirty.forEach { nextId ->
+                    stores.chatScrollMemory.clear(nextId)
+                    stores.tabStore.closeTab(id = nextId, profileId = profile.id, clearDraft = true)
+                }
+                val keepId = mode.keepFocusId
+                if (keepId != null && stores.tabStore.currentState.tab(keepId) != null) {
+                    stores.tabStore.selectTab(keepId)
+                }
+                syncRouterToActiveTab()
+            }
+
+            PendingTabClosePrompt.Mode.MoveToNewWindow -> {
+                requestOpenTabInNewWindow(prompt.dirtyTabId)
+            }
+        }
+    }
+
+    fun executeDeferredInspectorAction(action: WorkspaceInspectorDeferredAction) {
+        if (isLocked) return
+        when (action) {
+            is WorkspaceInspectorDeferredAction.OpenWorktreeManager -> {
+                if (AppLockPolicy.allowsWorktreeManagerPresentation(isLocked = isLocked)) {
+                    callbacks.onOpenWorktreeManager(action.hostId, action.cwd)
+                }
+            }
+
+            is WorkspaceInspectorDeferredAction.OpenFullDiffViewer -> callbacks.onOpenDiffViewer(action.request)
+            is WorkspaceInspectorDeferredAction.OpenFullFileBrowser -> callbacks.onOpenFileBrowser(action.request)
+            is WorkspaceInspectorDeferredAction.OpenRouteInWindow -> {
+                val reason = FastPathRouteBuilder.classifyWebHandoffReason(action.hashRoute)
+                callbacks.onOpenWebRoute(action.hashRoute, reason)
+            }
+
+            is WorkspaceInspectorDeferredAction.SelectTarget -> openPermanentTarget(action.target)
+            is WorkspaceInspectorDeferredAction.OpenDocWorkspace -> {
+                openPermanentTarget(
+                    FastPathTargetSelection.DocWorkspace(
+                        workspaceId = action.workspaceId,
+                        hostId = action.hostId,
+                        name = action.workspaceName,
+                    ),
+                )
+            }
+
+            WorkspaceInspectorDeferredAction.OpenVoiceMode -> callbacks.onOpenVoiceMode()
+            is WorkspaceInspectorDeferredAction.OpenBrowser -> callbacks.onOpenBrowser(action.request)
+            WorkspaceInspectorDeferredAction.OpenMacroEditor -> callbacks.onOpenMacroEditor()
+        }
+    }
+
+    fun performInspectorAction(action: WorkspaceInspectorDeferredAction, fromSheet: Boolean) {
+        if (isLocked || !AppLockPolicy.allowsWorkspaceInspectorPresentation(isLocked = isLocked)) {
+            stores.workspaceInspectorHandle.inspectorStore.clearPendingAction()
+            return
+        }
+        if (fromSheet) {
+            stores.workspaceInspectorHandle.inspectorStore.requestDeferredActionFromSheet(
+                action = action,
+                profileId = profile.id,
+                isLockedOverride = isLocked,
+                isAuthenticatedOverride = inspectorState.isAuthenticated,
+            )
+        } else {
+            executeDeferredInspectorAction(action)
+        }
+    }
 
     // Clear transient UI state & scroll memory on App Lock, server switch, or URL edit.
     LaunchedEffect(isLocked) {
@@ -294,22 +558,29 @@ fun TabletWideShellScreen(
             sessionPendingStop = null
             confirmingStopActiveSession = false
             showingDiscardNoteDraftDialog = false
+            pendingTabClosePrompt = null
+            isInspectorDocked = false
             isTerminalTrackpadActive = false
             isTerminalSelectionModeActive = false
             stores.chatScrollMemory.clearAll()
             stores.usageStore.clearAll()
+            callbacks.onDockedLeadingInsetChanged(0)
+            callbacks.onDockedTrailingInsetChanged(0)
         }
     }
     LaunchedEffect(profile.id, profile.urlString) {
         sessionPendingStop = null
         confirmingStopActiveSession = false
         showingDiscardNoteDraftDialog = false
+        pendingTabClosePrompt = null
+        isInspectorDocked = false
         collapsedProjectIds = emptySet()
         showAllChatsProjectIds = emptySet()
         showsAllProjects = false
         isScheduledChatsExpanded = false
         isDocWorkspacesExpanded = true
         stores.chatScrollMemory.clearAll()
+        callbacks.onDockedTrailingInsetChanged(0)
     }
 
     // Auto-refresh fleet + usage on unlocked profile load.
@@ -362,6 +633,7 @@ fun TabletWideShellScreen(
     DisposableEffect(Unit) {
         onDispose {
             callbacks.onDockedLeadingInsetChanged(0)
+            callbacks.onDockedTrailingInsetChanged(0)
         }
     }
 
@@ -580,16 +852,33 @@ fun TabletWideShellScreen(
     }
 
     val inspectorSupported = TabletWideLayoutPolicy.supportsInspector(activeToolbarSurface)
-    val isInspectorSupportedForTarget = inspectorSupported &&
-        !isShowingFullWeb &&
-        selectedTarget != null &&
-        buildWorkspaceSplitContext(selectedTarget) != null
+    val activeSplitContext = remember(
+        profile,
+        isShowingNativeFastPath,
+        selectedTarget,
+        currentWebUrl,
+        resolvedToolbarTitle.title,
+        homeState.sessions,
+        homeState.shells,
+        homeState.selectedHostId,
+        terminalState.cwd,
+    ) {
+        buildWideWorkspaceSplitContext(
+            profile = profile,
+            isShowingNativeFastPath = isShowingNativeFastPath,
+            activeNativeTarget = selectedTarget,
+            currentWebUrl = currentWebUrl,
+            resolvedToolbarTitle = resolvedToolbarTitle.title,
+            homeState = homeState,
+            terminalCwd = terminalState.cwd,
+        )
+    }
 
     val toolbarContextState = TabletWideToolbarContextState(
         isSidebarOpen = sidebarVisibility.isOpen,
         isInspectorOpen = inspectorState.isInspectorOpen,
-        isInspectorSupported = isInspectorSupportedForTarget,
-        showsInspectorToggleButton = true,
+        isInspectorSupported = inspectorSupported,
+        showsInspectorToggleButton = !isInspectorDocked,
         isLocked = isLocked,
         isMultiWindowSupported = layoutProfile.supportsMultiWindow,
         isKeepAwakeActive = isKeepAwakeActive,
@@ -619,9 +908,42 @@ fun TabletWideShellScreen(
         onOpenQuickCapture = { callbacks.onOpenQuickCapture(homeState.selectedHostId) },
         onOpenVoiceMode = callbacks.onOpenVoiceMode,
         onOpenMeetingRecorder = { callbacks.onOpenMeetingRecorder(homeState.selectedHostId) },
-        onOpenDiff = { toolbarCapabilities.diffRequest?.let(callbacks.onOpenDiffViewer) },
-        onBrowseFiles = { toolbarCapabilities.fileBrowserRequest?.let(callbacks.onOpenFileBrowser) },
-        onViewArtifacts = { toolbarCapabilities.artifactsRequest?.let(callbacks.onOpenDiffViewer) },
+        onOpenDiff = {
+            val diffReq = toolbarCapabilities.diffRequest
+            if (diffReq != null) {
+                if (inspectorSupported) {
+                    stores.workspaceInspectorHandle.inspectorStore.openInspector(
+                        tab = if (diffReq.initialTab == com.shifamily.pocketagent.core.DiffViewerTab.ARTIFACTS) {
+                            WorkspaceInspectorTab.ARTIFACTS
+                        } else {
+                            WorkspaceInspectorTab.DIFF
+                        },
+                    )
+                } else {
+                    callbacks.onOpenDiffViewer(diffReq)
+                }
+            }
+        },
+        onBrowseFiles = {
+            val fileReq = toolbarCapabilities.fileBrowserRequest
+            if (fileReq != null) {
+                if (inspectorSupported) {
+                    stores.workspaceInspectorHandle.inspectorStore.openInspector(tab = WorkspaceInspectorTab.CODE)
+                } else {
+                    callbacks.onOpenFileBrowser(fileReq)
+                }
+            }
+        },
+        onViewArtifacts = {
+            val artifactsReq = toolbarCapabilities.artifactsRequest
+            if (artifactsReq != null) {
+                if (inspectorSupported) {
+                    stores.workspaceInspectorHandle.inspectorStore.openInspector(tab = WorkspaceInspectorTab.ARTIFACTS)
+                } else {
+                    callbacks.onOpenDiffViewer(artifactsReq)
+                }
+            }
+        },
         onOpenSharedBrowser = { browser ->
             callbacks.onOpenBrowser(
                 browser.openRequest(
@@ -635,21 +957,16 @@ fun TabletWideShellScreen(
             val parent = homeState.plannerChats.firstOrNull {
                 it.chatId == parentId && it.hostId == hostId
             }
-            if (parent != null) {
-                callbacks.onSelectTarget(parent.nativeChatTarget)
-            } else {
-                callbacks.onSelectTarget(
-                    FastPathTargetSelection.PlannerChat(
-                        chatId = parentId,
-                        hostId = hostId,
-                        title = "Pocket Agent",
-                        workspaceName = null,
-                    ),
-                )
-            }
+            val parentTarget = parent?.nativeChatTarget ?: FastPathTargetSelection.PlannerChat(
+                chatId = parentId,
+                hostId = hostId,
+                title = "Pocket Agent",
+                workspaceName = null,
+            )
+            openPermanentTarget(parentTarget)
         },
         onSelectAgentMode = { modeId ->
-            scope.launch { stores.chatStore.setAgentMode(modeId) }
+            scope.launch { activeChatStore.setAgentMode(modeId) }
         },
         onCopyConversationMarkdown = { chatCopyTranscriptToken += 1 },
         onExportConversationMarkdown = { chatExportTranscriptToken += 1 },
@@ -706,7 +1023,7 @@ fun TabletWideShellScreen(
         onOpenServerSwitcher = callbacks.onOpenServerSwitcher,
         onRequestStopSession = { confirmingStopActiveSession = true },
         onToggleInspector = {
-            if (!isLocked && isInspectorSupportedForTarget) {
+            if (!isLocked && inspectorSupported) {
                 stores.workspaceInspectorHandle.inspectorStore.toggleInspector()
             }
         },
@@ -765,7 +1082,11 @@ fun TabletWideShellScreen(
         val sidebarCallbacks = TabletWideSidebarCallbacks(
             onToggleSidebar = { sidebarVisibility = sidebarVisibility.toggle() },
             onSelectTarget = { target ->
-                callbacks.onSelectTarget(target)
+                openPreviewTarget(target)
+                sidebarVisibility = sidebarVisibility.handleNavigationSelection(canDockSidebar)
+            },
+            onOpenTargetInNewTab = { target ->
+                openPermanentTarget(target)
                 sidebarVisibility = sidebarVisibility.handleNavigationSelection(canDockSidebar)
             },
             onOpenAttentionInbox = { section ->
@@ -812,14 +1133,14 @@ fun TabletWideShellScreen(
             onRequestStopSession = { session -> sessionPendingStop = session },
             onRequestDiscardNoteDraft = { showingDiscardNoteDraftDialog = true },
             onResumeUnsavedNoteDraft = { vId, hId, vName, notePath ->
-                callbacks.onSelectTarget(
-                    FastPathTargetSelection.NotesVault(
-                        vaultId = vId,
-                        hostId = hId,
-                        name = vName,
-                        initialNotePath = notePath,
-                    ),
+                val target = FastPathTargetSelection.NotesVault(
+                    vaultId = vId,
+                    hostId = hId,
+                    name = vName,
+                    initialNotePath = notePath,
                 )
+                stores.tabStore.notesStore(target.id).bumpOpenNoteRequestNonce()
+                openPermanentTarget(target)
                 sidebarVisibility = sidebarVisibility.handleNavigationSelection(canDockSidebar)
             },
             onSetHostColorTag = callbacks.onSetHostColorTag,
@@ -845,73 +1166,183 @@ fun TabletWideShellScreen(
             onHaptic = callbacks.onHaptic,
         )
 
-        // Single stable detail pane — NEVER unmounts across landscape <-> portrait rotations or sidebar toggles.
-        Column(
+        val isLandscape = containerWidthDp > containerHeightDp
+        val hasSeparatingVerticalHinge = layoutProfile.foldingFeature?.let {
+            it.isSeparating && it.hasValidVerticalHingeBounds
+        } == true
+        val inspectorModeOverride = if (hasSeparatingVerticalHinge) {
+            null
+        } else {
+            TabletWideLayoutPolicy.inspectorPresentationMode(
+                widthDp = containerWidthDp,
+                heightDp = containerHeightDp,
+                isSidebarOpen = isSidebarOpen,
+            )
+        }
+        val showTabBar = isShowingNativeFastPath &&
+            !isShowingMissionControl &&
+            tabState.shouldShowTabBar &&
+            !isLocked
+
+        // Single stable detail + 5-tab Inspector container covering Chat, Terminal, AND Full Web:
+        // NEVER unmounts across landscape <-> portrait rotations, tab switches, or sidebar toggles.
+        NativeWorkspaceSplitScreen(
+            windowHandle = stores.workspaceInspectorHandle,
+            diffStore = stores.inspectorDiffStore,
+            homeStore = stores.homeStore,
+            macroStore = stores.macroStore,
+            keepAwakeManager = stores.keepAwakeManager,
+            quickLookTempStaging = stores.quickLookTempStaging,
+            cookieHeaderProvider = stores.cookieHeaderProvider,
+            launcherService = stores.sessionLauncherService,
+            profile = profile,
+            context = activeSplitContext,
+            layoutProfile = layoutProfile,
+            isDesktopOrFreeform = isDesktopOrFreeform,
+            isLocked = isLocked,
+            style = WorkspaceSplitStyle.WIDE_TABLET,
+            isWideTabletLandscape = isLandscape,
+            widePresentationModeOverride = inspectorModeOverride,
+            isInspectorSupported = inspectorSupported,
+            reducedMotion = reducedMotion,
+            infoTabContent = { isSheet, initialScrollPx, onScrollPxChanged ->
+                TabletWideInspectorInfoHost(
+                    profile = profile,
+                    isLocked = isLocked,
+                    isSheet = isSheet,
+                    isShowingNativeFastPath = isShowingNativeFastPath,
+                    activeNativeTarget = selectedTarget,
+                    currentWebUrl = currentWebUrl,
+                    splitContext = activeSplitContext,
+                    tabStore = stores.tabStore,
+                    inspectorStore = stores.workspaceInspectorHandle.inspectorStore,
+                    diffStore = stores.inspectorDiffStore,
+                    homeState = homeState,
+                    usageProviders = usageState.providers,
+                    resolvedHostBadgeLabel = resolvedToolbarHostBadge?.label,
+                    initialScrollPx = initialScrollPx,
+                    onScrollPxChanged = onScrollPxChanged,
+                    onPerformInspectorAction = ::performInspectorAction,
+                    onShowToast = callbacks.onShowToast,
+                    onHaptic = callbacks.onHaptic,
+                )
+            },
+            onDockedInspectorInsetChanged = callbacks.onDockedTrailingInsetChanged,
+            onDockedPresentationChanged = { docked ->
+                if (isInspectorDocked != docked) {
+                    isInspectorDocked = docked
+                }
+            },
+            onPerformDeferredInspectorAction = ::executeDeferredInspectorAction,
+            onAskAgent = callbacks.onAskAgent,
+            onOpenWorktreeManager = callbacks.onOpenWorktreeManager,
+            onOpenWebRoute = callbacks.onOpenWebRoute,
+            onOpenMacroEditor = callbacks.onOpenMacroEditor,
+            onShowToast = callbacks.onShowToast,
+            onRequestCollapseOuterSidebar = null,
+            onHaptic = callbacks.onHaptic,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(start = animatedDockedInset),
         ) {
-            TabletWideToolbar(
-                titlePresentation = resolvedToolbarTitle,
-                capabilities = toolbarCapabilities,
-                attentionItems = toolbarAttentionItems,
-                hostColorBadge = resolvedToolbarHostBadge,
-                state = toolbarContextState,
-                callbacks = toolbarCallbacks,
-            )
+            Column(modifier = Modifier.fillMaxSize()) {
+                TabletWideToolbar(
+                    titlePresentation = resolvedToolbarTitle,
+                    capabilities = toolbarCapabilities,
+                    attentionItems = toolbarAttentionItems,
+                    hostColorBadge = resolvedToolbarHostBadge,
+                    state = toolbarContextState,
+                    callbacks = toolbarCallbacks,
+                )
 
-            if (isShowingNativeFastPath) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .background(colors.Background),
-                ) {
-                    TabletWideDetailSurface(
-                        activity = activity,
-                        profile = profile,
-                        stores = stores,
-                        selectedTarget = selectedTarget,
-                        isShowingMissionControl = isShowingMissionControl,
-                        useNativeTerminal = useNativeTerminal,
-                        layoutProfile = layoutProfile,
-                        isDesktopOrFreeform = isDesktopOrFreeform,
-                        isOnline = isOnline,
+                if (showTabBar) {
+                    TabletSessionTabBar(
+                        tabStore = stores.tabStore,
+                        homeStore = stores.homeStore,
+                        noteEditorStore = stores.noteEditorStore,
+                        attentionInboxStore = stores.attentionInboxStore,
                         isLocked = isLocked,
-                        showSummarizeAction = showSummarizeAction,
-                        usageProviders = usageState.providers,
-                        knownHosts = homeState.hosts,
-                        isInspectorOpen = inspectorState.isInspectorOpen,
-                        chatCopyTranscriptToken = chatCopyTranscriptToken,
-                        chatExportTranscriptToken = chatExportTranscriptToken,
-                        notesToggleTreeToken = notesToggleTreeToken,
-                        notesRefreshToken = notesRefreshToken,
-                        docsRefreshToken = docsRefreshToken,
-                        missionControlRefreshToken = missionControlRefreshToken,
-                        terminalToggleSelectToken = terminalToggleSelectToken,
-                        terminalToggleTrackpadToken = terminalToggleTrackpadToken,
-                        terminalSummarizeToken = terminalSummarizeToken,
-                        onTerminalTrackpadChanged = { isTerminalTrackpadActive = it },
-                        onTerminalSelectionModeChanged = { isTerminalSelectionModeActive = it },
-                        onRefreshAfterSessionStopped = {
-                            callbacks.onSelectTarget(null)
-                            refreshSidebarAndUsage()
-                        },
-                        onRequestCollapseOuterSidebarForInspector = {
-                            if (canDockSidebar && sidebarVisibility.isOpen) {
-                                sidebarVisibility = sidebarVisibility.close()
-                            }
-                        },
-                        callbacks = callbacks,
+                        isMultiWindowSupported = layoutProfile.supportsMultiWindow,
+                        reducedMotion = reducedMotion,
+                        onSelectTab = ::selectTabById,
+                        onPinPreviewTab = { tabId -> stores.tabStore.pinPreviewTab(tabId) },
+                        onRequestCloseTab = ::requestCloseTab,
+                        onRequestCloseOtherTabs = ::requestCloseOtherTabs,
+                        onRequestOpenTabInNewWindow = ::requestOpenTabInNewWindow,
+                        onMoveTab = { tabId, destIdx -> stores.tabStore.moveTab(tabId, destIdx) },
+                        onHaptic = callbacks.onHaptic,
                     )
                 }
-            } else {
-                // Transparent pass-through viewport letting touches go directly to PocketWebViewHost underneath.
-                Spacer(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                )
+
+                if (isShowingNativeFastPath) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .background(colors.Background),
+                    ) {
+                        TabletWideDetailSurface(
+                            activity = activity,
+                            profile = profile,
+                            stores = stores,
+                            selectedTarget = selectedTarget,
+                            isShowingMissionControl = isShowingMissionControl,
+                            isShowingNativeFastPath = isShowingNativeFastPath,
+                            isTabBarVisible = showTabBar,
+                            useNativeTerminal = useNativeTerminal,
+                            layoutProfile = layoutProfile,
+                            isOnline = isOnline,
+                            isLocked = isLocked,
+                            showSummarizeAction = showSummarizeAction,
+                            usageProviders = usageState.providers,
+                            knownHosts = homeState.hosts,
+                            isInspectorOpen = inspectorState.isInspectorOpen,
+                            chatCopyTranscriptToken = chatCopyTranscriptToken,
+                            chatExportTranscriptToken = chatExportTranscriptToken,
+                            notesToggleTreeToken = notesToggleTreeToken,
+                            notesRefreshToken = notesRefreshToken,
+                            docsRefreshToken = docsRefreshToken,
+                            missionControlRefreshToken = missionControlRefreshToken,
+                            terminalToggleSelectToken = terminalToggleSelectToken,
+                            terminalToggleTrackpadToken = terminalToggleTrackpadToken,
+                            terminalSummarizeToken = terminalSummarizeToken,
+                            onTerminalTrackpadChanged = { isTerminalTrackpadActive = it },
+                            onTerminalSelectionModeChanged = { isTerminalSelectionModeActive = it },
+                            onOpenPermanentTarget = ::openPermanentTarget,
+                            onSessionResumedInTab = { oldTargetId, newTarget, prompt, attachmentIds ->
+                                if (!isLocked) {
+                                    stores.chatScrollMemory.clear(oldTargetId)
+                                    stores.tabStore.replaceTabWithResumedSession(
+                                        oldTabId = oldTargetId,
+                                        newTarget = newTarget,
+                                        initialPrompt = prompt,
+                                        initialAttachmentIds = attachmentIds,
+                                        profileId = profile.id,
+                                        profile = profile,
+                                    )
+                                    syncRouterToActiveTab()
+                                    refreshSidebarAndUsage()
+                                }
+                            },
+                            onRefreshAfterSessionStopped = {
+                                selectedTarget?.id?.let { id ->
+                                    stores.chatScrollMemory.clear(id)
+                                    stores.tabStore.closeTab(id = id, profileId = profile.id, clearDraft = true)
+                                }
+                                syncRouterToActiveTab()
+                                refreshSidebarAndUsage()
+                            },
+                            callbacks = callbacks,
+                        )
+                    }
+                } else {
+                    // Transparent pass-through viewport letting touches go directly to PocketWebViewHost underneath.
+                    Spacer(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    )
+                }
             }
         }
 
@@ -1022,7 +1453,9 @@ fun TabletWideShellScreen(
                 TabletWideSidebar(
                     profile = profile,
                     homeStore = stores.homeStore,
-                    chatStore = stores.chatStore,
+                    activeChatSessionMetadata = chatState.sessionMetadata,
+                    activeChatPlannerMetadata = chatState.plannerMetadata,
+                    activeChatObservedSpend = chatState.observedSessionSpend,
                     noteEditorStore = stores.noteEditorStore,
                     docWorkspacesStore = stores.docWorkspacesStore,
                     usageStore = stores.usageStore,
@@ -1068,15 +1501,14 @@ fun TabletWideShellScreen(
                         sessionPendingStop = null
                         callbacks.onHaptic(NativeHapticStyle.WARNING)
                         scope.launch {
-                            stores.homeStore.stopSession(stopTarget, profile)
-                            if (selectedTarget is FastPathTargetSelection.CodingSession &&
-                                selectedTarget.sessionId == stopTarget.sessionId
-                            ) {
-                                callbacks.onSelectTarget(null)
-                            } else if (selectedTarget is FastPathTargetSelection.TerminalSession &&
-                                selectedTarget.sessionId == stopTarget.sessionId
-                            ) {
-                                callbacks.onSelectTarget(null)
+                            val stopped = stores.homeStore.stopSession(stopTarget, profile)
+                            if (stopped) {
+                                callbacks.onShowToast(
+                                    NativeToastPayload(
+                                        NativeToastKind.INFO,
+                                        "Stopped \"${stopTarget.displayTitle}\"",
+                                    ),
+                                )
                             }
                         }
                     },
@@ -1117,9 +1549,9 @@ fun TabletWideShellScreen(
                         callbacks.onHaptic(NativeHapticStyle.WARNING)
                         scope.launch {
                             val stopped = if (isTerminalTarget) {
-                                stores.terminalStore.stopActiveSession()
+                                activeTerminalStore.stopActiveSession()
                             } else {
-                                stores.chatStore.stopActiveCodingSession(profile)
+                                activeChatStore.stopActiveCodingSession(profile)
                             }
                             if (stopped) {
                                 refreshSidebarAndUsage()
@@ -1176,6 +1608,103 @@ fun TabletWideShellScreen(
             },
         )
     }
+    // Explicit Unsaved Note Changes close guard when closing a dirty Notes tab
+    val closePrompt = pendingTabClosePrompt
+    if (closePrompt != null && !isLocked) {
+        AlertDialog(
+            onDismissRequest = { pendingTabClosePrompt = null },
+            title = {
+                Text(
+                    text = "Unsaved Note Changes",
+                    color = colors.Text,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Text(
+                    text = "Save or discard unsaved edits in \"${closePrompt.unsavedNote.summary}\" before closing this tab?",
+                    color = colors.TextDim,
+                )
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            val resolved = closePrompt
+                            pendingTabClosePrompt = null
+                            stores.noteEditorStore.exitEditMode()
+                            continueAfterResolvedDirtyTab(resolved)
+                        },
+                    ) {
+                        Text("Discard Changes", color = colors.Danger, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (closePrompt.unsavedNote.canSave) {
+                        TextButton(
+                            onClick = {
+                                val resolved = closePrompt
+                                pendingTabClosePrompt = null
+                                scope.launch {
+                                    when (val outcome = stores.noteEditorStore.save(profile)) {
+                                        is NativeNoteSaveOutcome.Saved -> {
+                                            val snap = outcome.snapshot
+                                            stores.tabStore.notesStore(resolved.dirtyTabId).applyQuickEditorSave(
+                                                vaultId = snap.vaultId,
+                                                hostId = snap.hostId,
+                                                path = snap.path,
+                                                content = snap.content,
+                                                version = snap.version,
+                                                size = snap.size,
+                                                mtimeMs = snap.mtimeMs,
+                                                profile = profile,
+                                            )
+                                            stores.noteEditorStore.exitEditMode()
+                                            continueAfterResolvedDirtyTab(resolved)
+                                        }
+
+                                        is NativeNoteSaveOutcome.VersionConflict -> callbacks.onShowToast(
+                                            NativeToastPayload(
+                                                NativeToastKind.INFO,
+                                                "Save conflict detected — resolve it before closing.",
+                                            ),
+                                        )
+
+                                        is NativeNoteSaveOutcome.ForbiddenPath -> callbacks.onShowToast(
+                                            NativeToastPayload(
+                                                NativeToastKind.INFO,
+                                                "Cannot save ${outcome.path} — protected path.",
+                                            ),
+                                        )
+
+                                        is NativeNoteSaveOutcome.Offline -> callbacks.onShowToast(
+                                            NativeToastPayload(NativeToastKind.INFO, outcome.message),
+                                        )
+
+                                        is NativeNoteSaveOutcome.Failed -> callbacks.onShowToast(
+                                            NativeToastPayload(NativeToastKind.INFO, outcome.message),
+                                        )
+
+                                        NativeNoteSaveOutcome.Unauthorized -> callbacks.onShowToast(
+                                            NativeToastPayload(
+                                                NativeToastKind.INFO,
+                                                "Session expired — sign in to save.",
+                                            ),
+                                        )
+                                    }
+                                }
+                            },
+                        ) {
+                            Text("Save & Close", color = colors.Accent, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingTabClosePrompt = null }) {
+                    Text("Cancel", color = colors.TextDim)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -1185,9 +1714,10 @@ private fun TabletWideDetailSurface(
     stores: TabletWideShellStores,
     selectedTarget: FastPathTargetSelection?,
     isShowingMissionControl: Boolean,
+    isShowingNativeFastPath: Boolean,
+    isTabBarVisible: Boolean,
     useNativeTerminal: Boolean,
     layoutProfile: DeviceLayoutProfile,
-    isDesktopOrFreeform: Boolean,
     isOnline: Boolean,
     isLocked: Boolean,
     showSummarizeAction: Boolean,
@@ -1205,8 +1735,9 @@ private fun TabletWideDetailSurface(
     terminalSummarizeToken: Int,
     onTerminalTrackpadChanged: (Boolean) -> Unit,
     onTerminalSelectionModeChanged: (Boolean) -> Unit,
+    onOpenPermanentTarget: (FastPathTargetSelection) -> Unit,
+    onSessionResumedInTab: (String, FastPathTargetSelection.CodingSession, String, List<String>) -> Unit,
     onRefreshAfterSessionStopped: () -> Unit,
-    onRequestCollapseOuterSidebarForInspector: () -> Unit,
     callbacks: TabletWideShellCallbacks,
 ) {
     if (isShowingMissionControl && AppLockPolicy.allowsMissionControlPresentation(isLocked = isLocked)) {
@@ -1220,7 +1751,7 @@ private fun TabletWideDetailSurface(
             embeddedInWideShell = true,
             refreshToken = missionControlRefreshToken,
             onBackToHome = callbacks.onCloseMissionControl,
-            onOpenNativeTarget = { target -> callbacks.onSelectTarget(target) },
+            onOpenNativeTarget = onOpenPermanentTarget,
             onOpenWebRoute = callbacks.onOpenWebRoute,
             onOpenDiffViewer = callbacks.onOpenDiffViewer,
             onOpenBrowser = callbacks.onOpenBrowser,
@@ -1255,76 +1786,91 @@ private fun TabletWideDetailSurface(
         )
 
         is FastPathTargetSelection.NotesVault -> {
-            NativeNotesBrowserScreen(
-                notesStore = stores.notesStore,
-                captureQueueCoordinator = stores.captureQueueCoordinator,
-                profile = profile,
-                vaultId = selectedTarget.vaultId,
-                vaultName = selectedTarget.name,
-                hostId = selectedTarget.hostId,
-                initialNotePath = selectedTarget.initialNotePath,
-                isOnline = isOnline,
-                isLocked = isLocked,
-                treePreferences = stores.notesTreePreferences,
-                showBackButton = false,
-                embeddedInWideShell = true,
-                toggleTreeSidebarToken = notesToggleTreeToken,
-                refreshToken = notesRefreshToken,
-                audioFocusManager = stores.audioFocusManager,
-                onBack = { callbacks.onSelectTarget(null) },
-                onOpenFullWebView = { hash -> callbacks.onOpenWebRoute(hash, WebViewHandoffReason.NOTES) },
-                onStartFlashcardStudy = { vId, vName, hId, fPath ->
-                    callbacks.onStartFlashcardStudy(vId, vName, hId, fPath)
-                },
-                onShareRouteQr = { hash ->
-                    callbacks.onShareRouteQrResult(RouteHandoffQRBuilder.build(profile, hash))
-                },
-                showSummarizeAction = showSummarizeAction,
-                onSummarizeNote = callbacks.onSummarizeNote,
-                editorStore = stores.noteEditorStore,
-                annotationsStore = stores.annotationsStore,
-                onOpenImportTriage = callbacks.onOpenImportTriage,
-                onOpenPdfAnnotator = callbacks.onOpenPdfAnnotator,
-                onAskVaultAI = callbacks.onAskVaultAI,
-                onResumeDraftTarget = { vId, vName, hId, nPath ->
-                    callbacks.onSelectTarget(
-                        FastPathTargetSelection.NotesVault(
+            val tabId = selectedTarget.id
+            val savedScroll = stores.tabStore.scrollState(tabId)
+            key(tabId) {
+                NativeNotesBrowserScreen(
+                    notesStore = stores.tabStore.notesStore(tabId),
+                    captureQueueCoordinator = stores.captureQueueCoordinator,
+                    profile = profile,
+                    vaultId = selectedTarget.vaultId,
+                    vaultName = selectedTarget.name,
+                    hostId = selectedTarget.hostId,
+                    initialNotePath = selectedTarget.initialNotePath ?: savedScroll.normalizedActiveNotePath,
+                    isOnline = isOnline,
+                    isLocked = isLocked,
+                    treePreferences = stores.notesTreePreferences,
+                    showBackButton = false,
+                    embeddedInWideShell = true,
+                    isManagedByTabPool = true,
+                    initialShowsSidebar = savedScroll.showsNotesSidebar,
+                    onActiveNotePathChanged = { updatedPath ->
+                        stores.tabStore.updateActiveNotePath(updatedPath, tabId)
+                    },
+                    onShowsSidebarChanged = { shown ->
+                        stores.tabStore.updateNotesSidebarVisible(shown, tabId)
+                    },
+                    toggleTreeSidebarToken = notesToggleTreeToken,
+                    refreshToken = notesRefreshToken,
+                    audioFocusManager = stores.audioFocusManager,
+                    onBack = { callbacks.onSelectTarget(null) },
+                    onOpenFullWebView = { hash -> callbacks.onOpenWebRoute(hash, WebViewHandoffReason.NOTES) },
+                    onStartFlashcardStudy = { vId, vName, hId, fPath ->
+                        callbacks.onStartFlashcardStudy(vId, vName, hId, fPath)
+                    },
+                    onShareRouteQr = { hash ->
+                        callbacks.onShareRouteQrResult(RouteHandoffQRBuilder.build(profile, hash))
+                    },
+                    showSummarizeAction = showSummarizeAction,
+                    onSummarizeNote = callbacks.onSummarizeNote,
+                    editorStore = stores.noteEditorStore,
+                    annotationsStore = stores.tabStore.annotationsStore(tabId),
+                    onOpenImportTriage = callbacks.onOpenImportTriage,
+                    onOpenPdfAnnotator = callbacks.onOpenPdfAnnotator,
+                    onAskVaultAI = callbacks.onAskVaultAI,
+                    onResumeDraftTarget = { vId, vName, hId, nPath ->
+                        val draftTarget = FastPathTargetSelection.NotesVault(
                             vaultId = vId,
                             hostId = hId,
                             name = vName,
                             initialNotePath = nPath,
-                        ),
-                    )
-                },
-                onHaptic = callbacks.onHaptic,
-                modifier = Modifier.fillMaxSize(),
-            )
+                        )
+                        stores.tabStore.notesStore(draftTarget.id).bumpOpenNoteRequestNonce()
+                        onOpenPermanentTarget(draftTarget)
+                    },
+                    onHaptic = callbacks.onHaptic,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
 
         is FastPathTargetSelection.DocWorkspace -> {
-            NativeDocWorkspacesScreen(
-                store = stores.docWorkspacesStore,
-                profile = profile,
-                workspaceId = selectedTarget.workspaceId,
-                workspaceName = selectedTarget.name,
-                hostId = selectedTarget.hostId,
-                showBackButton = false,
-                embeddedInWideShell = true,
-                refreshToken = docsRefreshToken,
-                isLocked = isLocked,
-                quickLookTempStaging = stores.quickLookTempStaging,
-                cookieHeaderProvider = stores.cookieHeaderProvider,
-                onBack = { callbacks.onSelectTarget(null) },
-                onHaptic = callbacks.onHaptic,
-                modifier = Modifier.fillMaxSize(),
-            )
+            val tabId = selectedTarget.id
+            key(tabId) {
+                NativeDocWorkspacesScreen(
+                    store = stores.tabStore.docWorkspacesStore(tabId),
+                    profile = profile,
+                    workspaceId = selectedTarget.workspaceId,
+                    workspaceName = selectedTarget.name,
+                    hostId = selectedTarget.hostId,
+                    showBackButton = false,
+                    embeddedInWideShell = true,
+                    refreshToken = docsRefreshToken,
+                    isLocked = isLocked,
+                    quickLookTempStaging = stores.quickLookTempStaging,
+                    cookieHeaderProvider = stores.cookieHeaderProvider,
+                    onBack = { callbacks.onSelectTarget(null) },
+                    onHaptic = callbacks.onHaptic,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
 
         is FastPathTargetSelection.TerminalSession -> {
-            val splitContext = remember(selectedTarget) { buildWorkspaceSplitContext(selectedTarget) }
-            val terminalContent: @Composable () -> Unit = {
+            val tabId = selectedTarget.id
+            key(tabId) {
                 NativeTerminalScreen(
-                    terminalStore = stores.terminalStore,
+                    terminalStore = stores.tabStore.terminalStore(tabId),
                     macroStore = stores.macroStore,
                     keepAwakeManager = stores.keepAwakeManager,
                     profile = profile,
@@ -1349,8 +1895,12 @@ private fun TabletWideDetailSurface(
                     tabletopNav = null,
                     onBack = { callbacks.onSelectTarget(null) },
                     onOpenWebFallback = { hash -> callbacks.onOpenWebRoute(hash, WebViewHandoffReason.TERMINAL) },
-                    onOpenDiffViewer = callbacks.onOpenDiffViewer,
-                    onOpenFileBrowser = callbacks.onOpenFileBrowser,
+                    onOpenDiffViewer = {
+                        stores.workspaceInspectorHandle.inspectorStore.openInspector(tab = WorkspaceInspectorTab.DIFF)
+                    },
+                    onOpenFileBrowser = {
+                        stores.workspaceInspectorHandle.inspectorStore.openInspector(tab = WorkspaceInspectorTab.CODE)
+                    },
                     onOpenMacroEditor = callbacks.onOpenMacroEditor,
                     onShareRouteQr = { hash ->
                         callbacks.onShareRouteQrResult(RouteHandoffQRBuilder.build(profile, hash))
@@ -1363,37 +1913,14 @@ private fun TabletWideDetailSurface(
                         if (!isLocked) stores.workspaceInspectorHandle.inspectorStore.toggleInspector()
                     },
                     onTerminalFocusChanged = callbacks.onPrimaryTerminalFocusChanged,
+                    shouldKeepConnectionOnDisappear = {
+                        stores.tabStore.currentState.isConnected(tabId) &&
+                            !isLocked &&
+                            isShowingNativeFastPath
+                    },
                     onHaptic = callbacks.onHaptic,
                     modifier = Modifier.fillMaxSize(),
                 )
-            }
-            if (splitContext != null) {
-                NativeWorkspaceSplitScreen(
-                    windowHandle = stores.workspaceInspectorHandle,
-                    diffStore = stores.inspectorDiffStore,
-                    homeStore = stores.homeStore,
-                    macroStore = stores.macroStore,
-                    keepAwakeManager = stores.keepAwakeManager,
-                    quickLookTempStaging = stores.quickLookTempStaging,
-                    cookieHeaderProvider = stores.cookieHeaderProvider,
-                    launcherService = stores.sessionLauncherService,
-                    profile = profile,
-                    context = splitContext,
-                    layoutProfile = layoutProfile,
-                    isDesktopOrFreeform = isDesktopOrFreeform,
-                    isLocked = isLocked,
-                    onAskAgent = callbacks.onAskAgent,
-                    onOpenWorktreeManager = callbacks.onOpenWorktreeManager,
-                    onOpenWebRoute = callbacks.onOpenWebRoute,
-                    onOpenMacroEditor = callbacks.onOpenMacroEditor,
-                    onShowToast = callbacks.onShowToast,
-                    onRequestCollapseOuterSidebar = onRequestCollapseOuterSidebarForInspector,
-                    onHaptic = callbacks.onHaptic,
-                    modifier = Modifier.fillMaxSize(),
-                    primaryContent = terminalContent,
-                )
-            } else {
-                terminalContent()
             }
         }
 
@@ -1401,24 +1928,64 @@ private fun TabletWideDetailSurface(
         is FastPathTargetSelection.PlannerChat,
         is FastPathTargetSelection.Conversation,
         -> {
-            val splitContext = remember(selectedTarget) { buildWorkspaceSplitContext(selectedTarget) }
-            val chatContent: @Composable () -> Unit = {
+            val tabId = selectedTarget.id
+            key(tabId) {
                 NativeChatScreen(
                     activity = activity,
-                    chatStore = stores.chatStore,
+                    chatStore = stores.tabStore.chatStore(tabId),
                     target = selectedTarget,
                     profile = profile,
                     isLocked = isLocked,
                     showBackButton = false,
                     embeddedInWideShell = true,
+                    isManagedByTabPool = true,
+                    isTabBarVisible = isTabBarVisible,
+                    shouldKeepStreamOnDisappear = {
+                        stores.tabStore.currentState.isConnected(tabId) &&
+                            !isLocked &&
+                            isShowingNativeFastPath
+                    },
+                    onDraftDidBecomeNonEmpty = {
+                        stores.tabStore.pinPreviewTab(tabId)
+                    },
+                    onOpenChangedFileInInspector = { entry ->
+                        stores.workspaceInspectorHandle.inspectorStore.openDiffFile(entry.relPath)
+                    },
+                    onOpenArtifacts = {
+                        stores.workspaceInspectorHandle.inspectorStore.openInspector(
+                            tab = WorkspaceInspectorTab.ARTIFACTS,
+                        )
+                    },
                     scrollMemory = stores.chatScrollMemory,
                     copyTranscriptToken = chatCopyTranscriptToken,
                     exportTranscriptToken = chatExportTranscriptToken,
                     audioFocusManager = stores.audioFocusManager,
                     onBack = { callbacks.onSelectTarget(null) },
                     onOpenFullWebView = { hash -> callbacks.onOpenWebRoute(hash, WebViewHandoffReason.FULL_WEB_VIEW) },
-                    onOpenDiffViewer = callbacks.onOpenDiffViewer,
-                    onOpenFileBrowser = callbacks.onOpenFileBrowser,
+                    onOpenDiffViewer = { req ->
+                        val initPath = req.initialPath?.trim()
+                        if (req.initialTab == com.shifamily.pocketagent.core.DiffViewerTab.ARTIFACTS) {
+                            stores.workspaceInspectorHandle.inspectorStore.openInspector(
+                                tab = WorkspaceInspectorTab.ARTIFACTS,
+                            )
+                        } else if (!initPath.isNullOrEmpty()) {
+                            stores.workspaceInspectorHandle.inspectorStore.openDiffFile(initPath)
+                        } else {
+                            stores.workspaceInspectorHandle.inspectorStore.openInspector(
+                                tab = WorkspaceInspectorTab.DIFF,
+                            )
+                        }
+                    },
+                    onOpenFileBrowser = { req ->
+                        val initPath = req.initialPath?.trim()
+                        if (!initPath.isNullOrEmpty()) {
+                            stores.workspaceInspectorHandle.inspectorStore.openCodeFile(initPath)
+                        } else {
+                            stores.workspaceInspectorHandle.inspectorStore.openInspector(
+                                tab = WorkspaceInspectorTab.CODE,
+                            )
+                        }
+                    },
                     onOpenBrowser = callbacks.onOpenBrowser,
                     onOpenVoiceMode = callbacks.onOpenVoiceMode,
                     onRequestLiveTextOcr = callbacks.onRequestLiveTextOcrForComposer,
@@ -1434,7 +2001,7 @@ private fun TabletWideDetailSurface(
                     onTurnCompleted = {
                         stores.workspaceInspectorHandle.inspectorStore.notifyAdjacentTurnCompleted()
                     },
-                    onSessionResumed = { resumed -> callbacks.onSelectTarget(resumed) },
+                    onSessionResumedWithPrompt = onSessionResumedInTab,
                     cookieHeaderProvider = stores.cookieHeaderProvider,
                     quickLookTempStaging = stores.quickLookTempStaging,
                     usageProviders = usageProviders,
@@ -1442,34 +2009,6 @@ private fun TabletWideDetailSurface(
                     onHaptic = callbacks.onHaptic,
                     modifier = Modifier.fillMaxSize(),
                 )
-            }
-            if (splitContext != null) {
-                NativeWorkspaceSplitScreen(
-                    windowHandle = stores.workspaceInspectorHandle,
-                    diffStore = stores.inspectorDiffStore,
-                    homeStore = stores.homeStore,
-                    macroStore = stores.macroStore,
-                    keepAwakeManager = stores.keepAwakeManager,
-                    quickLookTempStaging = stores.quickLookTempStaging,
-                    cookieHeaderProvider = stores.cookieHeaderProvider,
-                    launcherService = stores.sessionLauncherService,
-                    profile = profile,
-                    context = splitContext,
-                    layoutProfile = layoutProfile,
-                    isDesktopOrFreeform = isDesktopOrFreeform,
-                    isLocked = isLocked,
-                    onAskAgent = callbacks.onAskAgent,
-                    onOpenWorktreeManager = callbacks.onOpenWorktreeManager,
-                    onOpenWebRoute = callbacks.onOpenWebRoute,
-                    onOpenMacroEditor = callbacks.onOpenMacroEditor,
-                    onShowToast = callbacks.onShowToast,
-                    onRequestCollapseOuterSidebar = onRequestCollapseOuterSidebarForInspector,
-                    onHaptic = callbacks.onHaptic,
-                    modifier = Modifier.fillMaxSize(),
-                    primaryContent = chatContent,
-                )
-            } else {
-                chatContent()
             }
         }
     }

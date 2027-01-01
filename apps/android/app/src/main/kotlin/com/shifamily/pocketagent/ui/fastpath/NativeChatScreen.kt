@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,12 +62,14 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -111,6 +114,7 @@ import com.shifamily.pocketagent.core.OriginGuard
 import androidx.compose.runtime.snapshotFlow
 import com.shifamily.pocketagent.core.QuickLookRequest
 import com.shifamily.pocketagent.core.TabletChatScrollMemory
+import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.core.SharePayloadExtractor
@@ -168,11 +172,18 @@ fun NativeChatScreen(
     onToggleInspector: (() -> Unit)? = null,
     onTurnCompleted: (() -> Unit)? = null,
     onSessionResumed: ((FastPathTargetSelection.CodingSession) -> Unit)? = null,
+    onSessionResumedWithPrompt: ((oldTargetId: String, newTarget: FastPathTargetSelection.CodingSession, prompt: String, attachmentIds: List<String>) -> Unit)? = null,
     cookieHeaderProvider: ((Origin) -> String?)? = null,
     quickLookTempStaging: QuickLookTempStaging? = null,
     usageProviders: List<NativeUsageProviderSnapshot> = emptyList(),
     isPhone: Boolean? = null,
     embeddedInWideShell: Boolean = false,
+    isManagedByTabPool: Boolean = false,
+    isTabBarVisible: Boolean = false,
+    shouldKeepStreamOnDisappear: (() -> Boolean)? = null,
+    onDraftDidBecomeNonEmpty: (() -> Unit)? = null,
+    onOpenChangedFileInInspector: ((NativeTurnChangedFileEntry) -> Unit)? = null,
+    onOpenArtifacts: (() -> Unit)? = null,
     scrollMemory: TabletChatScrollMemory? = null,
     copyTranscriptToken: Int = 0,
     exportTranscriptToken: Int = 0,
@@ -180,10 +191,13 @@ fun NativeChatScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val configuration = LocalConfiguration.current
     val resolvedIsPhone = isPhone ?: (configuration.smallestScreenWidthDp < 600)
     val uiState by chatStore.state.collectAsState()
+    val latestShouldKeepStreamOnDisappear by rememberUpdatedState(shouldKeepStreamOnDisappear)
+    val latestOnDraftDidBecomeNonEmpty by rememberUpdatedState(onDraftDidBecomeNonEmpty)
     val initialScroll = remember(target.id, scrollMemory) { scrollMemory?.position(target.id) }
     val listState = rememberLazyListState(
         initialFirstVisibleItemIndex = initialScroll?.firstVisibleItemIndex ?: 0,
@@ -197,6 +211,30 @@ fun NativeChatScreen(
                     scrollMemory.save(target.id, idx, offset)
                 }
             }
+    }
+    // Smooth scroll-offset compensation when the 52 dp wide session tab strip appears/disappears (`PA-453`).
+    var prevTabBarVisible by remember(target.id) { mutableStateOf(isTabBarVisible) }
+    LaunchedEffect(isTabBarVisible, target.id) {
+        if (isTabBarVisible != prevTabBarVisible) {
+            val deltaPx = with(density) { TabletWideLayoutPolicy.TAB_BAR_HEIGHT_DP.dp.toPx() }
+            if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+                runCatching {
+                    listState.scrollBy(if (isTabBarVisible) deltaPx else -deltaPx)
+                }
+            }
+            prevTabBarVisible = isTabBarVisible
+        }
+    }
+    // Pin preview tabs automatically as soon as the user types a non-empty draft.
+    var prevDraftNonEmpty by remember(target.id) {
+        mutableStateOf(chatStore.currentState.draftText.trim().isNotEmpty())
+    }
+    LaunchedEffect(uiState.draftText, target.id, isLocked) {
+        val nowNonEmpty = uiState.draftText.trim().isNotEmpty()
+        if (!isLocked && !prevDraftNonEmpty && nowNonEmpty) {
+            latestOnDraftDidBecomeNonEmpty?.invoke()
+        }
+        prevDraftNonEmpty = nowNonEmpty
     }
     val dropOverlayState = remember { NativeDropOverlayState() }
 
@@ -268,9 +306,16 @@ fun NativeChatScreen(
     }
 
     // Wire in-place resume callback while this screen is mounted.
-    DisposableEffect(chatStore, onSessionResumed) {
+    DisposableEffect(chatStore, onSessionResumed, onSessionResumedWithPrompt) {
         val previous = chatStore.onSessionResumed
-        if (onSessionResumed != null) {
+        if (onSessionResumedWithPrompt != null) {
+            chatStore.onSessionResumed = { oldId, newTarget, pendingPrompt, pendingAttachmentIds ->
+                val resumedSession = newTarget as? FastPathTargetSelection.CodingSession
+                if (resumedSession != null) {
+                    onSessionResumedWithPrompt(oldId, resumedSession, pendingPrompt, pendingAttachmentIds)
+                }
+            }
+        } else if (onSessionResumed != null) {
             chatStore.onSessionResumed = { _, newTarget, pendingPrompt, pendingAttachmentIds ->
                 val resumedSession = newTarget as? FastPathTargetSelection.CodingSession
                 if (resumedSession != null) {
@@ -285,15 +330,18 @@ fun NativeChatScreen(
             }
         }
         onDispose {
-            if (onSessionResumed != null) {
+            if (onSessionResumedWithPrompt != null || onSessionResumed != null) {
                 chatStore.onSessionResumed = previous
             }
         }
     }
 
-    LaunchedEffect(target.id, profile.id, isLocked) {
+    LaunchedEffect(target.id, profile.id, isLocked, isManagedByTabPool) {
         if (!isLocked) {
-            chatStore.open(target = target, profile = profile)
+            val reattachedWarm = isManagedByTabPool && chatStore.reattachViewIfWarm(target = target, profile = profile)
+            if (!reattachedWarm) {
+                chatStore.open(target = target, profile = profile)
+            }
         }
     }
 
@@ -302,7 +350,11 @@ fun NativeChatScreen(
             speechRecognizer.dispose()
             wipePendingCameraTemp()
             cleanupInlinePreviewStaging()
-            chatStore.disconnectStreamsForDisappear(target.id)
+            if (latestShouldKeepStreamOnDisappear?.invoke() == true) {
+                chatStore.detachViewKeepingStreamWarm(target.id)
+            } else {
+                chatStore.disconnectStreamsForDisappear(target.id)
+            }
         }
     }
 
@@ -576,14 +628,18 @@ fun NativeChatScreen(
 
             is NativeSlashCommandInterceptResult.NativeArtifact -> {
                 chatStore.updateDraftText("")
-                val req = target.diffViewerRequest?.copy(
-                    initialTab = DiffViewerTab.ARTIFACTS,
-                    initialPath = intercept.query.takeIf { it.isNotBlank() },
-                )
-                if (req != null) {
-                    onOpenDiffViewer(req)
+                if (onOpenArtifacts != null && intercept.query.isBlank()) {
+                    onOpenArtifacts()
                 } else {
-                    onOpenFullWebView(target.fullWebHashRoute)
+                    val req = target.diffViewerRequest?.copy(
+                        initialTab = DiffViewerTab.ARTIFACTS,
+                        initialPath = intercept.query.takeIf { it.isNotBlank() },
+                    )
+                    if (req != null) {
+                        onOpenDiffViewer(req)
+                    } else {
+                        onOpenFullWebView(target.fullWebHashRoute)
+                    }
                 }
             }
 
@@ -762,12 +818,17 @@ fun NativeChatScreen(
             },
             onOpenFullWebView = onOpenFullWebView,
             onOpenDiffForFile = { entry ->
-                val baseReq = target.diffViewerRequest
-                if (baseReq != null) {
+                if (onOpenChangedFileInInspector != null) {
                     onHaptic(NativeHapticStyle.LIGHT)
-                    onOpenDiffViewer(baseReq.copy(initialPath = entry.relPath))
+                    onOpenChangedFileInInspector(entry)
                 } else {
-                    onOpenFullWebView(target.fullWebHashRoute)
+                    val baseReq = target.diffViewerRequest
+                    if (baseReq != null) {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onOpenDiffViewer(baseReq.copy(initialPath = entry.relPath))
+                    } else {
+                        onOpenFullWebView(target.fullWebHashRoute)
+                    }
                 }
             },
             onOpenImagePreview = { preview ->
