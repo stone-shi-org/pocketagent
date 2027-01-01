@@ -24,6 +24,7 @@ public struct NativeNotesBrowserView: View {
     @ObservedObject public var notesStore: NativeNotesBrowserStore
     @ObservedObject public var editorStore: NativeNoteEditorStore
     @ObservedObject public var annotationsStore: NativeAnnotationsStore
+    @ObservedObject public var pendingPdfInkStore: NativePendingPdfInkSessionStore
     @ObservedObject public var appLock: AppLockManager
     @ObservedObject private var networkObserver = NetworkPathObserver.shared
 
@@ -74,9 +75,7 @@ public struct NativeNotesBrowserView: View {
     @State private var showingPdfTranslateSheet: Bool = false
     @State private var pdfTranslateInitialText: String = ""
 
-    @StateObject private var tier2Store = NativeNotesTier2Store(
-        service: NativeNotesTier2Client(cookieProvider: ZeroLoadSessionCookieProvider())
-    )
+    @StateObject private var tier2Store: NativeNotesTier2Store
     @StateObject private var translateStore = NativeNoteTranslateStore(
         service: NativeNotesTier2Client(cookieProvider: ZeroLoadSessionCookieProvider())
     )
@@ -92,6 +91,7 @@ public struct NativeNotesBrowserView: View {
         notesStore: NativeNotesBrowserStore,
         editorStore: NativeNoteEditorStore,
         annotationsStore: NativeAnnotationsStore,
+        pendingPdfInkStore: NativePendingPdfInkSessionStore = NativePendingPdfInkSessionStore(),
         appLock: AppLockManager,
         profile: ServerProfile,
         vaultID: String,
@@ -115,7 +115,12 @@ public struct NativeNotesBrowserView: View {
         self.notesStore = notesStore
         self.editorStore = editorStore
         self.annotationsStore = annotationsStore
+        self.pendingPdfInkStore = pendingPdfInkStore
         self.appLock = appLock
+        _tier2Store = StateObject(wrappedValue: NativeNotesTier2Store(
+            service: NativeNotesTier2Client(cookieProvider: ZeroLoadSessionCookieProvider()),
+            pendingPdfStore: pendingPdfInkStore
+        ))
         self.profile = profile
         self.vaultID = vaultID
         self.vaultName = vaultName
@@ -192,15 +197,33 @@ public struct NativeNotesBrowserView: View {
                 )
             }
 
-            if let pendingPdf = tier2Store.pendingUnsavedPdfSession, !appLock.isLocked {
-                pendingUnsavedPdfBanner(pendingPdf)
-            } else if let pdfBanner = directPdfInkBanner, !appLock.isLocked {
+            let pendingPdfSessions = appLock.isLocked
+                ? []
+                : pendingPdfInkStore.sessions(serverID: profile.id, hostID: hostID, vaultID: vaultID)
+            if !pendingPdfSessions.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(pendingPdfSessions) { pendingPdf in
+                        pendingUnsavedPdfBanner(pendingPdf)
+                    }
+                }
+            }
+            if let pdfBanner = directPdfInkBanner, !appLock.isLocked {
                 SharedNotesBannerCard(
                     icon: isOpeningDirectPdfInk ? "doc.richtext" : "info.circle.fill",
                     tint: PocketTheme.accent,
                     message: pdfBanner,
                     identifier: "nativeNotes.directPdfInkBanner",
                     onDismiss: { directPdfInkBanner = nil }
+                )
+            } else if !appLock.isLocked,
+                      pendingPdfSessions.isEmpty,
+                      pendingPdfInkStore.isSavingAny(serverID: profile.id, hostID: hostID, vaultID: vaultID) {
+                SharedNotesBannerCard(
+                    icon: "doc.richtext",
+                    tint: PocketTheme.accent,
+                    message: "Saving PDF annotations…",
+                    identifier: "nativeNotes.directPdfInkBanner",
+                    onDismiss: nil
                 )
             }
 
@@ -1360,36 +1383,48 @@ public struct NativeNotesBrowserView: View {
     }
 
     private func pendingUnsavedPdfBanner(_ pending: NativePendingPdfUnsavedSession) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let isSavingThisPdf = pendingPdfInkStore.isSaving(key: pending.key)
+        let pdfFileName = URL(fileURLWithPath: pending.pdfPath).lastPathComponent
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(PocketTheme.warn)
-                Text(pending.errorSummary)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(PocketTheme.text)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(pdfFileName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(PocketTheme.text)
+                        .lineLimit(1)
+                    Text(pending.errorSummary)
+                        .font(.caption)
+                        .foregroundStyle(PocketTheme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Spacer(minLength: 4)
             }
             HStack(spacing: 8) {
                 Button {
+                    let saveTier2Store = tier2Store
+                    let saveProfile = profile
+                    let saveEntries = notesStore.entries
                     Task { @MainActor in
-                        if let report = await tier2Store.retryPendingUnsavedPdfSession(
-                            profile: profile,
-                            entries: notesStore.entries
+                        if let report = await saveTier2Store.retryPendingUnsavedPdfSession(
+                            key: pending.key,
+                            profile: saveProfile,
+                            entries: saveEntries
                         ) {
                             handleDirectPdfSaveReport(report)
                         }
                     }
                 } label: {
                     Label(
-                        tier2Store.isSavingDirectPdfInk ? "Retrying…" : "Retry Save",
+                        isSavingThisPdf ? "Retrying…" : "Retry Save",
                         systemImage: "arrow.clockwise"
                     )
                     .font(.caption.weight(.semibold))
                     .frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(tier2Store.isSavingDirectPdfInk)
+                .disabled(isSavingThisPdf)
                 .accessibilityIdentifier("nativeNotes.pdfRetrySaveButton")
 
                 if !pending.unsavedPages.isEmpty {
@@ -1406,13 +1441,13 @@ public struct NativeNotesBrowserView: View {
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(tier2Store.isSavingDirectPdfInk)
+                    .disabled(isSavingThisPdf)
                 }
 
                 Spacer()
 
                 Button(role: .destructive) {
-                    tier2Store.discardPendingUnsavedPdfSession()
+                    tier2Store.discardPendingUnsavedPdfSession(key: pending.key)
                     directPdfInkBanner = nil
                 } label: {
                     Text("Discard")
@@ -1420,7 +1455,7 @@ public struct NativeNotesBrowserView: View {
                         .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
-                .disabled(tier2Store.isSavingDirectPdfInk)
+                .disabled(isSavingThisPdf)
                 .accessibilityIdentifier("nativeNotes.pdfDiscardUnsavedButton")
             }
         }
@@ -1516,20 +1551,17 @@ public struct NativeNotesBrowserView: View {
             isOpeningDirectPdfInk = false
             directPdfInkBanner = nil
             guard !appLock.isLocked else { return }
-            let pendingSeeds: [NativePdfInkPageSeed]
-            if let pending = tier2Store.pendingUnsavedPdfSession,
-               pending.vaultID == vaultID,
-               pending.hostID == hostID,
-               pending.pdfPath == pdfPath {
-                pendingSeeds = pending.seedPagesForReopen
-            } else {
-                pendingSeeds = []
-            }
+            let pending = pendingPdfInkStore.session(
+                serverID: profile.id,
+                hostID: hostID,
+                vaultID: vaultID,
+                pdfPath: pdfPath
+            )
             launchDirectPdfInk(
                 pdfPath: pdfPath,
-                notebookPath: lookup.verifiedNotebookPath,
+                notebookPath: lookup.verifiedNotebookPath ?? pending?.notebookPath,
                 title: nil,
-                seedPages: pendingSeeds
+                seedPages: pending?.seedPagesForReopen ?? []
             )
         }
     }
@@ -1559,20 +1591,17 @@ public struct NativeNotesBrowserView: View {
                 ) {
                     isOpeningDirectPdfInk = false
                     directPdfInkBanner = nil
-                    let pendingSeeds: [NativePdfInkPageSeed]
-                    if let pending = tier2Store.pendingUnsavedPdfSession,
-                       pending.vaultID == vaultID,
-                       pending.hostID == hostID,
-                       pending.notebookPath == manifest.notebookPath {
-                        pendingSeeds = pending.seedPagesForReopen
-                    } else {
-                        pendingSeeds = []
-                    }
+                    let pending = pendingPdfInkStore.session(
+                        serverID: profile.id,
+                        hostID: hostID,
+                        vaultID: vaultID,
+                        pdfPath: manifest.pdfRelPath
+                    )
                     launchDirectPdfInk(
                         pdfPath: manifest.pdfRelPath,
                         notebookPath: manifest.notebookPath,
                         title: manifest.title,
-                        seedPages: pendingSeeds
+                        seedPages: pending?.seedPagesForReopen ?? []
                     )
                     return
                 }
@@ -1635,16 +1664,27 @@ public struct NativeNotesBrowserView: View {
             guard !appLock.isLocked else { return }
 
             let highlightAction = (result.action?.kind == .highlightAnnotate) ? result.action : nil
-            if result.status == "done" && (!result.pages.isEmpty || highlightAction != nil) {
+            let hasPendingForPdf = pendingPdfInkStore.session(
+                serverID: profile.id,
+                hostID: hostID,
+                vaultID: vaultID,
+                pdfPath: pdfPath
+            ) != nil
+            if result.status == "done" && (!result.pages.isEmpty || highlightAction != nil || hasPendingForPdf) {
                 directPdfInkBanner = "Saving PDF annotations…"
+                let saveTier2Store = tier2Store
+                let saveProfile = profile
+                let saveVaultID = vaultID
+                let saveHostID = hostID
+                let saveEntries = notesStore.entries
                 Task { @MainActor in
-                    let report = await tier2Store.saveDirectPdfSessionResult(
-                        profile: profile,
-                        vaultID: vaultID,
-                        hostID: hostID,
+                    let report = await saveTier2Store.saveDirectPdfSessionResult(
+                        profile: saveProfile,
+                        vaultID: saveVaultID,
+                        hostID: saveHostID,
                         pdfPath: pdfPath,
                         notebookPath: notebookPath,
-                        entries: notesStore.entries,
+                        entries: saveEntries,
                         pages: result.pages,
                         highlightAction: highlightAction
                     )

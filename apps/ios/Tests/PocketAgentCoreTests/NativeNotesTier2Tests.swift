@@ -198,17 +198,23 @@ final class NativeNotesTier2Tests: XCTestCase {
         }
 
         var fetchedPagesByNumber: [Int: NativeDirectPdfNotebookPageState] = [:]
+        var fetchedPagesByNotebookAndPage: [String: NativeDirectPdfNotebookPageState] = [:]
         var savedPageRequests: [(notebookPath: String, page: Int, baseVersion: String?, existingCount: Int, preservedExtrasKeys: Set<String>)] = []
         var savePageErrorsByAttempt: [Int: [Error]] = [:]
         var savePageAttemptCount: [Int: Int] = [:]
+        var savePageHook: (@MainActor (String, Int, NativePdfInkPageResult) async throws -> Void)?
         var noteContentsByPath: [String: String] = [:]
         var createdCompanions: [(name: String, dir: String?, pdfPath: String)] = []
         var createCompanionCollisions: Set<String> = []
         var savedHighlightActions: [(notePath: String, action: NativePdfInkActionPayload)] = []
         var highlightError: Error?
+        var highlightErrorHook: (@MainActor (NativePdfInkActionPayload) throws -> Void)?
 
         func fetchNotebookPage(profile: ServerProfile, vaultID: String, hostID: String?, notebookPath: String, page: Int) async throws -> NativeDirectPdfNotebookPageState {
-            fetchedPagesByNumber[page] ?? NativeDirectPdfNotebookPageState(page: page, exists: false, state: "ok", version: nil)
+            if let specific = fetchedPagesByNotebookAndPage["\(notebookPath)#\(page)"] {
+                return specific
+            }
+            return fetchedPagesByNumber[page] ?? NativeDirectPdfNotebookPageState(page: page, exists: false, state: "ok", version: nil)
         }
 
         func readNoteContent(profile: ServerProfile, vaultID: String, hostID: String?, path: String) async throws -> (path: String, content: String) {
@@ -254,6 +260,9 @@ final class NativeNotesTier2Tests: XCTestCase {
                 existingCount: existingStrokes.count,
                 preservedExtrasKeys: Set(preservedExtrasJSON.keys)
             ))
+            if let savePageHook {
+                try await savePageHook(notebookPath, pageResult.page, pageResult)
+            }
             if let errs = savePageErrorsByAttempt[pageResult.page], idx < errs.count {
                 let err = errs[idx]
                 // Simulate server advancing version after first 409 conflict
@@ -284,6 +293,7 @@ final class NativeNotesTier2Tests: XCTestCase {
             notePath: String,
             action: NativePdfInkActionPayload
         ) async throws -> String? {
+            if let highlightErrorHook { try await highlightErrorHook(action) }
             if let highlightError { throw highlightError }
             savedHighlightActions.append((notePath: notePath, action: action))
             return "01ARZ3NDEKTSV4RRFFQ69G5PDF"
@@ -816,7 +826,7 @@ final class NativeNotesTier2Tests: XCTestCase {
         XCTAssertNil(store.vaultConfig)
         XCTAssertNil(store.vaultChats)
         XCTAssertNil(store.lessonContext)
-        XCTAssertNil(store.pendingUnsavedPdfSession)
+        XCTAssertTrue(store.pendingUnsavedPdfSessions.isEmpty)
     }
 
     // MARK: - 7. Round-1 Rework Regression Tests (Findings 1, 2, 3)
@@ -1002,16 +1012,23 @@ final class NativeNotesTier2Tests: XCTestCase {
         XCTAssertEqual(svc.savedPageRequests[1].baseVersion, "p1_v2")
         XCTAssertTrue(svc.savedPageRequests[1].preservedExtrasKeys.contains("stickers"))
 
-        // Unsaved page 2 must be retained in memory (NOT silently discarded)
-        XCTAssertEqual(store.pendingUnsavedPdfSession?.unsavedPages.map(\.page), [2])
-        XCTAssertEqual(store.pendingUnsavedPdfSession?.notebookPath, "papers/paper (2).ink.md")
+        // Unsaved page 2 must be retained in memory keyed by (server, host, vault, pdfPath)
+        let pdfKey = NativePendingPdfSessionKey(
+            serverID: profile.id,
+            hostID: nil,
+            vaultID: "v1",
+            pdfPath: "papers/paper.pdf"
+        )
+        let retained = store.pendingUnsavedPdfSession(for: pdfKey)
+        XCTAssertEqual(retained?.unsavedPages.map(\.page), [2])
+        XCTAssertEqual(retained?.notebookPath, "papers/paper (2).ink.md")
 
-        // Retry after page 2 recovers clears pendingUnsavedPdfSession
+        // Retry after page 2 recovers clears the pending session for this PDF
         svc.fetchedPagesByNumber[2] = NativeDirectPdfNotebookPageState(page: 2, exists: false, state: "ok", version: nil)
-        let retryReport = await store.retryPendingUnsavedPdfSession(profile: profile, entries: entries)
+        let retryReport = await store.retryPendingUnsavedPdfSession(key: pdfKey, profile: profile, entries: entries)
         XCTAssertEqual(retryReport?.savedPages, [2])
         XCTAssertFalse(retryReport?.hasFailures ?? true)
-        XCTAssertNil(store.pendingUnsavedPdfSession)
+        XCTAssertNil(store.pendingUnsavedPdfSession(for: pdfKey))
 
         // Highlight codec produces schema-valid JSON for region-only highlight too
         let regionOnly = NativePdfInkActionPayload(
@@ -1112,6 +1129,458 @@ final class NativeNotesTier2Tests: XCTestCase {
                 plannerMetadata: nil,
                 attachedDocWorkspace: nil
             ).isEmpty
+        )
+    }
+
+    // MARK: - 8. Round-2 Rework Regression Tests (Per-PDF Merging & Window-Lived Pending Store)
+
+    private struct StubCookieProvider: SessionCookieProvider {
+        func cookieHeader(for url: URL) async -> String? { nil }
+    }
+
+    private func makeTestStroke(id: String) -> NativePdfInkStroke {
+        NativePdfInkStroke(
+            id: id,
+            inkType: "pen",
+            mappedTool: "pen",
+            color: "#0b0b0d",
+            opacity: 1.0,
+            widthPt: 2.5,
+            createdAt: "2027-01-01T00:00:00Z",
+            updatedAt: "2027-01-01T00:00:00Z",
+            points: [NativePdfInkPoint(x: 0.2, y: 0.3, xPt: 122.4, yPt: 237.6)]
+        )
+    }
+
+    @MainActor
+    private func makeTestTabStore(isLocked: Bool = false) -> MacSessionTabStore {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pa459-pdf-pending-\(UUID().uuidString)", isDirectory: true)
+        return MacSessionTabStore(
+            cookieProvider: StubCookieProvider(),
+            offlineNotesCache: OfflineNotesCache(rootDirectoryURL: dir),
+            isLocked: isLocked,
+            networkOnlineProvider: { true }
+        )
+    }
+
+    @MainActor
+    func testPendingPdfInkSessionsKeyedPerPdfSavingBDoesNotDiscardA() async {
+        let svc = MockTier2Service()
+        let pendingStore = NativePendingPdfInkSessionStore()
+        let store = NativeNotesTier2Store(service: svc, pendingPdfStore: pendingStore)
+        let profile = makeProfile()
+
+        var failingNotebooks: Set<String> = ["papers/alpha.ink.md", "papers/gamma.ink.md"]
+        svc.savePageHook = { notebookPath, _, _ in
+            if failingNotebooks.contains(notebookPath) {
+                throw NativeNotesError.serverError(statusCode: 503, message: "Backend unavailable for \(notebookPath)")
+            }
+        }
+
+        let strokeA = makeTestStroke(id: "stroke_A")
+        let strokeB = makeTestStroke(id: "stroke_B")
+        let strokeC = makeTestStroke(id: "stroke_C")
+
+        let keyA = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: "papers/alpha.pdf")
+        let keyB = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: "papers/beta.pdf")
+        let keyC = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: "papers/gamma.pdf")
+        let keyAHost2 = NativePendingPdfSessionKey(serverID: profile.id, hostID: "host-2", vaultID: "v1", pdfPath: "papers/alpha.pdf")
+
+        // 1. PDF A fails -> retained under keyA
+        let reportA = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/alpha.pdf",
+            notebookPath: "papers/alpha.ink.md",
+            entries: [],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [strokeA])]
+        )
+        XCTAssertTrue(reportA.hasFailures)
+        XCTAssertEqual(pendingStore.session(for: keyA)?.unsavedPages.first?.strokes.map(\.id), ["stroke_A"])
+
+        // 2. PDF B succeeds -> MUST NOT clear PDF A!
+        let reportB = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/beta.pdf",
+            notebookPath: "papers/beta.ink.md",
+            entries: [],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [strokeB])]
+        )
+        XCTAssertFalse(reportB.hasFailures)
+        XCTAssertEqual(reportB.savedPages, [1])
+        XCTAssertNil(pendingStore.session(for: keyB))
+        XCTAssertEqual(
+            pendingStore.session(for: keyA)?.unsavedPages.first?.strokes.map(\.id),
+            ["stroke_A"],
+            "Saving PDF B must never discard retained unsaved ink for PDF A"
+        )
+
+        // 3. PDF C also fails AND same path on host-2 fails -> all three retained independently
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/gamma.pdf",
+            notebookPath: "papers/gamma.ink.md",
+            entries: [],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [strokeC])]
+        )
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: "host-2",
+            pdfPath: "papers/alpha.pdf",
+            notebookPath: "papers/alpha.ink.md",
+            entries: [],
+            pages: [NativePdfInkPageResult(page: 2, widthPt: 612, heightPt: 792, strokes: [strokeA])]
+        )
+        XCTAssertEqual(pendingStore.allSessions.count, 3)
+        XCTAssertEqual(pendingStore.sessions(serverID: profile.id, hostID: nil, vaultID: "v1").count, 2)
+        XCTAssertEqual(pendingStore.sessions(serverID: profile.id, hostID: "host-2", vaultID: "v1").count, 1)
+
+        // 4. Retrying A clears ONLY A (leaving C and host-2's alpha intact)
+        failingNotebooks.remove("papers/alpha.ink.md")
+        let retryA = await store.retryPendingUnsavedPdfSession(key: keyA, profile: profile, entries: [])
+        XCTAssertEqual(retryA?.savedPages, [1])
+        XCTAssertFalse(retryA?.hasFailures ?? true)
+        XCTAssertNil(pendingStore.session(for: keyA))
+        XCTAssertNotNil(pendingStore.session(for: keyC))
+        XCTAssertNotNil(pendingStore.session(for: keyAHost2))
+    }
+
+    @MainActor
+    func testPendingPdfPage1PreservedWhenReopenSavesOnlyPage2AndIncludedInNextSave() async {
+        let svc = MockTier2Service()
+        let pendingStore = NativePendingPdfInkSessionStore()
+        let store = NativeNotesTier2Store(service: svc, pendingPdfStore: pendingStore)
+        let profile = makeProfile()
+
+        var failingPages: Set<Int> = [1]
+        var persistedStrokesByPage: [Int: [String]] = [:]
+        svc.savePageHook = { _, page, pageResult in
+            if failingPages.contains(page) {
+                throw NativeNotesError.serverError(statusCode: 503, message: "Page \(page) transient error")
+            }
+            persistedStrokesByPage[page] = pageResult.strokes.map(\.id)
+        }
+
+        let key = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: "papers/paper.pdf")
+        let s1 = makeTestStroke(id: "p1_stroke")
+        let s2 = makeTestStroke(id: "p2_stroke")
+        let s3 = makeTestStroke(id: "p3_stroke")
+
+        // 1. Page 1 fails -> retained in pendingStore
+        let r1 = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/paper.pdf",
+            notebookPath: "papers/paper.ink.md",
+            entries: [],
+            pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [s1])]
+        )
+        XCTAssertTrue(r1.hasFailures)
+        XCTAssertEqual(pendingStore.session(for: key)?.unsavedPages.map(\.page), [1])
+
+        // 2. User taps Reopen PDF, draws ONLY on page 2, taps Done -> NativePdfInkView exports ONLY [page 2].
+        //    Save must attempt BOTH pending page 1 AND new page 2.
+        //    Page 2 succeeds while page 1 still fails -> page 2 removed, page 1 stays pending!
+        svc.savedPageRequests.removeAll()
+        let r2 = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/paper.pdf",
+            notebookPath: "papers/paper.ink.md",
+            entries: [],
+            pages: [NativePdfInkPageResult(page: 2, widthPt: 612, heightPt: 792, strokes: [s2])]
+        )
+        XCTAssertEqual(Set(svc.savedPageRequests.map(\.page)), Set([1, 2]), "Still-pending page 1 must be included in the next save")
+        XCTAssertEqual(r2.savedPages, [2])
+        XCTAssertEqual(r2.failedPages.map(\.page), [1])
+        XCTAssertEqual(persistedStrokesByPage[2], ["p2_stroke"])
+        XCTAssertEqual(pendingStore.session(for: key)?.unsavedPages.map(\.page), [1])
+        XCTAssertEqual(pendingStore.session(for: key)?.unsavedPages.first?.strokes.map(\.id), ["p1_stroke"])
+
+        // 3. Server recovers page 1. User reopens and edits ONLY page 3 -> next save includes BOTH page 1 and page 3!
+        failingPages.removeAll()
+        svc.savedPageRequests.removeAll()
+        let r3 = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/paper.pdf",
+            notebookPath: "papers/paper.ink.md",
+            entries: [],
+            pages: [NativePdfInkPageResult(page: 3, widthPt: 612, heightPt: 792, strokes: [s3])]
+        )
+        XCTAssertEqual(r3.savedPages, [1, 3])
+        XCTAssertFalse(r3.hasFailures)
+        XCTAssertEqual(persistedStrokesByPage[1], ["p1_stroke"])
+        XCTAssertEqual(persistedStrokesByPage[3], ["p3_stroke"])
+        XCTAssertNil(pendingStore.session(for: key))
+
+        // 4a. Same-page merge when both attempts were seedComplete preserves earlier deletedStrokeIds
+        let existingSeeded = NativePdfInkPageResult(
+            page: 1,
+            widthPt: 612,
+            heightPt: 792,
+            seedComplete: true,
+            strokes: [s1],
+            deletedStrokeIds: ["old_remote_1"]
+        )
+        let incomingSeeded = NativePdfInkPageResult(
+            page: 1,
+            widthPt: 612,
+            heightPt: 792,
+            seedComplete: true,
+            strokes: [s1, s2],
+            deletedStrokeIds: ["old_remote_2"]
+        )
+        let mergedSeeded = NativePendingPdfUnsavedSession.mergePageResult(existing: existingSeeded, incoming: incomingSeeded)
+        XCTAssertEqual(mergedSeeded.strokes.map(\.id), ["p1_stroke", "p2_stroke"])
+        XCTAssertEqual(mergedSeeded.deletedStrokeIds, ["old_remote_1", "old_remote_2"])
+        XCTAssertTrue(mergedSeeded.seedComplete)
+
+        // 4b. Same-page merge stays additive-safe (seedComplete = false, deletedStrokeIds = [])
+        //     when the earlier attempt had seedComplete == false (never deletes unseen remote strokes).
+        let existingIncomplete = NativePdfInkPageResult(
+            page: 1,
+            widthPt: 612,
+            heightPt: 792,
+            seedComplete: false,
+            strokes: [s1]
+        )
+        let mergedAdditive = NativePendingPdfUnsavedSession.mergePageResult(existing: existingIncomplete, incoming: incomingSeeded)
+        XCTAssertEqual(mergedAdditive.strokes.map(\.id), ["p1_stroke", "p2_stroke"])
+        XCTAssertFalse(mergedAdditive.seedComplete, "Must remain additive-safe when prior attempt was not seedComplete")
+        XCTAssertTrue(mergedAdditive.deletedStrokeIds.isEmpty, "Additive-only merge must never emit deletedStrokeIds")
+
+        // 5. Multiple Highlight -> Annotate actions: failing h1 stays retained even when h2 succeeds
+        let h1 = NativePdfInkActionPayload(
+            kind: .highlightAnnotate,
+            page: 1,
+            selectedText: "First highlight",
+            createdAt: "2027-01-01T00:00:01Z"
+        )
+        let h2 = NativePdfInkActionPayload(
+            kind: .highlightAnnotate,
+            page: 2,
+            selectedText: "Second highlight",
+            createdAt: "2027-01-01T00:00:02Z"
+        )
+        svc.highlightErrorHook = { action in
+            if action.selectedText == "First highlight" {
+                throw NativeNotesError.serverError(statusCode: 503, message: "Highlight 1 busy")
+            }
+        }
+        _ = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/paper.pdf",
+            notebookPath: "papers/paper.ink.md",
+            entries: [],
+            pages: [],
+            highlightAction: h1
+        )
+        XCTAssertEqual(pendingStore.session(for: key)?.unsavedHighlightActions, [h1])
+
+        let h2Report = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/paper.pdf",
+            notebookPath: "papers/paper.ink.md",
+            entries: [],
+            pages: [],
+            highlightAction: h2
+        )
+        XCTAssertTrue(h2Report.savedHighlightAnnotation)
+        XCTAssertTrue(h2Report.hasFailures)
+        XCTAssertEqual(pendingStore.session(for: key)?.unsavedHighlightActions, [h1])
+    }
+
+    @MainActor
+    func testPendingPdfInkSurvivesViewAndStoreTeardownIncludingInFlightFailure() async throws {
+        let tabStore = makeTestTabStore()
+        let svc = MockTier2Service()
+        let profile = makeProfile()
+        let key = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: "papers/long.pdf")
+        let stroke = makeTestStroke(id: "in_flight_stroke")
+
+        var resumeFailure: CheckedContinuation<Void, Never>?
+        var shouldFail = true
+        svc.savePageHook = { _, _, _ in
+            if shouldFail {
+                await withCheckedContinuation { cont in
+                    resumeFailure = cont
+                }
+                throw NativeNotesError.serverError(statusCode: 503, message: "Failed after user switched tabs")
+            }
+        }
+
+        // 1. Mount view 1 -> start save -> immediately switch to Chat tab (destroying store1 while save is in flight!)
+        var store1: NativeNotesTier2Store? = NativeNotesTier2Store(
+            service: svc,
+            pendingPdfStore: tabStore.pendingPdfInkStore
+        )
+        let inFlightTask = Task { @MainActor [store1] in
+            guard let store1 else { return }
+            _ = await store1.saveDirectPdfSessionResult(
+                profile: profile,
+                vaultID: "v1",
+                hostID: nil,
+                pdfPath: "papers/long.pdf",
+                notebookPath: "papers/long.ink.md",
+                entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [stroke])]
+            )
+        }
+        // Wait until the save hook suspends in flight
+        for _ in 0..<40 where resumeFailure == nil {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertNotNil(resumeFailure)
+        XCTAssertTrue(tabStore.pendingPdfInkStore.isSaving(key: key))
+
+        // Tear down view 1's store while the save is still in flight (simulating Notes -> Chat tab switch)
+        store1 = nil
+
+        // 2. Save fails AFTER leaving Notes -> must still be recorded in tabStore.pendingPdfInkStore!
+        resumeFailure?.resume()
+        await inFlightTask.value
+        XCTAssertFalse(tabStore.pendingPdfInkStore.isSaving(key: key))
+        XCTAssertEqual(
+            tabStore.pendingPdfInkStore.session(for: key)?.unsavedPages.first?.strokes.map(\.id),
+            ["in_flight_stroke"],
+            "A save that fails after leaving Notes must still record its failure in the window-lived store"
+        )
+
+        // 3. Return to Notes -> brand-new store2 created for recreated NativeNotesBrowserView immediately sees it!
+        let store2 = NativeNotesTier2Store(
+            service: svc,
+            pendingPdfStore: tabStore.pendingPdfInkStore
+        )
+        let restored = store2.pendingUnsavedPdfSessions(serverID: profile.id, hostID: nil, vaultID: "v1")
+        XCTAssertEqual(restored.count, 1)
+        XCTAssertEqual(restored[0].pdfPath, "papers/long.pdf")
+        XCTAssertEqual(restored[0].seedPagesForReopen.first?.strokes.map(\.id), ["in_flight_stroke"])
+
+        // 4. Retry via recreated store2 succeeds and clears the window-lived store
+        shouldFail = false
+        let retryReport = await store2.retryPendingUnsavedPdfSession(key: key, profile: profile, entries: [])
+        XCTAssertEqual(retryReport?.savedPages, [1])
+        XCTAssertFalse(retryReport?.hasFailures ?? true)
+        XCTAssertTrue(tabStore.pendingPdfInkStore.isEmpty)
+    }
+
+    @MainActor
+    func testPendingPdfInkWipedAcrossEverySecurityBoundaryAndStaleInFlightDrop() async throws {
+        let tabStore = makeTestTabStore()
+        let svc = MockTier2Service()
+        let profile = makeProfile(url: "https://pa-one.example.com")
+        let key = NativePendingPdfSessionKey(serverID: profile.id, hostID: nil, vaultID: "v1", pdfPath: "papers/secret.pdf")
+        let stroke = makeTestStroke(id: "secret_stroke")
+
+        func seedPendingSession() async {
+            svc.savePageHook = { _, _, _ in
+                throw NativeNotesError.serverError(statusCode: 503, message: "Offline")
+            }
+            let store = NativeNotesTier2Store(service: svc, pendingPdfStore: tabStore.pendingPdfInkStore)
+            _ = await store.saveDirectPdfSessionResult(
+                profile: profile,
+                vaultID: "v1",
+                hostID: nil,
+                pdfPath: "papers/secret.pdf",
+                notebookPath: "papers/secret.ink.md",
+                entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [stroke])]
+            )
+            XCTAssertNotNil(tabStore.pendingPdfInkStore.session(for: key))
+        }
+
+        // 1. App Lock wipes immediately
+        await seedPendingSession()
+        tabStore.setLocked(true)
+        XCTAssertTrue(tabStore.pendingPdfInkStore.isEmpty)
+        XCTAssertTrue(tabStore.pendingPdfInkStore.isLocked)
+        tabStore.setLocked(false)
+
+        // 2. Logout wipes immediately
+        await seedPendingSession()
+        tabStore.setAuthenticated(false)
+        XCTAssertTrue(tabStore.pendingPdfInkStore.isEmpty)
+        tabStore.setAuthenticated(true)
+
+        // 3. Server switch wipes immediately
+        await seedPendingSession()
+        tabStore.handleServerSwitched()
+        XCTAssertTrue(tabStore.pendingPdfInkStore.isEmpty)
+
+        // 4. URL edit triggers ActiveServerContextTransition .wipeAndReset -> wipes pendingPdfInkStore
+        await seedPendingSession()
+        let urlEditDecision = ActiveServerContextTransition.evaluate(
+            previousHandledContext: ActiveServerContextKey(profileID: profile.id, urlString: profile.urlString),
+            pinnedProfileID: nil,
+            globalActiveProfileID: profile.id,
+            availableProfiles: [ActiveServerProfileSummary(id: profile.id, urlString: "https://pa-edited.example.com")]
+        )
+        if case .wipeAndReset(_, let remainingEmpty) = urlEditDecision.action {
+            XCTAssertFalse(remainingEmpty)
+            tabStore.handleServerSwitched()
+        } else {
+            XCTFail("Expected .wipeAndReset on active server URL edit, got \(urlEditDecision.action)")
+        }
+        XCTAssertTrue(tabStore.pendingPdfInkStore.isEmpty)
+
+        // Direct handleServerURLChanged helper also wipes
+        await seedPendingSession()
+        tabStore.pendingPdfInkStore.handleServerURLChanged()
+        XCTAssertTrue(tabStore.pendingPdfInkStore.isEmpty)
+
+        // 5. Server deletion wipes immediately
+        await seedPendingSession()
+        tabStore.handleServerDeleted()
+        XCTAssertTrue(tabStore.pendingPdfInkStore.isEmpty)
+
+        // 6. An in-flight save that fails AFTER App Lock / server switch must NOT resurrect wiped strokes
+        var resumeBlockedSave: CheckedContinuation<Void, Never>?
+        svc.savePageHook = { _, _, _ in
+            await withCheckedContinuation { cont in
+                resumeBlockedSave = cont
+            }
+            throw NativeNotesError.serverError(statusCode: 503, message: "Stale failure after lock")
+        }
+        let store = NativeNotesTier2Store(service: svc, pendingPdfStore: tabStore.pendingPdfInkStore)
+        let staleTask = Task { @MainActor in
+            _ = await store.saveDirectPdfSessionResult(
+                profile: profile,
+                vaultID: "v1",
+                hostID: nil,
+                pdfPath: "papers/secret.pdf",
+                notebookPath: "papers/secret.ink.md",
+                entries: [],
+                pages: [NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [stroke])]
+            )
+        }
+        for _ in 0..<40 where resumeBlockedSave == nil {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertNotNil(resumeBlockedSave)
+
+        // Engage App Lock while save is in flight, then unlock and let stale save finish failing
+        tabStore.setLocked(true)
+        tabStore.setLocked(false)
+        resumeBlockedSave?.resume()
+        await staleTask.value
+        XCTAssertTrue(
+            tabStore.pendingPdfInkStore.isEmpty,
+            "Stale in-flight failure from before a security wipe must never re-populate pendingPdfInkStore"
         )
     }
 }

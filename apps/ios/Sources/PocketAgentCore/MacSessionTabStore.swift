@@ -54,6 +54,12 @@ public final class MacSessionTabStore: ObservableObject {
     /// atomically on App Lock, logout, server switch, or server deletion.
     public let promptQueueStore: NativePromptQueueStore
 
+    /// Shared strictly in-memory store for retained unsaved direct iPad PDF ink pages
+    /// and Pencil Pro highlight annotations across this window (PA-459). Survives
+    /// `NativeNotesBrowserView` destruction/recreation on tab switches and LRU eviction
+    /// while wiping atomically on App Lock, logout, server switch, URL edit, and server delete.
+    public let pendingPdfInkStore: NativePendingPdfInkSessionStore
+
     /// When `true` (iPad, PA-445), background tabs with a running turn, unsent draft,
     /// staged/uploaded attachment, or queued prompt are protected from silent LRU eviction
     /// until idle/cleared. When `false` (macOS), preserves the original strict 4-tab LRU
@@ -125,6 +131,10 @@ public final class MacSessionTabStore: ObservableObject {
         let queueStore = NativePromptQueueStore()
         queueStore.setLocked(isLocked)
         self.promptQueueStore = queueStore
+
+        let pdfInkStore = NativePendingPdfInkSessionStore()
+        pdfInkStore.setLocked(isLocked)
+        self.pendingPdfInkStore = pdfInkStore
 
         let chat = NativeChatStore(
             service: chatServiceFactory?() ?? NativeChatClient(cookieProvider: cookieProvider),
@@ -328,6 +338,7 @@ public final class MacSessionTabStore: ObservableObject {
 
     public func configureUnauthorizedHandler(_ handler: @escaping @MainActor () -> Void) {
         onUnauthorized = handler
+        pendingPdfInkStore.onUnauthorized = handler
         fallbackChatStore.onUnauthorized = handler
         fallbackTerminalStore.onUnauthorized = handler
         fallbackNotesStore.onUnauthorized = handler
@@ -872,6 +883,7 @@ public final class MacSessionTabStore: ObservableObject {
         if locked {
             wipeAllPooledStores(alsoClearPromptQueue: false)
             promptQueueStore.setLocked(true)
+            pendingPdfInkStore.setLocked(true)
             fallbackChatStore.setLocked(true)
             fallbackTerminalStore.setLocked(true)
             fallbackNotesStore.setLocked(true)
@@ -881,6 +893,7 @@ public final class MacSessionTabStore: ObservableObject {
             pendingJumpTargets.removeAll()
         } else {
             promptQueueStore.setLocked(false)
+            pendingPdfInkStore.setLocked(false)
             fallbackChatStore.setLocked(false)
             fallbackTerminalStore.setLocked(false)
             fallbackNotesStore.setLocked(false)
@@ -914,6 +927,7 @@ public final class MacSessionTabStore: ObservableObject {
             pendingJumpTargets.removeAll()
         }
         promptQueueStore.setAuthenticated(authenticated)
+        pendingPdfInkStore.setAuthenticated(authenticated)
         fallbackChatStore.setAuthenticated(authenticated)
         fallbackTerminalStore.setAuthenticated(authenticated)
         fallbackNotesStore.setAuthenticated(authenticated)
@@ -944,6 +958,7 @@ public final class MacSessionTabStore: ObservableObject {
         pendingLaunchPrompts.removeAll()
         pendingJumpTargets.removeAll()
         promptQueueStore.handleServerSwitched()
+        pendingPdfInkStore.handleServerSwitched()
         fallbackChatStore.handleServerSwitched()
         fallbackTerminalStore.handleServerSwitched()
         fallbackNotesStore.handleServerSwitched()
@@ -957,6 +972,7 @@ public final class MacSessionTabStore: ObservableObject {
         pendingLaunchPrompts.removeAll()
         pendingJumpTargets.removeAll()
         promptQueueStore.handleServerDeleted()
+        pendingPdfInkStore.handleServerDeleted()
         fallbackChatStore.handleServerDeleted()
         fallbackTerminalStore.handleServerDeleted()
         fallbackNotesStore.handleServerDeleted()
@@ -967,6 +983,7 @@ public final class MacSessionTabStore: ObservableObject {
     public func clearAll() {
         _ = state.wipeAll()
         wipeAllPooledStores(alsoClearPromptQueue: true)
+        pendingPdfInkStore.clearAll()
         pendingLaunchPrompts.removeAll()
         pendingJumpTargets.removeAll()
         fallbackChatStore.clearAll()

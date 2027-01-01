@@ -21,6 +21,7 @@ public struct NativeHomeView: View {
     @ObservedObject public var notesStore: NativeNotesBrowserStore
     @ObservedObject public var noteEditorStore: NativeNoteEditorStore
     @ObservedObject public var annotationsStore: NativeAnnotationsStore
+    @ObservedObject public var pendingPdfInkStore: NativePendingPdfInkSessionStore
     @ObservedObject public var docWorkspacesStore: NativeDocWorkspacesStore
     @ObservedObject public var terminalStore: NativeTerminalStore
     @ObservedObject public var pairedTerminalStore: NativeTerminalStore
@@ -86,6 +87,7 @@ public struct NativeHomeView: View {
         notesStore: NativeNotesBrowserStore,
         noteEditorStore: NativeNoteEditorStore,
         annotationsStore: NativeAnnotationsStore,
+        pendingPdfInkStore: NativePendingPdfInkSessionStore = NativePendingPdfInkSessionStore(),
         docWorkspacesStore: NativeDocWorkspacesStore,
         terminalStore: NativeTerminalStore,
         pairedTerminalStore: NativeTerminalStore,
@@ -137,6 +139,7 @@ public struct NativeHomeView: View {
         self.notesStore = notesStore
         self.noteEditorStore = noteEditorStore
         self.annotationsStore = annotationsStore
+        self.pendingPdfInkStore = pendingPdfInkStore
         self.docWorkspacesStore = docWorkspacesStore
         self.terminalStore = terminalStore
         self.pairedTerminalStore = pairedTerminalStore
@@ -2122,6 +2125,7 @@ public struct NativeHomeView: View {
                     notesStore: notesStore,
                     editorStore: noteEditorStore,
                     annotationsStore: annotationsStore,
+                    pendingPdfInkStore: pendingPdfInkStore,
                     appLock: appLock,
                     profile: profile,
                     vaultID: vaultID,

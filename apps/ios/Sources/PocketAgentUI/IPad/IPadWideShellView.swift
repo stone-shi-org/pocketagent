@@ -1186,6 +1186,7 @@ public struct IPadWideShellView: View {
                     notesStore: tabStore.notesStore(for: tabID),
                     editorStore: noteEditorStore,
                     annotationsStore: tabStore.annotationsStore(for: tabID),
+                    pendingPdfInkStore: tabStore.pendingPdfInkStore,
                     appLock: appLock,
                     profile: profile,
                     vaultID: vaultID,
