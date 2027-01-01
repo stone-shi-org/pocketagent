@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lightbulb
 import androidx.compose.material.icons.rounded.Menu
@@ -67,6 +68,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Style
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -128,6 +130,7 @@ import com.shifamily.pocketagent.core.NativeAnnotationsUiState
 import com.shifamily.pocketagent.core.NativeCodeHighlighter
 import com.shifamily.pocketagent.core.NativeCodeTokenKind
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.NativeLearningNoteContext
 import com.shifamily.pocketagent.core.NativeMarkdownInlineSegment
 import com.shifamily.pocketagent.core.NativeMarkdownTableAlignment
 import com.shifamily.pocketagent.core.NativeNoteAnnotation
@@ -139,6 +142,9 @@ import com.shifamily.pocketagent.core.NativeNoteMarkdownParser
 import com.shifamily.pocketagent.core.NativeNoteOutlineExtractor
 import com.shifamily.pocketagent.core.NativeNoteOutlineHeading
 import com.shifamily.pocketagent.core.NativeNoteRichDocumentParser
+import com.shifamily.pocketagent.core.NativeNoteSelectionContext
+import com.shifamily.pocketagent.core.NativeNoteTranslateContext
+import com.shifamily.pocketagent.core.NativeNoteTranslateParser
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
 import com.shifamily.pocketagent.core.NativeNotesUiState
 import com.shifamily.pocketagent.core.NativeRemoteNoteUpdateNotice
@@ -227,98 +233,26 @@ fun NativeNoteReaderScreen(
     onNavigateEmbeddedNote: ((path: String, heading: String?) -> Unit)? = null,
     toggleFindToken: Int = 0,
     toggleOutlineToken: Int = 0,
+    lessonContext: NativeLearningNoteContext? = null,
+    isUpdatingMastery: Boolean = false,
+    masteryConflictMessage: String? = null,
+    masteryErrorMessage: String? = null,
+    onSelectMastery: ((Int) -> Unit)? = null,
+    onNavigateLessonNote: ((String) -> Unit)? = null,
+    onRequestTranslate: ((text: String, ctx: NativeNoteTranslateContext?) -> Unit)? = null,
+    onRequestVersionHistory: (() -> Unit)? = null,
+    onAskVaultAIWithContext: ((promptText: String?, selection: NativeNoteSelectionContext?) -> Unit)? = null,
+    onToggleAutosave: ((Boolean) -> Unit)? = null,
+    onOpenVaultChat: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     if (isLocked) return
 
-    if (editorState != null &&
-        editorState.matches(document) &&
-        onEditorDraftChange != null &&
-        onEditorSave != null &&
-        onEditorExit != null
-    ) {
-        NativeNoteEditorScreen(
-            document = document,
-            editorState = editorState,
-            vaultEntries = vaultEntries,
-            aliasesByPath = aliasesByPath,
-            isLocked = isLocked,
-            audioFocusManager = audioFocusManager,
-            onDraftChange = onEditorDraftChange,
-            onSave = onEditorSave,
-            onReloadConflict = onEditorReloadConflict ?: {},
-            onKeepMineConflict = onEditorKeepMineConflict ?: {},
-            onExitWithoutSaving = onEditorExit,
-            onOpenFullEditor = onOpenFullEditor,
-            onDismissMessages = onEditorDismissMessages ?: {},
-            remoteUpdateNotice = remoteUpdateNotice,
-            isLoadingRemoteCompare = isLoadingRemoteCompare,
-            isUploadingAttachment = isUploadingAttachment,
-            onReloadRemoteUpdate = onReloadRemoteUpdate,
-            onCompareRemoteUpdate = onCompareRemoteUpdate,
-            onOverwriteRemoteUpdate = onOverwriteRemoteUpdate,
-            onDismissRemoteUpdate = onDismissRemoteUpdate,
-            onUploadAttachment = onUploadAttachment,
-            toggleFindToken = toggleFindToken,
-            onHaptic = onHaptic,
-            modifier = modifier,
-        )
-        return
-    }
-
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var showAnnotationsSheet by remember(document.id) { mutableStateOf(false) }
-    var showBacklinks by remember(document.id, isLocked) { mutableStateOf(false) }
-    var showOutline by remember(document.id, isLocked) { mutableStateOf(false) }
-    var showFindBar by remember(document.id, isLocked) { mutableStateOf(false) }
-    var findQuery by remember(document.id, isLocked) { mutableStateOf("") }
-    var findFocusToken by remember(document.id, isLocked) { mutableIntStateOf(0) }
-    var activeFindMatchIndex by remember(document.id, isLocked) { mutableIntStateOf(0) }
-    var highlightedBlockIndex by remember(document.id) { mutableStateOf<Int?>(null) }
-    var activeImagePreview by remember(document.id, isLocked) { mutableStateOf<ChatImagePreviewTarget?>(null) }
-    val supportsBacklinks = !document.isOfflineFallback &&
-        !uiState.isOfflineMode &&
-        NativeNotesPathPolicy.isMarkdownPath(document.path) &&
-        onSelectBacklinkMention != null
-    val activeAnnotations = remember(annotationsState, document.id) {
-        if (annotationsState != null &&
-            annotationsState.matches(document.vaultId, document.hostId, document.path)
-        ) {
-            annotationsState.annotations
-        } else {
-            emptyList()
-        }
-    }
-    val parsed = remember(document.id, document.content) {
-        NativeNoteRichDocumentParser.parse(document.content)
-    }
-    val outlineHeadings = remember(document.id, document.content, parsed) {
-        NativeNoteOutlineExtractor.extract(document.content, parsed)
-    }
-    val readFindMatches = remember(parsed, findQuery, showFindBar) {
-        if (showFindBar) {
-            NativeNoteFindEngine.findReadModeMatches(parsed, findQuery)
-        } else {
-            emptyList()
-        }
-    }
-    val clampedFindIndex = if (readFindMatches.isEmpty()) 0 else activeFindMatchIndex.coerceIn(0, readFindMatches.lastIndex)
-    val activeReadFindMatch = readFindMatches.getOrNull(clampedFindIndex)
-
-    val listState = rememberLazyListState()
-    val activeOutlineHeadingId by remember(outlineHeadings) {
-        derivedStateOf {
-            val firstBlockIdx = (listState.firstVisibleItemIndex - 1).coerceAtLeast(0)
-            outlineHeadings.lastOrNull { (it.blockIndex ?: Int.MAX_VALUE) <= firstBlockIdx }?.id
-                ?: outlineHeadings.firstOrNull()?.id
-        }
-    }
-
     val originGuard = remember(profile?.urlString) {
         profile?.urlString?.let { OriginGuard.fromUrlString(it) }
     }
+    var activeImagePreview by remember(document.id, isLocked) { mutableStateOf<ChatImagePreviewTarget?>(null) }
     val richContext = remember(
         profile?.urlString,
         originGuard,
@@ -363,6 +297,94 @@ fun NativeNoteReaderScreen(
                 }
             },
         )
+    }
+
+    if (editorState != null &&
+        editorState.matches(document) &&
+        onEditorDraftChange != null &&
+        onEditorSave != null &&
+        onEditorExit != null
+    ) {
+        NativeNoteEditorScreen(
+            document = document,
+            editorState = editorState,
+            vaultEntries = vaultEntries,
+            aliasesByPath = aliasesByPath,
+            isLocked = isLocked,
+            audioFocusManager = audioFocusManager,
+            onDraftChange = onEditorDraftChange,
+            onSave = onEditorSave,
+            onReloadConflict = onEditorReloadConflict ?: {},
+            onKeepMineConflict = onEditorKeepMineConflict ?: {},
+            onExitWithoutSaving = onEditorExit,
+            onOpenFullEditor = onOpenFullEditor,
+            onDismissMessages = onEditorDismissMessages ?: {},
+            remoteUpdateNotice = remoteUpdateNotice,
+            isLoadingRemoteCompare = isLoadingRemoteCompare,
+            isUploadingAttachment = isUploadingAttachment,
+            onReloadRemoteUpdate = onReloadRemoteUpdate,
+            onCompareRemoteUpdate = onCompareRemoteUpdate,
+            onOverwriteRemoteUpdate = onOverwriteRemoteUpdate,
+            onDismissRemoteUpdate = onDismissRemoteUpdate,
+            onUploadAttachment = onUploadAttachment,
+            toggleFindToken = toggleFindToken,
+            richContext = richContext,
+            onToggleAutosave = onToggleAutosave,
+            onRequestTranslate = onRequestTranslate,
+            onRequestVersionHistory = onRequestVersionHistory,
+            onHaptic = onHaptic,
+            modifier = modifier,
+        )
+        return
+    }
+
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var showAnnotationsSheet by remember(document.id) { mutableStateOf(false) }
+    var inspectingAnnotation by remember(document.id, isLocked) { mutableStateOf<NativeNoteAnnotation?>(null) }
+    var showBacklinks by remember(document.id, isLocked) { mutableStateOf(false) }
+    var showOutline by remember(document.id, isLocked) { mutableStateOf(false) }
+    var showFindBar by remember(document.id, isLocked) { mutableStateOf(false) }
+    var findQuery by remember(document.id, isLocked) { mutableStateOf("") }
+    var findFocusToken by remember(document.id, isLocked) { mutableIntStateOf(0) }
+    var activeFindMatchIndex by remember(document.id, isLocked) { mutableIntStateOf(0) }
+    var highlightedBlockIndex by remember(document.id) { mutableStateOf<Int?>(null) }
+    val supportsBacklinks = !document.isOfflineFallback &&
+        !uiState.isOfflineMode &&
+        NativeNotesPathPolicy.isMarkdownPath(document.path) &&
+        onSelectBacklinkMention != null
+    val activeAnnotations = remember(annotationsState, document.id) {
+        if (annotationsState != null &&
+            annotationsState.matches(document.vaultId, document.hostId, document.path)
+        ) {
+            annotationsState.annotations
+        } else {
+            emptyList()
+        }
+    }
+    val parsed = remember(document.id, document.content) {
+        NativeNoteRichDocumentParser.parse(document.content)
+    }
+    val outlineHeadings = remember(document.id, document.content, parsed) {
+        NativeNoteOutlineExtractor.extract(document.content, parsed)
+    }
+    val readFindMatches = remember(parsed, findQuery, showFindBar) {
+        if (showFindBar) {
+            NativeNoteFindEngine.findReadModeMatches(parsed, findQuery)
+        } else {
+            emptyList()
+        }
+    }
+    val clampedFindIndex = if (readFindMatches.isEmpty()) 0 else activeFindMatchIndex.coerceIn(0, readFindMatches.lastIndex)
+    val activeReadFindMatch = readFindMatches.getOrNull(clampedFindIndex)
+
+    val listState = rememberLazyListState()
+    val activeOutlineHeadingId by remember(outlineHeadings) {
+        derivedStateOf {
+            val firstBlockIdx = (listState.firstVisibleItemIndex - 1).coerceAtLeast(0)
+            outlineHeadings.lastOrNull { (it.blockIndex ?: Int.MAX_VALUE) <= firstBlockIdx }?.id
+                ?: outlineHeadings.firstOrNull()?.id
+        }
     }
 
     LaunchedEffect(toggleBacklinksToken) {
@@ -590,6 +612,71 @@ fun NativeNoteReaderScreen(
                         if (next) showOutline = false
                     },
                 )
+            }
+
+            if (onRequestTranslate != null && !document.isOfflineFallback && isOnline) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        val seed = activeAnnotations.firstOrNull { it.quote.exact.isNotBlank() }?.quote?.exact
+                            ?: document.content
+                                .lineSequence()
+                                .map { it.trim() }
+                                .firstOrNull { it.isNotEmpty() && !it.startsWith("---") && !it.startsWith("#") }
+                            ?: document.title
+                        val ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                            markdown = document.content,
+                            selectedText = seed,
+                            articleTitle = document.title,
+                        )
+                        onRequestTranslate(seed, ctx)
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("notesReader.translateButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Translate,
+                        contentDescription = "Translate passage",
+                        tint = LocalPocketColors.current.TextDim,
+                    )
+                }
+            }
+
+            if (onRequestVersionHistory != null && !document.isOfflineFallback && isOnline) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onRequestVersionHistory()
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("notesReader.historyButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = "Version history",
+                        tint = LocalPocketColors.current.TextDim,
+                    )
+                }
+            }
+
+            if (onOpenVaultChat != null && isOnline) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onOpenVaultChat()
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("notesReader.vaultChatButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = "Vault AI Chat",
+                        tint = LocalPocketColors.current.Accent,
+                    )
+                }
             }
 
             if (annotationsState != null && !document.isOfflineFallback && NativeNotesPathPolicy.isMarkdownPath(document.path)) {
@@ -965,6 +1052,31 @@ fun NativeNoteReaderScreen(
                     }
                 }
 
+                if (lessonContext != null &&
+                    lessonContext.shouldShowLessonHeaderStrip &&
+                    onSelectMastery != null
+                ) {
+                    item(key = "lesson-strip:${document.id}") {
+                        NotesLessonHeaderStrip(
+                            context = lessonContext,
+                            isUpdatingMastery = isUpdatingMastery,
+                            conflictMessage = masteryConflictMessage,
+                            errorMessage = masteryErrorMessage,
+                            isLocked = isLocked,
+                            isOnline = isOnline && !document.isOfflineFallback,
+                            onSelectMastery = { level ->
+                                onHaptic(NativeHapticStyle.SELECTION)
+                                onSelectMastery(level)
+                            },
+                            onNavigateNote = { targetPath ->
+                                onHaptic(NativeHapticStyle.LIGHT)
+                                onNavigateLessonNote?.invoke(targetPath) ?: onWikilinkTap(targetPath)
+                            },
+                            onStartStudy = if (document.isStudyLesson) onStartFlashcardStudy else null,
+                        )
+                    }
+                }
+
                 if (parsed.blocks.isEmpty()) {
                     item(key = "empty:${document.id}") {
                         Text(
@@ -1027,6 +1139,10 @@ fun NativeNoteReaderScreen(
                                     copyTextToClipboard(context, source)
                                     onHaptic(NativeHapticStyle.SUCCESS)
                                 },
+                                onAnnotationTap = { ann ->
+                                    onHaptic(NativeHapticStyle.LIGHT)
+                                    inspectingAnnotation = ann
+                                },
                             )
                         }
                     }
@@ -1064,18 +1180,29 @@ fun NativeNoteReaderScreen(
                         AnnotationItemCard(
                             annotation = ann,
                             canMutate = annotationsState.canMutateAnnotations,
-                            onEdit = { showAnnotationsSheet = true },
+                            onEdit = { inspectingAnnotation = ann },
                             onDelete = { onDeleteAnnotation?.invoke(ann.id) },
-                            onAskVaultAI = onAskVaultAI?.let { cb ->
+                            onAskVaultAI = if (onAskVaultAIWithContext != null || onAskVaultAI != null) {
                                 {
-                                    cb(
-                                        NativeAnnotationsAskAIFormatter.formatQuotedPrompt(
-                                            noteTitle = document.title,
-                                            notePath = document.path,
-                                            annotation = ann,
-                                        ),
+                                    val prompt = NativeAnnotationsAskAIFormatter.formatQuotedPrompt(
+                                        noteTitle = document.title,
+                                        notePath = document.path,
+                                        annotation = ann,
                                     )
+                                    if (onAskVaultAIWithContext != null) {
+                                        onAskVaultAIWithContext(
+                                            prompt,
+                                            NativeNoteSelectionContext(
+                                                notePath = document.path,
+                                                text = ann.quote.exact,
+                                            ).takeIf { ann.quote.exact.isNotBlank() },
+                                        )
+                                    } else {
+                                        onAskVaultAI?.invoke(prompt)
+                                    }
                                 }
+                            } else {
+                                null
                             },
                         )
                     }
@@ -1122,6 +1249,51 @@ fun NativeNoteReaderScreen(
             onAskVaultAI = onAskVaultAI,
             onRefresh = { onRefreshAnnotations?.invoke() },
             onDismiss = { showAnnotationsSheet = false },
+        )
+    }
+
+    val activeInspect = inspectingAnnotation
+    if (activeInspect != null && annotationsState != null && !isLocked) {
+        NotesAnnotationInspectDialog(
+            annotation = activeInspect,
+            document = document,
+            annotationsState = annotationsState,
+            isLocked = isLocked,
+            onUpdate = { id, draft -> onUpdateAnnotation?.invoke(id, draft) },
+            onDelete = { id ->
+                inspectingAnnotation = null
+                onDeleteAnnotation?.invoke(id)
+            },
+            onAskVaultAI = if (onAskVaultAIWithContext != null || onAskVaultAI != null) {
+                { prompt, quote ->
+                    inspectingAnnotation = null
+                    if (onAskVaultAIWithContext != null) {
+                        onAskVaultAIWithContext(
+                            prompt,
+                            NativeNoteSelectionContext(
+                                notePath = document.path,
+                                text = quote,
+                            ).takeIf { quote.isNotBlank() },
+                        )
+                    } else {
+                        onAskVaultAI?.invoke(prompt)
+                    }
+                }
+            } else {
+                null
+            },
+            onTranslateQuote = onRequestTranslate?.let { cb ->
+                { quote ->
+                    inspectingAnnotation = null
+                    val ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                        markdown = document.content,
+                        selectedText = quote,
+                        articleTitle = document.title,
+                    )
+                    cb(quote, ctx)
+                }
+            },
+            onDismiss = { inspectingAnnotation = null },
         )
     }
 }

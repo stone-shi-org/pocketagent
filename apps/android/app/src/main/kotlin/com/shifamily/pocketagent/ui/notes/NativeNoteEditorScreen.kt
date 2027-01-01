@@ -10,12 +10,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -50,6 +52,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FormatBold
 import androidx.compose.material.icons.rounded.FormatItalic
 import androidx.compose.material.icons.rounded.FormatQuote
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Mic
@@ -57,6 +60,9 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Translate
+import androidx.compose.material.icons.rounded.ViewColumn
+import androidx.compose.material.icons.rounded.ViewStream
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -75,6 +81,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -122,6 +129,9 @@ import com.shifamily.pocketagent.core.NativeNoteDocument
 import com.shifamily.pocketagent.core.NativeNoteEditorConflict
 import com.shifamily.pocketagent.core.NativeNoteEditorUiState
 import com.shifamily.pocketagent.core.NativeNoteFindEngine
+import com.shifamily.pocketagent.core.NativeNoteRichDocumentParser
+import com.shifamily.pocketagent.core.NativeNoteTranslateContext
+import com.shifamily.pocketagent.core.NativeNoteTranslateParser
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
 import com.shifamily.pocketagent.core.NativeRemoteNoteUpdateNotice
 import com.shifamily.pocketagent.core.NativeVaultTreeEntry
@@ -166,6 +176,10 @@ fun NativeNoteEditorScreen(
     onDismissRemoteUpdate: (() -> Unit)? = null,
     onUploadAttachment: (suspend (NotesPickedAttachment) -> String?)? = null,
     toggleFindToken: Int = 0,
+    richContext: NotesRichRenderContext? = null,
+    onToggleAutosave: ((Boolean) -> Unit)? = null,
+    onRequestTranslate: ((text: String, ctx: NativeNoteTranslateContext?) -> Unit)? = null,
+    onRequestVersionHistory: (() -> Unit)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -193,7 +207,9 @@ fun NativeNoteEditorScreen(
     var findQuery by remember(document.id, isLocked) { mutableStateOf("") }
     var findFocusToken by remember(document.id, isLocked) { mutableIntStateOf(0) }
     var activeFindMatchIndex by remember(document.id, isLocked) { mutableIntStateOf(0) }
+    var showSplitPreview by remember(document.id, isLocked) { mutableStateOf(false) }
     val scrollState = rememberScrollState()
+    val previewScrollState = rememberScrollState()
 
     val editFindMatches = remember(textFieldValue.text, findQuery, showFindBar) {
         if (showFindBar) {
@@ -401,13 +417,20 @@ fun NativeNoteEditorScreen(
         )
     }
 
-    Column(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(LocalPocketColors.current.Background)
             .imePadding()
             .testTag("noteEditor.container"),
     ) {
+        val isWideForSplit = maxWidth >= 720.dp
+        val effectiveSplitPreview = isWideForSplit && showSplitPreview
+        val parsedSplitPreview = remember(textFieldValue.text, effectiveSplitPreview) {
+            if (effectiveSplitPreview) NativeNoteRichDocumentParser.parse(textFieldValue.text) else null
+        }
+
+    Column(modifier = Modifier.fillMaxSize()) {
         // ---- Editor Top Bar ----
         Row(
             modifier = Modifier
@@ -453,12 +476,73 @@ fun NativeNoteEditorScreen(
                         )
                     }
                 }
+                val editorSubtitle = when {
+                    editorState.isAutosavePending -> "Quick Edit · Autosaving…"
+                    editorState.isDirty -> "Quick Edit · Unsaved"
+                    editorState.isAutosaveEnabled -> "Quick Edit · Auto ON"
+                    else -> "Quick Edit · Saved"
+                }
                 Text(
-                    text = if (editorState.isDirty) "Quick Edit · Unsaved" else "Quick Edit · Saved",
+                    text = editorSubtitle,
                     style = MaterialTheme.typography.labelSmall,
                     color = if (editorState.isDirty) LocalPocketColors.current.Warn else LocalPocketColors.current.TextDim,
                     maxLines = 1,
                 )
+            }
+
+            if (onToggleAutosave != null) {
+                FilterChip(
+                    selected = editorState.isAutosaveEnabled,
+                    onClick = {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        onToggleAutosave(!editorState.isAutosaveEnabled)
+                    },
+                    label = {
+                        Text(
+                            text = if (editorState.isAutosaveEnabled) "Auto ON" else "Auto",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    },
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("noteEditor.autosaveToggle"),
+                )
+            }
+
+            if (isWideForSplit) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        showSplitPreview = !showSplitPreview
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("noteEditor.splitPreviewButton"),
+                ) {
+                    Icon(
+                        imageVector = if (showSplitPreview) Icons.Rounded.ViewStream else Icons.Rounded.ViewColumn,
+                        contentDescription = if (showSplitPreview) "Hide split preview" else "Show split preview",
+                        tint = if (showSplitPreview) LocalPocketColors.current.Accent else LocalPocketColors.current.TextDim,
+                    )
+                }
+            }
+
+            if (onRequestVersionHistory != null) {
+                IconButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onRequestVersionHistory()
+                    },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("noteEditor.historyButton"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.History,
+                        contentDescription = "Version history",
+                        tint = LocalPocketColors.current.TextDim,
+                    )
+                }
             }
 
             IconButton(
@@ -649,7 +733,7 @@ fun NativeNoteEditorScreen(
             )
         }
 
-        // ---- CJK/IME-Safe Markdown Text Field ----
+        // ---- CJK/IME-Safe Markdown Text Field (+ Optional Wide Tablet Split Preview, PA-459) ----
         val findVisualTransformation = remember(showFindBar, editFindMatches, clampedFindIndex, colors.isDark) {
             if (showFindBar && editFindMatches.isNotEmpty()) {
                 NotesFindHighlightVisualTransformation(
@@ -661,58 +745,98 @@ fun NativeNoteEditorScreen(
                 VisualTransformation.None
             }
         }
-        Box(
+        Row(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(LocalPocketColors.current.Background)
-                .notesEditorAttachmentDropTarget(
-                    enabled = onUploadAttachment != null && !isUploadingAttachment,
-                    isLocked = isLocked,
-                    onPicked = ::handlePickedAttachment,
-                    onError = { attachmentLocalError = it },
-                )
-                .verticalScroll(scrollState)
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+                .background(LocalPocketColors.current.Background),
         ) {
-            BasicTextField(
-                value = textFieldValue,
-                onValueChange = { next ->
-                    isEditingInternally = true
-                    textFieldValue = next
-                    if (next.text != editorState.draftText) {
-                        onDraftChange(next.text)
-                    }
-                    isEditingInternally = false
-                },
-                enabled = !isLocked && !editorState.isReloadingConflict,
-                visualTransformation = findVisualTransformation,
-                textStyle = TextStyle(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 14.sp,
-                    lineHeight = 22.sp,
-                    color = LocalPocketColors.current.Text,
-                ),
-                cursorBrush = SolidColor(LocalPocketColors.current.Accent),
-                decorationBox = { innerTextField ->
-                    if (textFieldValue.text.isEmpty()) {
-                        Text(
-                            text = "Write Markdown… (supports [[wikilinks]], - [ ] tasks, headings)",
-                            style = TextStyle(
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 14.sp,
-                                lineHeight = 22.sp,
-                                color = LocalPocketColors.current.TextDim,
-                            ),
-                        )
-                    }
-                    innerTextField()
-                },
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 320.dp)
-                    .testTag("noteEditor.textField"),
-            )
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(LocalPocketColors.current.Background)
+                    .notesEditorAttachmentDropTarget(
+                        enabled = onUploadAttachment != null && !isUploadingAttachment,
+                        isLocked = isLocked,
+                        onPicked = ::handlePickedAttachment,
+                        onError = { attachmentLocalError = it },
+                    )
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+            ) {
+                BasicTextField(
+                    value = textFieldValue,
+                    onValueChange = { next ->
+                        isEditingInternally = true
+                        textFieldValue = next
+                        if (next.text != editorState.draftText) {
+                            onDraftChange(next.text)
+                        }
+                        isEditingInternally = false
+                    },
+                    enabled = !isLocked && !editorState.isReloadingConflict,
+                    visualTransformation = findVisualTransformation,
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 14.sp,
+                        lineHeight = 22.sp,
+                        color = LocalPocketColors.current.Text,
+                    ),
+                    cursorBrush = SolidColor(LocalPocketColors.current.Accent),
+                    decorationBox = { innerTextField ->
+                        if (textFieldValue.text.isEmpty()) {
+                            Text(
+                                text = "Write Markdown… (supports [[wikilinks]], - [ ] tasks, headings)",
+                                style = TextStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 14.sp,
+                                    lineHeight = 22.sp,
+                                    color = LocalPocketColors.current.TextDim,
+                                ),
+                            )
+                        }
+                        innerTextField()
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 320.dp)
+                        .testTag("noteEditor.textField"),
+                )
+            }
+
+            if (effectiveSplitPreview && parsedSplitPreview != null) {
+                VerticalDivider(color = colors.Border)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(colors.Background)
+                        .verticalScroll(previewScrollState)
+                        .padding(horizontal = 16.dp, vertical = 14.dp)
+                        .testTag("noteEditor.splitPreviewPane"),
+                ) {
+                    Text(
+                        text = "LIVE PREVIEW",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.TextDim,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    NotesRichMarkdownBlocksColumn(
+                        blocks = parsedSplitPreview.blocks,
+                        richContext = richContext,
+                        inFlightCheckboxLines = emptySet(),
+                        interactiveCheckboxes = false,
+                        annotations = emptyList(),
+                        findQuery = "",
+                        onToggleCheckbox = {},
+                        onWikilinkTap = {},
+                        onTagTap = null,
+                        onCopySource = { _, _ -> },
+                    )
+                }
+            }
         }
 
         // ---- Live [[wikilink]] Autocomplete Strip ----
@@ -749,6 +873,30 @@ fun NativeNoteEditorScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+            if (onRequestTranslate != null && !textFieldValue.selection.collapsed) {
+                ToolbarChipButton(
+                    label = "Translate",
+                    icon = Icons.Rounded.Translate,
+                    highlighted = true,
+                    highlightColor = LocalPocketColors.current.Accent,
+                    tag = "noteEditor.tool.translate",
+                    onClick = {
+                        val sel = textFieldValue.selection
+                        val start = minOf(sel.start, sel.end).coerceIn(0, textFieldValue.text.length)
+                        val end = maxOf(sel.start, sel.end).coerceIn(start, textFieldValue.text.length)
+                        val chosen = textFieldValue.text.substring(start, end).trim()
+                        if (chosen.isNotEmpty()) {
+                            onHaptic(NativeHapticStyle.LIGHT)
+                            val ctx = NativeNoteTranslateParser.extractMarkdownSurroundingContext(
+                                markdown = textFieldValue.text,
+                                selectedText = chosen,
+                                articleTitle = document.title,
+                            )
+                            onRequestTranslate(chosen, ctx)
+                        }
+                    },
+                )
+            }
             if (speechRecognizer != null) {
                 val listening = speechRecognizer.isListening
                 ToolbarChipButton(
@@ -814,6 +962,7 @@ fun NativeNoteEditorScreen(
                 applyToolbarAction(NativeMarkdownToolbarAction.CodeFence())
             }
         }
+    }
     }
 
     if (showDiscardDialog) {

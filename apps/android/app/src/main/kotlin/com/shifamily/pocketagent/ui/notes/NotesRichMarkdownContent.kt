@@ -87,8 +87,11 @@ import com.shifamily.pocketagent.core.NativeCodeTokenKind
 import com.shifamily.pocketagent.core.NativeInlineMathToken
 import com.shifamily.pocketagent.core.NativeMarkdownInlineSegment
 import com.shifamily.pocketagent.core.NativeNoteAnnotation
+import com.shifamily.pocketagent.core.NativeNoteAnnotationDisplayMode
+import com.shifamily.pocketagent.core.NativeNoteAnnotationKind
 import com.shifamily.pocketagent.core.NativeNoteEmbedResolver
 import com.shifamily.pocketagent.core.NativeNoteEmbedTarget
+import com.shifamily.pocketagent.core.NativeNoteInlineAnnotationMatcher
 import com.shifamily.pocketagent.core.NativeNoteMarkdownBlock
 import com.shifamily.pocketagent.core.NativeNoteMarkdownParser
 import com.shifamily.pocketagent.core.NativeRichBlockSegment
@@ -126,6 +129,7 @@ internal fun NotesRichMarkdownBlockView(
     onTagTap: ((String) -> Unit)?,
     onCopySource: (label: String, source: String) -> Unit,
     modifier: Modifier = Modifier,
+    onAnnotationTap: ((NativeNoteAnnotation) -> Unit)? = null,
 ) {
     val isLocked = richContext?.isLocked == true
     when (val seg = block.segment) {
@@ -175,6 +179,7 @@ internal fun NotesRichMarkdownBlockView(
                 onWikilinkTap = onWikilinkTap,
                 onTagTap = onTagTap,
                 onCopySource = onCopySource,
+                onAnnotationTap = onAnnotationTap,
                 modifier = modifier,
             )
         }
@@ -195,6 +200,7 @@ internal fun NotesRichMarkdownBlocksColumn(
     onTagTap: ((String) -> Unit)?,
     onCopySource: (label: String, source: String) -> Unit,
     modifier: Modifier = Modifier,
+    onAnnotationTap: ((NativeNoteAnnotation) -> Unit)? = null,
 ) {
     Column(
         modifier = modifier,
@@ -213,6 +219,7 @@ internal fun NotesRichMarkdownBlocksColumn(
                 onWikilinkTap = onWikilinkTap,
                 onTagTap = onTagTap,
                 onCopySource = onCopySource,
+                onAnnotationTap = onAnnotationTap,
             )
         }
     }
@@ -231,6 +238,7 @@ private fun NotesRichStandardBlockView(
     onWikilinkTap: (String) -> Unit,
     onTagTap: ((String) -> Unit)?,
     onCopySource: (label: String, source: String) -> Unit,
+    onAnnotationTap: ((NativeNoteAnnotation) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalPocketColors.current
@@ -258,6 +266,7 @@ private fun NotesRichStandardBlockView(
                     activeFindStartInBlock = activeFindStartInBlock,
                     onWikilinkTap = onWikilinkTap,
                     onTagTap = onTagTap,
+                    onAnnotationTap = onAnnotationTap,
                     modifier = Modifier.padding(top = if (block.level <= 2) 6.dp else 2.dp),
                 )
             }
@@ -275,6 +284,7 @@ private fun NotesRichStandardBlockView(
                 onWikilinkTap = onWikilinkTap,
                 onTagTap = onTagTap,
                 onCopySource = onCopySource,
+                onAnnotationTap = onAnnotationTap,
                 modifier = modifier,
             )
         }
@@ -342,6 +352,7 @@ private fun NotesRichStandardBlockView(
                     onWikilinkTap = onWikilinkTap,
                     onTagTap = onTagTap,
                     onCopySource = onCopySource,
+                    onAnnotationTap = onAnnotationTap,
                     modifier = Modifier
                         .weight(1f)
                         .padding(vertical = 2.dp),
@@ -399,6 +410,7 @@ private fun NotesRichStandardBlockView(
                     activeFindStartInBlock = activeFindStartInBlock,
                     onWikilinkTap = onWikilinkTap,
                     onTagTap = onTagTap,
+                    onAnnotationTap = onAnnotationTap,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -429,6 +441,7 @@ private fun NotesRichStandardBlockView(
                     onWikilinkTap = onWikilinkTap,
                     onTagTap = onTagTap,
                     onCopySource = onCopySource,
+                    onAnnotationTap = onAnnotationTap,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -459,6 +472,7 @@ private fun NotesRichStandardBlockView(
                     onWikilinkTap = onWikilinkTap,
                     onTagTap = onTagTap,
                     onCopySource = onCopySource,
+                    onAnnotationTap = onAnnotationTap,
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -650,14 +664,36 @@ private fun NotesRichParagraphWithMedia(
     onWikilinkTap: (String) -> Unit,
     onTagTap: ((String) -> Unit)?,
     onCopySource: (label: String, source: String) -> Unit,
+    onAnnotationTap: ((NativeNoteAnnotation) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val parts = remember(segments, richContext) {
         splitParagraphIntoFlowParts(segments, richContext)
     }
     val isLocked = richContext?.isLocked == true
+    val inlineCallouts = remember(segments, annotations) {
+        if (annotations.isEmpty()) {
+            emptyList()
+        } else {
+            val plain = segments.joinToString("") { seg ->
+                when (seg) {
+                    is NativeMarkdownInlineSegment.Text -> seg.value
+                    is NativeMarkdownInlineSegment.Wikilink -> seg.displayText
+                    is NativeMarkdownInlineSegment.Tag -> "#${seg.value}"
+                }
+            }
+            val matchedIds = NativeNoteInlineAnnotationMatcher.matchAll(plain, annotations)
+                .map { it.annotation.id }
+                .toSet()
+            annotations.filter { ann ->
+                ann.id in matchedIds &&
+                    ann.kind == NativeNoteAnnotationKind.CALLOUT &&
+                    ann.displayMode == NativeNoteAnnotationDisplayMode.INLINE
+            }
+        }
+    }
 
-    if (parts.size == 1 && parts[0] is ParagraphFlowPart.Prose) {
+    if (parts.size == 1 && parts[0] is ParagraphFlowPart.Prose && inlineCallouts.isEmpty()) {
         SelectionContainer(modifier = modifier) {
             NotesRichInlineText(
                 segments = (parts[0] as ParagraphFlowPart.Prose).segments,
@@ -669,6 +705,7 @@ private fun NotesRichParagraphWithMedia(
                 activeFindStartInBlock = activeFindStartInBlock,
                 onWikilinkTap = onWikilinkTap,
                 onTagTap = onTagTap,
+                onAnnotationTap = onAnnotationTap,
             )
         }
         return
@@ -692,6 +729,7 @@ private fun NotesRichParagraphWithMedia(
                             activeFindStartInBlock = activeFindStartInBlock,
                             onWikilinkTap = onWikilinkTap,
                             onTagTap = onTagTap,
+                            onAnnotationTap = onAnnotationTap,
                         )
                     }
                 }
@@ -719,6 +757,12 @@ private fun NotesRichParagraphWithMedia(
                 }
             }
         }
+        for (calloutAnn in inlineCallouts) {
+            NotesInlineCalloutAnnotationCard(
+                annotation = calloutAnn,
+                onTap = { onAnnotationTap?.invoke(calloutAnn) },
+            )
+        }
     }
 }
 
@@ -742,11 +786,14 @@ internal fun NotesRichInlineText(
     findQuery: String = "",
     activeFindStartInBlock: Int? = null,
     onTagTap: ((String) -> Unit)? = null,
+    onAnnotationTap: ((NativeNoteAnnotation) -> Unit)? = null,
 ) {
     val colors = LocalPocketColors.current
     val currentOnWikilinkTap by rememberUpdatedState(onWikilinkTap)
     val currentOnTagTap by rememberUpdatedState(onTagTap)
+    val currentOnAnnotationTap by rememberUpdatedState(onAnnotationTap)
     val tagsClickable = onTagTap != null
+    val annotationsClickable = onAnnotationTap != null
 
     val hasMathHints = remember(segments) {
         segments.any { seg ->
@@ -788,7 +835,7 @@ internal fun NotesRichInlineText(
     }
 
     if (uniqueMathItems.isEmpty()) {
-        val annotated = remember(segments, color, annotations, colors, tagsClickable, findQuery, activeFindStartInBlock) {
+        val annotated = remember(segments, color, annotations, colors, tagsClickable, annotationsClickable, findQuery, activeFindStartInBlock) {
             val base = buildAnnotatedString {
                 for (seg in segments) {
                     appendNoteInlineSegment(
@@ -799,7 +846,11 @@ internal fun NotesRichInlineText(
                         onTagTap = { currentOnTagTap?.invoke(it) },
                     )
                 }
-                applyNoteAnnotations(annotations, colors.isDark)
+                applyNoteAnnotations(
+                    annotations = annotations,
+                    isDark = colors.isDark,
+                    onAnnotationTap = if (annotationsClickable) { ann -> currentOnAnnotationTap?.invoke(ann) } else null,
+                )
             }
             base.withFindHighlights(
                 query = findQuery,
@@ -894,6 +945,7 @@ internal fun NotesRichInlineText(
         isLocked,
         annotations,
         tagsClickable,
+        annotationsClickable,
         findQuery,
         activeFindStartInBlock,
     ) {
@@ -955,7 +1007,11 @@ internal fun NotesRichInlineText(
                     }
                 }
             }
-            applyNoteAnnotations(annotations, colors.isDark)
+            applyNoteAnnotations(
+                annotations = annotations,
+                isDark = colors.isDark,
+                onAnnotationTap = if (annotationsClickable) { ann -> currentOnAnnotationTap?.invoke(ann) } else null,
+            )
         }
         val withFind = built.withFindHighlights(
             query = findQuery,
@@ -1024,23 +1080,34 @@ private fun AnnotatedString.Builder.appendNoteInlineSegment(
 private fun AnnotatedString.Builder.applyNoteAnnotations(
     annotations: List<NativeNoteAnnotation>,
     isDark: Boolean,
+    onAnnotationTap: ((NativeNoteAnnotation) -> Unit)? = null,
 ) {
     if (annotations.isEmpty()) return
     val plain = toAnnotatedString().text
-    for (ann in annotations) {
-        val needle = ann.quote.exact.trim()
-        if (needle.length < 2) continue
-        var searchFrom = 0
-        while (searchFrom < plain.length) {
-            val idx = plain.indexOf(needle, startIndex = searchFrom)
-            if (idx < 0) break
-            addStyle(
-                style = SpanStyle(background = annotationHighlightBackground(ann.color, isDark)),
-                start = idx,
-                end = idx + needle.length,
+    val spans = NativeNoteInlineAnnotationMatcher.matchAll(plain, annotations)
+    for (span in spans) {
+        val ann = span.annotation
+        val bg = annotationHighlightBackground(ann.color, isDark)
+        val style = SpanStyle(
+            background = bg,
+            textDecoration = if (ann.kind != NativeNoteAnnotationKind.HIGHLIGHT) TextDecoration.Underline else TextDecoration.None,
+        )
+        if (onAnnotationTap != null) {
+            addLink(
+                clickable = LinkAnnotation.Clickable(
+                    tag = "annotation:${ann.id}",
+                    styles = TextLinkStyles(style = style),
+                    linkInteractionListener = { onAnnotationTap(ann) },
+                ),
+                start = span.startIndex,
+                end = span.endIndex,
             )
-            if (!ann.matchAll) break
-            searchFrom = idx + needle.length
+        } else {
+            addStyle(
+                style = style,
+                start = span.startIndex,
+                end = span.endIndex,
+            )
         }
     }
 }

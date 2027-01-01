@@ -76,7 +76,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -89,18 +91,26 @@ import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
 import com.shifamily.pocketagent.core.InkNotebookManifestParser
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
+import com.shifamily.pocketagent.core.NativeChatClient
+import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeInkDrawingPolicy
+import com.shifamily.pocketagent.core.NativeMasteryUpdateOutcome
 import com.shifamily.pocketagent.core.NativeNoteDocument
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
 import com.shifamily.pocketagent.core.NativeNoteEditorUiState
 import com.shifamily.pocketagent.core.NativeNoteSaveOutcome
 import com.shifamily.pocketagent.core.NativeNoteSearchResult
+import com.shifamily.pocketagent.core.NativeNoteSelectionContext
+import com.shifamily.pocketagent.core.NativeNoteTranslateContext
+import com.shifamily.pocketagent.core.NativeNoteTranslateStore
 import com.shifamily.pocketagent.core.NativeNotesBrowserStore
 import com.shifamily.pocketagent.core.NativeNotesInitialNoteResolution
 import com.shifamily.pocketagent.core.NativeNotesInitialNoteResolver
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
 import com.shifamily.pocketagent.core.NativeNotesSidebarMode
+import com.shifamily.pocketagent.core.NativeNotesTier2Client
+import com.shifamily.pocketagent.core.NativeNotesTier2Store
 import com.shifamily.pocketagent.core.NativeNotesTreePathHelper
 import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeNotesUiState
@@ -115,6 +125,8 @@ import com.shifamily.pocketagent.core.PdfAnnotatorRequestValidator
 import com.shifamily.pocketagent.core.QuickLookTempStaging
 import com.shifamily.pocketagent.core.ResolvedNativeWikilink
 import com.shifamily.pocketagent.core.ServerProfile
+import com.shifamily.pocketagent.fastpath.FastPathNetworkFactory
+import com.shifamily.pocketagent.network.OkHttpSameOriginTransport
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import kotlinx.coroutines.launch
@@ -183,6 +195,109 @@ fun NativeNotesBrowserScreen(
     val annotationsStateState = annotationsStore?.state?.collectAsState()
     val annotationsState = annotationsStateState?.value
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val effectiveCookieProvider: (Origin) -> String? = remember(cookieHeaderProvider) {
+        cookieHeaderProvider ?: { null }
+    }
+    val effectiveQuickLookStaging = quickLookTempStaging ?: remember(context) {
+        QuickLookTempStaging(context.cacheDir)
+    }
+    val tier2Client = remember(profile.id, profile.urlString, effectiveCookieProvider) {
+        NativeNotesTier2Client(
+            transport = OkHttpSameOriginTransport(maxResponseBytes = 4 * 1024 * 1024),
+            sseTransport = FastPathNetworkFactory.createStreamingHttpTransport(),
+            cookieHeaderProvider = effectiveCookieProvider,
+        )
+    }
+    val tier2Store = remember(tier2Client) {
+        NativeNotesTier2Store(service = tier2Client, initialLocked = isLocked)
+    }
+    val translateStore = remember(tier2Client) {
+        NativeNoteTranslateStore(service = tier2Client, initialLocked = isLocked)
+    }
+    val vaultChatStore = remember(profile.id, profile.urlString, effectiveCookieProvider) {
+        NativeChatStore(
+            service = NativeChatClient(
+                transport = FastPathNetworkFactory.createStreamingHttpTransport(),
+                webSocketFactory = FastPathNetworkFactory.createStructuredWebSocketFactory(),
+                cookieHeaderProvider = effectiveCookieProvider,
+            ),
+            initialLocked = isLocked,
+            scope = scope,
+        )
+    }
+    val tier2State by tier2Store.state.collectAsState()
+
+    var translateRequest by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf<Pair<String, NativeNoteTranslateContext?>?>(null)
+    }
+    var showVaultHealth by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf(false)
+    }
+    var versionHistoryPath by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf<String?>(null)
+    }
+    var showVaultSettings by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf(false)
+    }
+    var showVaultChatDrawer by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf(false)
+    }
+    var vaultChatIncludeNoteChip by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf(true)
+    }
+    var vaultChatSelection by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf<NativeNoteSelectionContext?>(null)
+    }
+    var vaultChatPrefillPrompt by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf<String?>(null)
+    }
+    var vaultChatPrefillNonce by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableLongStateOf(0L)
+    }
+
+    fun wipeTier2SecurityState() {
+        translateRequest = null
+        showVaultHealth = false
+        versionHistoryPath = null
+        showVaultSettings = false
+        showVaultChatDrawer = false
+        vaultChatSelection = null
+        vaultChatPrefillPrompt = null
+        tier2Store.clearAll()
+        translateStore.clearAll()
+        vaultChatStore.clearAll()
+    }
+
+    DisposableEffect(tier2Store, translateStore, vaultChatStore) {
+        tier2Store.onUnauthorized = { wipeTier2SecurityState() }
+        translateStore.onUnauthorized = { wipeTier2SecurityState() }
+        vaultChatStore.onUnauthorized = { wipeTier2SecurityState() }
+        onDispose {
+            tier2Store.onUnauthorized = null
+            translateStore.onUnauthorized = null
+            vaultChatStore.onUnauthorized = null
+            tier2Store.clearAll()
+            translateStore.clearAll()
+            vaultChatStore.clearAll()
+        }
+    }
+
+    LaunchedEffect(isLocked) {
+        tier2Store.setLocked(isLocked)
+        translateStore.setLocked(isLocked)
+        vaultChatStore.setLocked(isLocked)
+        if (isLocked) {
+            wipeTier2SecurityState()
+        }
+    }
+
+    LaunchedEffect(uiState.isAuthenticated) {
+        if (!uiState.isAuthenticated) {
+            wipeTier2SecurityState()
+        }
+    }
+
     var expandedDirs by remember(profile.id, vaultId, hostId, isLocked) {
         mutableStateOf(
             treePreferences?.load(
@@ -525,6 +640,101 @@ fun NativeNotesBrowserScreen(
         val doc = activeDocForAnnotations
         if (!isLocked && doc != null && NativeNotesPathPolicy.isMarkdownPath(doc.path)) {
             notesStore.loadEmbeddedNotes(document = doc, profile = profile, isOnline = isOnline)
+        }
+    }
+
+    // Load Knowledge Studio Lesson Header Strip context whenever active online Markdown note changes (`PA-459`).
+    LaunchedEffect(profile.id, activeDocForAnnotations?.id, activeDocForAnnotations?.version, isOnline, isLocked) {
+        val doc = activeDocForAnnotations
+        if (!isLocked && doc != null && !doc.isOfflineFallback && isOnline && NativeNotesPathPolicy.isMarkdownPath(doc.path)) {
+            tier2Store.loadLessonContext(
+                profile = profile,
+                vaultId = doc.vaultId,
+                hostId = doc.hostId,
+                notePath = doc.path,
+            )
+        } else {
+            tier2Store.loadLessonContext(
+                profile = null,
+                vaultId = vaultId,
+                hostId = hostId,
+                notePath = "",
+            )
+        }
+    }
+
+    fun openVaultChatWithContext(promptText: String?, selection: NativeNoteSelectionContext?) {
+        if (isLocked) return
+        vaultChatIncludeNoteChip = true
+        vaultChatSelection = selection
+        if (!promptText.isNullOrBlank()) {
+            vaultChatPrefillPrompt = promptText
+            vaultChatPrefillNonce += 1L
+        }
+        showVaultChatDrawer = true
+    }
+
+    fun handleEditorDraftChange(txt: String) {
+        val store = editorStore ?: return
+        store.updateDraftText(txt)
+        store.scheduleAutosaveIfEnabled(scope, profile) { snap ->
+            notesStore.applyQuickEditorSave(
+                vaultId = snap.vaultId,
+                hostId = snap.hostId,
+                path = snap.path,
+                content = snap.content,
+                version = snap.version,
+                size = snap.size,
+                mtimeMs = snap.mtimeMs,
+                profile = profile,
+            )
+        }
+    }
+
+    fun handleToggleAutosave(enabled: Boolean) {
+        val store = editorStore ?: return
+        store.setAutosaveEnabled(enabled)
+        if (enabled) {
+            store.scheduleAutosaveIfEnabled(scope, profile) { snap ->
+                notesStore.applyQuickEditorSave(
+                    vaultId = snap.vaultId,
+                    hostId = snap.hostId,
+                    path = snap.path,
+                    content = snap.content,
+                    version = snap.version,
+                    size = snap.size,
+                    mtimeMs = snap.mtimeMs,
+                    profile = profile,
+                )
+            }
+        }
+    }
+
+    fun handleSelectMastery(doc: NativeNoteDocument, level: Int) {
+        scope.launch {
+            val outcome = tier2Store.updateMastery(
+                profile = profile,
+                vaultId = doc.vaultId,
+                hostId = doc.hostId,
+                notePath = doc.path,
+                mastery = level,
+                baseVersion = doc.version,
+            )
+            if (outcome is NativeMasteryUpdateOutcome.Updated) {
+                notesStore.applyMasteryUpdate(
+                    vaultId = doc.vaultId,
+                    hostId = doc.hostId,
+                    path = doc.path,
+                    version = outcome.result.version,
+                    mastery = outcome.result.mastery,
+                    lastReviewed = outcome.result.lastReviewed,
+                    nextReview = outcome.result.nextReview,
+                    profile = profile,
+                )
+                onHaptic(NativeHapticStyle.SUCCESS)
+            } else if (outcome is NativeMasteryUpdateOutcome.VersionConflict) {
+                onHaptic(NativeHapticStyle.WARNING)
+            }
         }
     }
 
@@ -1019,7 +1229,11 @@ fun NativeNotesBrowserScreen(
             .testTag("notesBrowser.container"),
     ) {
         val isDualPane = maxWidth >= 680.dp
+        val isDockedVaultChat = maxWidth >= 900.dp && showVaultChatDrawer
         val activeDoc = uiState.activeDocument
+        val activeLessonContext = activeDoc?.let { doc ->
+            tier2State.lessonContext?.takeIf { tier2State.matchesLessonContext(doc.vaultId, doc.path) }
+        }
 
         BackHandler(enabled = !isDualPane && (activeDoc != null || onBack != null)) {
             when {
@@ -1080,7 +1294,7 @@ fun NativeNotesBrowserScreen(
                 vaultEntries = uiState.entries,
                 aliasesByPath = uiState.aliasesByPath,
                 onStartQuickEdit = editorStore?.let { { startQuickEdit(activeDoc) } },
-                onEditorDraftChange = editorStore?.let { s -> { txt: String -> s.updateDraftText(txt) } },
+                onEditorDraftChange = editorStore?.let { ::handleEditorDraftChange },
                 onEditorSave = editorStore?.let { ::saveQuickEdit },
                 onEditorReloadConflict = editorStore?.let { ::reloadConflict },
                 onEditorKeepMineConflict = editorStore?.let { ::keepMineConflict },
@@ -1092,7 +1306,7 @@ fun NativeNotesBrowserScreen(
                 onUpdateAnnotation = annotationsStore?.let { s -> { id, d -> scope.launch { s.updateAnnotation(id, d, profile) } } },
                 onDeleteAnnotation = annotationsStore?.let { s -> { id -> scope.launch { s.deleteAnnotation(id, profile) } } },
                 onRefreshAnnotations = annotationsStore?.let { s -> { scope.launch { s.load(profile, activeDoc.vaultId, activeDoc.path, activeDoc.hostId) } } },
-                onAskVaultAI = onAskVaultAI?.let { cb -> { prompt -> cb(activeDoc.vaultId, prompt, activeDoc.hostId) } },
+                onAskVaultAI = { prompt -> openVaultChatWithContext(prompt, null) },
                 remoteUpdateNotice = uiState.remoteUpdateNotice?.takeIf {
                     it.vaultId == activeDoc.vaultId && it.hostId == activeDoc.hostId && it.path == activeDoc.path
                 },
@@ -1114,14 +1328,25 @@ fun NativeNotesBrowserScreen(
                 },
                 toggleBacklinksToken = toggleBacklinksToken,
                 profile = profile,
-                cookieHeaderProvider = cookieHeaderProvider,
-                quickLookTempStaging = quickLookTempStaging,
+                cookieHeaderProvider = effectiveCookieProvider,
+                quickLookTempStaging = effectiveQuickLookStaging,
                 isOnline = isOnline,
                 onForward = ::navigateHistoryForward,
                 onSelectBreadcrumbFolder = { folder -> handleSelectBreadcrumbFolder(folder, isDualPaneLayout = false) },
                 onNavigateEmbeddedNote = ::navigateEmbeddedNote,
                 toggleFindToken = toggleFindToken,
                 toggleOutlineToken = toggleOutlineToken,
+                lessonContext = activeLessonContext,
+                isUpdatingMastery = tier2State.isUpdatingMastery,
+                masteryConflictMessage = tier2State.masteryConflictMessage,
+                masteryErrorMessage = tier2State.masteryErrorMessage,
+                onSelectMastery = { level -> handleSelectMastery(activeDoc, level) },
+                onNavigateLessonNote = ::openEntry,
+                onRequestTranslate = { text, ctx -> translateRequest = text to ctx },
+                onRequestVersionHistory = { versionHistoryPath = activeDoc.path },
+                onAskVaultAIWithContext = ::openVaultChatWithContext,
+                onToggleAutosave = editorStore?.let { ::handleToggleAutosave },
+                onOpenVaultChat = { openVaultChatWithContext(null, null) },
                 onHaptic = onHaptic,
             )
             NotesBrowserPkmDialogsHost(
@@ -1140,6 +1365,57 @@ fun NativeNotesBrowserScreen(
                 onOpenFullWebConflicts = {
                     showGitSyncDialog = false
                     onOpenFullWebView(vaultWebRoute)
+                },
+            )
+            NotesBrowserTier2DialogsHost(
+                tier2Store = tier2Store,
+                translateStore = translateStore,
+                vaultChatStore = vaultChatStore,
+                notesStore = notesStore,
+                annotationsStore = annotationsStore,
+                profile = profile,
+                vaultId = vaultId,
+                vaultName = activeVaultName,
+                hostId = hostId,
+                activeDoc = activeDoc,
+                isLocked = isLocked,
+                isOnline = isOnline,
+                quickLookTempStaging = effectiveQuickLookStaging,
+                cookieHeaderProvider = effectiveCookieProvider,
+                translateRequest = translateRequest,
+                showVaultHealth = showVaultHealth,
+                versionHistoryPath = versionHistoryPath,
+                showVaultSettings = showVaultSettings,
+                showModalVaultChat = showVaultChatDrawer,
+                vaultChatIncludeNoteChip = vaultChatIncludeNoteChip,
+                vaultChatSelection = vaultChatSelection,
+                vaultChatPrefillPrompt = vaultChatPrefillPrompt,
+                vaultChatPrefillNonce = vaultChatPrefillNonce,
+                onDismissTranslate = {
+                    translateRequest = null
+                    translateStore.clearAll()
+                },
+                onDismissVaultHealth = { showVaultHealth = false },
+                onOpenNoteFromHealth = { targetPath ->
+                    showVaultHealth = false
+                    openEntry(targetPath)
+                },
+                onDismissVersionHistory = { versionHistoryPath = null },
+                onVersionRestored = {
+                    versionHistoryPath = null
+                    scope.launch {
+                        notesStore.openNote(profile = profile, path = activeDoc.path, pushHistory = false, isOnline = isOnline)
+                    }
+                    onHaptic(NativeHapticStyle.SUCCESS)
+                },
+                onDismissVaultSettings = { showVaultSettings = false },
+                onToggleVaultChatIncludeNoteChip = { vaultChatIncludeNoteChip = it },
+                onClearVaultChatSelectionChip = { vaultChatSelection = null },
+                onOpenFullWebView = onOpenFullWebView,
+                onOpenChangedNoteFromChat = ::openEntry,
+                onDismissModalVaultChat = {
+                    showVaultChatDrawer = false
+                    vaultChatSelection = null
                 },
             )
             return@BoxWithConstraints
@@ -1264,6 +1540,17 @@ fun NativeNotesBrowserScreen(
                     onQuickAppendDraftChange = { notesStore.updateQuickAppendDraft(it) },
                     onSubmitQuickAppend = ::submitQuickAppend,
                     onDismissBanners = { notesStore.dismissBanners() },
+                    isVaultChatOpen = showVaultChatDrawer,
+                    onToggleVaultChat = {
+                        if (showVaultChatDrawer) {
+                            showVaultChatDrawer = false
+                            vaultChatSelection = null
+                        } else {
+                            openVaultChatWithContext(null, null)
+                        }
+                    },
+                    onOpenVaultHealth = { showVaultHealth = true },
+                    onOpenVaultSettings = { showVaultSettings = true },
                     onHaptic = onHaptic,
                     modifier = if (isDualPane) {
                         Modifier.width(300.dp).fillMaxHeight()
@@ -1330,7 +1617,7 @@ fun NativeNotesBrowserScreen(
                             vaultEntries = uiState.entries,
                             aliasesByPath = uiState.aliasesByPath,
                             onStartQuickEdit = editorStore?.let { { startQuickEdit(activeDoc) } },
-                            onEditorDraftChange = editorStore?.let { s -> { txt: String -> s.updateDraftText(txt) } },
+                            onEditorDraftChange = editorStore?.let { ::handleEditorDraftChange },
                             onEditorSave = editorStore?.let { ::saveQuickEdit },
                             onEditorReloadConflict = editorStore?.let { ::reloadConflict },
                             onEditorKeepMineConflict = editorStore?.let { ::keepMineConflict },
@@ -1342,7 +1629,7 @@ fun NativeNotesBrowserScreen(
                             onUpdateAnnotation = annotationsStore?.let { s -> { id, d -> scope.launch { s.updateAnnotation(id, d, profile) } } },
                             onDeleteAnnotation = annotationsStore?.let { s -> { id -> scope.launch { s.deleteAnnotation(id, profile) } } },
                             onRefreshAnnotations = annotationsStore?.let { s -> { scope.launch { s.load(profile, activeDoc.vaultId, activeDoc.path, activeDoc.hostId) } } },
-                            onAskVaultAI = onAskVaultAI?.let { cb -> { prompt -> cb(activeDoc.vaultId, prompt, activeDoc.hostId) } },
+                            onAskVaultAI = { prompt -> openVaultChatWithContext(prompt, null) },
                             remoteUpdateNotice = uiState.remoteUpdateNotice?.takeIf {
                                 it.vaultId == activeDoc.vaultId && it.hostId == activeDoc.hostId && it.path == activeDoc.path
                             },
@@ -1364,14 +1651,25 @@ fun NativeNotesBrowserScreen(
                             },
                             toggleBacklinksToken = toggleBacklinksToken,
                             profile = profile,
-                            cookieHeaderProvider = cookieHeaderProvider,
-                            quickLookTempStaging = quickLookTempStaging,
+                            cookieHeaderProvider = effectiveCookieProvider,
+                            quickLookTempStaging = effectiveQuickLookStaging,
                             isOnline = isOnline,
                             onForward = ::navigateHistoryForward,
                             onSelectBreadcrumbFolder = { folder -> handleSelectBreadcrumbFolder(folder, isDualPaneLayout = true) },
                             onNavigateEmbeddedNote = ::navigateEmbeddedNote,
                             toggleFindToken = toggleFindToken,
                             toggleOutlineToken = toggleOutlineToken,
+                            lessonContext = activeLessonContext,
+                            isUpdatingMastery = tier2State.isUpdatingMastery,
+                            masteryConflictMessage = tier2State.masteryConflictMessage,
+                            masteryErrorMessage = tier2State.masteryErrorMessage,
+                            onSelectMastery = { level -> handleSelectMastery(activeDoc, level) },
+                            onNavigateLessonNote = ::openEntry,
+                            onRequestTranslate = { text, ctx -> translateRequest = text to ctx },
+                            onRequestVersionHistory = { versionHistoryPath = activeDoc.path },
+                            onAskVaultAIWithContext = ::openVaultChatWithContext,
+                            onToggleAutosave = editorStore?.let { ::handleToggleAutosave },
+                            onOpenVaultChat = { openVaultChatWithContext(null, null) },
                             onHaptic = onHaptic,
                         )
                     } else {
@@ -1391,7 +1689,91 @@ fun NativeNotesBrowserScreen(
                     }
                 }
             }
+
+            if (isDockedVaultChat) {
+                VerticalDivider(color = LocalPocketColors.current.Border)
+                NotesVaultChatDrawer(
+                    tier2Store = tier2Store,
+                    vaultChatStore = vaultChatStore,
+                    profile = profile,
+                    vaultId = vaultId,
+                    vaultName = activeVaultName,
+                    hostId = hostId,
+                    activeNotePath = activeDoc?.path,
+                    includeNoteChip = vaultChatIncludeNoteChip,
+                    attachedSelection = vaultChatSelection,
+                    prefillPrompt = vaultChatPrefillPrompt,
+                    prefillNonce = vaultChatPrefillNonce,
+                    isLocked = isLocked,
+                    cookieHeaderProvider = effectiveCookieProvider,
+                    onToggleIncludeNoteChip = { vaultChatIncludeNoteChip = it },
+                    onClearSelectionChip = { vaultChatSelection = null },
+                    onOpenFullWebView = onOpenFullWebView,
+                    onOpenChangedNote = ::openEntry,
+                    onClose = {
+                        showVaultChatDrawer = false
+                        vaultChatSelection = null
+                    },
+                    modifier = Modifier
+                        .width(360.dp)
+                        .fillMaxHeight(),
+                )
+            }
         }
+        NotesBrowserTier2DialogsHost(
+            tier2Store = tier2Store,
+            translateStore = translateStore,
+            vaultChatStore = vaultChatStore,
+            notesStore = notesStore,
+            annotationsStore = annotationsStore,
+            profile = profile,
+            vaultId = vaultId,
+            vaultName = activeVaultName,
+            hostId = hostId,
+            activeDoc = activeDoc,
+            isLocked = isLocked,
+            isOnline = isOnline,
+            quickLookTempStaging = effectiveQuickLookStaging,
+            cookieHeaderProvider = effectiveCookieProvider,
+            translateRequest = translateRequest,
+            showVaultHealth = showVaultHealth,
+            versionHistoryPath = versionHistoryPath,
+            showVaultSettings = showVaultSettings,
+            showModalVaultChat = !isDockedVaultChat && showVaultChatDrawer,
+            vaultChatIncludeNoteChip = vaultChatIncludeNoteChip,
+            vaultChatSelection = vaultChatSelection,
+            vaultChatPrefillPrompt = vaultChatPrefillPrompt,
+            vaultChatPrefillNonce = vaultChatPrefillNonce,
+            onDismissTranslate = {
+                translateRequest = null
+                translateStore.clearAll()
+            },
+            onDismissVaultHealth = { showVaultHealth = false },
+            onOpenNoteFromHealth = { targetPath ->
+                showVaultHealth = false
+                openEntry(targetPath)
+            },
+            onDismissVersionHistory = { versionHistoryPath = null },
+            onVersionRestored = {
+                val targetPath = versionHistoryPath ?: activeDoc?.path
+                versionHistoryPath = null
+                if (targetPath != null) {
+                    scope.launch {
+                        notesStore.openNote(profile = profile, path = targetPath, pushHistory = false, isOnline = isOnline)
+                    }
+                }
+                onHaptic(NativeHapticStyle.SUCCESS)
+            },
+            onDismissVaultSettings = { showVaultSettings = false },
+            onToggleVaultChatIncludeNoteChip = { vaultChatIncludeNoteChip = it },
+            onClearVaultChatSelectionChip = { vaultChatSelection = null },
+            onOpenFullWebView = onOpenFullWebView,
+            onOpenChangedNoteFromChat = ::openEntry,
+            onDismissModalVaultChat = {
+                showVaultChatDrawer = false
+                vaultChatSelection = null
+            },
+        )
     }
 
     pendingDiscardAction?.let { proceed ->
@@ -1565,6 +1947,10 @@ private fun NotesTreeSidebarPane(
     onQuickAppendDraftChange: (String) -> Unit,
     onSubmitQuickAppend: () -> Unit,
     onDismissBanners: () -> Unit,
+    isVaultChatOpen: Boolean = false,
+    onToggleVaultChat: () -> Unit = {},
+    onOpenVaultHealth: () -> Unit = {},
+    onOpenVaultSettings: () -> Unit = {},
     onHaptic: (NativeHapticStyle) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1694,6 +2080,17 @@ private fun NotesTreeSidebarPane(
             onSelectSidebarMode = onSelectSidebarMode,
             onTapGitSyncPill = onTapGitSyncPill,
             onSyncNow = onSyncNow,
+            onHaptic = onHaptic,
+        )
+
+        // ---- PA-459: Embedded Vault AI Chat, Vault Health & Vault Settings ----
+        NotesTier2ActionsRow(
+            isOnline = isOnline,
+            isOfflineMode = uiState.isOfflineMode,
+            isVaultChatOpen = isVaultChatOpen,
+            onToggleVaultChat = onToggleVaultChat,
+            onOpenVaultHealth = onOpenVaultHealth,
+            onOpenVaultSettings = onOpenVaultSettings,
             onHaptic = onHaptic,
         )
 
