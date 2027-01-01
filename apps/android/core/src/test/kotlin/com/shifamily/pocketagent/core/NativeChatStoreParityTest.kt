@@ -453,4 +453,81 @@ class NativeChatStoreParityTest {
         store.setEffort(null, profile)
         assertEquals(NativeNullablePatchValue.Null, service.lastPlannerPatch?.effort)
     }
+
+    @Test
+    fun followUpSuggestionFillsComposerWithoutAutoSendingOrTouchingDraftAndAttachments() = runBlocking {
+        val service = ParityFakeChatService()
+        val store = NativeChatStore(service = service)
+        val liveTarget = FastPathTargetSelection.CodingSession(
+            sessionId = "s-live-sug",
+            hostId = null,
+            title = "Live Session",
+            agentDisplayName = "Claude",
+            cwd = "/repo",
+            isLive = true,
+        )
+        store.open(liveTarget, profile)
+        store.applyStructuredWSFrame(
+            NativeStructuredWSFrame.Attached(
+                status = "running",
+                busy = false,
+                epoch = "ep-1",
+                replayEvents = emptyList(),
+                pendingPermissions = emptyList(),
+            ),
+        )
+
+        // Stage an attachment alongside an empty draft, tap suggestion -> fills composer, never sends
+        val attachment = NativeChatComposerAttachment(
+            fileName = "report.pdf",
+            mimeType = "application/pdf",
+            bytes = "%PDF-1.7".toByteArray(),
+        )
+        store.addAttachment(attachment)
+        val firstRes = store.applyFollowUpSuggestion("Summarize recent failures")
+        assertEquals(
+            NativeFollowUpSuggestionResult.FilledEmptyDraft("Summarize recent failures"),
+            firstRes,
+        )
+        assertEquals("Summarize recent failures", store.currentState.draftText)
+        assertEquals(listOf(attachment), store.currentState.stagedAttachments)
+        assertTrue("Suggestion tap must NEVER auto-send prompts", service.socket.prompts.isEmpty())
+
+        // With a half-written draft + staged attachment, tapping another suggestion preserves the
+        // draft verbatim, appends on a new line, leaves attachments intact, and sends nothing.
+        store.updateDraftText("Please inspect report.pdf before merging")
+        val secondRes = store.applyFollowUpSuggestion("Run unit tests")
+        assertEquals(
+            NativeFollowUpSuggestionResult.AppendedToNonEmptyDraft(
+                "Please inspect report.pdf before merging\nRun unit tests",
+            ),
+            secondRes,
+        )
+        assertEquals(
+            "Please inspect report.pdf before merging\nRun unit tests",
+            store.currentState.draftText,
+        )
+        assertEquals(listOf(attachment), store.currentState.stagedAttachments)
+        assertTrue("Suggestion tap must NEVER send staged attachments", service.socket.prompts.isEmpty())
+
+        // Repeated tap of the same suggestion does not duplicate it.
+        assertEquals(
+            NativeFollowUpSuggestionResult.Ignored,
+            store.applyFollowUpSuggestion("Run unit tests"),
+        )
+        assertEquals(
+            "Please inspect report.pdf before merging\nRun unit tests",
+            store.currentState.draftText,
+        )
+
+        // While locked, suggestion tap is ignored and state stays wiped.
+        store.setLocked(true)
+        assertEquals(
+            NativeFollowUpSuggestionResult.Ignored,
+            store.applyFollowUpSuggestion("Should be ignored while locked"),
+        )
+        assertEquals("", store.currentState.draftText)
+        assertTrue(store.currentState.stagedAttachments.isEmpty())
+        assertTrue(service.socket.prompts.isEmpty())
+    }
 }

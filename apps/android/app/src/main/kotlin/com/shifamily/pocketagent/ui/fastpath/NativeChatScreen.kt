@@ -103,6 +103,7 @@ import com.shifamily.pocketagent.core.NativeDisclosureBuilder
 import com.shifamily.pocketagent.core.NativeDisclosureItem
 import com.shifamily.pocketagent.core.NativeDisclosurePillSummary
 import com.shifamily.pocketagent.core.NativeDisclosureVariant
+import com.shifamily.pocketagent.core.NativeFollowUpSuggestionResult
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeQueuedPromptItem
 import com.shifamily.pocketagent.core.NativeSlashCommandEngine
@@ -587,12 +588,11 @@ fun NativeChatScreen(
         exportMarkdownLauncher.launch(suggested)
     }
 
-    fun handleSendOrSlash(explicitDraftOverride: String? = null) {
+    fun handleSendOrSlash() {
         if (isLocked) return
         speechRecognizer.stop()
-        val rawText = explicitDraftOverride ?: uiState.draftText
-        val hasAttachments = explicitDraftOverride == null &&
-            (uiState.stagedAttachments.isNotEmpty() || uiState.pendingUploadedAttachmentIds.isNotEmpty())
+        val rawText = uiState.draftText
+        val hasAttachments = uiState.stagedAttachments.isNotEmpty() || uiState.pendingUploadedAttachmentIds.isNotEmpty()
 
         val intercept = when (target) {
             is FastPathTargetSelection.PlannerChat -> NativeSlashCommandEngine.interceptPlannerChatSend(
@@ -619,9 +619,6 @@ fun NativeChatScreen(
 
         when (intercept) {
             NativeSlashCommandInterceptResult.PassThrough -> {
-                if (explicitDraftOverride != null) {
-                    chatStore.updateDraftText(explicitDraftOverride)
-                }
                 scope.launch { chatStore.sendDraft(profile) }
                 onHaptic(NativeHapticStyle.LIGHT)
             }
@@ -839,7 +836,11 @@ fun NativeChatScreen(
                 pendingUndoConfirm = turnId to files
             },
             onSelectSuggestion = { suggestion ->
-                handleSendOrSlash(explicitDraftOverride = suggestion)
+                // Strictly fill the composer without destroying a non-empty draft or auto-sending
+                // staged/uploaded attachments (matches Mac/iPad behavior).
+                if (chatStore.applyFollowUpSuggestion(suggestion) != NativeFollowUpSuggestionResult.Ignored) {
+                    onHaptic(NativeHapticStyle.LIGHT)
+                }
             },
             onClearJumpHighlight = { chatStore.clearJumpHighlight() },
         )

@@ -1032,6 +1032,32 @@ class NativeChatStore(
     }
 
     /**
+     * Applies a tapped follow-up suggestion chip to the composer strictly in memory without
+     * EVER auto-sending, overwriting a non-empty draft, or touching staged/uploaded attachments
+     * (`PA-450`).
+     */
+    fun applyFollowUpSuggestion(suggestion: String): NativeFollowUpSuggestionResult = synchronized(lock) {
+        val cur = _state.value
+        val result = NativeFollowUpSuggestionPolicy.resolve(
+            currentDraft = cur.draftText,
+            suggestion = suggestion,
+            isLocked = cur.isLocked,
+        )
+        when (result) {
+            is NativeFollowUpSuggestionResult.FilledEmptyDraft -> {
+                _state.value = cur.copy(draftText = result.nextDraft)
+                persistActiveDraftInMemoryLocked()
+            }
+            is NativeFollowUpSuggestionResult.AppendedToNonEmptyDraft -> {
+                _state.value = cur.copy(draftText = result.nextDraft)
+                persistActiveDraftInMemoryLocked()
+            }
+            NativeFollowUpSuggestionResult.Ignored -> Unit
+        }
+        result
+    }
+
+    /**
      * Pre-fills the strictly memory-only draft for `(profileId, targetId)` without EVER
      * auto-sending (used by PA-414 1-tap "Ask Vault AI" on personal note annotations).
      * Updates the live composer immediately if that exact target is already active;

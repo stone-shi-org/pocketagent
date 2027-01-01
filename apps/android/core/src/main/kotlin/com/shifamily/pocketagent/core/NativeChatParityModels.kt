@@ -880,6 +880,54 @@ class NativeChatPromptHistoryNavigator(
     }
 }
 
+// ---- Follow-Up Suggestion Chip Policy (PA-450) ----
+
+/** Outcome of tapping a follow-up suggestion chip in the native chat transcript. */
+sealed class NativeFollowUpSuggestionResult {
+    /** Composer was empty — filled with [nextDraft]; never auto-sends or touches attachments. */
+    data class FilledEmptyDraft(val nextDraft: String) : NativeFollowUpSuggestionResult()
+
+    /**
+     * Composer already had non-empty text — preserved existing draft verbatim and appended
+     * the suggestion on a new line so a half-written prompt is never lost; never auto-sends
+     * or touches staged/uploaded attachments.
+     */
+    data class AppendedToNonEmptyDraft(val nextDraft: String) : NativeFollowUpSuggestionResult()
+
+    /** No-op (locked, blank suggestion, or exact suggestion already present at the end of draft). */
+    data object Ignored : NativeFollowUpSuggestionResult()
+}
+
+object NativeFollowUpSuggestionPolicy {
+    /**
+     * Resolves how tapping a follow-up suggestion chip updates the composer draft.
+     *
+     * Invariants:
+     * - Strictly fills the composer (matching Mac/iPad) — NEVER auto-sends and NEVER
+     *   dispatches or alters staged/uploaded attachments.
+     * - Never overwrites or destroys an existing non-empty draft.
+     */
+    fun resolve(
+        currentDraft: String,
+        suggestion: String,
+        isLocked: Boolean,
+    ): NativeFollowUpSuggestionResult {
+        if (isLocked) return NativeFollowUpSuggestionResult.Ignored
+        val cleanSuggestion = suggestion.trim()
+        if (cleanSuggestion.isEmpty()) return NativeFollowUpSuggestionResult.Ignored
+
+        val trimmedDraft = currentDraft.trim()
+        if (trimmedDraft.isEmpty()) {
+            return NativeFollowUpSuggestionResult.FilledEmptyDraft(cleanSuggestion)
+        }
+        val trimmedEnd = currentDraft.trimEnd()
+        if (trimmedDraft == cleanSuggestion || trimmedEnd.endsWith("\n$cleanSuggestion")) {
+            return NativeFollowUpSuggestionResult.Ignored
+        }
+        return NativeFollowUpSuggestionResult.AppendedToNonEmptyDraft("$trimmedEnd\n$cleanSuggestion")
+    }
+}
+
 private fun JsonObject.parityStr(key: String): String? =
     (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 

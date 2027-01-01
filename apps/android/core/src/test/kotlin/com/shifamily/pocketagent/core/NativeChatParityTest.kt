@@ -784,4 +784,55 @@ class NativeChatParityTest {
         assertEquals("docs.example.com", item.hostLabel)
         assertEquals("**not markdown**", item.added[0].text)
     }
+
+    @Test
+    fun followUpSuggestionPolicyFillsEmptyDraftAndPreservesNonEmptyDraft() {
+        // Empty or whitespace-only draft -> fills cleanly with trimmed suggestion
+        assertEquals(
+            NativeFollowUpSuggestionResult.FilledEmptyDraft("Run the tests"),
+            NativeFollowUpSuggestionPolicy.resolve(
+                currentDraft = "   ",
+                suggestion = "  Run the tests  ",
+                isLocked = false,
+            ),
+        )
+
+        // Non-empty draft -> preserves existing half-written text verbatim and appends on a newline
+        assertEquals(
+            NativeFollowUpSuggestionResult.AppendedToNonEmptyDraft("Check auth flow\nRun the tests"),
+            NativeFollowUpSuggestionPolicy.resolve(
+                currentDraft = "Check auth flow  ",
+                suggestion = "Run the tests",
+                isLocked = false,
+            ),
+        )
+
+        // Repeated tap of the exact same suggestion -> ignored (no duplicate insertion)
+        assertEquals(
+            NativeFollowUpSuggestionResult.Ignored,
+            NativeFollowUpSuggestionPolicy.resolve(
+                currentDraft = "Run the tests",
+                suggestion = "Run the tests",
+                isLocked = false,
+            ),
+        )
+        assertEquals(
+            NativeFollowUpSuggestionResult.Ignored,
+            NativeFollowUpSuggestionPolicy.resolve(
+                currentDraft = "Check auth flow\nRun the tests",
+                suggestion = "Run the tests",
+                isLocked = false,
+            ),
+        )
+
+        // Blank suggestion or App Lock -> ignored
+        assertEquals(
+            NativeFollowUpSuggestionResult.Ignored,
+            NativeFollowUpSuggestionPolicy.resolve(currentDraft = "", suggestion = "   ", isLocked = false),
+        )
+        assertEquals(
+            NativeFollowUpSuggestionResult.Ignored,
+            NativeFollowUpSuggestionPolicy.resolve(currentDraft = "", suggestion = "Run the tests", isLocked = true),
+        )
+    }
 }

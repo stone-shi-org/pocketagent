@@ -405,8 +405,8 @@ fun NotesVaultChatDrawer(
                         scope.launch { vaultChatStore.undoPlannerTurn(turnId = turnId, confirm = false, profile = profile) }
                     },
                     onSelectSuggestion = { suggestion ->
-                        // Strictly pre-fill — never auto-send.
-                        vaultChatStore.updateDraftText(suggestion)
+                        // Strictly pre-fill without destroying a non-empty draft or auto-sending.
+                        vaultChatStore.applyFollowUpSuggestion(suggestion)
                     },
                     onClearJumpHighlight = { vaultChatStore.clearJumpHighlight() },
                 )
