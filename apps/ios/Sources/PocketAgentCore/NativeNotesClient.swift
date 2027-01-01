@@ -2890,6 +2890,33 @@ public final class NativeNotesBrowserStore: ObservableObject {
         persistToOptInCacheIfEnabled(current, profile: profile)
     }
 
+    /// Synchronizes an in-memory Knowledge Studio mastery update (`PA-459`) back into
+    /// `activeDocument` so subsequent saves/edits carry the server's updated `version`.
+    public func applyMasteryUpdate(
+        vaultID: String,
+        hostID: String?,
+        path: String,
+        version: String,
+        mastery: Int,
+        lastReviewed: String?,
+        nextReview: String?,
+        profile: ServerProfile
+    ) {
+        guard !isLocked,
+              var current = activeDocument,
+              current.vaultID == vaultID,
+              current.hostID == hostID,
+              current.path == path else {
+            return
+        }
+        current.version = version
+        current.mastery = mastery
+        current.lastReviewed = lastReviewed
+        current.nextReview = nextReview
+        activeDocument = current
+        persistToOptInCacheIfEnabled(current, profile: profile)
+    }
+
     // MARK: - Open Vault & Load Tree (Online with Seamless Offline Fallback)
 
     public func openVault(

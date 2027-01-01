@@ -721,11 +721,18 @@ public final class NativeNoteEditorStore: ObservableObject {
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var isLocked: Bool = false
     @Published public private(set) var isAuthenticated: Bool = true
+    /// Opt-in debounced autosave toggle (PA-459). Strictly OFF by default; respects
+    /// `baseVersion` conflict detection and immediately pauses on HTTP 409 without
+    /// ever silently overwriting stale edits.
+    @Published public var isAutosaveEnabled: Bool = false
+    @Published public private(set) var isAutosavePending: Bool = false
 
     public var onUnauthorized: (@MainActor () -> Void)?
+    public var autosaveDebounceNanoseconds: UInt64 = 1_800_000_000
 
     private let service: NativeNoteEditorService
     private var stateGeneration: UInt64 = 0
+    private var autosaveTask: Task<Void, Never>?
 
     public init(service: NativeNoteEditorService) {
         self.service = service
@@ -817,6 +824,9 @@ public final class NativeNoteEditorStore: ObservableObject {
 
     public func clearAll() {
         stateGeneration &+= 1
+        autosaveTask?.cancel()
+        autosaveTask = nil
+        isAutosavePending = false
         isEditing = false
         vaultID = nil
         vaultName = nil
@@ -830,6 +840,59 @@ public final class NativeNoteEditorStore: ObservableObject {
         parkedConflict = nil
         statusMessage = nil
         errorMessage = nil
+    }
+
+    public func cancelPendingAutosave() {
+        autosaveTask?.cancel()
+        autosaveTask = nil
+        isAutosavePending = false
+    }
+
+    /// Schedules an opt-in debounced autosave (`PA-459`) strictly when `isAutosaveEnabled`
+    /// is ON, the editor is unlocked/authenticated/dirty, and no `409` conflict is parked.
+    /// Never overwrites silently — any `409` conflict cancels autosave and parks `parkedConflict`.
+    public func scheduleAutosaveIfEnabled(
+        profile: ServerProfile?,
+        onSaved: (@MainActor (NativeNoteSavedSnapshot) -> Void)? = nil
+    ) {
+        autosaveTask?.cancel()
+        autosaveTask = nil
+        guard isAutosaveEnabled,
+              !isLocked,
+              isAuthenticated,
+              isEditing,
+              isDirty,
+              parkedConflict == nil,
+              !baseVersion.isEmpty,
+              let profile else {
+            isAutosavePending = false
+            return
+        }
+        let startGen = stateGeneration
+        let debounceNs = autosaveDebounceNanoseconds
+        isAutosavePending = true
+        autosaveTask = Task { @MainActor [weak self] in
+            if debounceNs > 0 {
+                try? await Task.sleep(nanoseconds: debounceNs)
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard !self.isLocked,
+                  self.isAuthenticated,
+                  self.stateGeneration == startGen,
+                  self.isAutosaveEnabled,
+                  self.isEditing,
+                  self.isDirty,
+                  self.parkedConflict == nil,
+                  !self.isSaving else {
+                self.isAutosavePending = false
+                return
+            }
+            self.isAutosavePending = false
+            let outcome = await self.save(profile: profile)
+            if case .saved(let snapshot) = outcome {
+                onSaved?(snapshot)
+            }
+        }
     }
 
     public func setLocked(_ locked: Bool) {
@@ -1031,6 +1094,7 @@ public final class NativeNoteEditorStore: ObservableObject {
         guard !isSaving else {
             return .failed("Save already in progress.")
         }
+        cancelPendingAutosave()
 
         return await performSave(
             profile: profile,
