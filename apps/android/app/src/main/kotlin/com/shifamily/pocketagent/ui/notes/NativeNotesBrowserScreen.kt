@@ -61,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -77,6 +78,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
 import com.shifamily.pocketagent.core.FastPathRouteBuilder
@@ -97,6 +101,7 @@ import com.shifamily.pocketagent.core.NativeNotesTreePathHelper
 import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeNotesUiState
 import com.shifamily.pocketagent.core.NativeNotesVaultTreeState
+import com.shifamily.pocketagent.core.NativeVaultTreeFilter
 import com.shifamily.pocketagent.core.NativeVaultTreeNode
 import com.shifamily.pocketagent.core.PdfAnnotatorOpenRequest
 import com.shifamily.pocketagent.core.PdfAnnotatorRequestValidator
@@ -184,6 +189,118 @@ fun NativeNotesBrowserScreen(
         mutableStateOf<String?>(null)
     }
     var pendingDiscardAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var createDialogState by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf<NotesCreateEntryDialogState?>(null)
+    }
+    var renameTarget by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf<NativeVaultTreeNode?>(null)
+    }
+    var deleteTarget by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf<NativeVaultTreeNode?>(null)
+    }
+    var showTrashSheet by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf(false)
+    }
+    var pendingUndoConflictCount by remember(profile.id, profile.urlString, vaultId, hostId, isLocked) {
+        mutableStateOf<Int?>(null)
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isForegrounded by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> isForegrounded = true
+                Lifecycle.Event.ON_STOP -> {
+                    isForegrounded = false
+                    notesStore.stopVaultEvents()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            notesStore.stopVaultEvents()
+        }
+    }
+
+    DisposableEffect(notesStore, editorStore, annotationsStore, treePreferences, profile.id, vaultId, hostId, isLocked) {
+        notesStore.isActiveNoteDirtyProvider = { vId, hId, path ->
+            val ed = editorStore?.currentState
+            ed != null && ed.matches(vId, hId, path) && ed.hasUnsavedChanges
+        }
+        notesStore.onCleanActiveNoteReloaded = { doc ->
+            editorStore?.syncCleanExternalUpdate(doc)
+        }
+        notesStore.onRemotePathRenamed = { vId, hId, fromPath, toPath ->
+            if (vId == vaultId && hId == hostId) {
+                expandedDirs = NativeNotesTreePathHelper.remapFolderPathsOnRename(expandedDirs, fromPath, toPath)
+                treePreferences?.remapPathsForRename(
+                    fromPath = fromPath,
+                    toPath = toPath,
+                    serverId = profile.id,
+                    hostId = hostId,
+                    vaultId = vaultId,
+                    isLocked = isLocked,
+                )
+                editorStore?.remapOpenPathAfterRename(fromPath, toPath, vId, hId)
+            }
+        }
+        notesStore.onRemotePathDeleted = { vId, hId, deletedPath ->
+            if (vId == vaultId && hId == hostId) {
+                expandedDirs = NativeNotesTreePathHelper.removeFolderPathsUnder(expandedDirs, deletedPath)
+                treePreferences?.removePathsUnderDeleted(
+                    deletedPath = deletedPath,
+                    serverId = profile.id,
+                    hostId = hostId,
+                    vaultId = vaultId,
+                    isLocked = isLocked,
+                )
+            }
+        }
+        notesStore.onRemoteAnnotationsChanged = { vId, hId, path ->
+            if (!isLocked && isOnline && vId == vaultId && hId == hostId) {
+                scope.launch {
+                    annotationsStore?.load(profile = profile, vaultId = vId, path = path, hostId = hId)
+                }
+            }
+        }
+        onDispose {
+            notesStore.isActiveNoteDirtyProvider = null
+            notesStore.onCleanActiveNoteReloaded = null
+            notesStore.onRemotePathRenamed = null
+            notesStore.onRemotePathDeleted = null
+            notesStore.onRemoteAnnotationsChanged = null
+        }
+    }
+
+    LaunchedEffect(
+        profile.id,
+        profile.urlString,
+        uiState.activeVault?.vaultId,
+        uiState.activeVault?.hostId,
+        uiState.activeVault?.isOfflineFallback,
+        isOnline,
+        isLocked,
+        isForegrounded,
+    ) {
+        val activeVault = uiState.activeVault
+        if (!isLocked &&
+            isOnline &&
+            isForegrounded &&
+            activeVault != null &&
+            !activeVault.isOfflineFallback &&
+            activeVault.vaultId == vaultId &&
+            activeVault.hostId == hostId
+        ) {
+            notesStore.startVaultEvents(profile = profile, isOnline = true, coroutineScope = scope)
+        } else {
+            notesStore.stopVaultEvents()
+        }
+    }
 
     fun expandAncestorsAndPersist(path: String) {
         val ancestors = NativeNotesTreePathHelper.ancestorFolders(path)
@@ -494,6 +611,53 @@ fun NativeNotesBrowserScreen(
         }
     }
 
+    fun reloadRemoteUpdate() {
+        scope.launch {
+            val latest = notesStore.reloadActiveNoteFromRemoteNotice(profile)
+            if (latest != null) {
+                editorStore?.applyRemoteReload(latest)
+                onHaptic(NativeHapticStyle.SUCCESS)
+            }
+        }
+    }
+
+    fun overwriteRemoteUpdate(serverVersion: String) {
+        val store = editorStore ?: return
+        scope.launch {
+            val outcome = store.overwriteRemoteUpdateWithMine(
+                profile = profile,
+                serverVersion = serverVersion,
+                explicitConfirmation = true,
+            )
+            if (outcome is NativeNoteSaveOutcome.Saved) {
+                val snap = outcome.snapshot
+                notesStore.dismissRemoteUpdateNotice()
+                notesStore.applyQuickEditorSave(
+                    vaultId = snap.vaultId,
+                    hostId = snap.hostId,
+                    path = snap.path,
+                    content = snap.content,
+                    version = snap.version,
+                    size = snap.size,
+                    mtimeMs = snap.mtimeMs,
+                    profile = profile,
+                )
+                onHaptic(NativeHapticStyle.SUCCESS)
+            }
+        }
+    }
+
+    suspend fun uploadNoteAttachment(picked: NotesPickedAttachment, notePath: String): String? {
+        val res = notesStore.uploadAttachment(
+            profile = profile,
+            fileName = picked.fileName,
+            mimeType = picked.mimeType,
+            bytes = picked.bytes,
+            notePath = notePath,
+        )
+        return res?.embedText
+    }
+
     fun submitQuickAppend() {
         val text = uiState.quickAppendDraft
         scope.launch {
@@ -596,6 +760,20 @@ fun NativeNotesBrowserScreen(
                 onDeleteAnnotation = annotationsStore?.let { s -> { id -> scope.launch { s.deleteAnnotation(id, profile) } } },
                 onRefreshAnnotations = annotationsStore?.let { s -> { scope.launch { s.load(profile, activeDoc.vaultId, activeDoc.path, activeDoc.hostId) } } },
                 onAskVaultAI = onAskVaultAI?.let { cb -> { prompt -> cb(activeDoc.vaultId, prompt, activeDoc.hostId) } },
+                remoteUpdateNotice = uiState.remoteUpdateNotice?.takeIf {
+                    it.vaultId == activeDoc.vaultId && it.hostId == activeDoc.hostId && it.path == activeDoc.path
+                },
+                isLoadingRemoteCompare = uiState.isLoadingRemoteCompare,
+                isUploadingAttachment = uiState.isUploadingAttachment,
+                onReloadRemoteUpdate = ::reloadRemoteUpdate,
+                onCompareRemoteUpdate = { scope.launch { notesStore.fetchServerContentForRemoteCompare(profile) } },
+                onOverwriteRemoteUpdate = ::overwriteRemoteUpdate,
+                onDismissRemoteUpdate = { notesStore.dismissRemoteUpdateNotice() },
+                onUploadAttachment = if (!activeDoc.isOfflineFallback && isOnline) {
+                    { picked -> uploadNoteAttachment(picked, activeDoc.path) }
+                } else {
+                    null
+                },
                 onHaptic = onHaptic,
             )
             return@BoxWithConstraints
@@ -660,6 +838,28 @@ fun NativeNotesBrowserScreen(
                         )
                     },
                     onSelectPath = ::openEntry,
+                    onSelectFilter = { notesStore.setTreeFilter(it) },
+                    onNewNote = { parent -> createDialogState = NotesCreateEntryDialogState(NotesCreateEntryKind.NOTE, parent) },
+                    onNewFolder = { parent -> createDialogState = NotesCreateEntryDialogState(NotesCreateEntryKind.FOLDER, parent) },
+                    onOpenTrash = { showTrashSheet = true },
+                    onTogglePin = { path -> scope.launch { notesStore.togglePin(profile, path) } },
+                    onToggleStar = { path -> scope.launch { notesStore.toggleStar(profile, path) } },
+                    onRenameNode = { node -> renameTarget = node },
+                    onDeleteNode = { node -> deleteTarget = node },
+                    onOpenEntryFullWeb = { path ->
+                        onOpenFullWebView(FastPathRouteBuilder.notesDocumentHash(vaultId, path, hostId))
+                    },
+                    onUndoLastChange = {
+                        scope.launch {
+                            val res = notesStore.undoLastChange(profile, confirmConflicts = false, treePreferences = treePreferences)
+                            if (res != null && !res.ok && res.skippedConflicts.isNotEmpty()) {
+                                pendingUndoConflictCount = res.skippedConflicts.size
+                            } else if (res?.ok == true) {
+                                onHaptic(NativeHapticStyle.SUCCESS)
+                            }
+                        }
+                    },
+                    onDismissUndoToast = { notesStore.dismissUndoToast() },
                     onQuickAppendDraftChange = { notesStore.updateQuickAppendDraft(it) },
                     onSubmitQuickAppend = ::submitQuickAppend,
                     onDismissBanners = { notesStore.dismissBanners() },
@@ -742,6 +942,20 @@ fun NativeNotesBrowserScreen(
                             onDeleteAnnotation = annotationsStore?.let { s -> { id -> scope.launch { s.deleteAnnotation(id, profile) } } },
                             onRefreshAnnotations = annotationsStore?.let { s -> { scope.launch { s.load(profile, activeDoc.vaultId, activeDoc.path, activeDoc.hostId) } } },
                             onAskVaultAI = onAskVaultAI?.let { cb -> { prompt -> cb(activeDoc.vaultId, prompt, activeDoc.hostId) } },
+                            remoteUpdateNotice = uiState.remoteUpdateNotice?.takeIf {
+                                it.vaultId == activeDoc.vaultId && it.hostId == activeDoc.hostId && it.path == activeDoc.path
+                            },
+                            isLoadingRemoteCompare = uiState.isLoadingRemoteCompare,
+                            isUploadingAttachment = uiState.isUploadingAttachment,
+                            onReloadRemoteUpdate = ::reloadRemoteUpdate,
+                            onCompareRemoteUpdate = { scope.launch { notesStore.fetchServerContentForRemoteCompare(profile) } },
+                            onOverwriteRemoteUpdate = ::overwriteRemoteUpdate,
+                            onDismissRemoteUpdate = { notesStore.dismissRemoteUpdateNotice() },
+                            onUploadAttachment = if (!activeDoc.isOfflineFallback && isOnline) {
+                                { picked -> uploadNoteAttachment(picked, activeDoc.path) }
+                            } else {
+                                null
+                            },
                             onHaptic = onHaptic,
                         )
                     } else {
@@ -785,6 +999,87 @@ fun NativeNotesBrowserScreen(
             },
         )
     }
+
+    NotesBrowserCrudDialogsHost(
+        isLocked = isLocked,
+        createDialogState = createDialogState,
+        renameTarget = renameTarget,
+        deleteTarget = deleteTarget,
+        showTrashSheet = showTrashSheet,
+        pendingUndoConflictCount = pendingUndoConflictCount,
+        trashEntries = uiState.trashEntries,
+        isLoadingTrash = uiState.isLoadingTrash,
+        isMutatingVault = uiState.isMutatingVault,
+        trashErrorMessage = uiState.trashErrorMessage,
+        onDismissCreate = { createDialogState = null },
+        onCreateEntry = { kind, rawName, parentFolder ->
+            if (kind == NotesCreateEntryKind.NOTE) {
+                val created = notesStore.createNote(
+                    profile = profile,
+                    rawPath = rawName,
+                    parentFolder = parentFolder,
+                    treePreferences = treePreferences,
+                    openAfterCreate = true,
+                )
+                if (created != null) {
+                    expandAncestorsAndPersist(created.path)
+                    onHaptic(NativeHapticStyle.SUCCESS)
+                }
+                created != null
+            } else {
+                val created = notesStore.createFolder(
+                    profile = profile,
+                    rawPath = rawName,
+                    parentFolder = parentFolder,
+                    treePreferences = treePreferences,
+                )
+                if (created != null) {
+                    val nextExpanded = expandedDirs + NativeNotesTreePathHelper.ancestorFolders(created) + created
+                    expandedDirs = nextExpanded
+                    onHaptic(NativeHapticStyle.SUCCESS)
+                }
+                created != null
+            }
+        },
+        onDismissRename = { renameTarget = null },
+        onPreviewRename = { fromPath, toPath -> notesStore.previewRename(profile, fromPath, toPath) },
+        onConfirmRename = { fromPath, toPath, updateLinks ->
+            val res = notesStore.executeRename(
+                profile = profile,
+                fromPath = fromPath,
+                toPath = toPath,
+                updateLinks = updateLinks,
+                treePreferences = treePreferences,
+            )
+            if (res != null) onHaptic(NativeHapticStyle.SUCCESS)
+            res != null
+        },
+        onDismissDelete = { deleteTarget = null },
+        onConfirmDelete = { node ->
+            val currentDoc = uiState.activeDocument
+            scope.launch {
+                val ok = notesStore.deleteEntry(
+                    profile = profile,
+                    path = node.path,
+                    baseVersion = if (!node.isDir && currentDoc?.path == node.path) currentDoc.version else null,
+                    treePreferences = treePreferences,
+                )
+                if (ok) onHaptic(NativeHapticStyle.SUCCESS)
+            }
+        },
+        onDismissTrash = { showTrashSheet = false },
+        onLoadTrash = { scope.launch { notesStore.loadTrash(profile) } },
+        onRestoreTrash = { entry, overwrite -> notesStore.restoreTrashEntry(profile, entry, overwrite) },
+        onPurgeTrashItem = { versionId -> scope.launch { notesStore.purgeTrashEntry(profile, versionId) } },
+        onEmptyTrash = { scope.launch { notesStore.emptyTrash(profile) } },
+        onDismissUndoConflict = { pendingUndoConflictCount = null },
+        onForceUndo = {
+            scope.launch {
+                val res = notesStore.undoLastChange(profile, confirmConflicts = true, treePreferences = treePreferences)
+                if (res?.ok == true) onHaptic(NativeHapticStyle.SUCCESS)
+            }
+        },
+    )
 }
 
 @Composable
@@ -810,14 +1105,26 @@ private fun NotesTreeSidebarPane(
     onSearchChange: (String) -> Unit,
     onToggleDir: (String) -> Unit,
     onSelectPath: (String) -> Unit,
+    onSelectFilter: (NativeVaultTreeFilter) -> Unit,
+    onNewNote: (parentFolder: String?) -> Unit,
+    onNewFolder: (parentFolder: String?) -> Unit,
+    onOpenTrash: () -> Unit,
+    onTogglePin: (String) -> Unit,
+    onToggleStar: (String) -> Unit,
+    onRenameNode: (NativeVaultTreeNode) -> Unit,
+    onDeleteNode: (NativeVaultTreeNode) -> Unit,
+    onOpenEntryFullWeb: (String) -> Unit,
+    onUndoLastChange: () -> Unit,
+    onDismissUndoToast: () -> Unit,
     onQuickAppendDraftChange: (String) -> Unit,
     onSubmitQuickAppend: () -> Unit,
     onDismissBanners: () -> Unit,
     onHaptic: (NativeHapticStyle) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val flattened = remember(uiState.treeNodes, expandedDirs) {
-        flattenTree(uiState.treeNodes, expandedDirs, depth = 0)
+    val visibleTreeNodes = uiState.filteredTreeNodes
+    val flattened = remember(visibleTreeNodes, expandedDirs) {
+        flattenTree(visibleTreeNodes, expandedDirs, depth = 0)
     }
 
     Column(
@@ -961,6 +1268,29 @@ private fun NotesTreeSidebarPane(
                 .testTag("notesBrowser.searchField"),
         )
 
+        NotesBrowserActionBar(
+            selectedFilter = uiState.treeFilter,
+            starredCount = uiState.starredCount,
+            pinnedCount = uiState.pinnedCount,
+            sseState = uiState.sseState,
+            isOffline = uiState.isOfflineMode,
+            isMutating = uiState.isMutatingVault,
+            onSelectFilter = onSelectFilter,
+            onNewNote = { onNewNote(null) },
+            onNewFolder = { onNewFolder(null) },
+            onOpenTrash = onOpenTrash,
+            onHaptic = onHaptic,
+        )
+
+        uiState.undoToast?.let { toast ->
+            NotesUndoToastBanner(
+                toast = toast,
+                isBusy = uiState.isMutatingVault,
+                onUndo = onUndoLastChange,
+                onDismiss = onDismissUndoToast,
+            )
+        }
+
         val treeError = uiState.errorMessage
         val treeStatus = uiState.statusBannerMessage
         if (treeError != null && uiState.activeDocument == null) {
@@ -1024,10 +1354,36 @@ private fun NotesTreeSidebarPane(
                 }
 
                 flattened.isEmpty() -> {
-                    EmptyVaultTreeColumn(
-                        isOffline = uiState.isOfflineMode,
-                        onOpenFullWeb = onOpenFullWeb,
-                    )
+                    if (uiState.treeFilter != NativeVaultTreeFilter.ALL) {
+                        Column(
+                            modifier = Modifier.fillMaxSize().padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = if (uiState.treeFilter == NativeVaultTreeFilter.STARRED) {
+                                    "No starred notes yet"
+                                } else {
+                                    "No pinned notes yet"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                color = PocketColors.Text,
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            OutlinedButton(
+                                onClick = { onSelectFilter(NativeVaultTreeFilter.ALL) },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.heightIn(min = 48.dp),
+                            ) {
+                                Text("Show All Notes", color = PocketColors.Accent)
+                            }
+                        }
+                    } else {
+                        EmptyVaultTreeColumn(
+                            isOffline = uiState.isOfflineMode,
+                            onOpenFullWeb = onOpenFullWeb,
+                        )
+                    }
                 }
 
                 else -> {
@@ -1040,6 +1396,7 @@ private fun NotesTreeSidebarPane(
                             TreeNodeRow(
                                 row = row,
                                 isSelected = !row.node.isDir && row.node.path == selectedPath,
+                                isOffline = uiState.isOfflineMode,
                                 onClick = {
                                     if (row.node.isDir) {
                                         onToggleDir(row.node.path)
@@ -1047,6 +1404,13 @@ private fun NotesTreeSidebarPane(
                                         onSelectPath(row.node.path)
                                     }
                                 },
+                                onNewNoteInFolder = { onNewNote(it) },
+                                onNewSubfolder = { onNewFolder(it) },
+                                onTogglePin = onTogglePin,
+                                onToggleStar = onToggleStar,
+                                onRename = onRenameNode,
+                                onDelete = onDeleteNode,
+                                onOpenFullWeb = onOpenEntryFullWeb,
                             )
                         }
                     }
@@ -1105,7 +1469,15 @@ private fun EmptyVaultTreeColumn(
 private fun TreeNodeRow(
     row: FlattenedTreeRow,
     isSelected: Boolean,
+    isOffline: Boolean,
     onClick: () -> Unit,
+    onNewNoteInFolder: (String) -> Unit,
+    onNewSubfolder: (String) -> Unit,
+    onTogglePin: (String) -> Unit,
+    onToggleStar: (String) -> Unit,
+    onRename: (NativeVaultTreeNode) -> Unit,
+    onDelete: (NativeVaultTreeNode) -> Unit,
+    onOpenFullWeb: (String) -> Unit,
 ) {
     val node = row.node
     val entry = node.entry
@@ -1131,9 +1503,9 @@ private fun TreeNodeRow(
             .clickable(onClick = onClick)
             .padding(
                 start = (8 + row.depth * 16).dp,
-                end = 8.dp,
-                top = 7.dp,
-                bottom = 7.dp,
+                end = 0.dp,
+                top = 4.dp,
+                bottom = 4.dp,
             )
             .testTag("notesBrowser.entry.${node.path}"),
         verticalAlignment = Alignment.CenterVertically,
@@ -1165,6 +1537,17 @@ private fun TreeNodeRow(
         if (entry?.starred == true) {
             Icon(Icons.Rounded.Star, contentDescription = "Starred", tint = PocketColors.Warn, modifier = Modifier.size(13.dp))
         }
+        NotesTreeRowOverflowMenu(
+            node = node,
+            isOffline = isOffline,
+            onNewNoteInFolder = onNewNoteInFolder,
+            onNewSubfolder = onNewSubfolder,
+            onTogglePin = onTogglePin,
+            onToggleStar = onToggleStar,
+            onRename = onRename,
+            onDelete = onDelete,
+            onOpenFullWeb = onOpenFullWeb,
+        )
     }
 }
 

@@ -1900,7 +1900,234 @@ interface NativeNotesService {
         query: String,
         hostId: String?,
     ): List<NativeNoteSearchResult>
+
+    // ---- PA-456: File/Folder CRUD, Pin/Star, Trash, Uploads & Vault SSE (Default impls preserve legacy test stubs) ----
+
+    suspend fun createNote(
+        profile: ServerProfile,
+        vaultId: String,
+        vaultName: String?,
+        path: String,
+        content: String,
+        hostId: String?,
+    ): NativeNoteDocument = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun createFolder(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        hostId: String?,
+    ): String = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun previewRename(
+        profile: ServerProfile,
+        vaultId: String,
+        fromPath: String,
+        toPath: String,
+        hostId: String?,
+    ): NativeRenamePreview = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun executeRename(
+        profile: ServerProfile,
+        vaultId: String,
+        fromPath: String,
+        toPath: String,
+        updateLinks: Boolean,
+        hostId: String?,
+    ): NativeRenameResult = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun undoVaultChange(
+        profile: ServerProfile,
+        vaultId: String,
+        changeId: String,
+        confirmConflicts: Boolean,
+        hostId: String?,
+    ): NativeUndoChangeResult = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun deleteEntry(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        baseVersion: String?,
+        hostId: String?,
+    ): String = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun listTrash(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+    ): List<NativeTrashEntry> = emptyList()
+
+    suspend fun restoreTrash(
+        profile: ServerProfile,
+        vaultId: String,
+        versionId: String,
+        path: String?,
+        overwrite: Boolean,
+        hostId: String?,
+    ): NativeTrashRestoreResult = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun purgeTrashItem(
+        profile: ServerProfile,
+        vaultId: String,
+        versionId: String,
+        hostId: String?,
+    ): NativeTrashPurgeResult = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun emptyTrash(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+    ): NativeTrashPurgeResult = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun setNotePin(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        pinned: Boolean,
+        hostId: String?,
+    ): Boolean = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun setNoteStar(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        starred: Boolean,
+        hostId: String?,
+    ): Boolean = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun uploadAttachment(
+        profile: ServerProfile,
+        vaultId: String,
+        fileName: String,
+        mimeType: String?,
+        notePath: String?,
+        bytes: ByteArray,
+        hostId: String?,
+    ): NativeNoteAttachmentUploadResult = throw NativeNotesError.ServerError(501, "Not implemented.")
+
+    suspend fun subscribeVaultEvents(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+        onEvent: (NativeVaultEvent) -> Unit,
+    ) {
+        delay(60_000L)
+    }
 }
+
+@Serializable
+private data class NativeMkdirResponseDto(val ok: Boolean = false, val path: String = "")
+
+@Serializable
+private data class NativeRenameLinkSampleDto(
+    val line: Int = 0,
+    val before: String = "",
+    val after: String = "",
+)
+
+@Serializable
+private data class NativeRenameAffectedNoteDto(
+    val path: String = "",
+    val linkCount: Int = 0,
+    val samples: List<NativeRenameLinkSampleDto>? = null,
+)
+
+@Serializable
+private data class NativeRenamePreviewResponseDto(
+    val fromPath: String = "",
+    val toPath: String = "",
+    val isDir: Boolean = false,
+    val movedFileCount: Int = 0,
+    val affectedNoteCount: Int = 0,
+    val totalLinkUpdates: Int = 0,
+    val linkStyle: String? = null,
+    val affectedNotes: List<NativeRenameAffectedNoteDto>? = null,
+)
+
+@Serializable
+private data class NativeRenameExecuteResponseDto(
+    val ok: Boolean = false,
+    val changeId: String = "",
+    val fromPath: String = "",
+    val toPath: String = "",
+    val isDir: Boolean = false,
+    val movedFileCount: Int = 0,
+    val updatedNotePaths: List<String>? = null,
+    val totalLinkUpdates: Int? = null,
+    val linkStyle: String? = null,
+    val commitSha: String? = null,
+)
+
+@Serializable
+private data class NativeUndoConflictDto(
+    val relPath: String = "",
+    val currentActor: String? = null,
+    val changedAt: Long? = null,
+    val reason: String? = null,
+)
+
+@Serializable
+private data class NativeUndoChangeResponseDto(
+    val ok: Boolean = false,
+    val changeId: String = "",
+    val restoredPaths: List<String>? = null,
+    val skippedConflicts: List<NativeUndoConflictDto>? = null,
+    val commitSha: String? = null,
+)
+
+@Serializable
+private data class NativeDeleteFileResponseDto(val ok: Boolean = false, val path: String = "")
+
+@Serializable
+private data class NativeTrashEntryDto(
+    val relPath: String = "",
+    val name: String? = null,
+    val size: Int? = null,
+    val deletedAt: Long? = null,
+    val actor: String? = null,
+    val chatId: String? = null,
+    val chatTitle: String? = null,
+    val versionId: String = "",
+    val sha256: String? = null,
+    val summary: String? = null,
+)
+
+@Serializable
+private data class NativeTrashListResponseDto(val entries: List<NativeTrashEntryDto> = emptyList())
+
+@Serializable
+private data class NativeTrashRestoreVersionDto(val id: String? = null)
+
+@Serializable
+private data class NativeTrashRestoreResponseDto(
+    val ok: Boolean = false,
+    val relPath: String = "",
+    val version: NativeTrashRestoreVersionDto? = null,
+)
+
+@Serializable
+private data class NativeTrashPurgeResponseDto(
+    val ok: Boolean = false,
+    val deletedFiles: Int? = null,
+    val deletedVersions: Int? = null,
+    val freedBlobs: Int? = null,
+)
+
+@Serializable
+private data class NativeSetPinResponseDto(val ok: Boolean = false, val path: String = "", val pinned: Boolean = false)
+
+@Serializable
+private data class NativeSetStarResponseDto(val ok: Boolean = false, val path: String = "", val starred: Boolean = false)
+
+@Serializable
+private data class NativeAttachmentUploadResponseDto(
+    val path: String = "",
+    val name: String = "",
+    val size: Int? = null,
+    val mtimeMs: Double? = null,
+    val embedText: String? = null,
+)
 
 @Serializable
 private data class NativeVaultInfoDto(
@@ -2009,6 +2236,7 @@ private data class NativeApiErrorEnvelopeDto(
 class NativeNotesClient(
     private val transport: HttpTransport,
     private val cookieHeaderProvider: (Origin) -> String?,
+    private val sseTransport: HeadlessHttpTransport? = null,
 ) : NativeNotesService {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -2297,6 +2525,465 @@ class NativeNotesClient(
         }
     }
 
+    override suspend fun createNote(
+        profile: ServerProfile,
+        vaultId: String,
+        vaultName: String?,
+        path: String,
+        content: String,
+        hostId: String?,
+    ): NativeNoteDocument {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path)
+            ?: throw NativeNotesError.ForbiddenPath(path)
+        if (!NativeNotesPathPolicy.isMarkdownPath(cleanPath)) {
+            throw NativeNotesError.ForbiddenPath(path)
+        }
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.createNoteRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            path = cleanPath,
+            content = content,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ForbiddenPath(path)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeNoteDocumentDto>(resp.body, "Could not decode created note.")
+        return NativeNoteDocument.fromRaw(
+            vaultId = vaultId,
+            vaultName = vaultName,
+            hostId = hostId,
+            path = dto.path,
+            name = dto.name.ifEmpty { NativeNotesPathPolicy.baseName(dto.path) },
+            content = dto.content,
+            version = dto.version,
+            size = dto.size ?: dto.content.toByteArray(Charsets.UTF_8).size,
+            mtimeMs = dto.mtimeMs ?: System.currentTimeMillis().toDouble(),
+            lastActor = dto.lastActor,
+            lastUpdatedAt = dto.lastUpdatedAt,
+            isOfflineFallback = false,
+            truncated = false,
+        )
+    }
+
+    override suspend fun createFolder(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        hostId: String?,
+    ): String {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path)
+            ?: throw NativeNotesError.ForbiddenPath(path)
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.createFolderRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            path = cleanPath,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ForbiddenPath(path)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeMkdirResponseDto>(resp.body, "Could not decode create-folder response.")
+        if (!dto.ok) throw NativeNotesError.DecodingError("Folder creation did not report ok.")
+        return dto.path.ifEmpty { cleanPath }
+    }
+
+    override suspend fun previewRename(
+        profile: ServerProfile,
+        vaultId: String,
+        fromPath: String,
+        toPath: String,
+        hostId: String?,
+    ): NativeRenamePreview {
+        val cleanFrom = NativeNotesPathPolicy.normalizeSafeVaultPath(fromPath)
+            ?: throw NativeNotesError.ForbiddenPath(fromPath)
+        val cleanTo = NativeNotesPathPolicy.normalizeSafeVaultPath(toPath)
+            ?: throw NativeNotesError.ForbiddenPath(toPath)
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.previewRenameRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            fromPath = cleanFrom,
+            toPath = cleanTo,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ForbiddenPath(toPath)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeRenamePreviewResponseDto>(resp.body, "Could not decode rename preview.")
+        return NativeRenamePreview(
+            fromPath = dto.fromPath,
+            toPath = dto.toPath,
+            isDir = dto.isDir,
+            movedFileCount = maxOf(0, dto.movedFileCount),
+            affectedNoteCount = maxOf(0, dto.affectedNoteCount),
+            totalLinkUpdates = maxOf(0, dto.totalLinkUpdates),
+            linkStyle = dto.linkStyle ?: "wikilink",
+            affectedNotes = dto.affectedNotes.orEmpty().map { note ->
+                NativeRenameAffectedNote(
+                    path = note.path,
+                    linkCount = maxOf(0, note.linkCount),
+                    samples = note.samples.orEmpty().map {
+                        NativeRenameLinkSample(it.line, it.before, it.after)
+                    },
+                )
+            },
+        )
+    }
+
+    override suspend fun executeRename(
+        profile: ServerProfile,
+        vaultId: String,
+        fromPath: String,
+        toPath: String,
+        updateLinks: Boolean,
+        hostId: String?,
+    ): NativeRenameResult {
+        val cleanFrom = NativeNotesPathPolicy.normalizeSafeVaultPath(fromPath)
+            ?: throw NativeNotesError.ForbiddenPath(fromPath)
+        val cleanTo = NativeNotesPathPolicy.normalizeSafeVaultPath(toPath)
+            ?: throw NativeNotesError.ForbiddenPath(toPath)
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.executeRenameRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            fromPath = cleanFrom,
+            toPath = cleanTo,
+            updateLinks = updateLinks,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ForbiddenPath(toPath)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeRenameExecuteResponseDto>(resp.body, "Could not decode rename result.")
+        if (!dto.ok) throw NativeNotesError.DecodingError("Rename did not report ok.")
+        return NativeRenameResult(
+            changeId = dto.changeId,
+            fromPath = dto.fromPath,
+            toPath = dto.toPath,
+            isDir = dto.isDir,
+            movedFileCount = maxOf(0, dto.movedFileCount),
+            updatedNotePaths = dto.updatedNotePaths.orEmpty(),
+            totalLinkUpdates = maxOf(0, dto.totalLinkUpdates ?: 0),
+            linkStyle = dto.linkStyle ?: "wikilink",
+            commitSha = dto.commitSha,
+        )
+    }
+
+    override suspend fun undoVaultChange(
+        profile: ServerProfile,
+        vaultId: String,
+        changeId: String,
+        confirmConflicts: Boolean,
+        hostId: String?,
+    ): NativeUndoChangeResult {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.undoVaultChangeRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            changeId = changeId,
+            confirmConflicts = confirmConflicts,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeUndoChangeResponseDto>(resp.body, "Could not decode undo result.")
+        return NativeUndoChangeResult(
+            ok = dto.ok,
+            changeId = dto.changeId.ifEmpty { changeId },
+            restoredPaths = dto.restoredPaths.orEmpty(),
+            skippedConflicts = dto.skippedConflicts.orEmpty().map {
+                NativeUndoConflict(
+                    relPath = it.relPath,
+                    currentActor = it.currentActor ?: "another client",
+                    changedAt = it.changedAt ?: 0L,
+                    reason = it.reason ?: "Modified after rename.",
+                )
+            },
+            commitSha = dto.commitSha,
+        )
+    }
+
+    override suspend fun deleteEntry(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        baseVersion: String?,
+        hostId: String?,
+    ): String {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path)
+            ?: throw NativeNotesError.ForbiddenPath(path)
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.deleteFileRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            path = cleanPath,
+            baseVersion = baseVersion,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ForbiddenPath(path)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeDeleteFileResponseDto>(resp.body, "Could not decode delete response.")
+        if (!dto.ok) throw NativeNotesError.DecodingError("Delete did not report ok.")
+        return dto.path.ifEmpty { cleanPath }
+    }
+
+    override suspend fun listTrash(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+    ): List<NativeTrashEntry> {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.listTrashRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeTrashListResponseDto>(resp.body, "Could not decode trash list.")
+        return dto.entries.mapNotNull { item ->
+            val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(item.relPath) ?: return@mapNotNull null
+            NativeTrashEntry(
+                versionId = item.versionId,
+                relPath = cleanPath,
+                name = item.name?.takeIf { it.isNotBlank() } ?: NativeNotesPathPolicy.baseName(cleanPath),
+                size = maxOf(0, item.size ?: 0),
+                deletedAt = item.deletedAt ?: 0L,
+                actor = item.actor ?: "user",
+                chatId = item.chatId,
+                chatTitle = item.chatTitle,
+                sha256 = item.sha256.orEmpty(),
+                summary = item.summary.orEmpty(),
+            )
+        }
+    }
+
+    override suspend fun restoreTrash(
+        profile: ServerProfile,
+        vaultId: String,
+        versionId: String,
+        path: String?,
+        overwrite: Boolean,
+        hostId: String?,
+    ): NativeTrashRestoreResult {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.restoreTrashRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            versionId = versionId,
+            path = path,
+            overwrite = overwrite,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeTrashRestoreResponseDto>(resp.body, "Could not decode trash restore response.")
+        if (!dto.ok) throw NativeNotesError.DecodingError("Trash restore did not report ok.")
+        return NativeTrashRestoreResult(
+            ok = dto.ok,
+            relPath = dto.relPath,
+            versionId = dto.version?.id,
+        )
+    }
+
+    override suspend fun purgeTrashItem(
+        profile: ServerProfile,
+        vaultId: String,
+        versionId: String,
+        hostId: String?,
+    ): NativeTrashPurgeResult {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.purgeTrashItemRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            versionId = versionId,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeTrashPurgeResponseDto>(resp.body, "Could not decode trash purge response.")
+        if (!dto.ok) throw NativeNotesError.DecodingError("Trash purge did not report ok.")
+        return NativeTrashPurgeResult(
+            ok = dto.ok,
+            deletedFiles = dto.deletedFiles ?: 0,
+            deletedVersions = dto.deletedVersions ?: 0,
+            freedBlobs = dto.freedBlobs ?: 0,
+        )
+    }
+
+    override suspend fun emptyTrash(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+    ): NativeTrashPurgeResult {
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.emptyTrashRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeTrashPurgeResponseDto>(resp.body, "Could not decode empty-trash response.")
+        if (!dto.ok) throw NativeNotesError.DecodingError("Empty trash did not report ok.")
+        return NativeTrashPurgeResult(
+            ok = dto.ok,
+            deletedFiles = dto.deletedFiles ?: 0,
+            deletedVersions = dto.deletedVersions ?: 0,
+            freedBlobs = dto.freedBlobs ?: 0,
+        )
+    }
+
+    override suspend fun setNotePin(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        pinned: Boolean,
+        hostId: String?,
+    ): Boolean {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path)
+            ?: throw NativeNotesError.ForbiddenPath(path)
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.setNotePinRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            path = cleanPath,
+            pinned = pinned,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ForbiddenPath(path)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeSetPinResponseDto>(resp.body, "Could not decode pin response.")
+        if (!dto.ok) throw NativeNotesError.DecodingError("Pin request did not report ok.")
+        return dto.pinned
+    }
+
+    override suspend fun setNoteStar(
+        profile: ServerProfile,
+        vaultId: String,
+        path: String,
+        starred: Boolean,
+        hostId: String?,
+    ): Boolean {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path)
+            ?: throw NativeNotesError.ForbiddenPath(path)
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.setNoteStarRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            path = cleanPath,
+            starred = starred,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ForbiddenPath(path)
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeSetStarResponseDto>(resp.body, "Could not decode star response.")
+        if (!dto.ok) throw NativeNotesError.DecodingError("Star request did not report ok.")
+        return dto.starred
+    }
+
+    override suspend fun uploadAttachment(
+        profile: ServerProfile,
+        vaultId: String,
+        fileName: String,
+        mimeType: String?,
+        notePath: String?,
+        bytes: ByteArray,
+        hostId: String?,
+    ): NativeNoteAttachmentUploadResult {
+        if (bytes.isEmpty()) {
+            throw NativeNotesError.ServerError(400, "Selected file is empty.")
+        }
+        if (bytes.size > NativeNotesAttachmentLimits.MAX_ATTACHMENT_UPLOAD_BYTES) {
+            throw NativeNotesError.ServerError(413, "Attachment exceeds the 20 MB upload limit.")
+        }
+        if (!notePath.isNullOrBlank() && NativeNotesPathPolicy.normalizeSafeVaultPath(notePath) == null) {
+            throw NativeNotesError.ForbiddenPath(notePath)
+        }
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.uploadAttachmentRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            fileName = fileName,
+            mimeType = mimeType,
+            notePath = notePath,
+            bytes = bytes,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.ServerError(400, "Invalid attachment upload request.")
+        val resp = perform(req, guard)
+        checkStatus(resp)
+        val dto = decodeOrThrow<NativeAttachmentUploadResponseDto>(resp.body, "Could not decode attachment upload response.")
+        return NativeNoteAttachmentUploadResult(
+            path = dto.path,
+            name = dto.name,
+            size = dto.size ?: bytes.size,
+            mtimeMs = dto.mtimeMs ?: System.currentTimeMillis().toDouble(),
+            embedText = dto.embedText ?: "![[${dto.name}]]",
+        )
+    }
+
+    override suspend fun subscribeVaultEvents(
+        profile: ServerProfile,
+        vaultId: String,
+        hostId: String?,
+        onEvent: (NativeVaultEvent) -> Unit,
+    ) {
+        val streamClient = sseTransport ?: throw NativeNotesError.Offline("Streaming SSE transport unavailable.")
+        val (guard, cookie) = authContext(profile)
+        val req = NativeNotesLifecycleRequestBuilder.vaultEventsRequest(
+            baseUrlString = profile.urlString,
+            hostId = hostId,
+            vaultId = vaultId,
+            cookieHeader = cookie,
+        ) ?: throw NativeNotesError.NotConfigured
+        val parser = NativeVaultSSEParser()
+        val parserLock = Any()
+        val statusCode = try {
+            streamClient.streamSse(
+                request = req,
+                originGuard = guard,
+                maxBytes = 16 * 1024 * 1024,
+                onLine = { line ->
+                    val ev = synchronized(parserLock) { parser.feedLine(line) }
+                    if (ev != null) onEvent(ev)
+                    true
+                },
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: HeadlessClientError) {
+            when (err) {
+                HeadlessClientError.SignedOut -> throw NativeNotesError.Unauthorized
+                HeadlessClientError.CrossOriginRedirectRefused -> throw NativeNotesError.CrossOriginRedirectRefused
+                is HeadlessClientError.ServerError -> throw NativeNotesError.ServerError(err.statusCode, err.detail)
+                else -> throw NativeNotesError.Offline(err.userMessage)
+            }
+        } catch (_: SameOriginRedirectException) {
+            throw NativeNotesError.CrossOriginRedirectRefused
+        } catch (err: Exception) {
+            throw NativeNotesError.Offline(err.message ?: "SSE connection interrupted.")
+        }
+        val trailing = synchronized(parserLock) { parser.flush() }
+        if (trailing != null) onEvent(trailing)
+        if (statusCode == 401 || statusCode == 403) throw NativeNotesError.Unauthorized
+        if (statusCode == 404) throw NativeNotesError.ServerError(404, "Vault not found.")
+        if (statusCode !in 200..299) {
+            throw NativeNotesError.ServerError(statusCode, "SSE stream closed (HTTP $statusCode).")
+        }
+    }
+
     private fun authContext(profile: ServerProfile): Pair<OriginGuard, String> {
         val origin = profile.origin ?: throw NativeNotesError.NotConfigured
         val guard = OriginGuard.fromUrlString(profile.urlString) ?: throw NativeNotesError.NotConfigured
@@ -2388,7 +3075,26 @@ data class NativeNotesUiState(
      * reopen the note in `NativeNotesBrowserScreen`. Reset to `0` on lock/logout/clear.
      */
     val openNoteRequestNonce: Long = 0L,
+    // PA-456: File/Folder CRUD, Pin/Star Filter, Trash, Uploads & Vault SSE (all strictly memory-only)
+    val treeFilter: NativeVaultTreeFilter = NativeVaultTreeFilter.ALL,
+    val isMutatingVault: Boolean = false,
+    val undoToast: NativeVaultUndoToast? = null,
+    val trashEntries: List<NativeTrashEntry> = emptyList(),
+    val isLoadingTrash: Boolean = false,
+    val trashErrorMessage: String? = null,
+    val isUploadingAttachment: Boolean = false,
+    val sseState: NativeVaultSSEState = NativeVaultSSEState.Disconnected,
+    val remoteUpdateNotice: NativeRemoteNoteUpdateNotice? = null,
+    val isLoadingRemoteCompare: Boolean = false,
 ) {
+    val starredCount: Int
+        get() = if (isLocked) 0 else entries.count { !it.isDir && it.starred }
+
+    val pinnedCount: Int
+        get() = if (isLocked) 0 else entries.count { !it.isDir && it.pinned }
+
+    val filteredTreeNodes: List<NativeVaultTreeNode>
+        get() = if (isLocked) emptyList() else NativeVaultTreeBuilder.filteredNodes(entries, treeNodes, treeFilter)
     /** Instant local filtering over vault tree entries + aliases (zero network wait). */
     val localFilteredResults: List<NativeNoteSearchResult>
         get() {
@@ -2476,11 +3182,30 @@ class NativeNotesBrowserStore(
     @Volatile
     var onUnauthorized: (() -> Unit)? = null
 
+    @Volatile
+    var isActiveNoteDirtyProvider: ((vaultId: String, hostId: String?, path: String) -> Boolean)? = null
+
+    @Volatile
+    var onCleanActiveNoteReloaded: ((NativeNoteDocument) -> Unit)? = null
+
+    @Volatile
+    var onRemotePathRenamed: ((vaultId: String, hostId: String?, fromPath: String, toPath: String) -> Unit)? = null
+
+    @Volatile
+    var onRemotePathDeleted: ((vaultId: String, hostId: String?, deletedPath: String) -> Unit)? = null
+
+    @Volatile
+    var onRemoteAnnotationsChanged: ((vaultId: String, hostId: String?, path: String) -> Unit)? = null
+
     private var stateGeneration: Long = 0L
     private var noteLoadToken: Long = 0L
     private var searchJob: Job? = null
+    private var sseGeneration: Long = 0L
+    private var sseJob: Job? = null
+    private var sseTreeRefreshJob: Job? = null
 
     fun clearAll() = synchronized(lock) {
+        stopVaultEventsLocked()
         stateGeneration += 1
         noteLoadToken += 1
         searchJob?.cancel()
@@ -2494,6 +3219,7 @@ class NativeNotesBrowserStore(
 
     fun setLocked(locked: Boolean) = synchronized(lock) {
         if (locked) {
+            stopVaultEventsLocked()
             stateGeneration += 1
             noteLoadToken += 1
             searchJob?.cancel()
@@ -2509,6 +3235,7 @@ class NativeNotesBrowserStore(
 
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
         if (!authenticated) {
+            stopVaultEventsLocked()
             stateGeneration += 1
             noteLoadToken += 1
             searchJob?.cancel()
@@ -2634,6 +3361,9 @@ class NativeNotesBrowserStore(
                 return
             }
             val sameVault = cur.activeVault?.vaultId == vaultId && cur.activeVault.hostId == hostId
+            if (!sameVault) {
+                stopVaultEventsLocked()
+            }
             _state.value = cur.copy(
                 activeVault = NativeNoteVault(
                     vaultId = vaultId,
@@ -2648,6 +3378,11 @@ class NativeNotesBrowserStore(
                 navigationBackstack = emptyList(),
                 searchQuery = if (sameVault) cur.searchQuery else "",
                 onlineSearchResults = if (sameVault) cur.onlineSearchResults else emptyList(),
+                treeFilter = if (sameVault) cur.treeFilter else NativeVaultTreeFilter.ALL,
+                undoToast = if (sameVault) cur.undoToast else null,
+                trashEntries = if (sameVault) cur.trashEntries else emptyList(),
+                trashErrorMessage = if (sameVault) cur.trashErrorMessage else null,
+                remoteUpdateNotice = if (sameVault) cur.remoteUpdateNotice else null,
                 isLoadingTree = true,
                 errorMessage = null,
                 conflictBannerMessage = null,
@@ -3311,7 +4046,1403 @@ class NativeNotesBrowserStore(
         }
     }
 
+    // ---- PA-456: File/Folder CRUD, Pin/Star, Trash, Attachment Upload & Vault SSE Live Reload ----
+
+    fun setTreeFilter(filter: NativeVaultTreeFilter) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked) return@synchronized
+        _state.value = cur.copy(treeFilter = filter)
+    }
+
+    fun dismissUndoToast() = synchronized(lock) {
+        _state.value = _state.value.copy(undoToast = null)
+    }
+
+    fun dismissRemoteUpdateNotice() = synchronized(lock) {
+        _state.value = _state.value.copy(remoteUpdateNotice = null)
+    }
+
+    suspend fun createNote(
+        profile: ServerProfile?,
+        rawPath: String,
+        parentFolder: String? = null,
+        content: String = "",
+        treePreferences: NativeNotesTreePreferences? = null,
+        openAfterCreate: Boolean = true,
+    ): NativeNoteDocument? {
+        val cleanPath = NativeNotesPathPolicy.normalizeNewNotePath(rawPath, parentFolder) ?: run {
+            synchronized(lock) {
+                if (!_state.value.isLocked) {
+                    _state.value = _state.value.copy(errorMessage = NativeNotesError.ForbiddenPath(rawPath).userMessage)
+                }
+            }
+            return null
+        }
+        val (resolvedProfile, vault, startGen) = beginMutation(profile) ?: return null
+        return try {
+            val doc = service.createNote(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                vaultName = vault.name,
+                path = cleanPath,
+                content = content,
+                hostId = vault.hostId,
+            )
+            refreshTreeSilently(resolvedProfile)
+            val stillValid = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return null
+                _state.value = cur.copy(
+                    activeDocument = if (openAfterCreate) doc else cur.activeDocument,
+                    remoteUpdateNotice = if (openAfterCreate) null else cur.remoteUpdateNotice,
+                    isOfflineMode = false,
+                    statusBannerMessage = "Created ${doc.name}.",
+                )
+                true
+            }
+            if (stillValid && openAfterCreate) {
+                persistToOptInCacheIfEnabled(doc, resolvedProfile)
+                treePreferences?.setLastOpenedNotePath(
+                    notePath = doc.path,
+                    serverId = resolvedProfile.id,
+                    hostId = vault.hostId,
+                    vaultId = vault.vaultId,
+                    isLocked = _state.value.isLocked,
+                )
+            }
+            doc
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            handleMutationError(err, startGen)
+            null
+        } catch (err: Exception) {
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            null
+        } finally {
+            endMutation()
+        }
+    }
+
+    suspend fun createFolder(
+        profile: ServerProfile?,
+        rawPath: String,
+        parentFolder: String? = null,
+        treePreferences: NativeNotesTreePreferences? = null,
+    ): String? {
+        val cleanPath = NativeNotesPathPolicy.normalizeNewFolderPath(rawPath, parentFolder) ?: run {
+            synchronized(lock) {
+                if (!_state.value.isLocked) {
+                    _state.value = _state.value.copy(errorMessage = NativeNotesError.ForbiddenPath(rawPath).userMessage)
+                }
+            }
+            return null
+        }
+        val (resolvedProfile, vault, startGen) = beginMutation(profile) ?: return null
+        return try {
+            val createdPath = service.createFolder(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                path = cleanPath,
+                hostId = vault.hostId,
+            )
+            if (treePreferences != null && !_state.value.isLocked) {
+                val existing = treePreferences.load(
+                    serverId = resolvedProfile.id,
+                    hostId = vault.hostId,
+                    vaultId = vault.vaultId,
+                    isLocked = _state.value.isLocked,
+                ).expandedFolderPaths
+                treePreferences.setExpandedFolderPaths(
+                    paths = existing + NativeNotesTreePathHelper.ancestorFolders(createdPath) + createdPath,
+                    serverId = resolvedProfile.id,
+                    hostId = vault.hostId,
+                    vaultId = vault.vaultId,
+                    isLocked = _state.value.isLocked,
+                )
+            }
+            refreshTreeSilently(resolvedProfile)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return null
+                _state.value = cur.copy(statusBannerMessage = "Created folder $createdPath.")
+            }
+            createdPath
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            handleMutationError(err, startGen)
+            null
+        } catch (err: Exception) {
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            null
+        } finally {
+            endMutation()
+        }
+    }
+
+    suspend fun previewRename(
+        profile: ServerProfile?,
+        fromPath: String,
+        toPath: String,
+    ): NativeRenamePreview? {
+        val cleanFrom = NativeNotesPathPolicy.normalizeSafeVaultPath(fromPath)
+        val cleanTo = NativeNotesPathPolicy.normalizeSafeVaultPath(toPath)
+        if (cleanFrom == null || cleanTo == null || cleanFrom == cleanTo) {
+            synchronized(lock) {
+                if (!_state.value.isLocked) {
+                    _state.value = _state.value.copy(errorMessage = NativeNotesError.ForbiddenPath(toPath).userMessage)
+                }
+            }
+            return null
+        }
+        val (resolvedProfile, vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.activeVault == null
+            ) {
+                return null
+            }
+            _state.value = cur.copy(errorMessage = null)
+            Triple(profile, cur.activeVault, stateGeneration)
+        }
+        return try {
+            val preview = service.previewRename(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                fromPath = cleanFrom,
+                toPath = cleanTo,
+                hostId = vault.hostId,
+            )
+            synchronized(lock) {
+                if (_state.value.isLocked || stateGeneration != startGen) return null
+            }
+            preview
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            handleMutationError(err, startGen)
+            null
+        } catch (err: Exception) {
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            null
+        }
+    }
+
+    suspend fun executeRename(
+        profile: ServerProfile?,
+        fromPath: String,
+        toPath: String,
+        updateLinks: Boolean = true,
+        treePreferences: NativeNotesTreePreferences? = null,
+    ): NativeRenameResult? {
+        val cleanFrom = NativeNotesPathPolicy.normalizeSafeVaultPath(fromPath)
+        val cleanTo = NativeNotesPathPolicy.normalizeSafeVaultPath(toPath)
+        if (cleanFrom == null || cleanTo == null || cleanFrom == cleanTo) {
+            synchronized(lock) {
+                if (!_state.value.isLocked) {
+                    _state.value = _state.value.copy(errorMessage = NativeNotesError.ForbiddenPath(toPath).userMessage)
+                }
+            }
+            return null
+        }
+        val (resolvedProfile, vault, startGen) = beginMutation(profile) ?: return null
+        return try {
+            val result = service.executeRename(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                fromPath = cleanFrom,
+                toPath = cleanTo,
+                updateLinks = updateLinks,
+                hostId = vault.hostId,
+            )
+            treePreferences?.remapPathsForRename(
+                fromPath = result.fromPath,
+                toPath = result.toPath,
+                serverId = resolvedProfile.id,
+                hostId = vault.hostId,
+                vaultId = vault.vaultId,
+                isLocked = _state.value.isLocked,
+            )
+            var activePathToReload: String? = null
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return null
+                remapInMemoryPathsLocked(result.fromPath, result.toPath)
+                val updatedActive = _state.value.activeDocument
+                if (updatedActive != null &&
+                    NativeNotesTreePathHelper.isPathEqualOrDescendant(updatedActive.path, result.toPath)
+                ) {
+                    activePathToReload = updatedActive.path
+                }
+            }
+            onRemotePathRenamed?.invoke(vault.vaultId, vault.hostId, result.fromPath, result.toPath)
+            refreshTreeSilently(resolvedProfile)
+            activePathToReload?.let { reloadActiveNotePreservingScroll(resolvedProfile, it) }
+
+            val linkSuffix = if (result.totalLinkUpdates > 0) {
+                " (${result.totalLinkUpdates} link${if (result.totalLinkUpdates == 1) "" else "s"} updated)"
+            } else {
+                ""
+            }
+            val summary = "Moved to ${result.toPath}$linkSuffix"
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return null
+                _state.value = cur.copy(
+                    undoToast = NativeVaultUndoToast(
+                        changeId = result.changeId,
+                        vaultId = vault.vaultId,
+                        hostId = vault.hostId,
+                        fromPath = result.fromPath,
+                        toPath = result.toPath,
+                        isDir = result.isDir,
+                        movedFileCount = result.movedFileCount,
+                        totalLinkUpdates = result.totalLinkUpdates,
+                        summary = summary,
+                    ),
+                    statusBannerMessage = summary,
+                )
+            }
+            result
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            handleMutationError(err, startGen)
+            null
+        } catch (err: Exception) {
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            null
+        } finally {
+            endMutation()
+        }
+    }
+
+    suspend fun undoLastChange(
+        profile: ServerProfile?,
+        confirmConflicts: Boolean = false,
+        treePreferences: NativeNotesTreePreferences? = null,
+    ): NativeUndoChangeResult? {
+        val toast = synchronized(lock) {
+            val cur = _state.value
+            val t = cur.undoToast ?: return null
+            if (cur.activeVault?.vaultId != t.vaultId || cur.activeVault.hostId != t.hostId) return null
+            t
+        }
+        val (resolvedProfile, vault, startGen) = beginMutation(profile) ?: return null
+        return try {
+            val result = service.undoVaultChange(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                changeId = toast.changeId,
+                confirmConflicts = confirmConflicts,
+                hostId = vault.hostId,
+            )
+            if (result.ok) {
+                treePreferences?.remapPathsForRename(
+                    fromPath = toast.toPath,
+                    toPath = toast.fromPath,
+                    serverId = resolvedProfile.id,
+                    hostId = vault.hostId,
+                    vaultId = vault.vaultId,
+                    isLocked = _state.value.isLocked,
+                )
+                var activePathToReload: String? = null
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != startGen) return null
+                    remapInMemoryPathsLocked(toast.toPath, toast.fromPath)
+                    _state.value = _state.value.copy(
+                        undoToast = null,
+                        statusBannerMessage = "Undid rename — restored ${toast.fromPath}.",
+                    )
+                    activePathToReload = _state.value.activeDocument?.path
+                }
+                onRemotePathRenamed?.invoke(vault.vaultId, vault.hostId, toast.toPath, toast.fromPath)
+                refreshTreeSilently(resolvedProfile)
+                activePathToReload?.let { reloadActiveNotePreservingScroll(resolvedProfile, it) }
+            } else if (result.skippedConflicts.isNotEmpty()) {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(
+                            errorMessage = "Undo skipped ${result.skippedConflicts.size} file(s) modified after rename.",
+                        )
+                    }
+                }
+            }
+            result
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            handleMutationError(err, startGen)
+            null
+        } catch (err: Exception) {
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            null
+        } finally {
+            endMutation()
+        }
+    }
+
+    suspend fun deleteEntry(
+        profile: ServerProfile?,
+        path: String,
+        baseVersion: String? = null,
+        treePreferences: NativeNotesTreePreferences? = null,
+    ): Boolean {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path) ?: run {
+            synchronized(lock) {
+                if (!_state.value.isLocked) {
+                    _state.value = _state.value.copy(errorMessage = NativeNotesError.ForbiddenPath(path).userMessage)
+                }
+            }
+            return false
+        }
+        val (resolvedProfile, vault, startGen) = beginMutation(profile) ?: return false
+        return try {
+            val deletedPath = service.deleteEntry(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                path = cleanPath,
+                baseVersion = baseVersion,
+                hostId = vault.hostId,
+            )
+            treePreferences?.removePathsUnderDeleted(
+                deletedPath = deletedPath,
+                serverId = resolvedProfile.id,
+                hostId = vault.hostId,
+                vaultId = vault.vaultId,
+                isLocked = _state.value.isLocked,
+            )
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return false
+                pruneInMemoryStateUnderDeletedLocked(deletedPath)
+                _state.value = _state.value.copy(
+                    statusBannerMessage = "Moved ${NativeNotesPathPolicy.baseName(deletedPath)} to Trash.",
+                )
+            }
+            onRemotePathDeleted?.invoke(vault.vaultId, vault.hostId, deletedPath)
+            refreshTreeSilently(resolvedProfile)
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            handleMutationError(err, startGen)
+            false
+        } catch (err: Exception) {
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            false
+        } finally {
+            endMutation()
+        }
+    }
+
+    suspend fun loadTrash(profile: ServerProfile?) {
+        val (resolvedProfile, vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.activeVault == null
+            ) {
+                _state.value = cur.copy(trashEntries = emptyList(), isLoadingTrash = false)
+                return
+            }
+            _state.value = cur.copy(isLoadingTrash = true, trashErrorMessage = null)
+            Triple(profile, cur.activeVault, stateGeneration)
+        }
+        try {
+            val items = service.listTrash(resolvedProfile, vault.vaultId, vault.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return
+                _state.value = cur.copy(trashEntries = items, isLoadingTrash = false)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(isLoadingTrash = false, trashErrorMessage = err.userMessage)
+                    }
+                }
+            }
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(
+                        isLoadingTrash = false,
+                        trashErrorMessage = err.message ?: "Could not load Trash.",
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun restoreTrashEntry(
+        profile: ServerProfile?,
+        entry: NativeTrashEntry,
+        overwrite: Boolean = false,
+    ): Result<NativeTrashRestoreResult> {
+        val (resolvedProfile, vault, startGen) = beginMutation(profile)
+            ?: return Result.failure(NativeNotesError.AppLocked)
+        return try {
+            val res = service.restoreTrash(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                versionId = entry.versionId,
+                path = entry.relPath,
+                overwrite = overwrite,
+                hostId = vault.hostId,
+            )
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) {
+                    return Result.failure(NativeNotesError.AppLocked)
+                }
+                _state.value = cur.copy(
+                    trashEntries = cur.trashEntries.filterNot { it.versionId == entry.versionId },
+                    trashErrorMessage = null,
+                    statusBannerMessage = "Restored ${res.relPath} from Trash.",
+                )
+            }
+            refreshTreeSilently(resolvedProfile)
+            Result.success(res)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(trashErrorMessage = err.userMessage)
+                    }
+                }
+            }
+            Result.failure(err)
+        } catch (err: Exception) {
+            val wrapped = NativeNotesError.Offline(err.message.orEmpty())
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(trashErrorMessage = wrapped.userMessage)
+                }
+            }
+            Result.failure(wrapped)
+        } finally {
+            endMutation()
+        }
+    }
+
+    suspend fun purgeTrashEntry(profile: ServerProfile?, versionId: String): Boolean {
+        val (resolvedProfile, vault, startGen) = beginMutation(profile) ?: return false
+        return try {
+            service.purgeTrashItem(resolvedProfile, vault.vaultId, versionId, vault.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return false
+                _state.value = cur.copy(
+                    trashEntries = cur.trashEntries.filterNot { it.versionId == versionId },
+                    trashErrorMessage = null,
+                    statusBannerMessage = "Permanently purged item from Trash.",
+                )
+            }
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(trashErrorMessage = err.userMessage)
+                    }
+                }
+            }
+            false
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(trashErrorMessage = err.message ?: "Could not purge Trash item.")
+                }
+            }
+            false
+        } finally {
+            endMutation()
+        }
+    }
+
+    suspend fun emptyTrash(profile: ServerProfile?): Boolean {
+        val (resolvedProfile, vault, startGen) = beginMutation(profile) ?: return false
+        return try {
+            service.emptyTrash(resolvedProfile, vault.vaultId, vault.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return false
+                _state.value = cur.copy(
+                    trashEntries = emptyList(),
+                    trashErrorMessage = null,
+                    statusBannerMessage = "Emptied Trash.",
+                )
+            }
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            } else {
+                synchronized(lock) {
+                    val cur = _state.value
+                    if (!cur.isLocked && stateGeneration == startGen) {
+                        _state.value = cur.copy(trashErrorMessage = err.userMessage)
+                    }
+                }
+            }
+            false
+        } catch (err: Exception) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked && stateGeneration == startGen) {
+                    _state.value = cur.copy(trashErrorMessage = err.message ?: "Could not empty Trash.")
+                }
+            }
+            false
+        } finally {
+            endMutation()
+        }
+    }
+
+    suspend fun togglePin(profile: ServerProfile?, path: String): Boolean {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path) ?: return false
+        val (resolvedProfile, vault, startGen, nextPinned) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.activeVault == null
+            ) {
+                return false
+            }
+            val existing = cur.entries.firstOrNull { !it.isDir && it.path == cleanPath } ?: return false
+            Quadruple(profile, cur.activeVault, stateGeneration, !existing.pinned)
+        }
+        return try {
+            val confirmed = service.setNotePin(resolvedProfile, vault.vaultId, cleanPath, nextPinned, vault.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return false
+                updateEntryFlagLocked(cleanPath, pinned = confirmed, starred = null)
+                val title = NativeNotesPathPolicy.displayTitle(cleanPath)
+                _state.value = _state.value.copy(
+                    statusBannerMessage = if (confirmed) "Pinned $title." else "Unpinned $title.",
+                )
+            }
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            handleMutationError(err, startGen)
+            false
+        } catch (err: Exception) {
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            false
+        }
+    }
+
+    suspend fun toggleStar(profile: ServerProfile?, path: String): Boolean {
+        val cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path) ?: return false
+        val (resolvedProfile, vault, startGen, nextStarred) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.activeVault == null
+            ) {
+                return false
+            }
+            val existing = cur.entries.firstOrNull { !it.isDir && it.path == cleanPath } ?: return false
+            Quadruple(profile, cur.activeVault, stateGeneration, !existing.starred)
+        }
+        return try {
+            val confirmed = service.setNoteStar(resolvedProfile, vault.vaultId, cleanPath, nextStarred, vault.hostId)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return false
+                updateEntryFlagLocked(cleanPath, pinned = null, starred = confirmed)
+                val title = NativeNotesPathPolicy.displayTitle(cleanPath)
+                _state.value = _state.value.copy(
+                    statusBannerMessage = if (confirmed) "Starred $title." else "Removed star from $title.",
+                )
+            }
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            handleMutationError(err, startGen)
+            false
+        } catch (err: Exception) {
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            false
+        }
+    }
+
+    suspend fun uploadAttachment(
+        profile: ServerProfile?,
+        fileName: String,
+        mimeType: String?,
+        bytes: ByteArray,
+        notePath: String? = null,
+    ): NativeNoteAttachmentUploadResult? {
+        if (bytes.isEmpty()) {
+            synchronized(lock) {
+                if (!_state.value.isLocked) _state.value = _state.value.copy(errorMessage = "Selected attachment is empty.")
+            }
+            return null
+        }
+        if (bytes.size > NativeNotesAttachmentLimits.MAX_ATTACHMENT_UPLOAD_BYTES) {
+            synchronized(lock) {
+                if (!_state.value.isLocked) {
+                    _state.value = _state.value.copy(errorMessage = "Attachment exceeds the 20 MB upload limit.")
+                }
+            }
+            return null
+        }
+        val (resolvedProfile, vault, startGen, activePath) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.activeVault == null
+            ) {
+                return null
+            }
+            _state.value = cur.copy(isUploadingAttachment = true, errorMessage = null)
+            Quadruple(profile, cur.activeVault, stateGeneration, notePath ?: cur.activeDocument?.path)
+        }
+        return try {
+            val res = service.uploadAttachment(
+                profile = resolvedProfile,
+                vaultId = vault.vaultId,
+                fileName = fileName,
+                mimeType = mimeType,
+                notePath = activePath,
+                bytes = bytes,
+                hostId = vault.hostId,
+            )
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return null
+                _state.value = cur.copy(
+                    isUploadingAttachment = false,
+                    statusBannerMessage = "Uploaded ${res.name}.",
+                )
+            }
+            scheduleSilentTreeRefresh(resolvedProfile, delayMs = 120L)
+            res
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            synchronized(lock) { _state.value = _state.value.copy(isUploadingAttachment = false) }
+            handleMutationError(err, startGen)
+            null
+        } catch (err: Exception) {
+            synchronized(lock) { _state.value = _state.value.copy(isUploadingAttachment = false) }
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            null
+        }
+    }
+
+    /**
+     * Subscribes to `GET [/h/<hostId>]/api/notes/vaults/:id/events` with exponential-backoff
+     * reconnect (`1s, 2s, 5s, 10s`). Refuses while locked, unauthenticated, or offline.
+     */
+    fun startVaultEvents(
+        profile: ServerProfile?,
+        isOnline: Boolean = true,
+        coroutineScope: CoroutineScope? = scope,
+    ) {
+        val (resolvedProfile, vault, startGen, mySseGen) = synchronized(lock) {
+            stopVaultEventsLocked()
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                !isOnline ||
+                profile == null ||
+                cur.activeVault == null ||
+                coroutineScope == null
+            ) {
+                return
+            }
+            sseGeneration += 1L
+            _state.value = cur.copy(sseState = NativeVaultSSEState.Connecting)
+            Quadruple(profile, cur.activeVault, stateGeneration, sseGeneration)
+        }
+
+        val targetScope = coroutineScope ?: return
+        val job = targetScope.launch {
+            val delaysMs = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L)
+            var attempt = 0
+            var connectCount = 0
+
+            while (true) {
+                val stillActive = synchronized(lock) {
+                    val cur = _state.value
+                    !cur.isLocked &&
+                        cur.isAuthenticated &&
+                        stateGeneration == startGen &&
+                        sseGeneration == mySseGen &&
+                        cur.activeVault?.vaultId == vault.vaultId &&
+                        cur.activeVault.hostId == vault.hostId
+                }
+                if (!stillActive) break
+
+                synchronized(lock) {
+                    if (stateGeneration == startGen && sseGeneration == mySseGen) {
+                        _state.value = _state.value.copy(
+                            sseState = if (attempt == 0) {
+                                NativeVaultSSEState.Connecting
+                            } else {
+                                NativeVaultSSEState.Reconnecting(attempt)
+                            },
+                        )
+                    }
+                }
+
+                try {
+                    service.subscribeVaultEvents(
+                        profile = resolvedProfile,
+                        vaultId = vault.vaultId,
+                        hostId = vault.hostId,
+                        onEvent = { event ->
+                            val valid = synchronized(lock) {
+                                !_state.value.isLocked && stateGeneration == startGen && sseGeneration == mySseGen
+                            }
+                            if (!valid) return@subscribeVaultEvents
+                            if (event is NativeVaultEvent.Connected) {
+                                synchronized(lock) {
+                                    if (stateGeneration == startGen && sseGeneration == mySseGen) {
+                                        _state.value = _state.value.copy(sseState = NativeVaultSSEState.Connected)
+                                    }
+                                }
+                                if (connectCount > 0) {
+                                    scheduleSilentTreeRefresh(resolvedProfile, delayMs = 80L)
+                                    val activeDoc = _state.value.activeDocument
+                                    if (activeDoc != null &&
+                                        isActiveNoteDirtyProvider?.invoke(vault.vaultId, vault.hostId, activeDoc.path) != true
+                                    ) {
+                                        targetScope.launch {
+                                            reloadActiveNotePreservingScroll(resolvedProfile, activeDoc.path)
+                                        }
+                                    }
+                                }
+                                connectCount += 1
+                            }
+                            handleVaultEvent(event, resolvedProfile, coroutineScope = targetScope)
+                        },
+                    )
+                    if (_state.value.sseState == NativeVaultSSEState.Connected) {
+                        attempt = 0
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: NativeNotesError) {
+                    if (err == NativeNotesError.Unauthorized) {
+                        handleUnauthorizedFromMutation(err, startGen)
+                        break
+                    }
+                    if (err is NativeNotesError.ServerError && err.statusCode == 404) {
+                        break
+                    }
+                } catch (_: Exception) {
+                }
+
+                val shouldRetry = synchronized(lock) {
+                    val cur = _state.value
+                    !cur.isLocked && cur.isAuthenticated && stateGeneration == startGen && sseGeneration == mySseGen
+                }
+                if (!shouldRetry) break
+
+                val delayMs = delaysMs[minOf(attempt, delaysMs.lastIndex)]
+                attempt += 1
+                synchronized(lock) {
+                    if (stateGeneration == startGen && sseGeneration == mySseGen) {
+                        _state.value = _state.value.copy(sseState = NativeVaultSSEState.Reconnecting(attempt))
+                    }
+                }
+                delay(delayMs)
+            }
+
+            synchronized(lock) {
+                if (sseGeneration == mySseGen) {
+                    _state.value = _state.value.copy(sseState = NativeVaultSSEState.Disconnected)
+                }
+            }
+        }
+        synchronized(lock) {
+            if (stateGeneration == startGen && sseGeneration == mySseGen && !_state.value.isLocked) {
+                sseJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    /** Immediately disconnects SSE and cancels any pending debounced tree refresh. */
+    fun stopVaultEvents() = synchronized(lock) {
+        stopVaultEventsLocked()
+    }
+
+    fun handleNetworkRecovery(
+        profile: ServerProfile?,
+        isOnline: Boolean,
+        coroutineScope: CoroutineScope? = scope,
+    ) {
+        if (!isOnline) {
+            stopVaultEvents()
+            return
+        }
+        val canStart = synchronized(lock) {
+            val cur = _state.value
+            !cur.isLocked && cur.isAuthenticated && cur.activeVault != null
+        }
+        if (canStart && profile != null) {
+            startVaultEvents(profile = profile, isOnline = true, coroutineScope = coroutineScope)
+        }
+    }
+
+    /** Processes a single decoded [NativeVaultEvent] (public for deterministic unit tests). */
+    fun handleVaultEvent(
+        event: NativeVaultEvent,
+        profile: ServerProfile,
+        coroutineScope: CoroutineScope? = scope,
+    ) {
+        val (vault, activeDoc) = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || !cur.isAuthenticated || cur.activeVault == null) return
+            cur.activeVault to cur.activeDocument
+        }
+
+        when (event) {
+            is NativeVaultEvent.Connected -> {
+                if (event.vaultId.isEmpty() || event.vaultId == vault.vaultId) {
+                    synchronized(lock) {
+                        if (!_state.value.isLocked) {
+                            _state.value = _state.value.copy(sseState = NativeVaultSSEState.Connected)
+                        }
+                    }
+                }
+            }
+
+            is NativeVaultEvent.TreeChanged -> {
+                if (event.vaultId.isEmpty() || event.vaultId == vault.vaultId) {
+                    scheduleSilentTreeRefresh(profile, coroutineScope = coroutineScope)
+                }
+            }
+
+            is NativeVaultEvent.VaultResync -> {
+                if (event.vaultId.isEmpty() || event.vaultId == vault.vaultId) {
+                    scheduleSilentTreeRefresh(profile, coroutineScope = coroutineScope)
+                    if (activeDoc != null) {
+                        handleRemoteActiveNoteModification(
+                            profile = profile,
+                            vault = vault,
+                            path = activeDoc.path,
+                            version = "",
+                            actorLabel = "external sync",
+                            changedAt = event.changedAt,
+                            coroutineScope = coroutineScope,
+                        )
+                    }
+                }
+            }
+
+            is NativeVaultEvent.FileChanged -> {
+                if (event.vaultId.isNotEmpty() && event.vaultId != vault.vaultId) return
+                val knownInTree = _state.value.entries.any { !it.isDir && it.path == event.path }
+                if (event.created || !knownInTree) {
+                    scheduleSilentTreeRefresh(profile, coroutineScope = coroutineScope)
+                }
+                if (activeDoc != null && activeDoc.path == event.path) {
+                    if (event.version.isNotEmpty() && event.version == activeDoc.version) {
+                        return
+                    }
+                    handleRemoteActiveNoteModification(
+                        profile = profile,
+                        vault = vault,
+                        path = event.path,
+                        version = event.version,
+                        actorLabel = event.actorLabel.ifBlank { "another client" },
+                        changedAt = event.changedAt,
+                        coroutineScope = coroutineScope,
+                    )
+                }
+            }
+
+            is NativeVaultEvent.FileDeleted -> {
+                if (event.vaultId.isNotEmpty() && event.vaultId != vault.vaultId) return
+                scheduleSilentTreeRefresh(profile, coroutineScope = coroutineScope)
+                onRemotePathDeleted?.invoke(vault.vaultId, vault.hostId, event.path)
+                if (activeDoc != null &&
+                    NativeNotesTreePathHelper.isPathEqualOrDescendant(activeDoc.path, event.path)
+                ) {
+                    val isDirty = isActiveNoteDirtyProvider?.invoke(vault.vaultId, vault.hostId, activeDoc.path) == true
+                    synchronized(lock) {
+                        val cur = _state.value
+                        if (!cur.isLocked) {
+                            _state.value = if (isDirty) {
+                                cur.copy(
+                                    conflictBannerMessage = "This note was deleted remotely by ${event.actorLabel}. Your unsaved draft is still in memory.",
+                                )
+                            } else {
+                                cur.copy(
+                                    activeDocument = null,
+                                    remoteUpdateNotice = null,
+                                    statusBannerMessage = "\"${activeDoc.title}\" was deleted remotely by ${event.actorLabel}.",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            is NativeVaultEvent.FileRenamed -> {
+                if (event.vaultId.isNotEmpty() && event.vaultId != vault.vaultId) return
+                var reloadPath: String? = null
+                synchronized(lock) {
+                    if (!_state.value.isLocked) {
+                        remapInMemoryPathsLocked(event.fromPath, event.toPath)
+                        val updated = _state.value.activeDocument
+                        if (updated != null &&
+                            NativeNotesTreePathHelper.isPathEqualOrDescendant(updated.path, event.toPath)
+                        ) {
+                            reloadPath = updated.path
+                        }
+                    }
+                }
+                onRemotePathRenamed?.invoke(vault.vaultId, vault.hostId, event.fromPath, event.toPath)
+                scheduleSilentTreeRefresh(profile, coroutineScope = coroutineScope)
+                val targetPath = reloadPath
+                if (targetPath != null &&
+                    isActiveNoteDirtyProvider?.invoke(vault.vaultId, vault.hostId, targetPath) != true
+                ) {
+                    coroutineScope?.launch {
+                        reloadActiveNotePreservingScroll(profile, targetPath)
+                    }
+                }
+            }
+
+            is NativeVaultEvent.AnnotationsChanged -> {
+                if ((event.vaultId.isEmpty() || event.vaultId == vault.vaultId) && activeDoc?.path == event.path) {
+                    onRemoteAnnotationsChanged?.invoke(vault.vaultId, vault.hostId, event.path)
+                }
+            }
+
+            is NativeVaultEvent.WatcherStatus,
+            is NativeVaultEvent.SyncStatus,
+            is NativeVaultEvent.Other,
+            -> Unit
+        }
+    }
+
+    suspend fun refreshTreeSilently(profile: ServerProfile) {
+        val (vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                cur.activeVault == null
+            ) {
+                return
+            }
+            cur.activeVault to stateGeneration
+        }
+        try {
+            val snapshot = service.fetchVaultTree(profile, vault.vaultId, vault.hostId)
+            val tree = NativeVaultTreeBuilder.buildTree(snapshot.entries)
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId
+                ) {
+                    return
+                }
+                _state.value = cur.copy(
+                    activeVault = snapshot.vault,
+                    entries = snapshot.entries,
+                    treeNodes = tree,
+                    aliasesByPath = snapshot.aliasesByPath,
+                    isOfflineMode = false,
+                    isTreeTruncated = snapshot.truncated,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun fetchServerContentForRemoteCompare(profile: ServerProfile?): NativeNoteDocument? {
+        val (resolvedProfile, notice, startGen, vaultName) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.remoteUpdateNotice == null
+            ) {
+                return null
+            }
+            _state.value = cur.copy(isLoadingRemoteCompare = true)
+            Quadruple(profile, cur.remoteUpdateNotice, stateGeneration, cur.activeVault?.name)
+        }
+        return try {
+            val latest = service.readNote(
+                profile = resolvedProfile,
+                vaultId = notice.vaultId,
+                vaultName = vaultName,
+                path = notice.path,
+                hostId = notice.hostId,
+            )
+            synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return null
+                _state.value = cur.copy(
+                    isLoadingRemoteCompare = false,
+                    remoteUpdateNotice = notice.copy(
+                        version = latest.version,
+                        serverContent = latest.content,
+                    ),
+                )
+            }
+            latest
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            synchronized(lock) { _state.value = _state.value.copy(isLoadingRemoteCompare = false) }
+            handleMutationError(err, startGen)
+            null
+        } catch (err: Exception) {
+            synchronized(lock) { _state.value = _state.value.copy(isLoadingRemoteCompare = false) }
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            null
+        }
+    }
+
+    suspend fun reloadActiveNoteFromRemoteNotice(profile: ServerProfile?): NativeNoteDocument? {
+        val (resolvedProfile, notice, startGen, vaultName) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.remoteUpdateNotice == null
+            ) {
+                return null
+            }
+            _state.value = cur.copy(isLoadingRemoteCompare = true)
+            Quadruple(profile, cur.remoteUpdateNotice, stateGeneration, cur.activeVault?.name)
+        }
+        return try {
+            val latest = service.readNote(
+                profile = resolvedProfile,
+                vaultId = notice.vaultId,
+                vaultName = vaultName,
+                path = notice.path,
+                hostId = notice.hostId,
+            )
+            val shouldPersist = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return null
+                _state.value = cur.copy(
+                    activeDocument = latest,
+                    isOfflineMode = false,
+                    isLoadingRemoteCompare = false,
+                    remoteUpdateNotice = null,
+                    conflictBannerMessage = null,
+                    statusBannerMessage = "Reloaded latest remote version of ${latest.name}.",
+                )
+                cur.isAuthenticated
+            }
+            if (shouldPersist) {
+                persistToOptInCacheIfEnabled(latest, resolvedProfile)
+            }
+            latest
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            synchronized(lock) { _state.value = _state.value.copy(isLoadingRemoteCompare = false) }
+            handleMutationError(err, startGen)
+            null
+        } catch (err: Exception) {
+            synchronized(lock) { _state.value = _state.value.copy(isLoadingRemoteCompare = false) }
+            handleMutationError(NativeNotesError.Offline(err.message.orEmpty()), startGen)
+            null
+        }
+    }
+
+    private fun handleRemoteActiveNoteModification(
+        profile: ServerProfile,
+        vault: NativeNoteVault,
+        path: String,
+        version: String,
+        actorLabel: String,
+        changedAt: Long,
+        coroutineScope: CoroutineScope?,
+    ) {
+        val isDirty = isActiveNoteDirtyProvider?.invoke(vault.vaultId, vault.hostId, path) == true
+        if (isDirty) {
+            synchronized(lock) {
+                val cur = _state.value
+                if (!cur.isLocked) {
+                    _state.value = cur.copy(
+                        remoteUpdateNotice = NativeRemoteNoteUpdateNotice(
+                            vaultId = vault.vaultId,
+                            hostId = vault.hostId,
+                            path = path,
+                            version = version,
+                            actorLabel = actorLabel.ifBlank { "another client" },
+                            changedAt = changedAt,
+                            serverContent = null,
+                        ),
+                    )
+                }
+            }
+        } else {
+            coroutineScope?.launch {
+                reloadActiveNotePreservingScroll(profile, path)
+            }
+        }
+    }
+
+    /** Reloads active note in place WITHOUT setting `isLoadingNote = true`, preserving scroll position. */
+    private suspend fun reloadActiveNotePreservingScroll(profile: ServerProfile, path: String) {
+        val (vault, startGen) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                cur.activeVault == null
+            ) {
+                return
+            }
+            cur.activeVault to stateGeneration
+        }
+        try {
+            val latest = service.readNote(profile, vault.vaultId, vault.name, path, vault.hostId)
+            val isDirtyNow = isActiveNoteDirtyProvider?.invoke(vault.vaultId, vault.hostId, path) == true
+            val applied = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked ||
+                    stateGeneration != startGen ||
+                    cur.activeVault?.vaultId != vault.vaultId ||
+                    cur.activeVault.hostId != vault.hostId ||
+                    cur.activeDocument?.path != path
+                ) {
+                    return
+                }
+                if (isDirtyNow) {
+                    if (latest.version != cur.activeDocument.version) {
+                        _state.value = cur.copy(
+                            remoteUpdateNotice = NativeRemoteNoteUpdateNotice(
+                                vaultId = vault.vaultId,
+                                hostId = vault.hostId,
+                                path = path,
+                                version = latest.version,
+                                actorLabel = latest.lastActor ?: "another client",
+                                changedAt = latest.lastUpdatedAt ?: clockMs(),
+                                serverContent = latest.content,
+                            ),
+                        )
+                    }
+                    false
+                } else {
+                    _state.value = cur.copy(
+                        activeDocument = latest,
+                        isOfflineMode = false,
+                        remoteUpdateNotice = null,
+                    )
+                    true
+                }
+            }
+            if (applied) {
+                persistToOptInCacheIfEnabled(latest, profile)
+                onCleanActiveNoteReloaded?.invoke(latest)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: NativeNotesError) {
+            if (err == NativeNotesError.Unauthorized) {
+                handleUnauthorizedFromMutation(err, startGen)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun scheduleSilentTreeRefresh(
+        profile: ServerProfile,
+        delayMs: Long = 240L,
+        coroutineScope: CoroutineScope? = scope,
+    ) {
+        val targetScope = coroutineScope ?: return
+        val startGen = synchronized(lock) {
+            sseTreeRefreshJob?.cancel()
+            sseTreeRefreshJob = null
+            if (_state.value.isLocked) return
+            stateGeneration
+        }
+        val job = targetScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            val ok = synchronized(lock) { !_state.value.isLocked && stateGeneration == startGen }
+            if (ok) refreshTreeSilently(profile)
+        }
+        synchronized(lock) {
+            if (!_state.value.isLocked && stateGeneration == startGen) {
+                sseTreeRefreshJob = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    private fun beginMutation(profile: ServerProfile?): Triple<ServerProfile, NativeNoteVault, Long>? =
+        synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesNetworkActivity(isLocked = cur.isLocked) ||
+                !cur.isAuthenticated ||
+                profile == null ||
+                cur.activeVault == null
+            ) {
+                return null
+            }
+            _state.value = cur.copy(isMutatingVault = true, errorMessage = null)
+            Triple(profile, cur.activeVault, stateGeneration)
+        }
+
+    private fun endMutation() = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isMutatingVault) {
+            _state.value = cur.copy(isMutatingVault = false)
+        }
+    }
+
+    private fun handleMutationError(err: NativeNotesError, startGen: Long) {
+        if (err == NativeNotesError.Unauthorized) {
+            handleUnauthorizedFromMutation(err, startGen)
+            return
+        }
+        synchronized(lock) {
+            val cur = _state.value
+            if (!cur.isLocked && stateGeneration == startGen) {
+                _state.value = cur.copy(errorMessage = err.userMessage)
+            }
+        }
+    }
+
+    private fun handleUnauthorizedFromMutation(err: NativeNotesError, startGen: Long) {
+        val notify = synchronized(lock) {
+            if (_state.value.isLocked || stateGeneration != startGen) return
+            clearAllLocked(authenticated = false, errorMessage = err.userMessage)
+            true
+        }
+        if (notify) onUnauthorized?.invoke()
+    }
+
+    private fun stopVaultEventsLocked() {
+        sseGeneration += 1L
+        sseJob?.cancel()
+        sseJob = null
+        sseTreeRefreshJob?.cancel()
+        sseTreeRefreshJob = null
+        if (_state.value.sseState != NativeVaultSSEState.Disconnected) {
+            _state.value = _state.value.copy(sseState = NativeVaultSSEState.Disconnected)
+        }
+    }
+
+    private fun updateEntryFlagLocked(path: String, pinned: Boolean?, starred: Boolean?) {
+        val cur = _state.value
+        var changed = false
+        val updated = cur.entries.map { entry ->
+            if (!entry.isDir && entry.path == path) {
+                changed = true
+                entry.copy(
+                    pinned = pinned ?: entry.pinned,
+                    starred = starred ?: entry.starred,
+                )
+            } else {
+                entry
+            }
+        }
+        if (!changed) return
+        _state.value = cur.copy(
+            entries = updated,
+            treeNodes = NativeVaultTreeBuilder.buildTree(updated),
+        )
+    }
+
+    private fun remapInMemoryPathsLocked(fromPath: String, toPath: String) {
+        val cur = _state.value
+        val remappedDoc = cur.activeDocument?.let { doc ->
+            val nextPath = NativeNotesTreePathHelper.remapPathOnRename(doc.path, fromPath, toPath)
+            if (nextPath != null && nextPath != doc.path) {
+                doc.copy(
+                    path = nextPath,
+                    name = NativeNotesPathPolicy.baseName(nextPath),
+                    title = doc.frontmatter.title?.takeIf { it.isNotBlank() }
+                        ?: NativeNotesPathPolicy.displayTitle(nextPath),
+                )
+            } else {
+                doc
+            }
+        }
+        val remappedBackstack = cur.navigationBackstack.mapNotNull {
+            NativeNotesTreePathHelper.remapPathOnRename(it, fromPath, toPath)
+        }
+        val remappedNotice = cur.remoteUpdateNotice?.let { notice ->
+            val nextPath = NativeNotesTreePathHelper.remapPathOnRename(notice.path, fromPath, toPath)
+            if (nextPath != null && nextPath != notice.path) notice.copy(path = nextPath) else notice
+        }
+        _state.value = cur.copy(
+            activeDocument = remappedDoc,
+            navigationBackstack = remappedBackstack,
+            remoteUpdateNotice = remappedNotice,
+        )
+    }
+
+    private fun pruneInMemoryStateUnderDeletedLocked(deletedPath: String) {
+        val cur = _state.value
+        val nextDoc = cur.activeDocument?.takeUnless {
+            NativeNotesTreePathHelper.isPathEqualOrDescendant(it.path, deletedPath)
+        }
+        val nextNotice = if (nextDoc == null) null else cur.remoteUpdateNotice
+        val nextBackstack = cur.navigationBackstack.filterNot {
+            NativeNotesTreePathHelper.isPathEqualOrDescendant(it, deletedPath)
+        }
+        _state.value = cur.copy(
+            activeDocument = nextDoc,
+            remoteUpdateNotice = nextNotice,
+            navigationBackstack = nextBackstack,
+        )
+    }
+
     private fun clearAllLocked(authenticated: Boolean = _state.value.isAuthenticated, errorMessage: String? = null) {
+        stopVaultEventsLocked()
         stateGeneration += 1
         noteLoadToken += 1
         searchJob?.cancel()

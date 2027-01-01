@@ -133,6 +133,7 @@ import com.shifamily.pocketagent.core.NativeNoteMarkdownBlock
 import com.shifamily.pocketagent.core.NativeNoteMarkdownParser
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
 import com.shifamily.pocketagent.core.NativeNotesUiState
+import com.shifamily.pocketagent.core.NativeRemoteNoteUpdateNotice
 import com.shifamily.pocketagent.core.NativeVaultTreeEntry
 import com.shifamily.pocketagent.core.OfflineCachedNote
 import com.shifamily.pocketagent.core.OnDeviceSummaryConfig
@@ -190,6 +191,14 @@ fun NativeNoteReaderScreen(
     onDeleteAnnotation: ((String) -> Unit)? = null,
     onRefreshAnnotations: (() -> Unit)? = null,
     onAskVaultAI: ((promptText: String) -> Unit)? = null,
+    remoteUpdateNotice: NativeRemoteNoteUpdateNotice? = null,
+    isLoadingRemoteCompare: Boolean = false,
+    isUploadingAttachment: Boolean = false,
+    onReloadRemoteUpdate: (() -> Unit)? = null,
+    onCompareRemoteUpdate: (() -> Unit)? = null,
+    onOverwriteRemoteUpdate: ((serverVersion: String) -> Unit)? = null,
+    onDismissRemoteUpdate: (() -> Unit)? = null,
+    onUploadAttachment: (suspend (NotesPickedAttachment) -> String?)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
@@ -215,6 +224,14 @@ fun NativeNoteReaderScreen(
             onExitWithoutSaving = onEditorExit,
             onOpenFullEditor = onOpenFullEditor,
             onDismissMessages = onEditorDismissMessages ?: {},
+            remoteUpdateNotice = remoteUpdateNotice,
+            isLoadingRemoteCompare = isLoadingRemoteCompare,
+            isUploadingAttachment = isUploadingAttachment,
+            onReloadRemoteUpdate = onReloadRemoteUpdate,
+            onCompareRemoteUpdate = onCompareRemoteUpdate,
+            onOverwriteRemoteUpdate = onOverwriteRemoteUpdate,
+            onDismissRemoteUpdate = onDismissRemoteUpdate,
+            onUploadAttachment = onUploadAttachment,
             onHaptic = onHaptic,
             modifier = modifier,
         )

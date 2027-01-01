@@ -589,11 +589,14 @@ class PocketAgentApplication : Application() {
         nativeNotesTreePreferences = NativeNotesTreePreferences(
             store = SharedPreferencesNativeNotesTreePreferenceStore(this),
         )
-        val notesHttpTransport = OkHttpSameOriginTransport()
+        val notesHttpTransport = OkHttpSameOriginTransport(
+            client = OkHttpSameOriginTransport.defaultClient(readTimeoutSeconds = 60),
+        )
         nativeNotesStore = NativeNotesBrowserStore(
             service = NativeNotesClient(
                 transport = notesHttpTransport,
                 cookieHeaderProvider = fastPathCookieProvider,
+                sseTransport = fastPathTransport,
             ),
             offlineCache = offlineNotesCoordinator.cache,
             initialLocked = appLockManager.isLocked,
@@ -1013,6 +1016,7 @@ class PocketAgentApplication : Application() {
             object : DefaultLifecycleObserver {
                 override fun onStop(owner: LifecycleOwner) {
                     keepAwakeManager.setBackgrounded(true)
+                    nativeNotesStore.stopVaultEvents()
                     appLockManager.onAppBackgrounded()
                 }
 

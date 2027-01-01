@@ -425,6 +425,34 @@ object NativeMarkdownEditorFormatter {
         val updated = text.replaceRange(loc, loc + len, replacement)
         return NativeMarkdownEditResult(updated, loc + replacement.length, 0)
     }
+
+    /**
+     * Inserts an uploaded vault attachment embed (e.g. `![[image.png]]`) cleanly at the
+     * current UTF-16 selection range in Quick Editor (`PA-456`).
+     */
+    fun insertAttachmentEmbed(
+        embedText: String,
+        text: String,
+        selectionLocationUtf16: Int,
+        selectionLengthUtf16: Int,
+    ): NativeMarkdownEditResult {
+        val trimmed = embedText.trim()
+        val total = text.length
+        val loc = selectionLocationUtf16.coerceIn(0, total)
+        val len = selectionLengthUtf16.coerceIn(0, total - loc)
+        if (trimmed.isEmpty()) {
+            return NativeMarkdownEditResult(text, loc + len, 0)
+        }
+        val needsLeadingNewline = loc > 0 && text[loc - 1] != '\n'
+        val needsTrailingNewline = (loc + len) < total && text[loc + len] != '\n'
+        val replacement = buildString {
+            if (needsLeadingNewline) append('\n')
+            append(trimmed)
+            if (needsTrailingNewline) append('\n')
+        }
+        val updated = text.replaceRange(loc, loc + len, replacement)
+        return NativeMarkdownEditResult(updated, loc + replacement.length, 0)
+    }
 }
 
 // ---- Authenticated Save-Note Request Builder (PUT /api/notes/vaults/:id/note) ----
@@ -799,6 +827,105 @@ class NativeNoteEditorStore(
         val cur = _state.value
         if (cur.isLocked || !cur.isEditing) return@synchronized
         _state.value = cur.copy(draftText = text)
+    }
+
+    /**
+     * Silently syncs a clean (undirtied, no parked conflict) quick-editor session with a
+     * freshly reloaded remote SSE update (`PA-456`). Never touches dirty drafts.
+     */
+    fun syncCleanExternalUpdate(document: NativeNoteDocument) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked ||
+            !cur.isAuthenticated ||
+            !cur.matches(document) ||
+            cur.isDirty ||
+            cur.parkedConflict != null ||
+            cur.isSaving
+        ) {
+            return@synchronized
+        }
+        _state.value = cur.copy(
+            baseVersion = document.version,
+            originalContent = document.content,
+            draftText = document.content,
+        )
+    }
+
+    /**
+     * Explicitly reloads the remote server copy after the user chooses **Reload** on
+     * SSE's non-destructive "Updated remotely — Reload / Compare" banner (`PA-456`).
+     */
+    fun applyRemoteReload(document: NativeNoteDocument) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !cur.isAuthenticated || !cur.matches(document)) return@synchronized
+        _state.value = cur.copy(
+            baseVersion = document.version,
+            originalContent = document.content,
+            draftText = document.content,
+            parkedConflict = null,
+            errorMessage = null,
+            statusMessage = "Reloaded latest version from server.",
+        )
+    }
+
+    /**
+     * Explicitly confirms overwriting a remote SSE update with the user's local draft,
+     * using the freshly fetched [serverVersion] as `baseVersion` (`PA-456`).
+     */
+    suspend fun overwriteRemoteUpdateWithMine(
+        profile: ServerProfile?,
+        serverVersion: String,
+        explicitConfirmation: Boolean,
+    ): NativeNoteSaveOutcome {
+        if (!explicitConfirmation) {
+            return NativeNoteSaveOutcome.Failed(
+                "Explicit confirmation is required before overwriting a remote update.",
+            )
+        }
+        val trimmedVersion = serverVersion.trim()
+        if (trimmedVersion.length < NativeNoteEditorRequestBuilder.MIN_BASE_VERSION_LENGTH) {
+            return NativeNoteSaveOutcome.Failed("Missing latest server version.")
+        }
+        val params = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNoteEditorMutation(isLocked = cur.isLocked) || !cur.isAuthenticated) {
+                clearLocked()
+                return NativeNoteSaveOutcome.Failed("Unlock PocketAgent before saving edits.")
+            }
+            val resolvedProfile = profile ?: return NativeNoteSaveOutcome.Failed("No note is open for editing.")
+            val vId = cur.vaultId ?: return NativeNoteSaveOutcome.Failed("No note is open for editing.")
+            val path = cur.notePath ?: return NativeNoteSaveOutcome.Failed("No note is open for editing.")
+            if (cur.isSaving) return NativeNoteSaveOutcome.Failed("Save already in progress.")
+            SaveParams(
+                profile = resolvedProfile,
+                vaultId = vId,
+                vaultName = cur.vaultName,
+                hostId = cur.hostId,
+                path = path,
+                content = cur.draftText,
+                expectedVersion = trimmedVersion,
+            )
+        }
+        return performSave(params)
+    }
+
+    /** Remaps the open editor's `notePath` when the open file or its ancestor folder is renamed (`PA-456`). */
+    fun remapOpenPathAfterRename(
+        fromPath: String,
+        toPath: String,
+        vaultId: String,
+        hostId: String?,
+    ) = synchronized(lock) {
+        val cur = _state.value
+        if (cur.isLocked || !cur.isEditing || cur.vaultId != vaultId || cur.hostId != hostId) {
+            return@synchronized
+        }
+        val currentPath = cur.notePath ?: return@synchronized
+        val remapped = NativeNotesTreePathHelper.remapPathOnRename(currentPath, fromPath, toPath)
+            ?: return@synchronized
+        if (remapped != currentPath) {
+            _state.value = cur.copy(notePath = remapped)
+        }
     }
 
     /**

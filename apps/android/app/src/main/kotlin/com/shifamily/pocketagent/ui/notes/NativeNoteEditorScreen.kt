@@ -81,6 +81,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -118,10 +119,12 @@ import com.shifamily.pocketagent.core.NativeNoteDocument
 import com.shifamily.pocketagent.core.NativeNoteEditorConflict
 import com.shifamily.pocketagent.core.NativeNoteEditorUiState
 import com.shifamily.pocketagent.core.NativeNotesPathPolicy
+import com.shifamily.pocketagent.core.NativeRemoteNoteUpdateNotice
 import com.shifamily.pocketagent.core.NativeVaultTreeEntry
 import com.shifamily.pocketagent.core.NativeWikilinkSuggestion
 import com.shifamily.pocketagent.security.rememberAppLockAwareLauncherForActivityResult
 import com.shifamily.pocketagent.ui.theme.PocketColors
+import kotlinx.coroutines.launch
 
 /**
  * Clean CJK/IME-safe native Markdown Quick-Editor rendered directly inside `NativeNoteReaderScreen`
@@ -149,12 +152,21 @@ fun NativeNoteEditorScreen(
     onExitWithoutSaving: () -> Unit,
     onOpenFullEditor: (hashRoute: String) -> Unit,
     onDismissMessages: () -> Unit,
+    remoteUpdateNotice: NativeRemoteNoteUpdateNotice? = null,
+    isLoadingRemoteCompare: Boolean = false,
+    isUploadingAttachment: Boolean = false,
+    onReloadRemoteUpdate: (() -> Unit)? = null,
+    onCompareRemoteUpdate: (() -> Unit)? = null,
+    onOverwriteRemoteUpdate: ((serverVersion: String) -> Unit)? = null,
+    onDismissRemoteUpdate: (() -> Unit)? = null,
+    onUploadAttachment: (suspend (NotesPickedAttachment) -> String?)? = null,
     onHaptic: (NativeHapticStyle) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     if (isLocked) return
 
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var textFieldValue by remember(document.id) {
         mutableStateOf(
             TextFieldValue(
@@ -166,7 +178,36 @@ fun NativeNoteEditorScreen(
     var showDiscardDialog by remember { mutableStateOf(false) }
     var showKeepMineConfirmDialog by remember { mutableStateOf(false) }
     var showConflictDiff by remember { mutableStateOf(false) }
+    var showRemoteCompareDialog by remember { mutableStateOf(false) }
+    var pendingRemoteOverwriteVersion by remember { mutableStateOf<String?>(null) }
+    var attachmentLocalError by remember { mutableStateOf<String?>(null) }
     var isEditingInternally by remember { mutableStateOf(false) }
+
+    fun handlePickedAttachment(picked: NotesPickedAttachment) {
+        val upload = onUploadAttachment ?: return
+        attachmentLocalError = null
+        scope.launch {
+            val embed = upload(picked)
+            if (!embed.isNullOrBlank()) {
+                val sel = textFieldValue.selection
+                val start = minOf(sel.start, sel.end)
+                val len = kotlin.math.abs(sel.end - sel.start)
+                val res = NativeMarkdownEditorFormatter.insertAttachmentEmbed(
+                    embedText = embed,
+                    text = textFieldValue.text,
+                    selectionLocationUtf16 = start,
+                    selectionLengthUtf16 = len,
+                )
+                textFieldValue = TextFieldValue(
+                    text = res.text,
+                    selection = TextRange(res.selectionLocationUtf16),
+                    composition = null,
+                )
+                onDraftChange(res.text)
+                onHaptic(NativeHapticStyle.SUCCESS)
+            }
+        }
+    }
 
     // Synchronize external store changes (e.g. reload server copy) ONLY when no IME composition is active.
     LaunchedEffect(editorState.draftText) {
@@ -422,9 +463,9 @@ fun NativeNoteEditorScreen(
         }
         HorizontalDivider(color = PocketColors.Border)
 
-        // ---- Status / Error / Conflict Banners ----
+        // ---- Status / Error / Conflict / Remote SSE Banners ----
         val conflict = editorState.parkedConflict
-        val editorError = editorState.errorMessage
+        val editorError = attachmentLocalError ?: editorState.errorMessage
         val editorStatus = editorState.statusMessage
         if (conflict != null) {
             NoteEditorConflictCard(
@@ -440,24 +481,46 @@ fun NativeNoteEditorScreen(
                 onKeepMine = { showKeepMineConfirmDialog = true },
             )
             HorizontalDivider(color = PocketColors.Border)
-        } else if (editorError != null) {
-            NotesStatusBanner(
-                icon = Icons.Rounded.ErrorOutline,
-                tint = PocketColors.Danger,
-                background = PocketColors.Danger.copy(alpha = 0.10f),
-                text = editorError,
-                onDismiss = onDismissMessages,
-                tag = "noteEditor.errorBanner",
-            )
-        } else if (editorStatus != null) {
-            NotesStatusBanner(
-                icon = Icons.Rounded.Check,
-                tint = PocketColors.Ok,
-                background = PocketColors.Ok.copy(alpha = 0.10f),
-                text = editorStatus,
-                onDismiss = onDismissMessages,
-                tag = "noteEditor.statusBanner",
-            )
+        } else {
+            if (remoteUpdateNotice != null && onReloadRemoteUpdate != null && onCompareRemoteUpdate != null) {
+                NotesRemoteUpdateBanner(
+                    notice = remoteUpdateNotice,
+                    isLoadingCompare = isLoadingRemoteCompare,
+                    onReload = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        onReloadRemoteUpdate()
+                    },
+                    onCompare = {
+                        onHaptic(NativeHapticStyle.LIGHT)
+                        showRemoteCompareDialog = true
+                        onCompareRemoteUpdate()
+                    },
+                    onDismiss = { onDismissRemoteUpdate?.invoke() },
+                )
+                HorizontalDivider(color = PocketColors.Border)
+            }
+            if (editorError != null) {
+                NotesStatusBanner(
+                    icon = Icons.Rounded.ErrorOutline,
+                    tint = PocketColors.Danger,
+                    background = PocketColors.Danger.copy(alpha = 0.10f),
+                    text = editorError,
+                    onDismiss = {
+                        attachmentLocalError = null
+                        onDismissMessages()
+                    },
+                    tag = "noteEditor.errorBanner",
+                )
+            } else if (editorStatus != null) {
+                NotesStatusBanner(
+                    icon = Icons.Rounded.Check,
+                    tint = PocketColors.Ok,
+                    background = PocketColors.Ok.copy(alpha = 0.10f),
+                    text = editorStatus,
+                    onDismiss = onDismissMessages,
+                    tag = "noteEditor.statusBanner",
+                )
+            }
         }
 
         val speechDisclosure = speechRecognizer?.activeDisclosureBanner
@@ -485,6 +548,12 @@ fun NativeNoteEditorScreen(
                 .weight(1f)
                 .fillMaxWidth()
                 .background(PocketColors.Background)
+                .notesEditorAttachmentDropTarget(
+                    enabled = onUploadAttachment != null && !isUploadingAttachment,
+                    isLocked = isLocked,
+                    onPicked = ::handlePickedAttachment,
+                    onError = { attachmentLocalError = it },
+                )
                 .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp, vertical = 14.dp),
         ) {
@@ -583,6 +652,16 @@ fun NativeNoteEditorScreen(
                             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         }
                     },
+                )
+            }
+            if (onUploadAttachment != null) {
+                NotesEditorAttachMenuButton(
+                    isLocked = isLocked,
+                    isUploading = isUploadingAttachment,
+                    enabled = !editorState.isReloadingConflict,
+                    onPicked = ::handlePickedAttachment,
+                    onError = { attachmentLocalError = it },
+                    onHaptic = onHaptic,
                 )
             }
             ToolbarTextButton("H1", "noteEditor.tool.h1") {
@@ -695,6 +774,52 @@ fun NativeNoteEditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { speechRecognizer.dismissCloudDisclosure() }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    if (showRemoteCompareDialog && remoteUpdateNotice != null && onReloadRemoteUpdate != null) {
+        NotesRemoteCompareDialog(
+            notice = remoteUpdateNotice,
+            localDraft = editorState.draftText,
+            isBusy = isLoadingRemoteCompare || editorState.isSaving,
+            onDismiss = { showRemoteCompareDialog = false },
+            onReloadServer = {
+                showRemoteCompareDialog = false
+                onReloadRemoteUpdate()
+            },
+            onOverwriteWithMine = { serverVersion ->
+                showRemoteCompareDialog = false
+                pendingRemoteOverwriteVersion = serverVersion
+            },
+        )
+    }
+
+    pendingRemoteOverwriteVersion?.let { version ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoteOverwriteVersion = null },
+            title = { Text("Overwrite remote update?") },
+            text = {
+                Text("Your local draft will overwrite the remote version on the server. This cannot be undone here.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingRemoteOverwriteVersion = null
+                        onOverwriteRemoteUpdate?.invoke(version)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                    Text("Overwrite", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingRemoteOverwriteVersion = null },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text("Cancel")
                 }
             },
