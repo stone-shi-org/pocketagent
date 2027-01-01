@@ -61,7 +61,7 @@ import {
   type ResolvedTurnSelectionAnchor,
 } from './annotations/ask-ai-helpers.js';
 import type { AnchoredRect } from './annotations/helpers.js';
-import { Transcript, type TranscriptJumpTarget } from './Transcript.js';
+import { MemoTranscript, type TranscriptJumpTarget } from './Transcript.js';
 import { QuickLookMarkupContext, SessionImageHrefContext } from './FileChips.js';
 import { SessionArtifactsPanel } from './SessionArtifactsPanel.js';
 import { SessionDiffDialog } from './SessionDiffDialog.js';
@@ -79,7 +79,7 @@ import { copyText } from '../agent/clipboard.js';
 import { ApprovalSheet } from './ApprovalSheet.js';
 import { ConfirmDialog } from './ConfirmDialog.js';
 import {
-  PromptBox,
+  MemoPromptBox,
   type PendingInlineImageAttachment,
   type PendingQuestionPrompt,
 } from './PromptBox.js';
@@ -594,8 +594,24 @@ export function AgentPane({
     };
   }, [api, endpoint.id, session?.cwd, sessionId]);
 
+  // Freeze autocomplete vocabulary/tail extraction while the agent is actively
+  // streaming so every token doesn't re-run regex extraction and rebuild
+  // PromptBox's completion vocabulary; refreshes as soon as the turn settles.
+  const settledItemsRef = useRef<{ sessionId: string; items: TranscriptItem[] }>({
+    sessionId,
+    items: transcript.items,
+  });
+  if (
+    settledItemsRef.current.sessionId !== sessionId ||
+    !transcript.busy ||
+    (settledItemsRef.current.items.length === 0 && transcript.items.length > 0)
+  ) {
+    settledItemsRef.current = { sessionId, items: transcript.items };
+  }
+  const settledTranscriptItems = settledItemsRef.current.items;
+
   const vocabularySources = useMemo<Omit<VocabularySources, 'commands'>>(() => {
-    const allItems = history.length > 0 ? [...history, ...transcript.items] : transcript.items;
+    const allItems = history.length > 0 ? [...history, ...settledTranscriptItems] : settledTranscriptItems;
     const extracted = extractTranscriptVocabulary(allItems, transcript.files, session?.cwd);
     const titleJira = session?.title ? extractJiraKeys(session.title) : [];
     return {
@@ -605,15 +621,15 @@ export function AgentPane({
       branches: [...projectVocab.branches, ...extracted.branches],
       jiraKeys: [...titleJira, ...extracted.jiraKeys],
     };
-  }, [history, transcript.items, transcript.files, session?.cwd, session?.title, projectVocab]);
+  }, [history, settledTranscriptItems, transcript.files, session?.cwd, session?.title, projectVocab]);
   const lastAssistantReply = useMemo(() => {
-    const allItems = history.length > 0 ? [...history, ...transcript.items] : transcript.items;
+    const allItems = history.length > 0 ? [...history, ...settledTranscriptItems] : settledTranscriptItems;
     return extractLastAssistantReply(allItems);
-  }, [history, transcript.items]);
+  }, [history, settledTranscriptItems]);
   const autocompleteTail = useMemo(() => {
-    const allItems = history.length > 0 ? [...history, ...transcript.items] : transcript.items;
+    const allItems = history.length > 0 ? [...history, ...settledTranscriptItems] : settledTranscriptItems;
     return extractConversationTailForAutocomplete(allItems, session?.cwd);
-  }, [history, transcript.items, session?.cwd]);
+  }, [history, settledTranscriptItems, session?.cwd]);
   const autocompleteTarget = useMemo(
     () => ({
       sessionId,
@@ -2590,6 +2606,68 @@ export function AgentPane({
   const disclosuresDrawerId = `agent-disclosures-${sessionId}`;
   const backgroundDrawerId = `agent-bg-tasks-${sessionId}`;
 
+  const handleTranscribeVoice = useCallback(
+    (audio: { data: string; durationMs: number }) =>
+      api.transcribeVoice(sessionId, audio).then((res) => res.text),
+    [api, sessionId],
+  );
+  const handleInterrupt = useCallback(() => {
+    connRef.current?.sendInterrupt();
+  }, []);
+  const handleAnnotateReply = useCallback(
+    ({
+      itemKey,
+      text,
+      resolved,
+      anchorRect,
+    }: {
+      itemKey: string;
+      text: string;
+      resolved: ResolvedTurnSelectionAnchor;
+      anchorRect: AnchoredRect;
+    }) => {
+      setAnnotatePopover({ itemKey, body: text, resolved, anchorRect });
+    },
+    [],
+  );
+  const handleClickAnnotatedReplyRef = useRef<
+    (entry: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }) => void
+  >(() => {});
+  handleClickAnnotatedReplyRef.current = ({ annotation, anchor }) => {
+    const action = resolveAnnotatedJumpAction({
+      annotation,
+      anchor,
+      activeVaultId,
+      activeNotePath: activeNotePath ?? noteContext?.notePath ?? null,
+    });
+    if (action.type === 'focus') {
+      onFocusAnnotation?.(action.annotation);
+    } else if (onOpenNoteWithHeading) {
+      onOpenNoteWithHeading(action.notePath, action.headingAnchor);
+    } else {
+      onOpenChangedFileNote?.(action.notePath);
+    }
+  };
+  const handleClickAnnotatedReply = useCallback(
+    (entry: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }) =>
+      handleClickAnnotatedReplyRef.current(entry),
+    [],
+  );
+  const handleSelectPromptRef = useRef<(text: string) => void>(() => {});
+  handleSelectPromptRef.current = (text: string) => {
+    const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), effectiveCommands);
+    const contextApplied = outgoing !== text;
+    recordLiveSelectionAnchor(outgoing);
+    if (alive || bootResuming) {
+      if (sendPrompt(outgoing) && contextApplied) onPromptSent?.();
+    } else {
+      void resumeAndSend(outgoing).then((ok) => {
+        if (ok && contextApplied) onPromptSent?.();
+      });
+    }
+  };
+  const handleSelectPrompt = useCallback((text: string) => handleSelectPromptRef.current(text), []);
+
   return (
     <div className={embedded ? 'terminal-page agent-page agent-pane--embedded' : 'terminal-page agent-page'}>
       <header className={embedded ? 'topbar agent-pane-topbar--embedded' : 'topbar'}>
@@ -2922,7 +3000,7 @@ export function AgentPane({
         <QuickLookMarkupContext.Provider
           value={session?.transport === 'structured' ? handleQuickLookAnnotatedFile : null}
         >
-        <Transcript
+        <MemoTranscript
           state={transcript}
           history={history}
           jumpTarget={jumpTarget}
@@ -2935,39 +3013,9 @@ export function AgentPane({
           activeNotePath={activeNotePath ?? noteContext?.notePath ?? null}
           getLiveTurnSelectionAnchor={activeVaultId ? getLiveTurnSelectionAnchor : undefined}
           annotatedByItemKey={annotatedByItemKey}
-          onAnnotateReply={
-            activeVaultId
-              ? ({ itemKey, text, resolved, anchorRect }) =>
-                  setAnnotatePopover({ itemKey, body: text, resolved, anchorRect })
-              : undefined
-          }
-          onClickAnnotatedReply={({ annotation, anchor }) => {
-            const action = resolveAnnotatedJumpAction({
-              annotation,
-              anchor,
-              activeVaultId,
-              activeNotePath: activeNotePath ?? noteContext?.notePath ?? null,
-            });
-            if (action.type === 'focus') {
-              onFocusAnnotation?.(action.annotation);
-            } else if (onOpenNoteWithHeading) {
-              onOpenNoteWithHeading(action.notePath, action.headingAnchor);
-            } else {
-              onOpenChangedFileNote?.(action.notePath);
-            }
-          }}
-          onSelectPrompt={(text) => {
-            const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), effectiveCommands);
-            const contextApplied = outgoing !== text;
-            recordLiveSelectionAnchor(outgoing);
-            if (alive || bootResuming) {
-              if (sendPrompt(outgoing) && contextApplied) onPromptSent?.();
-            } else {
-              void resumeAndSend(outgoing).then((ok) => {
-                if (ok && contextApplied) onPromptSent?.();
-              });
-            }
-          }}
+          onAnnotateReply={activeVaultId ? handleAnnotateReply : undefined}
+          onClickAnnotatedReply={handleClickAnnotatedReply}
+          onSelectPrompt={handleSelectPrompt}
         />
         </QuickLookMarkupContext.Provider>
       </SessionImageHrefContext.Provider>
@@ -3099,7 +3147,7 @@ export function AgentPane({
         />
       )}
 
-      <PromptBox
+      <MemoPromptBox
         key={sessionId}
         sessionId={sessionId}
         active={active}
@@ -3129,9 +3177,7 @@ export function AgentPane({
         pendingQuestionPrompt={pendingQuestionPrompt}
         onConsumePendingQuestionPrompt={onConsumePendingQuestionPrompt}
         supportsVoiceInput={voiceEnabled}
-        onTranscribeVoice={
-          voiceEnabled ? (audio) => api.transcribeVoice(sessionId, audio).then((res) => res.text) : undefined
-        }
+        onTranscribeVoice={voiceEnabled ? handleTranscribeVoice : undefined}
         supportsLiveListen={voiceEnabled && session?.transport === 'structured'}
         liveListenActive={liveListenActive}
         onSetLiveListen={handleSetLiveListen}
@@ -3155,7 +3201,7 @@ export function AgentPane({
         onToggleThinking={supportsEffort ? toggleThinking : undefined}
         busy={transcript.busy}
         promptSuggestion={transcript.promptSuggestion}
-        onInterrupt={() => connRef.current?.sendInterrupt()}
+        onInterrupt={handleInterrupt}
       />
       </div>
       {artifactsOpen && (

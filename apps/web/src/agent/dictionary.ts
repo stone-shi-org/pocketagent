@@ -46,6 +46,54 @@ export interface WordDictionary {
   readonly byPrefix2: ReadonlyMap<string, readonly DictionaryEntry[]>;
   /** Score by word for the "typed word is already complete" check. */
   readonly scoreByWord: ReadonlyMap<string, number>;
+  /** Optional per-scope personal score overrides (checked before `scoreByWord`). */
+  readonly personalScores?: ReadonlyMap<string, number>;
+}
+
+interface BaseWordDictionary {
+  readonly size: number;
+  readonly byPrefix2: ReadonlyMap<string, readonly DictionaryEntry[]>;
+  readonly scoreByWord: ReadonlyMap<string, number>;
+}
+
+/**
+ * Cache the compiled base dictionary per immutable word list so multiple
+ * mounted PromptBox tabs and history updates never re-index and re-sort all
+ * ~40k generic English words repeatedly.
+ */
+const baseDictionaryCache = new WeakMap<readonly string[], BaseWordDictionary>();
+
+function getBaseWordDictionary(words: readonly string[]): BaseWordDictionary {
+  const cached = baseDictionaryCache.get(words);
+  if (cached) return cached;
+
+  const byPrefix2 = new Map<string, DictionaryEntry[]>();
+  const scoreByWord = new Map<string, number>();
+
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    if (word.length < MIN_DICTIONARY_WORD_CHARS || scoreByWord.has(word)) continue;
+    const entry: DictionaryEntry = { word, score: i + 1, personal: false };
+    scoreByWord.set(word, entry.score);
+    const key = word.slice(0, 2);
+    let bucket = byPrefix2.get(key);
+    if (bucket === undefined) {
+      bucket = [];
+      byPrefix2.set(key, bucket);
+    }
+    bucket.push(entry);
+  }
+  for (const bucket of byPrefix2.values()) {
+    bucket.sort((a, b) => a.score - b.score || (a.word < b.word ? -1 : 1));
+  }
+
+  const built: BaseWordDictionary = {
+    size: scoreByWord.size,
+    byPrefix2,
+    scoreByWord,
+  };
+  baseDictionaryCache.set(words, built);
+  return built;
 }
 
 
@@ -74,41 +122,58 @@ export function buildWordDictionary(
   words: readonly string[],
   personalCounts?: ReadonlyMap<string, number> | null,
 ): WordDictionary {
-  const best = new Map<string, DictionaryEntry>();
-
-  for (let i = 0; i < words.length; i += 1) {
-    const word = words[i]!;
-    if (word.length < MIN_DICTIONARY_WORD_CHARS || best.has(word)) continue;
-    best.set(word, { word, score: i + 1, personal: false });
+  const base = getBaseWordDictionary(words);
+  if (!personalCounts || personalCounts.size === 0) {
+    return base;
   }
 
-  if (personalCounts) {
-    for (const [word, count] of personalCounts) {
-      if (count < MIN_PERSONAL_WORD_COUNT || word.length < MIN_DICTIONARY_WORD_CHARS) continue;
-      const score = PERSONAL_SCORE_BASE / count;
-      const existing = best.get(word);
-      if (existing !== undefined && existing.score <= score) continue;
-      best.set(word, { word, score, personal: true });
+  const overridesByPrefix = new Map<string, Map<string, DictionaryEntry>>();
+  const personalScores = new Map<string, number>();
+  let addedWords = 0;
+
+  for (const [word, count] of personalCounts) {
+    if (count < MIN_PERSONAL_WORD_COUNT || word.length < MIN_DICTIONARY_WORD_CHARS) continue;
+    const score = PERSONAL_SCORE_BASE / count;
+    const baseScore = base.scoreByWord.get(word);
+    if (baseScore !== undefined && baseScore <= score) continue;
+    if (baseScore === undefined) addedWords += 1;
+    personalScores.set(word, score);
+    const key = word.slice(0, 2);
+    let prefixOverrides = overridesByPrefix.get(key);
+    if (prefixOverrides === undefined) {
+      prefixOverrides = new Map<string, DictionaryEntry>();
+      overridesByPrefix.set(key, prefixOverrides);
     }
+    prefixOverrides.set(word, { word, score, personal: true });
   }
 
-  const byPrefix2 = new Map<string, DictionaryEntry[]>();
-  const scoreByWord = new Map<string, number>();
-  for (const entry of best.values()) {
-    scoreByWord.set(entry.word, entry.score);
-    const key = entry.word.slice(0, 2);
-    let bucket = byPrefix2.get(key);
-    if (bucket === undefined) {
-      bucket = [];
-      byPrefix2.set(key, bucket);
+  if (personalScores.size === 0) {
+    return base;
+  }
+
+  const byPrefix2 = new Map<string, readonly DictionaryEntry[]>(base.byPrefix2);
+  for (const [key, prefixOverrides] of overridesByPrefix) {
+    const baseBucket = base.byPrefix2.get(key);
+    const merged: DictionaryEntry[] = [];
+    if (baseBucket) {
+      for (let i = 0; i < baseBucket.length; i += 1) {
+        const entry = baseBucket[i]!;
+        if (!prefixOverrides.has(entry.word)) merged.push(entry);
+      }
     }
-    bucket.push(entry);
-  }
-  for (const bucket of byPrefix2.values()) {
-    bucket.sort((a, b) => a.score - b.score || (a.word < b.word ? -1 : 1));
+    for (const override of prefixOverrides.values()) {
+      merged.push(override);
+    }
+    merged.sort((a, b) => a.score - b.score || (a.word < b.word ? -1 : 1));
+    byPrefix2.set(key, merged);
   }
 
-  return { size: best.size, byPrefix2, scoreByWord };
+  return {
+    size: base.size + addedWords,
+    byPrefix2,
+    scoreByWord: base.scoreByWord,
+    personalScores,
+  };
 }
 
 /**
@@ -138,7 +203,7 @@ export function matchDictionaryWord(
   if (!dictionary || token.length < MIN_DICTIONARY_PREFIX_CHARS) return null;
   const lower = token.toLowerCase();
 
-  const ownScore = dictionary.scoreByWord.get(lower);
+  const ownScore = dictionary.personalScores?.get(lower) ?? dictionary.scoreByWord.get(lower);
   if (ownScore !== undefined && ownScore < COMPLETE_WORD_RANK) return null;
 
   const bucket = dictionary.byPrefix2.get(lower.slice(0, 2));

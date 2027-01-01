@@ -820,15 +820,29 @@ describe('useStackedOffsets sticky pill stacking', () => {
     const collectPanels = (node: unknown): PanelElement[] => {
       if (!node || typeof node !== 'object') return [];
       if (Array.isArray(node)) return node.flatMap(collectPanels);
-      const el = node as Partial<PanelElement> & { props?: { children?: unknown } };
+      const el = node as {
+        type?: unknown;
+        key?: unknown;
+        props?: PanelElement['props'] & { children?: unknown };
+      };
       const out: PanelElement[] = [];
+      const componentFn =
+        typeof el.type === 'function'
+          ? el.type
+          : el.type && typeof el.type === 'object' && typeof (el.type as { type?: unknown }).type === 'function'
+            ? (el.type as { type: (props: Record<string, unknown>) => unknown }).type
+            : null;
       if (
-        typeof el.type === 'function' &&
+        componentFn &&
         typeof el.key === 'string' &&
         el.props &&
         typeof el.props.sticky === 'boolean'
       ) {
-        out.push(el as PanelElement);
+        out.push({
+          type: componentFn as (props: Record<string, unknown>) => unknown,
+          key: el.key,
+          props: el.props,
+        });
       }
       if (el.props?.children !== undefined) {
         out.push(...collectPanels(el.props.children));

@@ -14,10 +14,10 @@ import { applyEvents, emptyTranscript, type TranscriptItem } from '../agent/tran
 import { resolveEffectiveSlashCommands, useCachedAgentCommands } from '../agent/cached-commands.js';
 import type { ActiveNoteContext } from '../notes/note-context.js';
 import type { ChangedFileDiffTarget } from '../notes/turn-changed-files.js';
-import { Transcript, type TranscriptJumpTarget } from './Transcript.js';
+import { MemoTranscript, type TranscriptJumpTarget } from './Transcript.js';
 import { SessionImageHrefContext } from './FileChips.js';
 import {
-  PromptBox,
+  MemoPromptBox,
   type PendingInlineImageAttachment,
   type PendingQuestionPrompt,
 } from './PromptBox.js';
@@ -424,7 +424,7 @@ export function ChatPreviewPane({
       )}
 
       <SessionImageHrefContext.Provider value={conversationImageHref}>
-        <Transcript
+        <MemoTranscript
           state={liveState}
           history={history}
           jumpTarget={jumpTarget}
@@ -480,7 +480,7 @@ export function ChatPreviewPane({
       )}
 
       {!missing && (
-        <PromptBox
+        <MemoPromptBox
           key={`conversation:${conversationId}`}
           sessionId={`conversation:${conversationId}`}
           historyKey={conversation ? codePromptHistoryKey(conversation.cwd) : undefined}

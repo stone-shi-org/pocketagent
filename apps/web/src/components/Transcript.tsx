@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from 'react';
 import {
   cleanCompactionErrorMessage,
   extractSpokenSummary,
@@ -271,7 +271,31 @@ export function Transcript({
 
   const past = history ?? EMPTY_HISTORY;
   const historyTurns = useMemo(() => groupIntoTurns(past), [past]);
-  const liveTurns = useMemo(() => groupIntoTurns(state.items), [state.items]);
+  // Reuse previous TurnNode references for turns whose prompt and leaves are
+  // referentially unchanged so `memo(TurnPanel)` skips re-rendering older turns
+  // on every streaming token.
+  const prevLiveTurnsRef = useRef<TurnNode[]>([]);
+  const liveTurns = useMemo(() => {
+    const raw = groupIntoTurns(state.items);
+    const prevByKey = new Map<string, TurnNode>();
+    for (const prev of prevLiveTurnsRef.current) {
+      prevByKey.set(prev.key, prev);
+    }
+    const stabilized = raw.map((next) => {
+      const prev = prevByKey.get(next.key);
+      if (
+        prev &&
+        prev.prompt === next.prompt &&
+        prev.leaves.length === next.leaves.length &&
+        prev.leaves.every((leaf, idx) => leaf === next.leaves[idx])
+      ) {
+        return prev;
+      }
+      return next;
+    });
+    prevLiveTurnsRef.current = stabilized;
+    return stabilized;
+  }, [state.items]);
 
   const allTurns = useMemo(() => {
     return [
@@ -1278,7 +1302,7 @@ function isTextNodeClipped(el: HTMLElement): boolean {
   return false;
 }
 
-function TurnPanel({
+const TurnPanel = memo(function TurnPanel({
   turnKey,
   turnIdx,
   turn,
@@ -1554,7 +1578,7 @@ function TurnPanel({
       </div>
     </>
   );
-}
+});
 
 function Item({
   item,
@@ -2220,3 +2244,6 @@ export function transcriptToMarkdown(historyTurns: TurnNode[], liveTurns: TurnNo
   }
   return parts.join('\n\n---\n\n');
 }
+
+/** Memoized wrapper so unrelated parent re-renders don't walk all historical turns. */
+export const MemoTranscript = memo(Transcript);

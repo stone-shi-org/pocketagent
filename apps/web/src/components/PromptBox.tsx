@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -154,6 +155,8 @@ export function effortLabel(level: EffortLevel): string {
 }
 
 const DRAFT_KEY_PREFIX = 'pocketagent:draft:';
+const DRAFT_WRITE_DEBOUNCE_MS = 150;
+const EMPTY_HISTORY_ITEMS: readonly PromptHistoryItem[] = [];
 const MAX_HEIGHT = 160;
 
 function readDraftFromStorage(storageKey: string): string {
@@ -1033,6 +1036,9 @@ export function PromptBox({
 
   const [isComposing, setIsComposing] = useState(false);
   const [caret, setCaret] = useState<{ start: number; end: number } | null>(null);
+  const updateCaret = useCallback((start: number, end: number): void => {
+    setCaret((prev) => (prev && prev.start === start && prev.end === end ? prev : { start, end }));
+  }, []);
   // Esc dismisses the current inline completion until the text changes.
   const [completionDismissedForText, setCompletionDismissedForText] = useState<string | null>(null);
   const suppressDismissResetRef = useRef(false);
@@ -1420,12 +1426,51 @@ export function PromptBox({
   const modelPickerRef = useRef<HTMLDivElement>(null);
   const modelChipRef = useRef<HTMLButtonElement>(null);
 
+  const lastPersistedDraftRef = useRef<{ key: string; text: string }>({
+    key,
+    text: draft.text,
+  });
+  const draftWriteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingDraftWriteRef = useRef<{ key: string; text: string } | null>(null);
+
+  const flushPendingDraftWrite = useCallback((): void => {
+    if (draftWriteTimerRef.current !== null) {
+      clearTimeout(draftWriteTimerRef.current);
+      draftWriteTimerRef.current = null;
+    }
+    const pending = pendingDraftWriteRef.current;
+    if (!pending) return;
+    pendingDraftWriteRef.current = null;
+    writeDraftToStorage(pending.key, pending.text);
+    lastPersistedDraftRef.current = pending;
+  }, []);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pagehide', flushPendingDraftWrite);
+      return () => {
+        window.removeEventListener('pagehide', flushPendingDraftWrite);
+        flushPendingDraftWrite();
+      };
+    }
+    return () => {
+      flushPendingDraftWrite();
+    };
+  }, [flushPendingDraftWrite]);
+
   useEffect(() => {
     if (draft.key !== key) {
+      // Flush any debounced write belonging to the previous session before
+      // switching to the new session's storage slot.
+      if (pendingDraftWriteRef.current && pendingDraftWriteRef.current.key !== key) {
+        flushPendingDraftWrite();
+      }
       // `sessionId` changed while this PromptBox stayed mounted (e.g. navigating
       // to a newly resumed session before an unmount). Load the new session's
       // own draft and never write the previous session's text under `key`.
-      setDraft({ key, text: readDraftFromStorage(key) });
+      const stored = readDraftFromStorage(key);
+      lastPersistedDraftRef.current = { key, text: stored };
+      setDraft({ key, text: stored });
       setCaret(null);
       setDismissed(false);
       setCompletionDismissedForText(null);
@@ -1443,8 +1488,18 @@ export function PromptBox({
       setSending(false);
       return;
     }
-    writeDraftToStorage(key, draft.text);
-  }, [key, draft.key, draft.text]);
+    if (
+      lastPersistedDraftRef.current.key === key &&
+      lastPersistedDraftRef.current.text === draft.text
+    ) {
+      return;
+    }
+    pendingDraftWriteRef.current = { key, text: draft.text };
+    if (draftWriteTimerRef.current !== null) {
+      clearTimeout(draftWriteTimerRef.current);
+    }
+    draftWriteTimerRef.current = setTimeout(flushPendingDraftWrite, DRAFT_WRITE_DEBOUNCE_MS);
+  }, [key, draft.key, draft.text, flushPendingDraftWrite]);
 
   const fragment = slashFragment(text);
   const filtered = useMemo(
@@ -1470,36 +1525,69 @@ export function PromptBox({
     !isTranscribing &&
     historyEntries.length > 0;
 
-  const localInlineCompletion = resolveInlineCompletion(
-    text,
-    caret ? { selectionStart: caret.start, selectionEnd: caret.end } : null,
-    historyItems,
-    promptSuggestion,
-    {
+  const caretStart = caret?.start ?? null;
+  const caretEnd = caret?.end ?? null;
+  const completionDismissed = completionDismissedForText === text;
+
+  const localInlineCompletion = useMemo(
+    () =>
+      resolveInlineCompletion(
+        text,
+        caretStart !== null && caretEnd !== null
+          ? { selectionStart: caretStart, selectionEnd: caretEnd }
+          : null,
+        historyItems,
+        promptSuggestion,
+        {
+          busy,
+          disabled,
+          isComposing,
+          pickerOpen,
+          mentionOpen,
+          historyPickerOpen: historyPickerVisible,
+          isVoiceRecording,
+          isTranscribing,
+          dismissed: completionDismissed,
+          suggestionDismissed,
+          ngramTable,
+          vocabulary: completionVocabulary,
+          wordDictionary,
+          now: frecencyNowMs,
+        },
+      ),
+    [
+      text,
+      caretStart,
+      caretEnd,
+      historyItems,
+      promptSuggestion,
       busy,
       disabled,
       isComposing,
       pickerOpen,
       mentionOpen,
-      historyPickerOpen: historyPickerVisible,
+      historyPickerVisible,
       isVoiceRecording,
       isTranscribing,
-      dismissed: completionDismissedForText === text,
+      completionDismissed,
       suggestionDismissed,
       ngramTable,
-      vocabulary: completionVocabulary,
+      completionVocabulary,
       wordDictionary,
-      now: frecencyNowMs,
-    },
+      frecencyNowMs,
+    ],
   );
 
-  const inlineCompletion =
-    localInlineCompletion ??
-    resolveInlineCompletion(
+  const inlineCompletion = useMemo(() => {
+    if (localInlineCompletion !== null) return localInlineCompletion;
+    if (modelCompletion === null) return null;
+    return resolveInlineCompletion(
       text,
-      caret ? { selectionStart: caret.start, selectionEnd: caret.end } : null,
-      historyItems,
-      promptSuggestion,
+      caretStart !== null && caretEnd !== null
+        ? { selectionStart: caretStart, selectionEnd: caretEnd }
+        : null,
+      EMPTY_HISTORY_ITEMS,
+      null,
       {
         busy,
         disabled,
@@ -1509,18 +1597,27 @@ export function PromptBox({
         historyPickerOpen: historyPickerVisible,
         isVoiceRecording,
         isTranscribing,
-        dismissed: completionDismissedForText === text,
-        suggestionDismissed,
-        ngramTable,
-        vocabulary: completionVocabulary,
-        wordDictionary,
+        dismissed: completionDismissed,
+        suggestionDismissed: true,
         modelCompletion,
-        now: frecencyNowMs,
       },
     );
-
-  const caretStart = caret?.start ?? null;
-  const caretEnd = caret?.end ?? null;
+  }, [
+    localInlineCompletion,
+    modelCompletion,
+    text,
+    caretStart,
+    caretEnd,
+    busy,
+    disabled,
+    isComposing,
+    pickerOpen,
+    mentionOpen,
+    historyPickerVisible,
+    isVoiceRecording,
+    isTranscribing,
+    completionDismissed,
+  ]);
 
   // PA-244: debounced async model continuation when phases 1-2 have nothing to show.
   useEffect(() => {
@@ -1646,22 +1743,107 @@ export function PromptBox({
   }, [text, inlineCompletion, autocompleteDevice, activeMetricContextLevel]);
 
   // Grow with content up to MAX_HEIGHT and keep the ghost mirror layer's
-  // height, inner width (accounting for scrollbar), and scrollTop in lockstep.
+  // height, inner width (accounting for scrollbar), and scrollTop in lockstep
+  // without forcing `'auto'` collapse reflows on ordinary single-line typing.
+  const hasInlineCompletion = inlineCompletion !== null;
+  const lastMeasuredKeyRef = useRef<string>(key);
+  const lastTextareaTextRef = useRef<string>('');
+  const lastTextareaHeightRef = useRef<number | null>(null);
+  const lastTextareaOverflowRef = useRef<string>('');
+  const baseTextareaHeightRef = useRef<number | null>(null);
+  const lastGhostElRef = useRef<HTMLDivElement | null>(null);
+  const lastGhostPadRef = useRef<number | null>(null);
+
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    el.style.height = 'auto';
-    const contentHeight = el.scrollHeight;
-    const nextHeight = `${Math.min(contentHeight, MAX_HEIGHT)}px`;
-    el.style.height = nextHeight;
-    el.style.overflowY = contentHeight > MAX_HEIGHT ? 'auto' : 'hidden';
-    const ghost = ghostRef.current;
-    if (ghost) {
-      ghost.style.height = nextHeight;
-      ghost.style.paddingRight = `${Math.max(0, el.offsetWidth - el.clientWidth)}px`;
-      ghost.scrollTop = el.scrollTop;
+    if (lastMeasuredKeyRef.current !== key) {
+      lastMeasuredKeyRef.current = key;
+      lastTextareaHeightRef.current = null;
+      lastTextareaOverflowRef.current = '';
+      lastGhostElRef.current = null;
+      lastGhostPadRef.current = null;
     }
-  }, [text, inlineCompletion]);
+    const prevText = lastTextareaTextRef.current;
+    lastTextareaTextRef.current = text;
+    const isAppend = prevText.length > 0 && text.startsWith(prevText);
+    let heightPx = lastTextareaHeightRef.current;
+    let overflowY = lastTextareaOverflowRef.current;
+    let heightChanged = false;
+
+    const ghost = ghostRef.current;
+    if (heightPx === null) {
+      if (ghost) ghost.style.height = '0px';
+      el.style.height = 'auto';
+      const contentHeight = el.scrollHeight;
+      heightPx = Math.min(contentHeight, MAX_HEIGHT);
+      overflowY = contentHeight > MAX_HEIGHT ? 'auto' : 'hidden';
+      if (text.length === 0) {
+        baseTextareaHeightRef.current = heightPx;
+      }
+      el.style.height = `${heightPx}px`;
+      el.style.overflowY = overflowY;
+      heightChanged = true;
+    } else if (isAppend) {
+      const contentHeight = el.scrollHeight;
+      if (contentHeight > heightPx) {
+        const nextHeightPx = Math.min(contentHeight, MAX_HEIGHT);
+        const nextOverflow = contentHeight > MAX_HEIGHT ? 'auto' : 'hidden';
+        if (nextHeightPx !== heightPx) {
+          heightPx = nextHeightPx;
+          el.style.height = `${heightPx}px`;
+          heightChanged = true;
+        }
+        if (nextOverflow !== overflowY) {
+          overflowY = nextOverflow;
+          el.style.overflowY = overflowY;
+          heightChanged = true;
+        }
+      }
+    } else {
+      const atSingleLine =
+        baseTextareaHeightRef.current !== null &&
+        heightPx <= baseTextareaHeightRef.current &&
+        overflowY === 'hidden';
+      if (!atSingleLine || el.scrollHeight > heightPx) {
+        if (ghost) ghost.style.height = '0px';
+        el.style.height = 'auto';
+        const contentHeight = el.scrollHeight;
+        const nextHeightPx = Math.min(contentHeight, MAX_HEIGHT);
+        const nextOverflow = contentHeight > MAX_HEIGHT ? 'auto' : 'hidden';
+        if (text.length === 0) {
+          baseTextareaHeightRef.current = nextHeightPx;
+        }
+        heightChanged = nextHeightPx !== heightPx || nextOverflow !== overflowY;
+        heightPx = nextHeightPx;
+        overflowY = nextOverflow;
+        el.style.height = `${heightPx}px`;
+        el.style.overflowY = overflowY;
+      }
+    }
+
+    lastTextareaHeightRef.current = heightPx;
+    lastTextareaOverflowRef.current = overflowY;
+
+    if (ghost) {
+      const ghostMounted = ghost !== lastGhostElRef.current;
+      if (ghostMounted || heightChanged || ghost.style.height === '0px') {
+        ghost.style.height = `${heightPx}px`;
+        const padRight = overflowY === 'auto' ? Math.max(0, el.offsetWidth - el.clientWidth) : 0;
+        if (ghostMounted || padRight !== lastGhostPadRef.current) {
+          ghost.style.paddingRight = `${padRight}px`;
+          lastGhostPadRef.current = padRight;
+        }
+        ghost.scrollTop = el.scrollTop;
+        lastGhostElRef.current = ghost;
+      } else if (overflowY === 'auto') {
+        ghost.scrollTop = el.scrollTop;
+      }
+    } else {
+      lastGhostElRef.current = null;
+      lastGhostPadRef.current = null;
+    }
+  }, [text, hasInlineCompletion, key]);
 
   // Re-clamp rather than reset to 0 on every keystroke — arrow-key selection
   // survives the list narrowing as long as the index is still in range.
@@ -1741,14 +1923,25 @@ export function PromptBox({
     contextApplied: boolean,
     sentKey: string,
   ): void {
-    // Remove persisted storage and clear input state first, scoped to the exact
-    // session key that originated the send, so a late async completion after
-    // resuming into a new session never leaves stale draft text behind.
+    // Cancel any debounced write for this sent key, remove persisted storage,
+    // and clear input state first, scoped to the exact session key that
+    // originated the send, so a late async completion after resuming into a new
+    // session never leaves stale draft text behind.
+    if (pendingDraftWriteRef.current?.key === sentKey) {
+      if (draftWriteTimerRef.current !== null) {
+        clearTimeout(draftWriteTimerRef.current);
+        draftWriteTimerRef.current = null;
+      }
+      pendingDraftWriteRef.current = null;
+    }
+    if (lastPersistedDraftRef.current.key === sentKey) {
+      lastPersistedDraftRef.current = { key: sentKey, text: '' };
+    }
     removeDraftFromStorage(sentKey);
     if (mountedRef.current) {
       setDraft((prev) => (prev.key === sentKey ? { key: sentKey, text: '' } : prev));
       if (keyRef.current === sentKey) {
-        setCaret({ start: 0, end: 0 });
+        updateCaret(0, 0);
         setCompletionDismissedForText(null);
         setSuggestionDismissed(true);
         setHistoryPickerOpen(false);
@@ -2253,14 +2446,14 @@ export function PromptBox({
         // React's onChange fires synchronously during execCommand('insertText');
         // sync caret explicitly in case the browser deferred selection update.
         const nextLen = el.value.length;
-        setCaret({ start: nextLen, end: nextLen });
+        updateCaret(nextLen, nextLen);
         return;
       }
     }
 
     const nextValue = text + chunk;
     setText(nextValue);
-    setCaret({ start: nextValue.length, end: nextValue.length });
+    updateCaret(nextValue.length, nextValue.length);
     setTimeout(() => {
       if (ref.current) {
         ref.current.focus();
@@ -2311,7 +2504,7 @@ export function PromptBox({
     }
     historyIndexRef.current = option.index;
     setText(option.text);
-    setCaret({ start: option.text.length, end: option.text.length });
+    updateCaret(option.text.length, option.text.length);
     setCompletionDismissedForText(null);
     // Keep slash/mention autocomplete closed when recalling an entry like `/compact`.
     setDismissed(true);
@@ -2447,7 +2640,7 @@ export function PromptBox({
           const recalled = sentHistoryRef.current[historyIndexRef.current];
           if (recalled !== undefined) {
             setText(recalled);
-            setCaret({ start: recalled.length, end: recalled.length });
+            updateCaret(recalled.length, recalled.length);
             setTimeout(() => {
               if (ref.current) {
                 const len = ref.current.value.length;
@@ -2466,7 +2659,7 @@ export function PromptBox({
             const recalled = sentHistoryRef.current[historyIndexRef.current];
             if (recalled !== undefined) {
               setText(recalled);
-              setCaret({ start: recalled.length, end: recalled.length });
+              updateCaret(recalled.length, recalled.length);
               setTimeout(() => {
                 if (ref.current) {
                   const len = ref.current.value.length;
@@ -2477,10 +2670,10 @@ export function PromptBox({
           } else {
             historyIndexRef.current = -1;
             setText(draftBeforeHistoryRef.current);
-            setCaret({
-              start: draftBeforeHistoryRef.current.length,
-              end: draftBeforeHistoryRef.current.length,
-            });
+            updateCaret(
+              draftBeforeHistoryRef.current.length,
+              draftBeforeHistoryRef.current.length,
+            );
             setTimeout(() => {
               if (ref.current) {
                 const len = ref.current.value.length;
@@ -2845,10 +3038,10 @@ export function PromptBox({
                 modelControllerRef.current?.cancel();
                 const nextVal = e.target.value;
                 setText(nextVal);
-                setCaret({
-                  start: e.target.selectionStart ?? nextVal.length,
-                  end: e.target.selectionEnd ?? nextVal.length,
-                });
+                updateCaret(
+                  e.target.selectionStart ?? nextVal.length,
+                  e.target.selectionEnd ?? nextVal.length,
+                );
                 if (suppressDismissResetRef.current) {
                   suppressDismissResetRef.current = false;
                 } else {
@@ -2860,22 +3053,22 @@ export function PromptBox({
                 historyIndexRef.current = -1;
               }}
               onSelect={(e) => {
-                setCaret({
-                  start: e.currentTarget.selectionStart ?? 0,
-                  end: e.currentTarget.selectionEnd ?? 0,
-                });
+                updateCaret(
+                  e.currentTarget.selectionStart ?? 0,
+                  e.currentTarget.selectionEnd ?? 0,
+                );
               }}
               onKeyUp={(e) => {
-                setCaret({
-                  start: e.currentTarget.selectionStart ?? 0,
-                  end: e.currentTarget.selectionEnd ?? 0,
-                });
+                updateCaret(
+                  e.currentTarget.selectionStart ?? 0,
+                  e.currentTarget.selectionEnd ?? 0,
+                );
               }}
               onMouseUp={(e) => {
-                setCaret({
-                  start: e.currentTarget.selectionStart ?? 0,
-                  end: e.currentTarget.selectionEnd ?? 0,
-                });
+                updateCaret(
+                  e.currentTarget.selectionStart ?? 0,
+                  e.currentTarget.selectionEnd ?? 0,
+                );
               }}
               onScroll={(e) => {
                 if (ghostRef.current) {
@@ -2885,10 +3078,10 @@ export function PromptBox({
               onCompositionStart={() => setIsComposing(true)}
               onCompositionEnd={(e) => {
                 setIsComposing(false);
-                setCaret({
-                  start: e.currentTarget.selectionStart ?? e.currentTarget.value.length,
-                  end: e.currentTarget.selectionEnd ?? e.currentTarget.value.length,
-                });
+                updateCaret(
+                  e.currentTarget.selectionStart ?? e.currentTarget.value.length,
+                  e.currentTarget.selectionEnd ?? e.currentTarget.value.length,
+                );
               }}
               onKeyDown={onKeyDown}
               onPaste={canAttach ? onPaste : undefined}
@@ -3210,3 +3403,6 @@ export function PromptBox({
     </div>
   );
 }
+
+/** Memoized wrapper so unrelated parent re-renders don't re-run PromptBox hooks/effects. */
+export const MemoPromptBox = memo(PromptBox);

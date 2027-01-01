@@ -1616,13 +1616,17 @@ html.ios-native[data-native-macro-bar='visible'] .terminal-page--pty .keybar {
   font-weight: 700;
 }
 
-/* A floating pill, not a flush toolbar. */
+/* A floating pill, not a flush toolbar. `contain: layout style` isolates
+   textarea typing/growth reflows from the sibling `.transcript` without
+   clipping absolutely-positioned pickers above the bar (`contain: paint`
+   would clip `.slash-picker` / `.model-picker` / `.history-picker`). */
 .promptbar {
   position: relative;
   display: flex;
   align-items: flex-end;
   gap: 8px;
   flex: 0 0 auto;
+  contain: layout style;
   margin: 0 calc(10px + var(--safe-right)) calc(16px + var(--safe-bottom))
     calc(10px + var(--safe-left));
   padding: 8px 8px 8px 16px;
@@ -2792,6 +2796,7 @@ html.ios-native[data-native-macro-bar='visible'] .terminal-page--pty .keybar {
   display: grid;
   flex: 1;
   min-width: 0;
+  contain: layout style;
 }
 
 .promptbar-input-wrap > textarea,
@@ -3626,6 +3631,10 @@ html.ios-native[data-native-macro-bar='visible'] .terminal-page--pty .keybar {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  /* Style-only containment (never `layout` or `paint`) so `position: sticky`
+     headers and inline `position: fixed` overlays (e.g. Mermaid fullscreen)
+     remain intact while isolating CSS recalc during promptbar typing. */
+  contain: style;
   /* Prevent browser scroll-anchoring from jumping `scrollTop` on iOS/mobile
      when sticky headers toggle or `.transcript-glass-panel` resizes at top. */
   overflow-anchor: none;
@@ -3716,6 +3725,7 @@ html.ios-native[data-native-macro-bar='visible'] .terminal-page--pty .keybar {
    on both sides. */
 .turn-body {
   padding: 0 calc(12px + var(--safe-right)) 0 calc(20px + var(--safe-left));
+  contain: style;
 }
 
 /*

@@ -64,6 +64,24 @@ describe('matchDictionaryWord', () => {
     expect(matchDictionaryWord('pend', buildWordDictionary(WORDS))).toBeNull();
     expect(matchDictionaryWord('pend', withPersonal)).toBe('pendulum');
   });
+  it('reuses the cached base dictionary without mutating it when personal overrides are applied', () => {
+    const base1 = buildWordDictionary(WORDS);
+    const base2 = buildWordDictionary(WORDS, new Map([['pendulum', 1]])); // below MIN_PERSONAL_WORD_COUNT
+    expect(base2).toBe(base1);
+
+    const personal = countPersonalWords([
+      'use pendulum and customwordx',
+      'repeat pendulum and customwordx',
+    ]);
+    const withPersonal = buildWordDictionary(WORDS, personal);
+    expect(withPersonal).not.toBe(base1);
+    expect(withPersonal.size).toBe(base1.size + 1);
+    expect(matchDictionaryWord('pend', withPersonal)).toBe('pendulum');
+    expect(matchDictionaryWord('cust', withPersonal)).toBe('customwordx');
+    // Cached base remains untouched for other tabs/scopes.
+    expect(matchDictionaryWord('pend', base1)).toBeNull();
+    expect(matchDictionaryWord('cust', base1)).toBeNull();
+  });
   it('looks up well inside one frame on a 40k-word list', () => {
     const big = buildWordDictionary(
       Array.from({ length: 40000 }, (_, i) => `ab${i.toString(36).padStart(5, 'q')}`),

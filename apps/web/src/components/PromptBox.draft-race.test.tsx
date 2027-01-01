@@ -445,4 +445,105 @@ describe('PromptBox draft isolation and async resume clearing', () => {
     expect(getTextarea(tree2).props?.value).toBe('');
     expect(storage.getItem('pocketagent:draft:sess-live')).toBeNull();
   });
+
+  it('debounces sessionStorage draft writes on typing, cancels pending writes on send, and flushes on unmount', () => {
+    vi.useFakeTimers();
+    try {
+      const onSend = vi.fn(() => true);
+      let tree = renderPromptBox({
+        sessionId: 'sess-debounce',
+        onSend,
+        disabled: false,
+        autocompleteModelEnabled: false,
+      });
+
+      const ta = getTextarea(tree);
+      (ta.props?.onChange as (e: { target: { value: string; selectionStart: number; selectionEnd: number } }) => void)({
+        target: { value: 'hello world', selectionStart: 11, selectionEnd: 11 },
+      });
+      tree = renderPromptBox({
+        sessionId: 'sess-debounce',
+        onSend,
+        disabled: false,
+        autocompleteModelEnabled: false,
+      });
+
+      // Not written synchronously on the keystroke.
+      expect(storage.getItem('pocketagent:draft:sess-debounce')).toBeNull();
+
+      // Sending immediately cancels the pending debounced write so the sent
+      // prompt never resurrects in sessionStorage after the timer elapses.
+      (getSendButton(tree).props?.onClick as () => void)();
+      vi.advanceTimersByTime(500);
+      expect(storage.getItem('pocketagent:draft:sess-debounce')).toBeNull();
+
+      // Typing a new unsent draft flushes to sessionStorage on unmount before
+      // the debounce timer fires so reload/close never drops typed text.
+      tree = renderPromptBox({
+        sessionId: 'sess-debounce',
+        onSend,
+        disabled: false,
+        autocompleteModelEnabled: false,
+      });
+      (getTextarea(tree).props?.onChange as (e: { target: { value: string; selectionStart: number; selectionEnd: number } }) => void)({
+        target: { value: 'unsent note', selectionStart: 11, selectionEnd: 11 },
+      });
+      renderPromptBox({
+        sessionId: 'sess-debounce',
+        onSend,
+        disabled: false,
+        autocompleteModelEnabled: false,
+      });
+      expect(storage.getItem('pocketagent:draft:sess-debounce')).toBeNull();
+      resetHooks(); // simulates unmount cleanup
+      expect(storage.getItem('pocketagent:draft:sess-debounce')).toBe('unsent note');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('bails out of redundant caret updates when onSelect/onKeyUp report the same selection', () => {
+    let tree = renderPromptBox({
+      sessionId: 'sess-caret',
+      onSend: () => true,
+      disabled: false,
+      autocompleteModelEnabled: false,
+    });
+    const ta = getTextarea(tree);
+    (ta.props?.onChange as (e: { target: { value: string; selectionStart: number; selectionEnd: number } }) => void)({
+      target: { value: 'abc', selectionStart: 3, selectionEnd: 3 },
+    });
+    tree = renderPromptBox({
+      sessionId: 'sess-caret',
+      onSend: () => true,
+      disabled: false,
+      autocompleteModelEnabled: false,
+    });
+
+    const caretIdx = hookState.states.findIndex(
+      (s) =>
+        s !== null &&
+        typeof s === 'object' &&
+        'start' in s &&
+        'end' in s &&
+        (s as { start: number; end: number }).start === 3 &&
+        (s as { start: number; end: number }).end === 3,
+    );
+    expect(caretIdx).toBeGreaterThanOrEqual(0);
+    const prevCaretRef = hookState.states[caretIdx];
+
+    const ta2 = getTextarea(tree);
+    (ta2.props?.onSelect as (e: { currentTarget: { selectionStart: number; selectionEnd: number } }) => void)({
+      currentTarget: { selectionStart: 3, selectionEnd: 3 },
+    });
+    (ta2.props?.onKeyUp as (e: { currentTarget: { selectionStart: number; selectionEnd: number } }) => void)({
+      currentTarget: { selectionStart: 3, selectionEnd: 3 },
+    });
+    (ta2.props?.onMouseUp as (e: { currentTarget: { selectionStart: number; selectionEnd: number } }) => void)({
+      currentTarget: { selectionStart: 3, selectionEnd: 3 },
+    });
+
+    // Exact same object reference -> React skips re-rendering on all three events.
+    expect(hookState.states[caretIdx]).toBe(prevCaretRef);
+  });
 });

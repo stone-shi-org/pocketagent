@@ -59,10 +59,10 @@ import {
   BackgroundTasksPill,
   type BackgroundTaskItem,
 } from './BackgroundTasksBar.js';
-import { Transcript, type TranscriptJumpTarget } from './Transcript.js';
+import { MemoTranscript, type TranscriptJumpTarget } from './Transcript.js';
 import { PinnedNotesPane } from './PinnedNotesPane.js';
 import {
-  PromptBox,
+  MemoPromptBox,
   type PendingInlineImageAttachment,
   type PendingQuestionPrompt,
 } from './PromptBox.js';
@@ -97,7 +97,7 @@ import {
   type PinnedChatNote,
 } from '../agent/pinned-notes-pref.js';
 import { toPlannerModelInfos } from '../agent/planner-models.js';
-import { applyEvent, applyEvents, emptyTranscript, markTurnUndone, type TranscriptState } from '../agent/transcript.js';
+import { applyEvent, applyEvents, emptyTranscript, markTurnUndone, type TranscriptItem, type TranscriptState } from '../agent/transcript.js';
 import { useAgentTurnLiveActivity } from '../agent/live-activity.js';
 import {
   buildApprovalBannerUrl,
@@ -1387,9 +1387,27 @@ export function PlannerChatPane({
     return docWorkspaceEntries.filter((e) => !e.isDir).map((e) => e.path);
   }, [vaultFiles, docWorkspaceEntries]);
 
+  // Freeze autocomplete vocabulary/tail extraction while streaming so every
+  // token doesn't re-run regex extraction and rebuild PromptBox's completion
+  // vocabulary; refreshes as soon as the turn settles.
+  const settledItemsRef = useRef<{ chatId: string; items: TranscriptItem[] }>({
+    chatId,
+    items: transcript?.items ?? [],
+  });
+  const plannerStreaming = (chat?.busy ?? false) || (transcript?.busy ?? false);
+  const currentTranscriptItems = transcript?.items ?? [];
+  if (
+    settledItemsRef.current.chatId !== chatId ||
+    !plannerStreaming ||
+    (settledItemsRef.current.items.length === 0 && currentTranscriptItems.length > 0)
+  ) {
+    settledItemsRef.current = { chatId, items: currentTranscriptItems };
+  }
+  const settledTranscriptItems = settledItemsRef.current.items;
+
   const vocabularySources = useMemo<Omit<VocabularySources, 'commands'>>(() => {
     const extracted = extractTranscriptVocabulary(
-      transcript?.items ?? [],
+      settledTranscriptItems,
       transcript?.files ?? [],
       null,
     );
@@ -1400,15 +1418,15 @@ export function PlannerChatPane({
       branches: extracted.branches,
       jiraKeys: [...titleJira, ...extracted.jiraKeys],
     };
-  }, [transcript?.items, transcript?.files, chat?.title]);
+  }, [settledTranscriptItems, transcript?.files, chat?.title]);
 
   const lastAssistantReply = useMemo(
-    () => extractLastAssistantReply(transcript?.items ?? []),
-    [transcript?.items],
+    () => extractLastAssistantReply(settledTranscriptItems),
+    [settledTranscriptItems],
   );
   const autocompleteTail = useMemo(
-    () => extractConversationTailForAutocomplete(transcript?.items ?? []),
-    [transcript?.items],
+    () => extractConversationTailForAutocomplete(settledTranscriptItems),
+    [settledTranscriptItems],
   );
   useEffect(() => {
     if (!active || embedded || !chat?.title) return;
@@ -2803,6 +2821,80 @@ export function PlannerChatPane({
   const disclosuresDrawerId = `planner-disclosures-${chatId}`;
   const backgroundDrawerId = `planner-bg-tasks-${chatId}`;
 
+  const promptModels = useMemo(() => toModelInfos(models, providers), [models, providers]);
+  const stableHandleSend = useCallback(
+    (content: string, image?: PromptImage, attachments?: string[]) =>
+      handleSendRef.current(content, image, attachments),
+    [],
+  );
+  const handleTranscribeVoice = useCallback(
+    (audio: { data: string; durationMs: number }) =>
+      api.transcribeVoice(chatId, audio).then((res) => res.text),
+    [api, chatId],
+  );
+  const changeModelRef = useRef(changeModel);
+  changeModelRef.current = changeModel;
+  const stableChangeModel = useCallback((modelId: string) => changeModelRef.current(modelId), []);
+  const changeEffortRef = useRef(changeEffort);
+  changeEffortRef.current = changeEffort;
+  const stableChangeEffort = useCallback(
+    (effort: EffortLevel | null) => changeEffortRef.current(effort),
+    [],
+  );
+  const toggleThinkingRef = useRef(toggleThinking);
+  toggleThinkingRef.current = toggleThinking;
+  const stableToggleThinking = useCallback(() => toggleThinkingRef.current(), []);
+  const handleSelectPromptRef = useRef<(text: string) => void>(() => {});
+  handleSelectPromptRef.current = (text: string) => {
+    const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), PLANNER_SLASH_COMMANDS);
+    if (handleSend(outgoing) && outgoing !== text) onPromptSent?.();
+  };
+  const handleSelectPrompt = useCallback((text: string) => handleSelectPromptRef.current(text), []);
+  const handleUndoTurnRef = useRef<(turnId: string) => void>(() => {});
+  handleUndoTurnRef.current = (turnId: string) => {
+    void handleUndoTurn(turnId, false);
+  };
+  const stableHandleUndoTurn = useCallback((turnId: string) => handleUndoTurnRef.current(turnId), []);
+  const handleAnnotateReply = useCallback(
+    ({
+      itemKey,
+      text,
+      resolved,
+      anchorRect,
+    }: {
+      itemKey: string;
+      text: string;
+      resolved: ResolvedTurnSelectionAnchor;
+      anchorRect: AnchoredRect;
+    }) => {
+      setAnnotatePopover({ itemKey, body: text, resolved, anchorRect });
+    },
+    [],
+  );
+  const handleClickAnnotatedReplyRef = useRef<
+    (entry: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }) => void
+  >(() => {});
+  handleClickAnnotatedReplyRef.current = ({ annotation, anchor }) => {
+    const action = resolveAnnotatedJumpAction({
+      annotation,
+      anchor,
+      activeVaultId: activeVaultId ?? lockedDocWorkspaceId ?? chat?.docWorkspaceId ?? null,
+      activeNotePath: activeNotePath ?? noteContext?.notePath ?? null,
+    });
+    if (action.type === 'focus') {
+      onFocusAnnotation?.(action.annotation);
+    } else if (onOpenNoteWithHeading) {
+      onOpenNoteWithHeading(action.notePath, action.headingAnchor);
+    } else {
+      onOpenChangedFileNote?.(action.notePath);
+    }
+  };
+  const handleClickAnnotatedReply = useCallback(
+    (entry: { annotation: NoteAnnotation; anchor: NoteSelectionAnchor }) =>
+      handleClickAnnotatedReplyRef.current(entry),
+    [],
+  );
+
   return (
     <div className={embedded ? 'planner-chat-page planner-chat-pane--embedded' : 'planner-chat-page'}>
       <div className={embedded ? 'planner-chat-header planner-chat-header--embedded' : 'planner-chat-header'}>
@@ -3084,16 +3176,13 @@ export function PlannerChatPane({
         <AttachmentHrefContext.Provider value={attachmentHref}>
           <ArtifactHrefContext.Provider value={artifactHref}>
             <QuickLookMarkupContext.Provider value={handleQuickLookAnnotatedFile}>
-              <Transcript
+              <MemoTranscript
               state={transcript}
               jumpTarget={jumpTarget}
               busy={isChatBusy}
               starterPrompts={starterPromptsOverride ?? starterPrompts}
-              onSelectPrompt={(text) => {
-                const outgoing = appendNoteContextToPrompt(text, buildEffectiveNotePromptContext(noteContext), PLANNER_SLASH_COMMANDS);
-                if (handleSend(outgoing) && outgoing !== text) onPromptSent?.();
-              }}
-              onUndoTurn={(turnId) => void handleUndoTurn(turnId, false)}
+              onSelectPrompt={handleSelectPrompt}
+              onUndoTurn={stableHandleUndoTurn}
               undoingTurnId={undoingTurnId}
               onOpenChangedFileCompare={
                 !onOpenChangedFileNote && !onOpenChangedFileDiff && attachedDocWorkspace
@@ -3109,25 +3198,10 @@ export function PlannerChatPane({
               annotatedByItemKey={annotatedByItemKey}
               onAnnotateReply={
                 activeVaultId || lockedDocWorkspaceId || chat?.docWorkspaceId
-                  ? ({ itemKey, text, resolved, anchorRect }) =>
-                      setAnnotatePopover({ itemKey, body: text, resolved, anchorRect })
+                  ? handleAnnotateReply
                   : undefined
               }
-              onClickAnnotatedReply={({ annotation, anchor }) => {
-                const action = resolveAnnotatedJumpAction({
-                  annotation,
-                  anchor,
-                  activeVaultId: activeVaultId ?? lockedDocWorkspaceId ?? chat?.docWorkspaceId ?? null,
-                  activeNotePath: activeNotePath ?? noteContext?.notePath ?? null,
-                });
-                if (action.type === 'focus') {
-                  onFocusAnnotation?.(action.annotation);
-                } else if (onOpenNoteWithHeading) {
-                  onOpenNoteWithHeading(action.notePath, action.headingAnchor);
-                } else {
-                  onOpenChangedFileNote?.(action.notePath);
-                }
-              }}
+              onClickAnnotatedReply={handleClickAnnotatedReply}
             />
             </QuickLookMarkupContext.Provider>
           </ArtifactHrefContext.Provider>
@@ -3477,12 +3551,12 @@ export function PlannerChatPane({
         </div>
       )}
 
-      <PromptBox
+      <MemoPromptBox
         key={`planner_${chatId}`}
         sessionId={`planner_${chatId}`}
         active={active}
         historyKey={plannerPromptHistoryKey()}
-        onSend={handleSend}
+        onSend={stableHandleSend}
         disabled={disabled}
         supportsImageAttachment={true}
         attachmentNote={imageNote}
@@ -3508,11 +3582,7 @@ export function PlannerChatPane({
         pendingQuestionPrompt={effectivePendingQuestionPrompt}
         onConsumePendingQuestionPrompt={effectiveOnConsumePendingQuestion}
         supportsVoiceInput={voiceEnabled}
-        onTranscribeVoice={
-          voiceEnabled
-            ? (audio) => api.transcribeVoice(chatId, audio).then((res) => res.text)
-            : undefined
-        }
+        onTranscribeVoice={voiceEnabled ? handleTranscribeVoice : undefined}
         // PA-98: Both Gemini Live (in header) and self-made live stream (in PromptBox)
         // are available so the user can pick whichever live experience they want.
         supportsLiveListen={voiceEnabled}
@@ -3525,13 +3595,13 @@ export function PlannerChatPane({
         isSpeaking={isSpeaking}
         onStopSpeaking={handleStopSpeaking}
         commands={PLANNER_SLASH_COMMANDS}
-        models={toModelInfos(models, providers)}
+        models={promptModels}
         currentModel={chat?.lastModelId ?? agentDefaultModelId ?? selectedModel?.id ?? null}
-        onSetModel={changeModel}
+        onSetModel={stableChangeModel}
         effort={chat?.lastEffort ?? null}
-        onSetEffort={isDirectImageSelected ? undefined : changeEffort}
+        onSetEffort={isDirectImageSelected ? undefined : stableChangeEffort}
         thinking={chat?.thinkingEnabled !== false}
-        onToggleThinking={isDirectImageSelected ? undefined : toggleThinking}
+        onToggleThinking={isDirectImageSelected ? undefined : stableToggleThinking}
         busy={geminiLive ? false : isChatBusy}
         queueWhileBusy={!geminiLive}
         onInterrupt={handleInterrupt}

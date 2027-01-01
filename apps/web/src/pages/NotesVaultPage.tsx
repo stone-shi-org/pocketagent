@@ -5222,12 +5222,23 @@ export function NotesVaultPage({
 
   // Debounce live preview rendering slightly while typing in Split view so
   // heavy markdown/Mermaid/annotation re-renders stay silky smooth without
-  // waiting for the 800ms disk autosave.
+  // waiting for the 800ms disk autosave. In non-split mode `previewSource`
+  // reads `markdownSource` directly, so skip updating `debouncedPreviewSource`
+  // on every keystroke (which previously triggered a redundant second full
+  // NotesVaultPage re-render per character typed).
   const [debouncedPreviewSource, setDebouncedPreviewSource] = useState(markdownSource);
   const lastPreviewDocPathRef = useRef<string | null>(doc?.path ?? null);
+  const wasSplitActiveRef = useRef<boolean>(isSplitActive);
   useEffect(() => {
     const curPath = doc?.path ?? null;
-    if (!isSplitActive || lastPreviewDocPathRef.current !== curPath) {
+    if (!isSplitActive) {
+      lastPreviewDocPathRef.current = curPath;
+      wasSplitActiveRef.current = false;
+      return;
+    }
+    const enteredSplit = !wasSplitActiveRef.current;
+    wasSplitActiveRef.current = true;
+    if (enteredSplit || lastPreviewDocPathRef.current !== curPath) {
       lastPreviewDocPathRef.current = curPath;
       setDebouncedPreviewSource(markdownSource);
       return;

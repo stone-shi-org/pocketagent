@@ -12,7 +12,7 @@ import {
   type ChatSummary,
   type SetChatPinRequest,
 } from '@pocketagent/protocol';
-import { Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { Suspense, memo, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import type { Route } from '../hooks/useHashRoute.js';
 import { useCanDockSidebar, useLayoutMode } from '../hooks/useMediaQuery.js';
 import { toggledLayoutMode } from '../agent/layout-mode-pref.js';
@@ -58,7 +58,7 @@ import { useHostFleet } from '../hosts/useHostFleet.js';
 import { currentHostId, visibleHosts } from '../hosts/selected-host.js';
 import { loadCollapsedHosts, toggleCollapsedHost } from '../hosts/collapsed-pref.js';
 import type { HostDirectory } from '../hosts/directory.js';
-import { buildRemoteHostLinks } from '../hosts/webhook-remote.js';
+import { buildRemoteHostLinks, type RemoteHostLinks } from '../hosts/webhook-remote.js';
 import type { HostRecord } from '../hosts/host-status.js';
 import { hostSegmentFor, type HostNav } from '../hosts/HostNav.js';
 import { shouldTriggerTranscriptSearchShortcut } from '../components/TranscriptSearch.js';
@@ -85,7 +85,7 @@ import {
   loadAgentStatusPanelOpenPref,
   saveAgentStatusPanelOpenPref,
 } from '../agent/agent-status-panel-pref.js';
-import type { AgentBuildWatch, SendCiFailureResponse } from '@pocketagent/protocol';
+import type { AgentBuildWatch, ProjectInfo, SendCiFailureResponse } from '@pocketagent/protocol';
 import { useAgentSummary } from '../hosts/useAgentSummary.js';
 import { useCiBuilds } from '../hosts/useCiBuilds.js';
 import { ciBuildsForHubHost, useHubCiBuilds } from '../hosts/useHubCiBuilds.js';
@@ -138,6 +138,7 @@ import {
   tabListReducer,
   tabsToCloseOnCloseAll,
   tabsToCloseOnCloseOthers,
+  type OpenTab,
   type TabRoute,
 } from '../agent/tab-list.js';
 import {
@@ -171,6 +172,367 @@ interface Props {
 function PageFallback(): JSX.Element {
   return <div className="spinner">Loading…</div>;
 }
+
+interface DesktopTabActions {
+  closeTab: (id: string) => void;
+  forceCloseTab: (id: string) => void;
+  replaceTab: (tabId: string, hostId: string, nextRoute: TabRoute) => void;
+  openOn: (hostId: string, target: Route) => void;
+  openPermanentTab: (hostId: string, tabRoute: TabRoute) => void;
+  openSearchHit: (hostId: string, targetRoute: Route) => void;
+  navOn: (hostId: string, target: Route) => void;
+  refreshHost: (hostId: string) => void;
+  setBrowserLabel: (tabId: string, label: string) => void;
+  registerTabCloseGuard: (
+    tabId: string,
+    guard: ((forceClose: () => void, focusTab: () => void) => Promise<boolean>) | null,
+  ) => void;
+  onApiError: (error: unknown) => void;
+}
+
+interface DesktopTabPanelProps {
+  tab: OpenTab;
+  active: boolean;
+  endpointId: string;
+  endpointBasePath: string;
+  hubHostId?: string;
+  jumpNonce?: number;
+  projects?: ProjectInfo[] | null;
+  plannerWorkspaces?: readonly { id: string; name: string }[] | null;
+  searchHostSegment?: string | null;
+  searchChatsFocusSeq?: number;
+  trashRefreshSeq?: number;
+  trashHostLabel?: string | null;
+  hubVersion?: string | null;
+  remoteHosts?: RemoteHostLinks;
+  actions: DesktopTabActions;
+}
+
+/**
+ * Memoized wrapper for each mounted desktop tab so periodic shell-level polls
+ * (`useAgentSummary`, CI builds, sidebar updates) do not re-render every
+ * background and active tab pane on every tick.
+ */
+const DesktopTabPanel = memo(function DesktopTabPanel({
+  tab,
+  active,
+  endpointId,
+  endpointBasePath,
+  hubHostId,
+  jumpNonce,
+  projects,
+  plannerWorkspaces,
+  searchHostSegment,
+  searchChatsFocusSeq,
+  trashRefreshSeq,
+  trashHostLabel,
+  hubVersion,
+  remoteHosts,
+  actions,
+}: DesktopTabPanelProps): JSX.Element {
+  const endpoint = useMemo(
+    () => ({ id: endpointId, basePath: endpointBasePath }),
+    [endpointId, endpointBasePath],
+  );
+  const jumpTarget = useMemo<TranscriptJumpTarget | null>(() => {
+    if (
+      (tab.route.name === 'terminal' ||
+        tab.route.name === 'chat' ||
+        tab.route.name === 'planner-chat') &&
+      (tab.route.turn !== undefined || tab.route.event !== undefined)
+    ) {
+      return {
+        ...(tab.route.turn !== undefined ? { turnIndex: tab.route.turn } : {}),
+        ...(tab.route.event !== undefined ? { eventId: tab.route.event } : {}),
+        ...(jumpNonce !== undefined ? { nonce: jumpNonce } : {}),
+      };
+    }
+    return null;
+  }, [tab.route, jumpNonce]);
+
+  return (
+    <HostProvider
+      endpoint={endpoint}
+      {...(hubHostId ? { hubHostId } : {})}
+    >
+      <div className={`tab-panel${active ? '' : ' inactive'}`}>
+        <ErrorBoundary
+          boundary={`desktop-tab:${tab.route.name}`}
+          resetKey={`${tab.id}:${JSON.stringify(tab.route)}`}
+          variant="inline"
+          onBack={() => actions.forceCloseTab(tab.id)}
+          backLabel="Close tab"
+        >
+          {tab.route.name === 'terminal' ? (
+            <Suspense fallback={<div className="spinner">Loading…</div>}>
+              <SessionRoute
+                sessionId={tab.route.sessionId}
+                active={active}
+                jumpTarget={jumpTarget}
+                projects={projects}
+                onBack={() => actions.closeTab(tab.id)}
+                onApiError={actions.onApiError}
+                onResumed={(sessionId) => {
+                  // PA-46: "promoting" a preview/dead session to a live session replaces
+                  // the superseded tab in place with the live one.
+                  actions.replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
+                }}
+              />
+            </Suspense>
+          ) : tab.route.name === 'chat' ? (
+            <Suspense fallback={<div className="spinner">Loading…</div>}>
+              <ChatPreviewPage
+                conversationId={tab.route.conversationId}
+                jumpTarget={jumpTarget}
+                onBack={() => actions.closeTab(tab.id)}
+                onApiError={actions.onApiError}
+                onStarted={(sessionId) => {
+                  // PA-36 / PA-46: "promoting" a preview to a live session replaces
+                  // the preview tab in place with the live one.
+                  actions.replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
+                }}
+              />
+            </Suspense>
+          ) : tab.route.name === 'planner-chat' ? (
+            <Suspense fallback={<PageFallback />}>
+              <PlannerChatPage
+                chatId={tab.route.chatId}
+                active={active}
+                jumpTarget={jumpTarget}
+                onBack={() => actions.closeTab(tab.id)}
+                onOpenSession={(sessionId) => actions.openOn(tab.hostId, { name: 'terminal', sessionId })}
+                onOpenPlannerChat={(chatId) => actions.openOn(tab.hostId, { name: 'planner-chat', chatId })}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'search-chats' ? (
+            (() => {
+              const projectOptions = projects
+                ? projects.map((p) => ({ cwd: p.cwd, label: p.name || p.cwd }))
+                : undefined;
+              const workspaceOptions = plannerWorkspaces
+                ? plannerWorkspaces.map((w) => ({ id: w.id, name: w.name }))
+                : undefined;
+              return (
+                <Suspense fallback={<PageFallback />}>
+                  <TranscriptSearchPage
+                    {...(tab.route.query !== undefined ? { initialQuery: tab.route.query } : {})}
+                    hostId={searchHostSegment ?? null}
+                    {...(projectOptions !== undefined ? { projects: projectOptions } : {})}
+                    {...(workspaceOptions !== undefined ? { plannerWorkspaces: workspaceOptions } : {})}
+                    focusSignal={searchChatsFocusSeq ?? 0}
+                    onOpenHit={(targetRoute) => actions.openSearchHit(tab.hostId, targetRoute)}
+                    onQuerySubmitted={(nextQuery) =>
+                      actions.navOn(
+                        tab.hostId,
+                        nextQuery
+                          ? { name: 'search-chats', query: nextQuery }
+                          : { name: 'search-chats' },
+                      )
+                    }
+                    onOpenSettings={() => actions.openPermanentTab(tab.hostId, { name: 'settings' })}
+                    onApiError={actions.onApiError}
+                  />
+                </Suspense>
+              );
+            })()
+          ) : tab.route.name === 'trash' ? (
+            <Suspense fallback={<PageFallback />}>
+              <RecycleBinPage
+                active={active}
+                refreshSignal={trashRefreshSeq ?? 0}
+                hostLabel={trashHostLabel ?? null}
+                onRestored={() => actions.refreshHost(tab.hostId)}
+                onOpenRestored={(restored) => {
+                  if (restored.kind === 'planner') {
+                    actions.openPermanentTab(tab.hostId, { name: 'planner-chat', chatId: restored.id });
+                  } else if (restored.kind === 'session') {
+                    actions.openPermanentTab(tab.hostId, { name: 'terminal', sessionId: restored.id });
+                  } else {
+                    actions.openPermanentTab(tab.hostId, { name: 'chat', conversationId: restored.id });
+                  }
+                }}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'agents' ? (
+            <Suspense fallback={<PageFallback />}>
+              <AgentsFleetPage
+                active={active}
+                onOpen={(sessionId) => actions.openOn(tab.hostId, { name: 'terminal', sessionId })}
+                onOpenPlannerChat={(chatId) => actions.openOn(tab.hostId, { name: 'planner-chat', chatId })}
+                onOpenWebhook={(webhookId) => actions.openOn(tab.hostId, { name: 'webhook', webhookId })}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'settings' ? (
+            <Suspense fallback={<PageFallback />}>
+              <SettingsPage
+                onBack={() => actions.closeTab(tab.id)}
+                onApiError={actions.onApiError}
+                hubVersion={hubVersion ?? null}
+              />
+            </Suspense>
+          ) : tab.route.name === 'providers' ? (
+            <Suspense fallback={<PageFallback />}>
+              <ProvidersAndModelsPage
+                onBack={() => actions.closeTab(tab.id)}
+                onApiError={actions.onApiError}
+                active={active}
+              />
+            </Suspense>
+          ) : tab.route.name === 'cron' ? (
+            <Suspense fallback={<PageFallback />}>
+              <CronJobsPage
+                onBack={() => actions.closeTab(tab.id)}
+                onOpenJob={(jobId) => actions.openOn(tab.hostId, { name: 'cron-job', jobId })}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'cron-job' ? (
+            <Suspense fallback={<PageFallback />}>
+              <CronJobEditorPage
+                key={tab.route.jobId}
+                jobId={tab.route.jobId}
+                onBack={() => actions.openOn(tab.hostId, { name: 'cron' })}
+                onDone={() => {
+                  actions.refreshHost(tab.hostId);
+                  actions.openOn(tab.hostId, { name: 'cron' });
+                }}
+                onOpenSession={(sessionId) => actions.openOn(tab.hostId, { name: 'terminal', sessionId })}
+                onOpenChat={(conversationId) => actions.openOn(tab.hostId, { name: 'chat', conversationId })}
+                onOpenPlannerChat={(chatId) => actions.openOn(tab.hostId, { name: 'planner-chat', chatId })}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'webhooks' ? (
+            <Suspense fallback={<PageFallback />}>
+              <WebhooksPage
+                remoteHosts={remoteHosts}
+                onBack={() => actions.closeTab(tab.id)}
+                onOpenWebhook={(webhookId) => actions.openOn(tab.hostId, { name: 'webhook', webhookId })}
+                onOpenSession={(sessionId) => actions.openOn(tab.hostId, { name: 'terminal', sessionId })}
+                onOpenChat={(conversationId) => actions.openOn(tab.hostId, { name: 'chat', conversationId })}
+                onOpenPlannerChat={(chatId) => actions.openOn(tab.hostId, { name: 'planner-chat', chatId })}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'webhook' ? (
+            <Suspense fallback={<PageFallback />}>
+              <WebhookEditorPage
+                remoteHosts={remoteHosts}
+                key={tab.route.webhookId}
+                webhookId={tab.route.webhookId}
+                onBack={() => actions.openOn(tab.hostId, { name: 'webhooks' })}
+                onDone={() => {
+                  actions.refreshHost(tab.hostId);
+                  actions.openOn(tab.hostId, { name: 'webhooks' });
+                }}
+                onOpenSession={(sessionId) => actions.openOn(tab.hostId, { name: 'terminal', sessionId })}
+                onOpenChat={(conversationId) => actions.openOn(tab.hostId, { name: 'chat', conversationId })}
+                onOpenPlannerChat={(chatId) => actions.openOn(tab.hostId, { name: 'planner-chat', chatId })}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'planner' ? (
+            <Suspense fallback={<PageFallback />}>
+              <PlannerPage
+                onBack={() => actions.closeTab(tab.id)}
+                onOpenAgent={(agentId) => actions.openOn(tab.hostId, { name: 'planner-agent', agentId })}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'browser' ? (
+            <Suspense fallback={<PageFallback />}>
+              <BrowserPage
+                browserId={tab.route.browserId}
+                active={active}
+                onBack={() => actions.closeTab(tab.id)}
+                onLabel={(label) => actions.setBrowserLabel(tab.id, label)}
+                onOpenPlannerChat={(chatId) => actions.openOn(tab.hostId, { name: 'planner-chat', chatId })}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'browsers' ? (
+            <Suspense fallback={<PageFallback />}>
+              <BrowsersPage
+                onBack={() => actions.closeTab(tab.id)}
+                onOpen={(browserId) => actions.openOn(tab.hostId, { name: 'browser', browserId })}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          ) : tab.route.name === 'notes-vault' ? (
+            (() => {
+              const vaultRoute = tab.route;
+              return (
+                <Suspense fallback={<PageFallback />}>
+                  <NotesVaultPage
+                    vaultId={vaultRoute.vaultId}
+                    {...(vaultRoute.notePath !== undefined ? { notePath: vaultRoute.notePath } : {})}
+                    {...(vaultRoute.date !== undefined ? { initialDate: vaultRoute.date } : {})}
+                    {...(vaultRoute.page !== undefined ? { initialPage: vaultRoute.page } : {})}
+                    {...(vaultRoute.highlight !== undefined
+                      ? { initialHighlightGroupId: vaultRoute.highlight }
+                      : {})}
+                    {...(vaultRoute.ingest ? { initialIngest: true } : {})}
+                    active={active}
+                    onSelectNote={(nextPath) =>
+                      actions.openOn(
+                        tab.hostId,
+                        nextPath
+                          ? { name: 'notes-vault', vaultId: vaultRoute.vaultId, notePath: nextPath }
+                          : { name: 'notes-vault', vaultId: vaultRoute.vaultId },
+                      )
+                    }
+                    onOpenInkBreakoutInPlace={(nextPath) =>
+                      actions.openOn(
+                        tab.hostId,
+                        nextPath
+                          ? { name: 'ink-breakout', vaultId: vaultRoute.vaultId, notePath: nextPath }
+                          : { name: 'ink-breakout', vaultId: vaultRoute.vaultId },
+                      )
+                    }
+                    onComposeInVault={(cwd) => actions.openOn(tab.hostId, { name: 'compose', cwd })}
+                    onOpenSession={(sessionId) => actions.openPermanentTab(tab.hostId, { name: 'terminal', sessionId })}
+                    onOpenPlannerChat={(chatId) => actions.openPermanentTab(tab.hostId, { name: 'planner-chat', chatId })}
+                    onChatRemoved={(target) => {
+                      if (target.kind === 'pocket') {
+                        actions.closeTab(tabIdFor({ name: 'planner-chat', chatId: target.chatId }, tab.hostId));
+                        return;
+                      }
+                      if (target.sessionId) {
+                        actions.closeTab(tabIdFor({ name: 'terminal', sessionId: target.sessionId }, tab.hostId));
+                      }
+                      if (target.conversationId) {
+                        actions.closeTab(tabIdFor({ name: 'chat', conversationId: target.conversationId }, tab.hostId));
+                      }
+                    }}
+                    onRegisterCloseGuard={(guard) => actions.registerTabCloseGuard(tab.id, guard)}
+                    onBack={() => actions.forceCloseTab(tab.id)}
+                    onApiError={actions.onApiError}
+                  />
+                </Suspense>
+              );
+            })()
+          ) : (
+            <Suspense fallback={<PageFallback />}>
+              <PlannerAgentEditorPage
+                key={tab.route.agentId}
+                agentId={tab.route.agentId}
+                onBack={() => actions.openOn(tab.hostId, { name: 'planner' })}
+                onDone={() => {
+                  actions.refreshHost(tab.hostId);
+                  actions.openOn(tab.hostId, { name: 'planner' });
+                }}
+                onApiError={actions.onApiError}
+              />
+            </Suspense>
+          )}
+        </ErrorBoundary>
+      </div>
+    </HostProvider>
+  );
+});
 
 function storedToRoute(stored: StoredTabRoute): TabRoute {
   switch (stored.name) {
@@ -1555,6 +1917,51 @@ export function DesktopShell({
   // and its absence is half of what keeps a standalone desktop unchanged.
   const showRail = !singleHost || directory.source === 'hub';
 
+  const tabActionsRef = useRef<DesktopTabActions>({
+    closeTab: () => {},
+    forceCloseTab: () => {},
+    replaceTab: () => {},
+    openOn: () => {},
+    openPermanentTab: () => {},
+    openSearchHit: () => {},
+    navOn: () => {},
+    refreshHost: () => {},
+    setBrowserLabel: () => {},
+    registerTabCloseGuard: () => {},
+    onApiError: () => {},
+  });
+  tabActionsRef.current = {
+    closeTab,
+    forceCloseTab,
+    replaceTab,
+    openOn: (hostId, target) => nav.openOn(hostId, target),
+    openPermanentTab,
+    openSearchHit,
+    navOn,
+    refreshHost: (hostId) => {
+      void fleet.refreshHost(hostId);
+    },
+    setBrowserLabel,
+    registerTabCloseGuard,
+    onApiError,
+  };
+  const desktopTabActions = useMemo<DesktopTabActions>(
+    () => ({
+      closeTab: (id) => tabActionsRef.current.closeTab(id),
+      forceCloseTab: (id) => tabActionsRef.current.forceCloseTab(id),
+      replaceTab: (tabId, hostId, nextRoute) => tabActionsRef.current.replaceTab(tabId, hostId, nextRoute),
+      openOn: (hostId, target) => tabActionsRef.current.openOn(hostId, target),
+      openPermanentTab: (hostId, tabRoute) => tabActionsRef.current.openPermanentTab(hostId, tabRoute),
+      openSearchHit: (hostId, targetRoute) => tabActionsRef.current.openSearchHit(hostId, targetRoute),
+      navOn: (hostId, target) => tabActionsRef.current.navOn(hostId, target),
+      refreshHost: (hostId) => tabActionsRef.current.refreshHost(hostId),
+      setBrowserLabel: (tabId, label) => tabActionsRef.current.setBrowserLabel(tabId, label),
+      registerTabCloseGuard: (tabId, guard) => tabActionsRef.current.registerTabCloseGuard(tabId, guard),
+      onApiError: (error) => tabActionsRef.current.onApiError(error),
+    }),
+    [],
+  );
+
   return (
     <div
       className={`desktop-shell${showRail ? ' with-rail' : ''}${!isDockedSidebar ? ' sidebar-collapsed' : ''}`}
@@ -2135,355 +2542,42 @@ export function DesktopShell({
           <div className={`tab-panels${activeTabId === null ? ' collapsed' : ''}`}>
             {openTabs.map((tab) => {
               const tabHostRecord = hosts.find((candidate) => candidate.endpoint.id === tab.hostId);
+              const tabEndpoint = nav.endpointFor(tab.hostId);
+              const needsProjects = tab.route.name === 'terminal' || tab.route.name === 'search-chats';
+              const needsWorkspaces = tab.route.name === 'search-chats';
+              const needsRemoteHosts = tab.route.name === 'webhooks' || tab.route.name === 'webhook';
               return (
-              /* Every panel stays mounted (only the active one is visible),
-                 and each is bound to its own host — which is what keeps a live
-                 session on host A streaming while the sidebar shows host B:
-                 the pane's client and socket come from this provider, not from
-                 whichever host is currently selected. */
-              <HostProvider
-                key={tab.id}
-                endpoint={nav.endpointFor(tab.hostId)}
-                {...(tabHostRecord?.hubHostId ? { hubHostId: tabHostRecord.hubHostId } : {})}
-              >
-                <div className={`tab-panel${tab.id === activeTabId ? '' : ' inactive'}`}>
-                <ErrorBoundary
-                  boundary={`desktop-tab:${tab.route.name}`}
-                  resetKey={`${tab.id}:${JSON.stringify(tab.route)}`}
-                  variant="inline"
-                  onBack={() => forceCloseTab(tab.id)}
-                  backLabel="Close tab"
-                >
-                {tab.route.name === 'terminal' ? (
-                  (() => {
-                    const jumpTarget: TranscriptJumpTarget | null =
-                      tab.route.turn !== undefined || tab.route.event !== undefined
-                        ? {
-                            ...(tab.route.turn !== undefined ? { turnIndex: tab.route.turn } : {}),
-                            ...(tab.route.event !== undefined ? { eventId: tab.route.event } : {}),
-                            ...(jumpNonceByTabId[tab.id] !== undefined
-                              ? { nonce: jumpNonceByTabId[tab.id] }
-                              : {}),
-                          }
-                        : null;
-                    return (
-                      <Suspense fallback={<div className="spinner">Loading…</div>}>
-                        <SessionRoute
-                          sessionId={tab.route.sessionId}
-                          active={tab.id === activeTabId}
-                          jumpTarget={jumpTarget}
-                          projects={fleet.stateFor(tab.hostId).projects}
-                          onBack={() => closeTab(tab.id)}
-                          onApiError={onApiError}
-                          onResumed={(sessionId) => {
-                            // PA-46: "promoting" a preview/dead session to a live session replaces
-                            // the superseded tab in place with the live one.
-                            replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
-                          }}
-                        />
-                      </Suspense>
-                    );
-                  })()
-                ) : tab.route.name === 'chat' ? (
-                  (() => {
-                    const jumpTarget: TranscriptJumpTarget | null =
-                      tab.route.turn !== undefined || tab.route.event !== undefined
-                        ? {
-                            ...(tab.route.turn !== undefined ? { turnIndex: tab.route.turn } : {}),
-                            ...(tab.route.event !== undefined ? { eventId: tab.route.event } : {}),
-                            ...(jumpNonceByTabId[tab.id] !== undefined
-                              ? { nonce: jumpNonceByTabId[tab.id] }
-                              : {}),
-                          }
-                        : null;
-                    return (
-                      <Suspense fallback={<div className="spinner">Loading…</div>}>
-                        <ChatPreviewPage
-                          conversationId={tab.route.conversationId}
-                          jumpTarget={jumpTarget}
-                          onBack={() => closeTab(tab.id)}
-                          onApiError={onApiError}
-                          onStarted={(sessionId) => {
-                            // PA-36 / PA-46: "promoting" a preview to a live session replaces
-                            // the preview tab in place with the live one.
-                            replaceTab(tab.id, tab.hostId, { name: 'terminal', sessionId });
-                          }}
-                        />
-                      </Suspense>
-                    );
-                  })()
-                ) : tab.route.name === 'planner-chat' ? (
-                  // PA-36: same "onBack closes this tab" wiring as the other
-                  // two kinds — `PlannerChatPage` auto-fires it once it
-                  // discovers the chat is gone (see its own `missing` effect),
-                  // which is the fix for stale tabs surviving a restart.
-                  (() => {
-                    const jumpTarget: TranscriptJumpTarget | null =
-                      tab.route.turn !== undefined || tab.route.event !== undefined
-                        ? {
-                            ...(tab.route.turn !== undefined ? { turnIndex: tab.route.turn } : {}),
-                            ...(tab.route.event !== undefined ? { eventId: tab.route.event } : {}),
-                            ...(jumpNonceByTabId[tab.id] !== undefined
-                              ? { nonce: jumpNonceByTabId[tab.id] }
-                              : {}),
-                          }
-                        : null;
-                    return (
-                      <Suspense fallback={<PageFallback />}>
-                        <PlannerChatPage
-                          chatId={tab.route.chatId}
-                          active={tab.id === activeTabId}
-                          jumpTarget={jumpTarget}
-                          onBack={() => closeTab(tab.id)}
-                          onOpenSession={(sessionId) => nav.openOn(tab.hostId, { name: 'terminal', sessionId })}
-                          onOpenPlannerChat={(chatId) => nav.openOn(tab.hostId, { name: 'planner-chat', chatId })}
-                          onApiError={onApiError}
-                        />
-                      </Suspense>
-                    );
-                  })()
-                ) : tab.route.name === 'search-chats' ? (
-                  (() => {
-                    const hostProjects = fleet.stateFor(tab.hostId).projects;
-                    const hostPlanner = fleet.plannerFor(tab.hostId);
-                    const projectOptions = hostProjects
-                      ? hostProjects.map((p) => ({ cwd: p.cwd, label: p.name || p.cwd }))
-                      : undefined;
-                    const workspaceOptions = hostPlanner.workspaces
-                      ? hostPlanner.workspaces.map((w) => ({ id: w.id, name: w.name }))
-                      : undefined;
-                    return (
-                      <Suspense fallback={<PageFallback />}>
-                        <TranscriptSearchPage
-                          {...(tab.route.query !== undefined ? { initialQuery: tab.route.query } : {})}
-                          hostId={hostSegmentFor(hosts, tab.hostId, tab.route)}
-                          {...(projectOptions !== undefined ? { projects: projectOptions } : {})}
-                          {...(workspaceOptions !== undefined ? { plannerWorkspaces: workspaceOptions } : {})}
-                          focusSignal={searchChatsFocusSeq}
-                          onOpenHit={(targetRoute) => openSearchHit(tab.hostId, targetRoute)}
-                          onQuerySubmitted={(nextQuery) =>
-                            navOn(
-                              tab.hostId,
-                              nextQuery
-                                ? { name: 'search-chats', query: nextQuery }
-                                : { name: 'search-chats' },
-                            )
-                          }
-                          onOpenSettings={() => openPermanentTab(tab.hostId, { name: 'settings' })}
-                          onApiError={onApiError}
-                        />
-                      </Suspense>
-                    );
-                  })()
-                ) : tab.route.name === 'trash' ? (
-                  <Suspense fallback={<PageFallback />}>
-                    <RecycleBinPage
-                      active={tab.id === activeTabId}
-                      refreshSignal={trashRefreshSeq}
-                      hostLabel={singleHost ? null : (tabHostRecord?.label ?? tab.hostId)}
-                      onRestored={() => void fleet.refreshHost(tab.hostId)}
-                      onOpenRestored={(restored) => {
-                        if (restored.kind === 'planner') {
-                          openPermanentTab(tab.hostId, { name: 'planner-chat', chatId: restored.id });
-                        } else if (restored.kind === 'session') {
-                          openPermanentTab(tab.hostId, { name: 'terminal', sessionId: restored.id });
-                        } else {
-                          openPermanentTab(tab.hostId, { name: 'chat', conversationId: restored.id });
-                        }
-                      }}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'agents' ? (
-                  // Dedicated per-host singleton tab so the Kanban board stays
-                  // open beside chat and admin tabs; `active` pauses polling and
-                  // child card WS/SSE streams while hidden.
-                  <Suspense fallback={<PageFallback />}>
-                    <AgentsFleetPage
-                      active={tab.id === activeTabId}
-                      onOpen={(sessionId) => nav.openOn(tab.hostId, { name: 'terminal', sessionId })}
-                      onOpenPlannerChat={(chatId) => nav.openOn(tab.hostId, { name: 'planner-chat', chatId })}
-                      onOpenWebhook={(webhookId) => nav.openOn(tab.hostId, { name: 'webhook', webhookId })}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'settings' ? (
-                  // PA-36 round 2: Settings, Providers and Models, Cron, Webhooks
-                  // and Pocket Agents (the `planner` route) all share this one
-                  // tab now — see `isUtilityTabRoute`'s own comment. Each list
-                  // route's own "back" closes the whole tab (there's nothing
-                  // above it within the group, same as Settings' own pre-existing
-                  // behavior); each detail/editor sub-route's "back"/"done"
-                  // instead navigates to its own list route, staying inside
-                  // this same tab exactly as it did when these were their own
-                  // full-pane routes below — only the container changed.
-                  <Suspense fallback={<PageFallback />}>
-                    <SettingsPage
-                      onBack={() => closeTab(tab.id)}
-                      onApiError={onApiError}
-                      hubVersion={directory.hubVersion}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'providers' ? (
-                  <Suspense fallback={<PageFallback />}>
-                    <ProvidersAndModelsPage
-                      onBack={() => closeTab(tab.id)}
-                      onApiError={onApiError}
-                      active={tab.id === activeTabId}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'cron' ? (
-                  <Suspense fallback={<PageFallback />}>
-                    <CronJobsPage
-                      onBack={() => closeTab(tab.id)}
-                      onOpenJob={(jobId) => nav.openOn(tab.hostId, { name: 'cron-job', jobId })}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'cron-job' ? (
-                  <Suspense fallback={<PageFallback />}>
-                    <CronJobEditorPage
-                      key={tab.route.jobId}
-                      jobId={tab.route.jobId}
-                      onBack={() => nav.openOn(tab.hostId, { name: 'cron' })}
-                      onDone={() => {
-                        void fleet.refreshHost(tab.hostId);
-                        nav.openOn(tab.hostId, { name: 'cron' });
-                      }}
-                      onOpenSession={(sessionId) => nav.openOn(tab.hostId, { name: 'terminal', sessionId })}
-                      onOpenChat={(conversationId) => nav.openOn(tab.hostId, { name: 'chat', conversationId })}
-                      onOpenPlannerChat={(chatId) => nav.openOn(tab.hostId, { name: 'planner-chat', chatId })}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'webhooks' ? (
-                  <Suspense fallback={<PageFallback />}>
-                    <WebhooksPage
-                      remoteHosts={remoteHosts}
-                      onBack={() => closeTab(tab.id)}
-                      onOpenWebhook={(webhookId) => nav.openOn(tab.hostId, { name: 'webhook', webhookId })}
-                      onOpenSession={(sessionId) => nav.openOn(tab.hostId, { name: 'terminal', sessionId })}
-                      onOpenChat={(conversationId) => nav.openOn(tab.hostId, { name: 'chat', conversationId })}
-                      onOpenPlannerChat={(chatId) => nav.openOn(tab.hostId, { name: 'planner-chat', chatId })}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'webhook' ? (
-                  <Suspense fallback={<PageFallback />}>
-                    <WebhookEditorPage
-                      remoteHosts={remoteHosts}
-                      key={tab.route.webhookId}
-                      webhookId={tab.route.webhookId}
-                      onBack={() => nav.openOn(tab.hostId, { name: 'webhooks' })}
-                      onDone={() => {
-                        void fleet.refreshHost(tab.hostId);
-                        nav.openOn(tab.hostId, { name: 'webhooks' });
-                      }}
-                      onOpenSession={(sessionId) => nav.openOn(tab.hostId, { name: 'terminal', sessionId })}
-                      onOpenChat={(conversationId) => nav.openOn(tab.hostId, { name: 'chat', conversationId })}
-                      onOpenPlannerChat={(chatId) => nav.openOn(tab.hostId, { name: 'planner-chat', chatId })}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'planner' ? (
-                  <Suspense fallback={<PageFallback />}>
-                    <PlannerPage
-                      onBack={() => closeTab(tab.id)}
-                      onOpenAgent={(agentId) => nav.openOn(tab.hostId, { name: 'planner-agent', agentId })}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'browser' ? (
-                  // PA-178: its own tab, like a chat, so it keeps its place in
-                  // the strip; `active` stops the screencast while hidden.
-                  <Suspense fallback={<PageFallback />}>
-                    <BrowserPage
-                      browserId={tab.route.browserId}
-                      active={tab.id === activeTabId}
-                      onBack={() => closeTab(tab.id)}
-                      onLabel={(label) => setBrowserLabel(tab.id, label)}
-                      onOpenPlannerChat={(chatId) => nav.openOn(tab.hostId, { name: 'planner-chat', chatId })}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'browsers' ? (
-                  <Suspense fallback={<PageFallback />}>
-                    <BrowsersPage
-                      onBack={() => closeTab(tab.id)}
-                      onOpen={(browserId) => nav.openOn(tab.hostId, { name: 'browser', browserId })}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                ) : tab.route.name === 'notes-vault' ? (
-                  (() => {
-                    const vaultRoute = tab.route;
-                    return (
-                      <Suspense fallback={<PageFallback />}>
-                        <NotesVaultPage
-                          vaultId={vaultRoute.vaultId}
-                          {...(vaultRoute.notePath !== undefined ? { notePath: vaultRoute.notePath } : {})}
-                          {...(vaultRoute.date !== undefined ? { initialDate: vaultRoute.date } : {})}
-                          {...(vaultRoute.page !== undefined ? { initialPage: vaultRoute.page } : {})}
-                          {...(vaultRoute.highlight !== undefined
-                            ? { initialHighlightGroupId: vaultRoute.highlight }
-                            : {})}
-                          {...(vaultRoute.ingest ? { initialIngest: true } : {})}
-                          active={tab.id === activeTabId}
-                          onSelectNote={(nextPath) =>
-                            nav.openOn(
-                              tab.hostId,
-                              nextPath
-                                ? { name: 'notes-vault', vaultId: vaultRoute.vaultId, notePath: nextPath }
-                                : { name: 'notes-vault', vaultId: vaultRoute.vaultId },
-                            )
-                          }
-                          onOpenInkBreakoutInPlace={(nextPath) =>
-                            nav.openOn(
-                              tab.hostId,
-                              nextPath
-                                ? { name: 'ink-breakout', vaultId: vaultRoute.vaultId, notePath: nextPath }
-                                : { name: 'ink-breakout', vaultId: vaultRoute.vaultId },
-                            )
-                          }
-                          onComposeInVault={(cwd) => nav.openOn(tab.hostId, { name: 'compose', cwd })}
-                          onOpenSession={(sessionId) => openPermanentTab(tab.hostId, { name: 'terminal', sessionId })}
-                          onOpenPlannerChat={(chatId) => openPermanentTab(tab.hostId, { name: 'planner-chat', chatId })}
-                          onChatRemoved={(target) => {
-                            if (target.kind === 'pocket') {
-                              closeTab(tabIdFor({ name: 'planner-chat', chatId: target.chatId }, tab.hostId));
-                              return;
-                            }
-                            if (target.sessionId) {
-                              closeTab(tabIdFor({ name: 'terminal', sessionId: target.sessionId }, tab.hostId));
-                            }
-                            if (target.conversationId) {
-                              closeTab(tabIdFor({ name: 'chat', conversationId: target.conversationId }, tab.hostId));
-                            }
-                          }}
-                          onRegisterCloseGuard={(guard) => registerTabCloseGuard(tab.id, guard)}
-                          onBack={() => forceCloseTab(tab.id)}
-                          onApiError={onApiError}
-                        />
-                      </Suspense>
-                    );
-                  })()
-                ) : (
-                  <Suspense fallback={<PageFallback />}>
-                    <PlannerAgentEditorPage
-                      key={tab.route.agentId}
-                      agentId={tab.route.agentId}
-                      onBack={() => nav.openOn(tab.hostId, { name: 'planner' })}
-                      onDone={() => {
-                        void fleet.refreshHost(tab.hostId);
-                        nav.openOn(tab.hostId, { name: 'planner' });
-                      }}
-                      onApiError={onApiError}
-                    />
-                  </Suspense>
-                )}
-                </ErrorBoundary>
-                </div>
-              </HostProvider>
+                /* Every panel stays mounted (only the active one is visible),
+                   and each is bound to its own host — which is what keeps a live
+                   session on host A streaming while the sidebar shows host B:
+                   the pane's client and socket come from this provider, not from
+                   whichever host is currently selected. */
+                <DesktopTabPanel
+                  key={tab.id}
+                  tab={tab}
+                  active={tab.id === activeTabId}
+                  endpointId={tabEndpoint.id}
+                  endpointBasePath={tabEndpoint.basePath}
+                  {...(tabHostRecord?.hubHostId ? { hubHostId: tabHostRecord.hubHostId } : {})}
+                  {...(jumpNonceByTabId[tab.id] !== undefined ? { jumpNonce: jumpNonceByTabId[tab.id] } : {})}
+                  {...(needsProjects ? { projects: fleet.stateFor(tab.hostId).projects } : {})}
+                  {...(needsWorkspaces ? { plannerWorkspaces: fleet.plannerFor(tab.hostId).workspaces } : {})}
+                  {...(tab.route.name === 'search-chats'
+                    ? {
+                        searchHostSegment: hostSegmentFor(hosts, tab.hostId, tab.route),
+                        searchChatsFocusSeq,
+                      }
+                    : {})}
+                  {...(tab.route.name === 'trash'
+                    ? {
+                        trashRefreshSeq,
+                        trashHostLabel: singleHost ? null : (tabHostRecord?.label ?? tab.hostId),
+                      }
+                    : {})}
+                  {...(tab.route.name === 'settings' ? { hubVersion: directory.hubVersion } : {})}
+                  {...(needsRemoteHosts ? { remoteHosts } : {})}
+                  actions={desktopTabActions}
+                />
               );
             })}
           </div>
