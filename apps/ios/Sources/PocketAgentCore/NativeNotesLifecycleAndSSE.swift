@@ -2758,6 +2758,13 @@ public extension NativeNotesBrowserStore {
             if created || !knownInTree {
                 scheduleSilentTreeRefresh(profile: profile)
             }
+            if embeddedNoteContents.removeValue(forKey: path) != nil || failedEmbeddedNotePaths.remove(path) != nil {
+                if let active = activeDocument, active.path != path {
+                    Task { @MainActor [weak self] in
+                        await self?.loadEmbeddedNotes(for: active, profile: profile, isOnline: true)
+                    }
+                }
+            }
             if let active = activeDocument, active.path == path {
                 // Skip self-save echo when the incoming version matches what we already display.
                 if !version.isEmpty && version == active.version {
@@ -3099,10 +3106,23 @@ public extension NativeNotesBrowserStore {
                 trackTitle: doc.trackTitle
             )
         }
-        if !navigationBackstack.isEmpty {
-            navigationBackstack = navigationBackstack.compactMap {
-                NativeNotesTreePathHelper.remapPathOnRename($0, fromPath: fromPath, toPath: toPath)
+        if !navHistory.isEmpty {
+            navHistory = navHistory.remappingRenamed(fromPath: fromPath, toPath: toPath)
+            syncLegacyNavigationStacks()
+        }
+        if !embeddedNoteContents.isEmpty {
+            var remappedEmbeds: [String: String] = [:]
+            for (k, v) in embeddedNoteContents {
+                if let next = NativeNotesTreePathHelper.remapPathOnRename(k, fromPath: fromPath, toPath: toPath) {
+                    remappedEmbeds[next] = v
+                }
             }
+            embeddedNoteContents = remappedEmbeds
+        }
+        if !failedEmbeddedNotePaths.isEmpty {
+            failedEmbeddedNotePaths = Set(failedEmbeddedNotePaths.compactMap {
+                NativeNotesTreePathHelper.remapPathOnRename($0, fromPath: fromPath, toPath: toPath)
+            })
         }
         if !recentNotePaths.isEmpty {
             recentNotePaths = recentNotePaths.compactMap {
@@ -3130,9 +3150,18 @@ public extension NativeNotesBrowserStore {
             activeDocument = nil
             remoteUpdateNotice = nil
         }
-        if !navigationBackstack.isEmpty {
-            navigationBackstack.removeAll {
-                NativeNotesTreePathHelper.isPathEqualOrDescendant($0, of: deletedPath)
+        if !navHistory.isEmpty {
+            navHistory = navHistory.removingDeleted(deletedPath)
+            syncLegacyNavigationStacks()
+        }
+        if !embeddedNoteContents.isEmpty {
+            embeddedNoteContents = embeddedNoteContents.filter { key, _ in
+                !NativeNotesTreePathHelper.isPathEqualOrDescendant(key, of: deletedPath)
+            }
+        }
+        if !failedEmbeddedNotePaths.isEmpty {
+            failedEmbeddedNotePaths = failedEmbeddedNotePaths.filter {
+                !NativeNotesTreePathHelper.isPathEqualOrDescendant($0, of: deletedPath)
             }
         }
         if !recentNotePaths.isEmpty {

@@ -1167,7 +1167,8 @@ public enum NativeNoteMarkdownParser {
     public static func parse(
         _ raw: String,
         parseFrontmatter shouldParseFrontmatter: Bool = true,
-        parseObsidianInline: Bool = true
+        parseObsidianInline: Bool = true,
+        startingLineNumber: Int = 1
     ) -> ParsedNativeMarkdownDocument {
         let normalized = raw
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -1176,6 +1177,7 @@ public enum NativeNoteMarkdownParser {
         let (frontmatter, startIdx) = shouldParseFrontmatter
             ? parseFrontmatter(from: raw)
             : (NativeNoteFrontmatter(), 0)
+        let lineOffset = max(1, startingLineNumber) - 1
 
         func inline(_ text: String) -> [NativeMarkdownInlineSegment] {
             parseObsidianInline ? parseInlineSegments(text) : [.text(text)]
@@ -1184,8 +1186,8 @@ public enum NativeNoteMarkdownParser {
         var blocks: [NativeNoteMarkdownBlock] = []
         var blockLineRanges: [ClosedRange<Int>] = []
         var paragraphBuffer: [String] = []
-        var paragraphStartLine: Int = 1
-        var paragraphEndLine: Int = 1
+        var paragraphStartLine: Int = max(1, startingLineNumber)
+        var paragraphEndLine: Int = max(1, startingLineNumber)
 
         func appendBlock(_ block: NativeNoteMarkdownBlock, startLine: Int, endLine: Int) {
             let safeStart = max(1, startLine)
@@ -1207,7 +1209,7 @@ public enum NativeNoteMarkdownParser {
         while idx < lines.count {
             let rawLine = lines[idx]
             let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            let currentLine = idx + 1
+            let currentLine = lineOffset + idx + 1
 
             // 1. Fenced code block (``` or ~~~)
             if let fence = openingCodeFence(for: trimmed) {
@@ -1224,7 +1226,7 @@ public enum NativeNoteMarkdownParser {
                     codeLines.append(candidate)
                     idx += 1
                 }
-                appendBlock(.codeBlock(language: fence.language, code: codeLines.joined(separator: "\n")), startLine: startLine, endLine: max(startLine, idx))
+                appendBlock(.codeBlock(language: fence.language, code: codeLines.joined(separator: "\n")), startLine: startLine, endLine: max(startLine, lineOffset + idx))
                 continue
             }
 
@@ -1282,7 +1284,7 @@ public enum NativeNoteMarkdownParser {
                         parsedRows.append(normalizedCells)
                         idx += 1
                     }
-                    appendBlock(.table(headers: parsedHeaders, alignments: alignments, rows: parsedRows), startLine: startLine, endLine: max(startLine, idx))
+                    appendBlock(.table(headers: parsedHeaders, alignments: alignments, rows: parsedRows), startLine: startLine, endLine: max(startLine, lineOffset + idx))
                     continue
                 }
             }
@@ -1310,7 +1312,7 @@ public enum NativeNoteMarkdownParser {
                     foldable: calloutHeader.foldable,
                     initiallyCollapsed: calloutHeader.initiallyCollapsed,
                     bodyLines: bodyLines
-                ), startLine: startLine, endLine: max(startLine, idx))
+                ), startLine: startLine, endLine: max(startLine, lineOffset + idx))
                 continue
             }
 
@@ -1330,7 +1332,7 @@ public enum NativeNoteMarkdownParser {
                 }
                 let joined = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !joined.isEmpty {
-                    appendBlock(.blockquote(segments: inline(joined)), startLine: startLine, endLine: max(startLine, idx))
+                    appendBlock(.blockquote(segments: inline(joined)), startLine: startLine, endLine: max(startLine, lineOffset + idx))
                 }
                 continue
             }
@@ -2582,8 +2584,13 @@ public final class NativeNotesBrowserStore: ObservableObject {
     @Published public internal(set) var treeNodes: [NativeVaultTreeNode] = []
     @Published public internal(set) var aliasesByPath: [String: [String]] = [:]
     @Published public internal(set) var activeDocument: NativeNoteDocument?
+    @Published public internal(set) var navHistory: NativeNoteNavHistory = .empty
     @Published public internal(set) var navigationBackstack: [String] = []
+    @Published public internal(set) var navigationForwardStack: [String] = []
     @Published public internal(set) var activeHeadingAnchor: String?
+    /// Strictly memory-only cache of pre-fetched Markdown bodies for nested `![[Other Note]]` embeds (`PA-457`).
+    @Published public internal(set) var embeddedNoteContents: [String: String] = [:]
+    @Published public internal(set) var failedEmbeddedNotePaths: Set<String> = []
 
     @Published public var searchQuery: String = ""
     @Published public internal(set) var onlineSearchResults: [NativeNoteSearchResult] = []
@@ -2736,7 +2743,11 @@ public final class NativeNotesBrowserStore: ObservableObject {
     }
 
     public var canNavigateBack: Bool {
-        !navigationBackstack.isEmpty
+        navHistory.canGoBack
+    }
+
+    public var canNavigateForward: Bool {
+        navHistory.canGoForward
     }
 
     // MARK: - Lifecycle & App Lock Wipes
@@ -2752,8 +2763,12 @@ public final class NativeNotesBrowserStore: ObservableObject {
         treeNodes = []
         aliasesByPath = [:]
         activeDocument = nil
+        navHistory = .empty
         navigationBackstack = []
+        navigationForwardStack = []
         activeHeadingAnchor = nil
+        embeddedNoteContents = [:]
+        failedEmbeddedNotePaths = []
         searchQuery = ""
         onlineSearchResults = []
         isSearchingOnline = false
@@ -2896,11 +2911,15 @@ public final class NativeNotesBrowserStore: ObservableObject {
         errorMessage = nil
         conflictBannerMessage = nil
         statusBannerMessage = nil
+        navHistory = .empty
         navigationBackstack = []
+        navigationForwardStack = []
 
         if activeVault?.vaultID != vaultID || activeVault?.hostID != hostID {
             stopVaultEvents()
             activeDocument = nil
+            embeddedNoteContents = [:]
+            failedEmbeddedNotePaths = []
             entries = []
             treeNodes = []
             aliasesByPath = [:]
@@ -3014,11 +3033,16 @@ public final class NativeNotesBrowserStore: ObservableObject {
             return
         }
 
-        if pushHistory, let currentPath = activeDocument?.path, currentPath != cleanPath {
-            navigationBackstack.append(currentPath)
-            if navigationBackstack.count > 30 {
-                navigationBackstack.removeFirst()
+        if pushHistory {
+            if navHistory.isEmpty, let currentPath = activeDocument?.path, currentPath != cleanPath {
+                navHistory = NativeNoteNavHistory.single(currentPath).pushing(cleanPath)
+            } else {
+                navHistory = navHistory.pushing(cleanPath)
             }
+            syncLegacyNavigationStacks()
+        } else if navHistory.isEmpty {
+            navHistory = NativeNoteNavHistory.single(cleanPath)
+            syncLegacyNavigationStacks()
         }
 
         let startGen = stateGeneration
@@ -3090,8 +3114,10 @@ public final class NativeNotesBrowserStore: ObservableObject {
     }
 
     public func navigateBack(profile: ServerProfile?, isOnline: Bool = true) async {
-        guard !isLocked, let prevPath = navigationBackstack.popLast() else { return }
-        await openNote(profile: profile, path: prevPath, pushHistory: false, isOnline: isOnline)
+        guard !isLocked, let step = navHistory.stepping(-1) else { return }
+        navHistory = step.history
+        syncLegacyNavigationStacks()
+        await openNote(profile: profile, path: step.path, pushHistory: false, isOnline: isOnline)
     }
 
     /// Resolves a tapped `[[wikilink]]` inside the currently open note.
