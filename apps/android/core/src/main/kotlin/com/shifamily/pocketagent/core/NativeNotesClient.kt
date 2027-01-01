@@ -1162,6 +1162,7 @@ object NativeNoteMarkdownParser {
         raw: String,
         parseFrontmatter: Boolean = true,
         parseObsidianInline: Boolean = true,
+        startingLineNumber: Int = 1,
     ): ParsedNativeMarkdownDocument {
         val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
         val lines = normalized.split('\n')
@@ -1170,6 +1171,7 @@ object NativeNoteMarkdownParser {
         } else {
             NativeNoteFrontmatter() to 0
         }
+        val lineOffset = maxOf(1, startingLineNumber) - 1
 
         fun inline(text: String): List<NativeMarkdownInlineSegment> =
             if (parseObsidianInline) parseInlineSegments(text) else listOf(NativeMarkdownInlineSegment.Text(text))
@@ -1177,8 +1179,8 @@ object NativeNoteMarkdownParser {
         val blocks = ArrayList<NativeNoteMarkdownBlock>()
         val blockLineRanges = ArrayList<IntRange>()
         val paragraphBuffer = ArrayList<String>()
-        var paragraphStartLine = 1
-        var paragraphEndLine = 1
+        var paragraphStartLine = maxOf(1, startingLineNumber)
+        var paragraphEndLine = maxOf(1, startingLineNumber)
 
         fun addBlock(block: NativeNoteMarkdownBlock, startLine: Int, endLine: Int) {
             val safeStart = maxOf(1, startLine)
@@ -1200,7 +1202,7 @@ object NativeNoteMarkdownParser {
         while (idx < lines.size) {
             val rawLine = lines[idx]
             val trimmed = rawLine.trim()
-            val currentLine = idx + 1
+            val currentLine = lineOffset + idx + 1
 
             // 1. Fenced code block (``` or ~~~)
             val fence = openingCodeFence(trimmed)
@@ -1221,7 +1223,7 @@ object NativeNoteMarkdownParser {
                 addBlock(
                     NativeNoteMarkdownBlock.CodeBlock(fence.language, codeLines.joinToString("\n")),
                     startLine,
-                    maxOf(startLine, idx),
+                    maxOf(startLine, lineOffset + idx),
                 )
                 continue
             }
@@ -1284,7 +1286,7 @@ object NativeNoteMarkdownParser {
                         addBlock(
                             NativeNoteMarkdownBlock.Table(parsedHeaders, alignments, parsedRows),
                             startLine,
-                            maxOf(startLine, idx),
+                            maxOf(startLine, lineOffset + idx),
                         )
                         continue
                     }
@@ -1318,7 +1320,7 @@ object NativeNoteMarkdownParser {
                         bodyLines = bodyLines,
                     ),
                     startLine,
-                    maxOf(startLine, idx),
+                    maxOf(startLine, lineOffset + idx),
                 )
                 continue
             }
@@ -1339,7 +1341,7 @@ object NativeNoteMarkdownParser {
                 }
                 val joined = quoteLines.joinToString("\n").trim()
                 if (joined.isNotEmpty()) {
-                    addBlock(NativeNoteMarkdownBlock.Blockquote(inline(joined)), startLine, maxOf(startLine, idx))
+                    addBlock(NativeNoteMarkdownBlock.Blockquote(inline(joined)), startLine, maxOf(startLine, lineOffset + idx))
                 }
                 continue
             }
@@ -3561,8 +3563,13 @@ data class NativeNotesUiState(
     val treeNodes: List<NativeVaultTreeNode> = emptyList(),
     val aliasesByPath: Map<String, List<String>> = emptyMap(),
     val activeDocument: NativeNoteDocument? = null,
+    val navHistory: NativeNoteNavHistory = NativeNoteNavHistory.EMPTY,
     val navigationBackstack: List<String> = emptyList(),
+    val navigationForwardStack: List<String> = emptyList(),
     val activeHeadingAnchor: String? = null,
+    /** Strictly memory-only cache of pre-fetched Markdown bodies for nested `![[Other Note]]` embeds (`PA-457`). */
+    val embeddedNoteContents: Map<String, String> = emptyMap(),
+    val failedEmbeddedNotePaths: Set<String> = emptySet(),
     val searchQuery: String = "",
     val onlineSearchResults: List<NativeNoteSearchResult> = emptyList(),
     val isSearchingOnline: Boolean = false,
@@ -3700,7 +3707,10 @@ data class NativeNotesUiState(
         }
 
     val canNavigateBack: Boolean
-        get() = navigationBackstack.isNotEmpty()
+        get() = navHistory.canGoBack
+
+    val canNavigateForward: Boolean
+        get() = navHistory.canGoForward
 }
 
 /**
@@ -3824,7 +3834,9 @@ class NativeNotesBrowserStore(
         noteLoadToken += 1
         _state.value = _state.value.copy(
             activeDocument = null,
+            navHistory = NativeNoteNavHistory.EMPTY,
             navigationBackstack = emptyList(),
+            navigationForwardStack = emptyList(),
             activeHeadingAnchor = null,
             isLoadingNote = false,
             conflictBannerMessage = null,
@@ -3928,7 +3940,11 @@ class NativeNotesBrowserStore(
                 treeNodes = if (sameVault) cur.treeNodes else emptyList(),
                 aliasesByPath = if (sameVault) cur.aliasesByPath else emptyMap(),
                 activeDocument = if (sameVault) cur.activeDocument else null,
+                navHistory = NativeNoteNavHistory.EMPTY,
                 navigationBackstack = emptyList(),
+                navigationForwardStack = emptyList(),
+                embeddedNoteContents = if (sameVault) cur.embeddedNoteContents else emptyMap(),
+                failedEmbeddedNotePaths = if (sameVault) cur.failedEmbeddedNotePaths else emptySet(),
                 searchQuery = if (sameVault) cur.searchQuery else "",
                 onlineSearchResults = if (sameVault) cur.onlineSearchResults else emptyList(),
                 treeFilter = if (sameVault) cur.treeFilter else NativeVaultTreeFilter.ALL,
@@ -4060,16 +4076,23 @@ class NativeNotesBrowserStore(
             val cur = _state.value
             if (!AppLockPolicy.allowsNativeNotesPresentation(isLocked = cur.isLocked)) return
             val activeVault = cur.activeVault ?: return
-            val nextBackstack = if (pushHistory && cur.activeDocument != null && cur.activeDocument.path != cleanPath) {
-                val list = cur.navigationBackstack + cur.activeDocument.path
-                if (list.size > 30) list.drop(list.size - 30) else list
+            val nextHistory = if (pushHistory) {
+                if (cur.navHistory.isEmpty && cur.activeDocument != null && cur.activeDocument.path != cleanPath) {
+                    NativeNoteNavHistory.single(cur.activeDocument.path).pushing(cleanPath)
+                } else {
+                    cur.navHistory.pushing(cleanPath)
+                }
+            } else if (cur.navHistory.isEmpty) {
+                NativeNoteNavHistory.single(cleanPath)
             } else {
-                cur.navigationBackstack
+                cur.navHistory
             }
             noteLoadToken += 1
             val token = noteLoadToken
             _state.value = cur.copy(
-                navigationBackstack = nextBackstack,
+                navHistory = nextHistory,
+                navigationBackstack = nextHistory.backEntries,
+                navigationForwardStack = nextHistory.forwardEntries,
                 isLoadingNote = true,
                 errorMessage = null,
                 conflictBannerMessage = null,
@@ -4190,12 +4213,179 @@ class NativeNotesBrowserStore(
     suspend fun navigateBack(profile: ServerProfile?, isOnline: Boolean = true) {
         val prevPath = synchronized(lock) {
             val cur = _state.value
-            if (cur.isLocked || cur.navigationBackstack.isEmpty()) return
-            val last = cur.navigationBackstack.last()
-            _state.value = cur.copy(navigationBackstack = cur.navigationBackstack.dropLast(1))
-            last
+            if (cur.isLocked) return
+            val step = cur.navHistory.stepping(-1) ?: return
+            _state.value = cur.copy(
+                navHistory = step.history,
+                navigationBackstack = step.history.backEntries,
+                navigationForwardStack = step.history.forwardEntries,
+            )
+            step.path
         }
         openNote(profile, prevPath, pushHistory = false, isOnline = isOnline)
+    }
+
+    suspend fun navigateForward(profile: ServerProfile?, isOnline: Boolean = true) {
+        val nextPath = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked) return
+            val step = cur.navHistory.stepping(1) ?: return
+            _state.value = cur.copy(
+                navHistory = step.history,
+                navigationBackstack = step.history.backEntries,
+                navigationForwardStack = step.history.forwardEntries,
+            )
+            step.path
+        }
+        openNote(profile, nextPath, pushHistory = false, isOnline = isOnline)
+    }
+
+    suspend fun jumpToHistoryIndex(index: Int, profile: ServerProfile?, isOnline: Boolean = true) {
+        val targetPath = synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked) return
+            val step = cur.navHistory.jumpingTo(index) ?: return
+            _state.value = cur.copy(
+                navHistory = step.history,
+                navigationBackstack = step.history.backEntries,
+                navigationForwardStack = step.history.forwardEntries,
+            )
+            step.path
+        }
+        openNote(profile, targetPath, pushHistory = false, isOnline = isOnline)
+    }
+
+    /**
+     * Recursively pre-fetches nested Markdown embeds (`![[Other Note]]` / `![[Other Note#Heading]]`)
+     * up to [NativeNoteEmbedLimits.MAX_DEPTH] (<= 3) with cycle detection and strictly RAM-only storage.
+     */
+    suspend fun loadEmbeddedNotes(
+        document: NativeNoteDocument,
+        profile: ServerProfile?,
+        isOnline: Boolean = true,
+    ) {
+        val resolvedProfile = profile ?: return
+        val (startGen, vault, entriesSnapshot, aliasesSnapshot) = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsNativeNotesPresentation(isLocked = cur.isLocked)) return
+            val activeVault = cur.activeVault ?: return
+            if (document.vaultId != activeVault.vaultId || document.hostId != activeVault.hostId) return
+            Quadruple(stateGeneration, activeVault, cur.entries, cur.aliasesByPath)
+        }
+
+        val serverId = resolvedProfile.id.trim().lowercase()
+        val visited = HashSet<String>().apply { add(document.path.lowercase()) }
+        val queue = ArrayDeque<Triple<String, String, Int>>()
+        queue.addLast(Triple(document.content, document.path, 0))
+        var fetchedCount = 0
+
+        while (queue.isNotEmpty() && fetchedCount < NativeNoteEmbedLimits.MAX_EMBEDDED_NOTES_PER_ROOT) {
+            val (currentMarkdown, currentSourcePath, depth) = queue.removeFirst()
+            if (depth >= NativeNoteEmbedLimits.MAX_DEPTH) continue
+
+            val targets = NativeNoteEmbedResolver.extractEmbeddedNoteTargets(
+                markdown = currentMarkdown,
+                entries = entriesSnapshot,
+                sourcePath = currentSourcePath,
+                aliasesByPath = aliasesSnapshot,
+            )
+
+            for (target in targets) {
+                if (fetchedCount >= NativeNoteEmbedLimits.MAX_EMBEDDED_NOTES_PER_ROOT) break
+                val isStale = synchronized(lock) { _state.value.isLocked || stateGeneration != startGen }
+                if (isStale) return
+
+                val keyLower = target.path.lowercase()
+                if (!visited.add(keyLower)) continue
+
+                val cachedInStore = synchronized(lock) {
+                    val cur = _state.value
+                    cur.embeddedNoteContents[target.path] to (target.path in cur.failedEmbeddedNotePaths)
+                }
+                if (cachedInStore.first != null) {
+                    queue.addLast(Triple(cachedInStore.first!!, target.path, depth + 1))
+                    continue
+                }
+                if (cachedInStore.second) continue
+
+                fetchedCount += 1
+
+                if (!isOnline || document.isOfflineFallback) {
+                    val offlineHit = findCachedNote(serverId, vault.hostId, vault.vaultId, target.path)
+                    if (offlineHit != null) {
+                        storeEmbeddedNoteContentLocked(target.path, offlineHit.markdown, startGen)
+                        queue.addLast(Triple(offlineHit.markdown, target.path, depth + 1))
+                    } else {
+                        markEmbeddedNoteFailedLocked(target.path, startGen)
+                    }
+                    continue
+                }
+
+                try {
+                    val embeddedDoc = service.readNote(
+                        profile = resolvedProfile,
+                        vaultId = vault.vaultId,
+                        vaultName = vault.name,
+                        path = target.path,
+                        hostId = vault.hostId,
+                    )
+                    val stored = storeEmbeddedNoteContentLocked(target.path, embeddedDoc.content, startGen)
+                    if (!stored) return
+                    queue.addLast(Triple(embeddedDoc.content, target.path, depth + 1))
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: NativeNotesError) {
+                    if (err == NativeNotesError.Unauthorized) {
+                        val notify = synchronized(lock) {
+                            if (_state.value.isLocked || stateGeneration != startGen) return
+                            clearAllLocked(authenticated = false, errorMessage = err.userMessage)
+                            true
+                        }
+                        if (notify) onUnauthorized?.invoke()
+                        return
+                    }
+                    val offlineHit = findCachedNote(serverId, vault.hostId, vault.vaultId, target.path)
+                    if (offlineHit != null) {
+                        storeEmbeddedNoteContentLocked(target.path, offlineHit.markdown, startGen)
+                        queue.addLast(Triple(offlineHit.markdown, target.path, depth + 1))
+                    } else {
+                        markEmbeddedNoteFailedLocked(target.path, startGen)
+                    }
+                } catch (_: Exception) {
+                    val offlineHit = findCachedNote(serverId, vault.hostId, vault.vaultId, target.path)
+                    if (offlineHit != null) {
+                        storeEmbeddedNoteContentLocked(target.path, offlineHit.markdown, startGen)
+                        queue.addLast(Triple(offlineHit.markdown, target.path, depth + 1))
+                    } else {
+                        markEmbeddedNoteFailedLocked(target.path, startGen)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun storeEmbeddedNoteContentLocked(path: String, content: String, expectedGen: Long): Boolean =
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || stateGeneration != expectedGen) return@synchronized false
+            val nextMap = LinkedHashMap(cur.embeddedNoteContents)
+            if (nextMap.size >= NativeNoteEmbedLimits.MAX_CACHED_EMBEDDED_NOTES && path !in nextMap) {
+                nextMap.keys.firstOrNull()?.let { nextMap.remove(it) }
+            }
+            nextMap[path] = content
+            _state.value = cur.copy(
+                embeddedNoteContents = nextMap,
+                failedEmbeddedNotePaths = cur.failedEmbeddedNotePaths - path,
+            )
+            true
+        }
+
+    private fun markEmbeddedNoteFailedLocked(path: String, expectedGen: Long) {
+        synchronized(lock) {
+            val cur = _state.value
+            if (cur.isLocked || stateGeneration != expectedGen) return
+            _state.value = cur.copy(failedEmbeddedNotePaths = cur.failedEmbeddedNotePaths + path)
+        }
     }
 
     /**
@@ -5558,6 +5748,22 @@ class NativeNotesBrowserStore(
                 if (event.created || !knownInTree) {
                     scheduleSilentTreeRefresh(profile, coroutineScope = coroutineScope)
                 }
+                val hadEmbed = synchronized(lock) {
+                    val cur = _state.value
+                    val changed = event.path in cur.embeddedNoteContents || event.path in cur.failedEmbeddedNotePaths
+                    if (changed) {
+                        _state.value = cur.copy(
+                            embeddedNoteContents = cur.embeddedNoteContents - event.path,
+                            failedEmbeddedNotePaths = cur.failedEmbeddedNotePaths - event.path,
+                        )
+                    }
+                    changed
+                }
+                if (hadEmbed && activeDoc != null && activeDoc.path != event.path) {
+                    coroutineScope?.launch {
+                        loadEmbeddedNotes(activeDoc, profile, isOnline = true)
+                    }
+                }
                 if (activeDoc != null && activeDoc.path == event.path) {
                     if (event.version.isNotEmpty() && event.version == activeDoc.version) {
                         return
@@ -5999,7 +6205,13 @@ class NativeNotesBrowserStore(
                 doc
             }
         }
-        val remappedBackstack = cur.navigationBackstack.mapNotNull {
+        val remappedHistory = cur.navHistory.remappingRenamed(fromPath, toPath)
+        val remappedEmbeds = LinkedHashMap<String, String>()
+        for ((k, v) in cur.embeddedNoteContents) {
+            val mappedKey = NativeNotesTreePathHelper.remapPathOnRename(k, fromPath, toPath)
+            if (mappedKey != null) remappedEmbeds[mappedKey] = v
+        }
+        val remappedFailedEmbeds = cur.failedEmbeddedNotePaths.mapNotNullTo(HashSet()) {
             NativeNotesTreePathHelper.remapPathOnRename(it, fromPath, toPath)
         }
         val remappedRecents = cur.recentNotePaths.mapNotNull {
@@ -6011,7 +6223,11 @@ class NativeNotesBrowserStore(
         }
         _state.value = cur.copy(
             activeDocument = remappedDoc,
-            navigationBackstack = remappedBackstack,
+            navHistory = remappedHistory,
+            navigationBackstack = remappedHistory.backEntries,
+            navigationForwardStack = remappedHistory.forwardEntries,
+            embeddedNoteContents = remappedEmbeds,
+            failedEmbeddedNotePaths = remappedFailedEmbeds,
             recentNotePaths = remappedRecents,
             remoteUpdateNotice = remappedNotice,
         )
@@ -6023,7 +6239,11 @@ class NativeNotesBrowserStore(
             NativeNotesTreePathHelper.isPathEqualOrDescendant(it.path, deletedPath)
         }
         val nextNotice = if (nextDoc == null) null else cur.remoteUpdateNotice
-        val nextBackstack = cur.navigationBackstack.filterNot {
+        val nextHistory = cur.navHistory.removingDeleted(deletedPath)
+        val nextEmbeds = cur.embeddedNoteContents.filterKeys {
+            !NativeNotesTreePathHelper.isPathEqualOrDescendant(it, deletedPath)
+        }
+        val nextFailedEmbeds = cur.failedEmbeddedNotePaths.filterNotTo(HashSet()) {
             NativeNotesTreePathHelper.isPathEqualOrDescendant(it, deletedPath)
         }
         val nextRecents = cur.recentNotePaths.filterNot {
@@ -6032,7 +6252,11 @@ class NativeNotesBrowserStore(
         _state.value = cur.copy(
             activeDocument = nextDoc,
             remoteUpdateNotice = nextNotice,
-            navigationBackstack = nextBackstack,
+            navHistory = nextHistory,
+            navigationBackstack = nextHistory.backEntries,
+            navigationForwardStack = nextHistory.forwardEntries,
+            embeddedNoteContents = nextEmbeds,
+            failedEmbeddedNotePaths = nextFailedEmbeds,
             recentNotePaths = nextRecents,
         )
     }
