@@ -732,6 +732,7 @@ public final class NativeNoteEditorStore: ObservableObject {
 
     private let service: NativeNoteEditorService
     private var stateGeneration: UInt64 = 0
+    private var autosaveNonce: UInt64 = 0
     private var autosaveTask: Task<Void, Never>?
 
     public init(service: NativeNoteEditorService) {
@@ -824,6 +825,7 @@ public final class NativeNoteEditorStore: ObservableObject {
 
     public func clearAll() {
         stateGeneration &+= 1
+        autosaveNonce &+= 1
         autosaveTask?.cancel()
         autosaveTask = nil
         isAutosavePending = false
@@ -843,6 +845,7 @@ public final class NativeNoteEditorStore: ObservableObject {
     }
 
     public func cancelPendingAutosave() {
+        autosaveNonce &+= 1
         autosaveTask?.cancel()
         autosaveTask = nil
         isAutosavePending = false
@@ -851,10 +854,14 @@ public final class NativeNoteEditorStore: ObservableObject {
     /// Schedules an opt-in debounced autosave (`PA-459`) strictly when `isAutosaveEnabled`
     /// is ON, the editor is unlocked/authenticated/dirty, and no `409` conflict is parked.
     /// Never overwrites silently — any `409` conflict cancels autosave and parks `parkedConflict`.
+    /// Drops the debounce task handle before calling `save(profile:)` so `save()`'s
+    /// `cancelPendingAutosave()` only cancels *waiting* debounce timers and never cancels
+    /// the in-flight autosave itself.
     public func scheduleAutosaveIfEnabled(
         profile: ServerProfile?,
         onSaved: (@MainActor (NativeNoteSavedSnapshot) -> Void)? = nil
     ) {
+        autosaveNonce &+= 1
         autosaveTask?.cancel()
         autosaveTask = nil
         guard isAutosaveEnabled,
@@ -869,13 +876,22 @@ public final class NativeNoteEditorStore: ObservableObject {
             return
         }
         let startGen = stateGeneration
+        let capturedNonce = autosaveNonce
         let debounceNs = autosaveDebounceNanoseconds
         isAutosavePending = true
         autosaveTask = Task { @MainActor [weak self] in
             if debounceNs > 0 {
-                try? await Task.sleep(nanoseconds: debounceNs)
+                do {
+                    try await Task.sleep(nanoseconds: debounceNs)
+                } catch {
+                    return
+                }
             }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.autosaveNonce == capturedNonce else { return }
+            // Drop the debounce task reference BEFORE entering `save(profile:)` so
+            // `cancelPendingAutosave()` inside `save()` cannot cancel this running task.
+            self.autosaveTask = nil
+            self.isAutosavePending = false
             guard !self.isLocked,
                   self.isAuthenticated,
                   self.stateGeneration == startGen,
@@ -884,11 +900,10 @@ public final class NativeNoteEditorStore: ObservableObject {
                   self.isDirty,
                   self.parkedConflict == nil,
                   !self.isSaving else {
-                self.isAutosavePending = false
                 return
             }
-            self.isAutosavePending = false
             let outcome = await self.save(profile: profile)
+            guard !Task.isCancelled, !self.isLocked, self.stateGeneration == startGen else { return }
             if case .saved(let snapshot) = outcome {
                 onSaved?(snapshot)
             }
@@ -1214,6 +1229,11 @@ public final class NativeNoteEditorStore: ObservableObject {
         isSaving = true
         errorMessage = nil
         statusMessage = nil
+        defer {
+            if stateGeneration == startGen {
+                isSaving = false
+            }
+        }
 
         let outcome = await service.saveNote(
             profile: profile,
@@ -1226,7 +1246,6 @@ public final class NativeNoteEditorStore: ObservableObject {
         guard !isLocked, stateGeneration == startGen else {
             return .failed("Save discarded due to lock or server switch.")
         }
-        isSaving = false
 
         switch outcome {
         case .saved(let snapshot):

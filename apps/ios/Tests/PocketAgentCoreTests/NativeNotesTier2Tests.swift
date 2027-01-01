@@ -197,8 +197,96 @@ final class NativeNotesTier2Tests: XCTestCase {
             return item
         }
 
-        func saveNotebookPage(profile: ServerProfile, vaultID: String, hostID: String?, notebookPath: String, pageResult: NativePdfInkPageResult, existingStrokes: [NativePdfInkStroke], baseVersion: String?) async throws -> String? {
-            "nb_ver_2"
+        var fetchedPagesByNumber: [Int: NativeDirectPdfNotebookPageState] = [:]
+        var savedPageRequests: [(notebookPath: String, page: Int, baseVersion: String?, existingCount: Int, preservedExtrasKeys: Set<String>)] = []
+        var savePageErrorsByAttempt: [Int: [Error]] = [:]
+        var savePageAttemptCount: [Int: Int] = [:]
+        var noteContentsByPath: [String: String] = [:]
+        var createdCompanions: [(name: String, dir: String?, pdfPath: String)] = []
+        var createCompanionCollisions: Set<String> = []
+        var savedHighlightActions: [(notePath: String, action: NativePdfInkActionPayload)] = []
+        var highlightError: Error?
+
+        func fetchNotebookPage(profile: ServerProfile, vaultID: String, hostID: String?, notebookPath: String, page: Int) async throws -> NativeDirectPdfNotebookPageState {
+            fetchedPagesByNumber[page] ?? NativeDirectPdfNotebookPageState(page: page, exists: false, state: "ok", version: nil)
+        }
+
+        func readNoteContent(profile: ServerProfile, vaultID: String, hostID: String?, path: String) async throws -> (path: String, content: String) {
+            if let content = noteContentsByPath[path] {
+                return (path: path, content: content)
+            }
+            throw NativeNotesError.serverError(statusCode: 404, message: "Not found")
+        }
+
+        func createPdfCompanionNotebook(profile: ServerProfile, vaultID: String, hostID: String?, name: String, dir: String?, existingPdfPath: String) async throws -> String {
+            let planned = NativeDirectPdfCompanionResolver.plannedNotebookPath(dir: dir ?? "", title: name)
+            if createCompanionCollisions.contains(planned) {
+                throw NativeNotesError.versionConflict(currentVersion: nil, actorLabel: nil, message: "Already exists")
+            }
+            createdCompanions.append((name: name, dir: dir, pdfPath: existingPdfPath))
+            noteContentsByPath[planned] = """
+            ---
+            type: ink-notebook
+            kind: pdf
+            pdf: \(existingPdfPath)
+            ---
+            """
+            return planned
+        }
+
+        func saveNotebookPage(
+            profile: ServerProfile,
+            vaultID: String,
+            hostID: String?,
+            notebookPath: String,
+            pageResult: NativePdfInkPageResult,
+            existingStrokes: [NativePdfInkStroke],
+            existingTombstones: [[String: String]],
+            preservedExtrasJSON: [String: Data],
+            baseVersion: String?
+        ) async throws -> String? {
+            let idx = savePageAttemptCount[pageResult.page] ?? 0
+            savePageAttemptCount[pageResult.page] = idx + 1
+            savedPageRequests.append((
+                notebookPath: notebookPath,
+                page: pageResult.page,
+                baseVersion: baseVersion,
+                existingCount: existingStrokes.count,
+                preservedExtrasKeys: Set(preservedExtrasJSON.keys)
+            ))
+            if let errs = savePageErrorsByAttempt[pageResult.page], idx < errs.count {
+                let err = errs[idx]
+                // Simulate server advancing version after first 409 conflict
+                if case NativeNotesError.versionConflict(let newVer, _, _) = err, let newVer {
+                    let prev = fetchedPagesByNumber[pageResult.page] ?? NativeDirectPdfNotebookPageState(page: pageResult.page, exists: true, state: "ok")
+                    fetchedPagesByNumber[pageResult.page] = NativeDirectPdfNotebookPageState(
+                        page: prev.page,
+                        exists: true,
+                        state: prev.state,
+                        error: prev.error,
+                        version: newVer,
+                        widthPt: prev.widthPt,
+                        heightPt: prev.heightPt,
+                        strokes: prev.strokes,
+                        tombstones: prev.tombstones,
+                        preservedExtrasJSON: prev.preservedExtrasJSON
+                    )
+                }
+                throw err
+            }
+            return "nb_ver_\(idx + 1)"
+        }
+
+        func savePdfHighlightAnnotation(
+            profile: ServerProfile,
+            vaultID: String,
+            hostID: String?,
+            notePath: String,
+            action: NativePdfInkActionPayload
+        ) async throws -> String? {
+            if let highlightError { throw highlightError }
+            savedHighlightActions.append((notePath: notePath, action: action))
+            return "01ARZ3NDEKTSV4RRFFQ69G5PDF"
         }
     }
 
@@ -728,5 +816,302 @@ final class NativeNotesTier2Tests: XCTestCase {
         XCTAssertNil(store.vaultConfig)
         XCTAssertNil(store.vaultChats)
         XCTAssertNil(store.lessonContext)
+        XCTAssertNil(store.pendingUnsavedPdfSession)
+    }
+
+    // MARK: - 7. Round-1 Rework Regression Tests (Findings 1, 2, 3)
+
+    private final class CancellationHonoringEditorService: NativeNoteEditorService, @unchecked Sendable {
+        var saveCount = 0
+        var cancelledCount = 0
+        var saveDelayNs: UInt64 = 15_000_000
+
+        func saveNote(profile: ServerProfile, vaultID: String, path: String, content: String, baseVersion: String, hostID: String?) async -> NativeNoteSaveOutcome {
+            if Task.isCancelled {
+                cancelledCount += 1
+                return .failed("Task cancelled before network call")
+            }
+            do {
+                try await Task.sleep(nanoseconds: saveDelayNs)
+                try Task.checkCancellation()
+            } catch {
+                cancelledCount += 1
+                return .failed("Task cancelled during save")
+            }
+            saveCount += 1
+            return .saved(NativeNoteSavedSnapshot(
+                vaultID: vaultID,
+                hostID: hostID,
+                path: path,
+                content: content,
+                version: "ver_honored_\(saveCount)_1234",
+                size: content.utf8.count,
+                mtimeMs: 5678,
+                unchanged: false
+            ))
+        }
+
+        func fetchLatestNote(profile: ServerProfile, vaultID: String, vaultName: String?, path: String, hostID: String?) async throws -> NativeNoteDocument {
+            NativeNoteDocument(vaultID: vaultID, path: path, content: "Server", version: "ver_srv_12345678")
+        }
+    }
+
+    @MainActor
+    func testAutosaveDoesNotCancelItselfAndSubsequentManualSavesWork() async throws {
+        let edSvc = CancellationHonoringEditorService()
+        let store = NativeNoteEditorStore(service: edSvc)
+        store.autosaveDebounceNanoseconds = 15_000_000
+        let profile = makeProfile()
+        let doc = NativeNoteDocument(vaultID: "v1", path: "notes/live.md", content: "Start", version: "ver_init_12345678")
+
+        XCTAssertTrue(store.beginEditing(document: doc))
+        store.isAutosaveEnabled = true
+        store.draftText = "Start + autosaved edit"
+
+        var callbackSnapshot: NativeNoteSavedSnapshot?
+        store.scheduleAutosaveIfEnabled(profile: profile) { snap in
+            callbackSnapshot = snap
+        }
+        try await Task.sleep(nanoseconds: 120_000_000)
+
+        XCTAssertEqual(edSvc.cancelledCount, 0, "Autosave must NEVER cancel its own save task")
+        XCTAssertEqual(edSvc.saveCount, 1)
+        XCTAssertFalse(store.isSaving)
+        XCTAssertFalse(store.isDirty)
+        XCTAssertEqual(callbackSnapshot?.version, "ver_honored_1_1234")
+
+        // Subsequent manual save must also succeed cleanly
+        store.draftText = "Start + autosaved edit + manual edit"
+        let manual = await store.save(profile: profile)
+        if case .saved(let snap) = manual {
+            XCTAssertEqual(snap.version, "ver_honored_2_1234")
+        } else {
+            XCTFail("Expected manual save to succeed after autosave, got \(manual)")
+        }
+        XCTAssertFalse(store.isSaving)
+
+        // External cancellation of an in-flight save must reset isSaving so later manual saves work
+        edSvc.saveDelayNs = 80_000_000
+        store.draftText = "Will cancel externally"
+        let externalTask = Task { @MainActor in
+            _ = await store.save(profile: profile)
+        }
+        try await Task.sleep(nanoseconds: 15_000_000)
+        externalTask.cancel()
+        await externalTask.value
+        XCTAssertFalse(store.isSaving, "isSaving must reset via defer even when externally cancelled")
+
+        edSvc.saveDelayNs = 5_000_000
+        let recovery = await store.save(profile: profile)
+        if case .saved = recovery {
+            // ok
+        } else {
+            XCTFail("Expected subsequent manual save after external cancellation to succeed, got \(recovery)")
+        }
+    }
+
+    @MainActor
+    func testDirectPdfCompanionBaseVersion409RetryPreservedExtrasAndHighlightAnnotate() async {
+        let svc = MockTier2Service()
+        let store = NativeNotesTier2Store(service: svc)
+        let profile = makeProfile()
+
+        // Existing non-PDF paper notebook collides at "papers/paper.ink.md" -> must skip & create "(2)"!
+        svc.noteContentsByPath["papers/paper.ink.md"] = """
+        ---
+        type: ink-notebook
+        kind: paper
+        ---
+        """
+        svc.createCompanionCollisions = ["papers/paper.ink.md"]
+
+        let entries = [
+            NativeVaultTreeEntry(path: "papers/paper.pdf", name: "paper.pdf", isDir: false),
+            NativeVaultTreeEntry(path: "papers/paper.ink.md", name: "paper.ink.md", isDir: false),
+        ]
+
+        // Page 1 exists remotely with version "p1_v1" + stickers extra; first PUT returns 409 advancing to "p1_v2"
+        let stickersJSON = Data("[{\"id\":\"stk1\",\"x\":10}]".utf8)
+        svc.fetchedPagesByNumber[1] = NativeDirectPdfNotebookPageState(
+            page: 1,
+            exists: true,
+            state: "ok",
+            version: "p1_v1",
+            widthPt: 612,
+            heightPt: 792,
+            strokes: [],
+            tombstones: [],
+            preservedExtrasJSON: ["stickers": stickersJSON]
+        )
+        svc.savePageErrorsByAttempt[1] = [
+            NativeNotesError.versionConflict(currentVersion: "p1_v2", actorLabel: "Web", message: "Stale page 1"),
+        ]
+        // Page 2 is invalid on server -> must fail cleanly without overwriting and be retained in pendingUnsavedPdfSession
+        svc.fetchedPagesByNumber[2] = NativeDirectPdfNotebookPageState(
+            page: 2,
+            exists: true,
+            state: "invalid",
+            error: "Corrupt page 2 JSON"
+        )
+
+        let stroke = NativePdfInkStroke(
+            id: "pk_s1",
+            inkType: "pen",
+            mappedTool: "pen",
+            color: "#0b0b0d",
+            opacity: 1.0,
+            widthPt: 2.5,
+            createdAt: "2027-01-01T00:00:00Z",
+            updatedAt: "2027-01-01T00:00:00Z",
+            points: [NativePdfInkPoint(x: 0.2, y: 0.3, xPt: 122.4, yPt: 237.6)]
+        )
+        let page1 = NativePdfInkPageResult(page: 1, widthPt: 612, heightPt: 792, strokes: [stroke])
+        let page2 = NativePdfInkPageResult(page: 2, widthPt: 612, heightPt: 792, strokes: [stroke])
+        let highlight = NativePdfInkActionPayload(
+            kind: .highlightAnnotate,
+            page: 1,
+            regionNorm: NativeInkRect(x: 0.1, y: 0.2, width: 0.5, height: 0.1),
+            selectedText: "Scaled Dot-Product Attention",
+            remark: "Key equation",
+            color: "blue",
+            createdAt: "2027-01-01T00:00:00Z"
+        )
+
+        let report = await store.saveDirectPdfSessionResult(
+            profile: profile,
+            vaultID: "v1",
+            hostID: nil,
+            pdfPath: "papers/paper.pdf",
+            notebookPath: nil,
+            entries: entries,
+            pages: [page1, page2],
+            highlightAction: highlight
+        )
+
+        XCTAssertTrue(report.createdCompanion)
+        XCTAssertEqual(report.notebookPath, "papers/paper (2).ink.md")
+        XCTAssertEqual(report.savedPages, [1])
+        XCTAssertEqual(report.failedPages.map(\.page), [2])
+        XCTAssertTrue(report.savedHighlightAnnotation)
+        XCTAssertEqual(svc.savedHighlightActions.count, 1)
+        XCTAssertEqual(svc.savedHighlightActions[0].notePath, "papers/paper (2).ink.md")
+
+        // Verify baseVersion carried on attempt 1 ("p1_v1") and retried with fresh ("p1_v2"), preserving stickers!
+        XCTAssertEqual(svc.savedPageRequests.count, 2)
+        XCTAssertEqual(svc.savedPageRequests[0].baseVersion, "p1_v1")
+        XCTAssertEqual(svc.savedPageRequests[1].baseVersion, "p1_v2")
+        XCTAssertTrue(svc.savedPageRequests[1].preservedExtrasKeys.contains("stickers"))
+
+        // Unsaved page 2 must be retained in memory (NOT silently discarded)
+        XCTAssertEqual(store.pendingUnsavedPdfSession?.unsavedPages.map(\.page), [2])
+        XCTAssertEqual(store.pendingUnsavedPdfSession?.notebookPath, "papers/paper (2).ink.md")
+
+        // Retry after page 2 recovers clears pendingUnsavedPdfSession
+        svc.fetchedPagesByNumber[2] = NativeDirectPdfNotebookPageState(page: 2, exists: false, state: "ok", version: nil)
+        let retryReport = await store.retryPendingUnsavedPdfSession(profile: profile, entries: entries)
+        XCTAssertEqual(retryReport?.savedPages, [2])
+        XCTAssertFalse(retryReport?.hasFailures ?? true)
+        XCTAssertNil(store.pendingUnsavedPdfSession)
+
+        // Highlight codec produces schema-valid JSON for region-only highlight too
+        let regionOnly = NativePdfInkActionPayload(
+            kind: .highlightAnnotate,
+            page: 4,
+            regionNorm: NativeInkRect(x: 0.12, y: 0.34, width: 0.56, height: 0.22),
+            selectedText: nil,
+            remark: nil,
+            color: "invalid_color",
+            createdAt: "2027-01-01T00:00:00Z"
+        )
+        let encoded = NativeDirectPdfHighlightCodec.buildCreateAnnotationBody(
+            notePath: "papers/paper (2).ink.md",
+            baseVersion: "v1_12345678",
+            action: regionOnly
+        )
+        XCTAssertNotNil(encoded)
+        let json = try? JSONSerialization.jsonObject(with: encoded!) as? [String: Any]
+        XCTAssertEqual(json?["kind"] as? String, "highlight")
+        XCTAssertEqual(json?["color"] as? String, "yellow")
+        XCTAssertEqual(json?["targetRef"] as? String, "pdf-page:4")
+        XCTAssertEqual((json?["quote"] as? [String: Any])?["exact"] as? String, "Page 4 region (12%, 34% · 56%×22%)")
+    }
+
+    func testVaultChatStandingDisclosuresSurfaceAutoApproveDesktopControlAndProviderNotice() {
+        let codingTarget = FastPathTargetSelection.codingSession(
+            sessionID: "sess1",
+            hostID: nil,
+            title: "Vault Coder",
+            agentDisplayName: "Claude",
+            cwd: "/vault",
+            isLive: true,
+            skipPermissionsEnabled: true
+        )
+        let codingMeta = NativeChatSessionMetadata(
+            id: "sess1",
+            title: "Vault Coder",
+            agent: "claude",
+            agentDisplayName: "Claude",
+            cwd: "/vault",
+            status: "running",
+            skipPermissionsEnabled: true,
+            providerDisclosure: "Routed via OpenRouter custom provider.",
+            desktopMcpAttached: true
+        )
+        let items = NativeVaultChatDisclosureHelper.buildAttentionItems(
+            isLocked: false,
+            target: codingTarget,
+            sessionMetadata: codingMeta,
+            effectiveModeID: nil,
+            currentModeLabel: nil,
+            plannerMetadata: nil,
+            attachedDocWorkspace: nil
+        )
+        let kinds = Set(items.map(\.kind))
+        XCTAssertTrue(kinds.contains(.autoApprove))
+        XCTAssertTrue(kinds.contains(.desktopControl))
+        XCTAssertTrue(kinds.contains(.providerNotice))
+
+        // Planner chat with auto-approve edits on attached doc workspace surfaces .editsAutoApproved
+        let plannerTarget = FastPathTargetSelection.plannerChat(
+            chatID: "chat1",
+            hostID: nil,
+            title: "Study Coach",
+            workspaceName: nil,
+            skipToolApprovalsEnabled: false
+        )
+        let plannerMeta = NativeChatPlannerMetadata(
+            id: "chat1",
+            title: "Study Coach",
+            skipToolApprovalsEnabled: false
+        )
+        let attachedWs = NativeChatAttachedDocWorkspace(
+            id: "v1",
+            name: "Study Vault",
+            autoApproveEdits: true,
+            versionStoreAvailable: true
+        )
+        let plannerItems = NativeVaultChatDisclosureHelper.buildAttentionItems(
+            isLocked: false,
+            target: plannerTarget,
+            sessionMetadata: nil,
+            effectiveModeID: nil,
+            currentModeLabel: nil,
+            plannerMetadata: plannerMeta,
+            attachedDocWorkspace: attachedWs
+        )
+        XCTAssertTrue(plannerItems.contains(where: { $0.kind == .editsAutoApproved }))
+
+        // App Lock suppresses all standing disclosure items
+        XCTAssertTrue(
+            NativeVaultChatDisclosureHelper.buildAttentionItems(
+                isLocked: true,
+                target: codingTarget,
+                sessionMetadata: codingMeta,
+                effectiveModeID: nil,
+                currentModeLabel: nil,
+                plannerMetadata: nil,
+                attachedDocWorkspace: nil
+            ).isEmpty
+        )
     }
 }

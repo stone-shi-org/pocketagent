@@ -94,6 +94,35 @@ public struct SharedNotesVaultChatDrawer: View {
             .accessibilityIdentifier("\(NotesPlatform.accessibilityPrefix).vaultChatDrawer")
     }
 
+    private var currentAgentModeLabel: String? {
+        guard let effectiveID = vaultChatStore.effectiveModeID else { return nil }
+        return vaultChatStore.availableModes.first(where: { $0.id == effectiveID })?.name ?? effectiveID
+    }
+
+    private var drawerStandingDisclosures: [NativeDisclosureItem] {
+        NativeVaultChatDisclosureHelper.buildStandingDisclosures(
+            isLocked: isLocked,
+            target: selectedTarget,
+            sessionMetadata: vaultChatStore.sessionMetadata,
+            effectiveModeID: vaultChatStore.effectiveModeID,
+            currentModeLabel: currentAgentModeLabel,
+            plannerMetadata: vaultChatStore.plannerMetadata,
+            attachedDocWorkspace: vaultChatStore.attachedDocWorkspace
+        )
+    }
+
+    private var drawerAttentionItems: [MacToolbarAttentionItem] {
+        NativeVaultChatDisclosureHelper.buildAttentionItems(
+            isLocked: isLocked,
+            target: selectedTarget,
+            sessionMetadata: vaultChatStore.sessionMetadata,
+            effectiveModeID: vaultChatStore.effectiveModeID,
+            currentModeLabel: currentAgentModeLabel,
+            plannerMetadata: vaultChatStore.plannerMetadata,
+            attachedDocWorkspace: vaultChatStore.attachedDocWorkspace
+        )
+    }
+
     private var drawerCoreContent: some View {
         VStack(spacing: 0) {
             drawerHeaderBar
@@ -102,12 +131,45 @@ public struct SharedNotesVaultChatDrawer: View {
             if isLocked {
                 Color.clear
             } else {
+                if !drawerAttentionItems.isEmpty {
+                    drawerStandingNoticeStrip
+                }
                 visibleContextChipsBar
                 Divider()
                 drawerChatArea
             }
         }
         .background(NotesPlatformColor.background)
+    }
+
+    private var drawerStandingNoticeStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(drawerAttentionItems) { item in
+                    MacToolbarAttentionButton(
+                        item: item,
+                        standingNotices: drawerStandingDisclosures,
+                        isDisabled: isLocked,
+                        onActivateAudio: {},
+                        onOpenInspectorInfo: {
+                            if let target = selectedTarget {
+                                onOpenFullWebView(target.fullWebHashRoute)
+                            }
+                        }
+                    )
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+        }
+        .background(ChatPlatformColors.textBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(ChatPlatformColors.separator.opacity(0.45))
+                .frame(height: 0.5)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("\(NotesPlatform.accessibilityPrefix).vaultChat.standingNoticeBar")
     }
 
     @ViewBuilder

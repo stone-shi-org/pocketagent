@@ -407,6 +407,7 @@ public struct MacNoteReaderView: View {
                     hostID: doc.hostID,
                     notePath: doc.path,
                     isLocked: appState.isLocked,
+                    hasUnsavedLocalDraft: editorStore.matches(document: doc) && editorStore.hasUnsavedChanges,
                     nativeDiffViewerBuilder: { compare, onCloseDiff in
                         AnyView(
                             MacVersionDiffHostView(
@@ -420,7 +421,7 @@ public struct MacNoteReaderView: View {
                             )
                         )
                     },
-                    onVersionRestored: {
+                    onVersionRestored: { confirmedDiscardDraft in
                         Task { @MainActor in
                             await notesStore.openNote(
                                 profile: profile,
@@ -430,7 +431,9 @@ public struct MacNoteReaderView: View {
                             )
                             if let refreshed = notesStore.activeDocument,
                                editorStore.matches(document: refreshed) {
-                                editorStore.applyRemoteReload(document: refreshed)
+                                if !editorStore.hasUnsavedChanges || confirmedDiscardDraft {
+                                    editorStore.applyRemoteReload(document: refreshed)
+                                }
                             }
                         }
                     },

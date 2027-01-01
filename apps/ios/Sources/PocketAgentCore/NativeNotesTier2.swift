@@ -682,8 +682,127 @@ public enum NativeInkNotebookManifestParser {
     }
 }
 
+/// Pure helper resolving verified companion `.ink.md` notebook candidates for standalone vault `.pdf`
+/// files, mirroring `apps/web/src/notes/native-pdf-ink.ts` (`resolveStandalonePdfCompanionPaths` /
+/// `findVerifiedStandalonePdfCompanion` / `ensureVerifiedStandalonePdfCompanion`).
+public enum NativeDirectPdfCompanionResolver {
+    public static let maxCompanionAttempts = 20
+
+    public struct CompanionSpec: Equatable, Sendable {
+        public let cleanPdfPath: String
+        public let dir: String
+        public let baseTitle: String
+    }
+
+    public static func resolveSpec(pdfPath: String) -> CompanionSpec? {
+        guard let clean = NativeNotesPathPolicy.normalizeSafeVaultPath(pdfPath),
+              NativeNotesPathPolicy.isPdfPath(clean) else {
+            return nil
+        }
+        let dir = NativeNotesPathPolicy.parentDir(of: clean)
+        let baseName = NativeNotesPathPolicy.baseName(of: clean)
+        let stem: String
+        if baseName.lowercased().hasSuffix(".pdf") {
+            stem = String(baseName.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            stem = baseName.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let safeTitle = stem.isEmpty ? "PDF Notes" : stem
+        return CompanionSpec(cleanPdfPath: clean, dir: dir, baseTitle: safeTitle)
+    }
+
+    public static func buildSuffixedTitle(baseTitle: String, attempt: Int) -> String {
+        attempt <= 1 ? baseTitle : "\(baseTitle) (\(attempt))"
+    }
+
+    public static func plannedNotebookPath(dir: String, title: String) -> String {
+        let filename = "\(title).ink.md"
+        return dir.isEmpty ? filename : "\(dir)/\(filename)"
+    }
+
+    /// Returns existing `.ink.md` candidate paths from `entries` matching `<title>.ink.md`,
+    /// `<title> (2).ink.md`, ..., preferring exact case before case-insensitive variants.
+    public static func existingCandidatePaths(
+        pdfPath: String,
+        entries: [NativeVaultTreeEntry]
+    ) -> [String] {
+        guard let spec = resolveSpec(pdfPath: pdfPath) else { return [] }
+        var byLower: [String: [String]] = [:]
+        for entry in entries where !entry.isDir {
+            guard let clean = NativeNotesPathPolicy.normalizeSafeVaultPath(entry.path),
+                  NativeNotesPathPolicy.isInkNotebookPath(clean) else { continue }
+            let key = clean.lowercased()
+            if byLower[key]?.contains(clean) != true {
+                byLower[key, default: []].append(clean)
+            }
+        }
+
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for attempt in 1...maxCompanionAttempts {
+            let title = buildSuffixedTitle(baseTitle: spec.baseTitle, attempt: attempt)
+            let planned = plannedNotebookPath(dir: spec.dir, title: title)
+            guard let matches = byLower[planned.lowercased()], !matches.isEmpty else { continue }
+            let sorted = matches.sorted { a, b in
+                if a == planned && b != planned { return true }
+                if b == planned && a != planned { return false }
+                return a < b
+            }
+            for exact in sorted where seen.insert(exact).inserted {
+                ordered.append(exact)
+            }
+        }
+        return ordered
+    }
+}
+
+/// Authoritative remote state of a single Ink Notebook page (`GET .../notebooks/page`),
+/// carrying `version` (`baseVersion`), `state` (`"ok"` / `"invalid"`), strokes, tombstones,
+/// and opaque non-stroke JSON arrays (`stickers`, `textBoxes`, etc.) so round-trip saves
+/// preserve everything without silent overwrites.
+public struct NativeDirectPdfNotebookPageState: Equatable, Sendable {
+    public let page: Int
+    public let exists: Bool
+    public let state: String
+    public let error: String?
+    public let version: String?
+    public let widthPt: Double
+    public let heightPt: Double
+    public let strokes: [NativePdfInkStroke]
+    public let tombstones: [[String: String]]
+    /// Preserved opaque JSON payloads keyed by field name (`stickers`, `textBoxes`,
+    /// `stickerTombstones`, `textBoxTombstones`).
+    public let preservedExtrasJSON: [String: Data]
+
+    public var isReadOnlyInvalid: Bool { state != "ok" }
+
+    public init(
+        page: Int,
+        exists: Bool,
+        state: String,
+        error: String? = nil,
+        version: String? = nil,
+        widthPt: Double = 612,
+        heightPt: Double = 792,
+        strokes: [NativePdfInkStroke] = [],
+        tombstones: [[String: String]] = [],
+        preservedExtrasJSON: [String: Data] = [:]
+    ) {
+        self.page = page
+        self.exists = exists
+        self.state = state
+        self.error = error
+        self.version = version
+        self.widthPt = widthPt
+        self.heightPt = heightPt
+        self.strokes = strokes
+        self.tombstones = tombstones
+        self.preservedExtrasJSON = preservedExtrasJSON
+    }
+}
+
 /// Pure codec converting between `NativePdfInkPageResult` (normalized `[0, 1]`) and
-/// Ink Notebook v2 `PUT /api/notes/vaults/:id/notebooks/page` JSON payloads.
+/// Ink Notebook v2 `GET`/`PUT /api/notes/vaults/:id/notebooks/page` JSON payloads.
 public enum NativeDirectPdfInkNotebookCodec {
     public struct DecodedNotebookPage: Equatable, Sendable {
         public let page: Int
@@ -696,11 +815,132 @@ public enum NativeDirectPdfInkNotebookCodec {
         public var isReadOnlyInvalid: Bool { state != "ok" }
     }
 
-    /// Encodes `PUT /api/notes/vaults/:id/notebooks/page` body matching Schema v2 (`ink-notebook.ts`).
+    private static let preservedExtraKeys = [
+        "stickers",
+        "textBoxes",
+        "stickerTombstones",
+        "textBoxTombstones",
+    ]
+
+    /// Decodes `GET /api/notes/vaults/:id/notebooks/page?path=...&page=N`, extracting
+    /// `version` (`baseVersion`), `state`, strokes, tombstones, and preserved non-stroke extras.
+    public static func decodeNotebookPageResponse(data: Data, page: Int) -> NativeDirectPdfNotebookPageState? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        let state = (root["state"] as? String) ?? "invalid"
+        let exists = (root["exists"] as? Bool) ?? false
+        let error = root["error"] as? String
+        let version = (root["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanVersion = (version?.isEmpty == false) ? version : nil
+
+        if state != "ok" {
+            return NativeDirectPdfNotebookPageState(
+                page: page,
+                exists: exists,
+                state: state,
+                error: error ?? "Page \(page) ink file is invalid on server.",
+                version: cleanVersion
+            )
+        }
+        guard exists, let pageObj = root["data"] as? [String: Any] else {
+            return NativeDirectPdfNotebookPageState(
+                page: page,
+                exists: false,
+                state: "ok",
+                version: cleanVersion
+            )
+        }
+        let widthPt = (pageObj["widthPt"] as? Double) ?? Double(pageObj["widthPt"] as? Int ?? 612)
+        let heightPt = (pageObj["heightPt"] as? Double) ?? Double(pageObj["heightPt"] as? Int ?? 792)
+        let safeW = (widthPt.isFinite && widthPt > 0) ? widthPt : 612.0
+        let safeH = (heightPt.isFinite && heightPt > 0) ? heightPt : 792.0
+
+        var decodedStrokes: [NativePdfInkStroke] = []
+        if let rawStrokes = pageObj["strokes"] as? [[String: Any]] {
+            for s in rawStrokes {
+                guard let id = s["id"] as? String, !id.isEmpty,
+                      let rawPts = s["points"] as? [[Any]] else { continue }
+                let pts: [NativePdfInkPoint] = rawPts.compactMap { tuple in
+                    guard tuple.count >= 2,
+                          let xPt = doubleValue(tuple[0]), xPt.isFinite,
+                          let yPt = doubleValue(tuple[1]), yPt.isFinite else { return nil }
+                    let nx = min(max(xPt / safeW, 0), 1)
+                    let ny = min(max(yPt / safeH, 0), 1)
+                    let pressure = (tuple.count >= 3 ? doubleValue(tuple[2]) : nil).map { min(max($0, 0), 2) } ?? 0.5
+                    let tiltX = (tuple.count >= 4 ? doubleValue(tuple[3]) : nil).map { min(max($0, -90), 90) } ?? 0
+                    let tiltY = (tuple.count >= 5 ? doubleValue(tuple[4]) : nil).map { min(max($0, -90), 90) } ?? 0
+                    let tMs = (tuple.count >= 6 ? doubleValue(tuple[5]) : nil).map { max(0, $0) } ?? 0
+                    return NativePdfInkPoint(
+                        x: NativeInkNormalizer.round(nx, places: 5),
+                        y: NativeInkNormalizer.round(ny, places: 5),
+                        xPt: round2(xPt),
+                        yPt: round2(yPt),
+                        pressure: round3(pressure),
+                        tiltX: round1(tiltX),
+                        tiltY: round1(tiltY),
+                        tOffsetMs: round1(tMs)
+                    )
+                }
+                guard !pts.isEmpty else { continue }
+                let rawTool = (s["tool"] as? String) == "highlighter" ? "highlighter" : "pen"
+                let color = (s["color"] as? String) ?? "#0b0b0d"
+                let strokeW = doubleValue(s["widthPt"]) ?? 2.0
+                let opacity = doubleValue(s["opacity"]) ?? 1.0
+                decodedStrokes.append(NativePdfInkStroke(
+                    id: id,
+                    inkType: rawTool == "highlighter" ? "marker" : "pen",
+                    mappedTool: rawTool,
+                    color: color,
+                    opacity: opacity,
+                    widthPt: strokeW,
+                    createdAt: (s["createdAt"] as? String) ?? "2026-01-01T00:00:00.000Z",
+                    updatedAt: (s["updatedAt"] as? String) ?? "2026-01-01T00:00:00.000Z",
+                    points: pts
+                ))
+            }
+        }
+
+        var decodedTombstones: [[String: String]] = []
+        if let rawTombs = pageObj["tombstones"] as? [[String: Any]] {
+            for t in rawTombs {
+                if let id = t["id"] as? String, let deletedAt = t["deletedAt"] as? String {
+                    decodedTombstones.append(["id": id, "deletedAt": deletedAt])
+                }
+            }
+        }
+
+        var extras: [String: Data] = [:]
+        for key in preservedExtraKeys {
+            if let arr = pageObj[key] as? [Any], !arr.isEmpty,
+               let encoded = try? JSONSerialization.data(withJSONObject: arr, options: []) {
+                extras[key] = encoded
+            }
+        }
+
+        return NativeDirectPdfNotebookPageState(
+            page: page,
+            exists: true,
+            state: "ok",
+            error: nil,
+            version: cleanVersion,
+            widthPt: safeW,
+            heightPt: safeH,
+            strokes: decodedStrokes,
+            tombstones: decodedTombstones,
+            preservedExtrasJSON: extras
+        )
+    }
+
+    /// Encodes `PUT /api/notes/vaults/:id/notebooks/page` body matching Schema v2 (`ink-notebook.ts`),
+    /// merging local `pageResult` strokes cleanly with existing remote strokes, tombstones, and
+    /// preserved non-stroke fields (`stickers`, `textBoxes`, etc.).
     public static func encodeSaveNotebookPageBody(
         notebookPath: String,
         pageResult: NativePdfInkPageResult,
         existingStrokes: [NativePdfInkStroke] = [],
+        existingTombstones: [[String: String]] = [],
+        preservedExtrasJSON: [String: Data] = [:],
         baseVersion: String?,
         nowIso: String = NativeInkNormalizer.formatISO8601(Date())
     ) -> Data? {
@@ -713,10 +953,13 @@ public enum NativeDirectPdfInkNotebookCodec {
         let safeW = (pageResult.widthPt.isFinite && pageResult.widthPt > 0) ? pageResult.widthPt : 612.0
         let safeH = (pageResult.heightPt.isFinite && pageResult.heightPt > 0) ? pageResult.heightPt : 792.0
 
-        let deletedIDs = Set(pageResult.deletedStrokeIds)
+        // Only delete strokes that were explicitly erased after a complete page seed load.
+        let effectiveDeletedIDs: Set<String> = pageResult.seedComplete
+            ? Set(pageResult.deletedStrokeIds)
+            : []
         var mergedByID: [String: NativePdfInkStroke] = [:]
         var orderedIDs: [String] = []
-        for s in existingStrokes where !deletedIDs.contains(s.id) {
+        for s in existingStrokes where !effectiveDeletedIDs.contains(s.id) {
             mergedByID[s.id] = s
             orderedIDs.append(s.id)
         }
@@ -745,10 +988,23 @@ public enum NativeDirectPdfInkNotebookCodec {
                 "color": stroke.color.lowercased(),
                 "widthPt": round2(min(max(stroke.widthPt, 0.5), 256.0)),
                 "opacity": round3(min(max(stroke.opacity, 0.05), 1.0)),
-                "createdAt": stroke.createdAt ?? nowIso,
-                "updatedAt": stroke.updatedAt ?? nowIso,
+                "createdAt": stroke.createdAt.isEmpty ? nowIso : stroke.createdAt,
+                "updatedAt": stroke.updatedAt.isEmpty ? nowIso : stroke.updatedAt,
                 "points": pts,
             ]
+        }
+
+        var tombstonesByID: [String: String] = [:]
+        for t in existingTombstones {
+            if let id = t["id"], let ts = t["deletedAt"] {
+                tombstonesByID[id] = ts
+            }
+        }
+        for id in effectiveDeletedIDs {
+            tombstonesByID[id] = nowIso
+        }
+        for s in pageResult.strokes {
+            tombstonesByID.removeValue(forKey: s.id)
         }
 
         var dataDict: [String: Any] = [
@@ -759,9 +1015,18 @@ public enum NativeDirectPdfInkNotebookCodec {
             "strokes": strokesJSON,
             "updatedAt": nowIso,
         ]
-        if !deletedIDs.isEmpty {
-            dataDict["tombstones"] = deletedIDs.sorted().map { ["id": $0, "deletedAt": nowIso] }
+        if !tombstonesByID.isEmpty {
+            dataDict["tombstones"] = tombstonesByID.keys.sorted().map { id in
+                ["id": id, "deletedAt": tombstonesByID[id] ?? nowIso]
+            }
         }
+        for key in preservedExtraKeys {
+            if let raw = preservedExtrasJSON[key],
+               let obj = try? JSONSerialization.jsonObject(with: raw) {
+                dataDict[key] = obj
+            }
+        }
+
         let body: [String: Any] = [
             "path": cleanNb,
             "page": pageResult.page,
@@ -771,9 +1036,179 @@ public enum NativeDirectPdfInkNotebookCodec {
         return try? JSONSerialization.data(withJSONObject: body, options: [])
     }
 
+    private static func doubleValue(_ raw: Any?) -> Double? {
+        if let d = raw as? Double { return d }
+        if let n = raw as? NSNumber { return n.doubleValue }
+        return nil
+    }
+
     private static func round1(_ v: Double) -> Double { (v * 10).rounded() / 10 }
     private static func round2(_ v: Double) -> Double { (v * 100).rounded() / 100 }
     private static func round3(_ v: Double) -> Double { (v * 1000).rounded() / 1000 }
+}
+
+/// Pure codec building schema-valid `POST /api/notes/vaults/:id/annotations` bodies for
+/// Apple Pencil Pro **Highlight → Annotate** actions (mirroring `buildNativePdfHighlightAnnotationRequest`
+/// in `apps/web/src/notes/native-pdf-ink.ts`).
+public enum NativeDirectPdfHighlightCodec {
+    private static let validColors: Set<String> = ["yellow", "green", "blue", "pink", "purple"]
+
+    public static func normalizeColor(_ raw: String?) -> String {
+        let lower = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return validColors.contains(lower) ? lower : "yellow"
+    }
+
+    public static func buildCreateAnnotationBody(
+        notePath: String,
+        baseVersion: String?,
+        action: NativePdfInkActionPayload
+    ) -> Data? {
+        guard let cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(notePath),
+              NativeNotesPathPolicy.isMarkdownPath(cleanPath) else {
+            return nil
+        }
+        let page = max(1, action.page)
+        let trimmedSelected = (action.selectedText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let quoteExact: String
+        if !trimmedSelected.isEmpty {
+            quoteExact = String(trimmedSelected.prefix(PdfInkLimits.maxExcerptChars))
+        } else if let r = action.regionNorm,
+                  r.x.isFinite, r.y.isFinite, r.width.isFinite, r.height.isFinite {
+            let xPct = Int((min(max(r.x, 0), 1) * 100).rounded())
+            let yPct = Int((min(max(r.y, 0), 1) * 100).rounded())
+            let wPct = max(1, Int((min(max(r.width, 0), 1) * 100).rounded()))
+            let hPct = max(1, Int((min(max(r.height, 0), 1) * 100).rounded()))
+            quoteExact = "Page \(page) region (\(xPct)%, \(yPct)% · \(wPct)%×\(hPct)%)"
+        } else {
+            quoteExact = "Page \(page) highlighted region"
+        }
+
+        let remark = String((action.remark ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(PdfInkLimits.maxRemarkChars))
+        let kind = remark.isEmpty ? "highlight" : "remark"
+        let color = normalizeColor(action.color)
+
+        let body: [String: Any] = [
+            "path": cleanPath,
+            "baseVersion": baseVersion ?? NSNull(),
+            "kind": kind,
+            "anchorType": "text",
+            "targetRef": "pdf-page:\(page)",
+            "color": color,
+            "displayMode": "popover",
+            "title": "Page \(page)",
+            "body": remark,
+            "quote": [
+                "exact": quoteExact,
+                "prefix": "",
+                "suffix": "",
+            ],
+            "startOffset": 0,
+            "endOffset": quoteExact.utf16.count,
+            "source": "user",
+        ]
+        return try? JSONSerialization.data(withJSONObject: body, options: [])
+    }
+}
+
+/// Pure helper computing standing safety/policy notices for the Embedded Vault Chat drawer
+/// (`SharedNotesVaultChatDrawer`), ensuring provider notices, desktop-control notices,
+/// Auto-approve, and Edits auto-approved are ALWAYS visible while unlocked (`PA-459`).
+public enum NativeVaultChatDisclosureHelper {
+    public static func buildStandingDisclosures(
+        isLocked: Bool,
+        target: FastPathTargetSelection?,
+        sessionMetadata: NativeChatSessionMetadata?,
+        effectiveModeID: String?,
+        currentModeLabel: String?,
+        plannerMetadata: NativeChatPlannerMetadata?,
+        attachedDocWorkspace: NativeChatAttachedDocWorkspace?
+    ) -> [NativeDisclosureItem] {
+        guard !isLocked, let target else { return [] }
+        switch target {
+        case .codingSession(let sessionID, _, _, let fallbackAgent, _, _, let fallbackSkip):
+            let matchingMeta = (sessionMetadata?.id == sessionID) ? sessionMetadata : nil
+            return NativeDisclosureBuilder.sort(
+                NativeDisclosureBuilder.buildCodingSessionDisclosures(
+                    session: matchingMeta,
+                    currentModeID: matchingMeta != nil ? effectiveModeID : nil,
+                    currentModeLabel: matchingMeta != nil ? currentModeLabel : nil,
+                    fallbackSkipPermissions: fallbackSkip,
+                    fallbackAgentDisplayName: fallbackAgent
+                )
+            )
+        case .plannerChat(let chatID, _, _, _, let fallbackSkip):
+            let matchingMeta = (plannerMetadata?.id == chatID) ? plannerMetadata : nil
+            return NativeDisclosureBuilder.sort(
+                NativeDisclosureBuilder.buildPlannerChatDisclosures(
+                    chat: matchingMeta,
+                    attachedDocWorkspace: matchingMeta != nil ? attachedDocWorkspace : nil,
+                    fallbackSkipToolApprovals: fallbackSkip
+                )
+            )
+        case .conversation, .terminalSession, .notesVault, .docWorkspace:
+            return []
+        }
+    }
+
+    public static func buildAttentionItems(
+        isLocked: Bool,
+        target: FastPathTargetSelection?,
+        sessionMetadata: NativeChatSessionMetadata?,
+        effectiveModeID: String?,
+        currentModeLabel: String?,
+        plannerMetadata: NativeChatPlannerMetadata?,
+        attachedDocWorkspace: NativeChatAttachedDocWorkspace?
+    ) -> [MacToolbarAttentionItem] {
+        let disclosures = buildStandingDisclosures(
+            isLocked: isLocked,
+            target: target,
+            sessionMetadata: sessionMetadata,
+            effectiveModeID: effectiveModeID,
+            currentModeLabel: currentModeLabel,
+            plannerMetadata: plannerMetadata,
+            attachedDocWorkspace: attachedDocWorkspace
+        )
+        return disclosures.map { notice in
+            switch notice.id {
+            case "desktop-mcp":
+                return MacToolbarAttentionItem(
+                    id: "vaultChat.desktopControl",
+                    kind: .desktopControl,
+                    label: "Desktop control",
+                    systemImage: "laptopcomputer",
+                    tone: .orange,
+                    detail: notice.detail
+                )
+            case "provider-disclosure":
+                return MacToolbarAttentionItem(
+                    id: "vaultChat.providerNotice",
+                    kind: .providerNotice,
+                    label: "Provider notice",
+                    systemImage: "info.circle",
+                    tone: .orange,
+                    detail: notice.detail
+                )
+            case "workspace-auto-approve-edits":
+                return MacToolbarAttentionItem(
+                    id: "vaultChat.editsAutoApproved",
+                    kind: .editsAutoApproved,
+                    label: "Edits auto-approved",
+                    systemImage: "doc.badge.gearshape.fill",
+                    tone: .orange,
+                    detail: notice.detail
+                )
+            default:
+                return MacToolbarAttentionItem(
+                    id: "vaultChat.\(notice.id)",
+                    kind: .autoApprove,
+                    label: notice.label,
+                    systemImage: "exclamationmark.shield.fill",
+                    tone: .orange,
+                    detail: notice.detail
+                )
+            }
+        }
+    }
 }
 
 // MARK: - 4. Knowledge Studio Reader Enhancements (Lesson Header Strip & Vault Health)
@@ -2317,6 +2752,108 @@ public enum NativeNotesTier2RequestBuilder {
         return req
     }
 
+    public static func readNotebookPageRequest(
+        baseURLString: String,
+        hostID: String?,
+        vaultID: String,
+        notebookPath: String,
+        page: Int,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard OfflineNoteRequestValidator.isValidOpaqueID(vaultID),
+              let normalized = try? ServerURLNormalizer.normalize(baseURLString),
+              let cleanNb = NativeNotesPathPolicy.normalizeSafeVaultPath(notebookPath),
+              NativeNotesPathPolicy.isInkNotebookPath(cleanNb),
+              page >= 1, page <= PdfInkLimits.maxPages else {
+            return nil
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encVault = AttentionInboxRequestBuilder.encodeSegment(vaultID)
+        guard var comps = URLComponents(string: "\(normalized)\(prefix)/api/notes/vaults/\(encVault)/notebooks/page") else {
+            return nil
+        }
+        comps.queryItems = [
+            URLQueryItem(name: "path", value: cleanNb),
+            URLQueryItem(name: "page", value: String(page)),
+        ]
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "GET"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        return req
+    }
+
+    public static func createPdfCompanionNotebookRequest(
+        baseURLString: String,
+        hostID: String?,
+        vaultID: String,
+        name: String,
+        dir: String?,
+        existingPdfPath: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard OfflineNoteRequestValidator.isValidOpaqueID(vaultID),
+              let normalized = try? ServerURLNormalizer.normalize(baseURLString),
+              let cleanPdf = NativeNotesPathPolicy.normalizeSafeVaultPath(existingPdfPath),
+              NativeNotesPathPolicy.isPdfPath(cleanPdf) else {
+            return nil
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return nil }
+        var bodyDict: [String: Any] = [
+            "kind": "pdf",
+            "name": trimmedName,
+            "existingPdfPath": cleanPdf,
+        ]
+        if let dir, !dir.isEmpty {
+            guard let cleanDir = NativeNotesPathPolicy.normalizeSafeVaultPath(dir) else { return nil }
+            bodyDict["dir"] = cleanDir
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encVault = AttentionInboxRequestBuilder.encodeSegment(vaultID)
+        guard let url = URL(string: "\(normalized)\(prefix)/api/notes/vaults/\(encVault)/notebooks"),
+              let body = try? JSONSerialization.data(withJSONObject: bodyDict, options: []) else {
+            return nil
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
+        req.httpMethod = "POST"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.httpBody = body
+        return req
+    }
+
+    public static func readNoteRawRequest(
+        baseURLString: String,
+        hostID: String?,
+        vaultID: String,
+        path: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard OfflineNoteRequestValidator.isValidOpaqueID(vaultID),
+              let normalized = try? ServerURLNormalizer.normalize(baseURLString),
+              let cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(path) else {
+            return nil
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encVault = AttentionInboxRequestBuilder.encodeSegment(vaultID)
+        guard var comps = URLComponents(string: "\(normalized)\(prefix)/api/notes/vaults/\(encVault)/note") else {
+            return nil
+        }
+        comps.queryItems = [URLQueryItem(name: "path", value: cleanPath)]
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "GET"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        return req
+    }
+
     public static func saveNotebookPageRequest(
         baseURLString: String,
         hostID: String?,
@@ -2324,6 +2861,8 @@ public enum NativeNotesTier2RequestBuilder {
         notebookPath: String,
         pageResult: NativePdfInkPageResult,
         existingStrokes: [NativePdfInkStroke] = [],
+        existingTombstones: [[String: String]] = [],
+        preservedExtrasJSON: [String: Data] = [:],
         baseVersion: String?,
         cookieHeader: String
     ) -> URLRequest? {
@@ -2333,6 +2872,8 @@ public enum NativeNotesTier2RequestBuilder {
                   notebookPath: notebookPath,
                   pageResult: pageResult,
                   existingStrokes: existingStrokes,
+                  existingTombstones: existingTombstones,
+                  preservedExtrasJSON: preservedExtrasJSON,
                   baseVersion: baseVersion
               ) else {
             return nil
@@ -2344,6 +2885,67 @@ public enum NativeNotesTier2RequestBuilder {
         }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
         req.httpMethod = "PUT"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        req.httpBody = body
+        return req
+    }
+
+    public static func listNoteAnnotationsRawRequest(
+        baseURLString: String,
+        hostID: String?,
+        vaultID: String,
+        notePath: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard OfflineNoteRequestValidator.isValidOpaqueID(vaultID),
+              let normalized = try? ServerURLNormalizer.normalize(baseURLString),
+              let cleanPath = NativeNotesPathPolicy.normalizeSafeVaultPath(notePath),
+              NativeNotesPathPolicy.isMarkdownPath(cleanPath) else {
+            return nil
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encVault = AttentionInboxRequestBuilder.encodeSegment(vaultID)
+        guard var comps = URLComponents(string: "\(normalized)\(prefix)/api/notes/vaults/\(encVault)/annotations") else {
+            return nil
+        }
+        comps.queryItems = [URLQueryItem(name: "path", value: cleanPath)]
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "GET"
+        req.httpShouldHandleCookies = false
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        return req
+    }
+
+    public static func createPdfHighlightAnnotationRequest(
+        baseURLString: String,
+        hostID: String?,
+        vaultID: String,
+        notePath: String,
+        baseVersion: String?,
+        action: NativePdfInkActionPayload,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard OfflineNoteRequestValidator.isValidOpaqueID(vaultID),
+              let normalized = try? ServerURLNormalizer.normalize(baseURLString),
+              let body = NativeDirectPdfHighlightCodec.buildCreateAnnotationBody(
+                  notePath: notePath,
+                  baseVersion: baseVersion,
+                  action: action
+              ) else {
+            return nil
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let encVault = AttentionInboxRequestBuilder.encodeSegment(vaultID)
+        guard let url = URL(string: "\(normalized)\(prefix)/api/notes/vaults/\(encVault)/annotations") else {
+            return nil
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.httpMethod = "POST"
         req.httpShouldHandleCookies = false
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -3029,6 +3631,30 @@ public protocol NativeNotesTier2Service: Sendable {
         hostID: String?
     ) async throws -> NativeVaultPlannerChatItem
 
+    func fetchNotebookPage(
+        profile: ServerProfile,
+        vaultID: String,
+        hostID: String?,
+        notebookPath: String,
+        page: Int
+    ) async throws -> NativeDirectPdfNotebookPageState
+
+    func readNoteContent(
+        profile: ServerProfile,
+        vaultID: String,
+        hostID: String?,
+        path: String
+    ) async throws -> (path: String, content: String)
+
+    func createPdfCompanionNotebook(
+        profile: ServerProfile,
+        vaultID: String,
+        hostID: String?,
+        name: String,
+        dir: String?,
+        existingPdfPath: String
+    ) async throws -> String
+
     func saveNotebookPage(
         profile: ServerProfile,
         vaultID: String,
@@ -3036,7 +3662,17 @@ public protocol NativeNotesTier2Service: Sendable {
         notebookPath: String,
         pageResult: NativePdfInkPageResult,
         existingStrokes: [NativePdfInkStroke],
+        existingTombstones: [[String: String]],
+        preservedExtrasJSON: [String: Data],
         baseVersion: String?
+    ) async throws -> String?
+
+    func savePdfHighlightAnnotation(
+        profile: ServerProfile,
+        vaultID: String,
+        hostID: String?,
+        notePath: String,
+        action: NativePdfInkActionPayload
     ) async throws -> String?
 }
 
@@ -3447,6 +4083,88 @@ public struct NativeNotesTier2Client: NativeNotesTier2Service, Sendable {
         return try NativeNotesTier2Decoder.decodeCreatedPlannerChat(from: data)
     }
 
+    public func fetchNotebookPage(
+        profile: ServerProfile,
+        vaultID: String,
+        hostID: String?,
+        notebookPath: String,
+        page: Int
+    ) async throws -> NativeDirectPdfNotebookPageState {
+        let (originGuard, cookie) = try await authContext(for: profile)
+        guard let req = NativeNotesTier2RequestBuilder.readNotebookPageRequest(
+            baseURLString: profile.urlString,
+            hostID: hostID,
+            vaultID: vaultID,
+            notebookPath: notebookPath,
+            page: page,
+            cookieHeader: cookie
+        ) else {
+            throw NativeNotesError.forbiddenPath(notebookPath)
+        }
+        let (data, http) = try await perform(req, originGuard: originGuard)
+        try checkStatus(http.statusCode, data: data)
+        guard let decoded = NativeDirectPdfInkNotebookCodec.decodeNotebookPageResponse(data: data, page: page) else {
+            throw NativeNotesError.decodingError("Could not decode notebook page \(page).")
+        }
+        return decoded
+    }
+
+    public func readNoteContent(
+        profile: ServerProfile,
+        vaultID: String,
+        hostID: String?,
+        path: String
+    ) async throws -> (path: String, content: String) {
+        let (originGuard, cookie) = try await authContext(for: profile)
+        guard let req = NativeNotesTier2RequestBuilder.readNoteRawRequest(
+            baseURLString: profile.urlString,
+            hostID: hostID,
+            vaultID: vaultID,
+            path: path,
+            cookieHeader: cookie
+        ) else {
+            throw NativeNotesError.forbiddenPath(path)
+        }
+        let (data, http) = try await perform(req, originGuard: originGuard)
+        try checkStatus(http.statusCode, data: data)
+        struct NoteDTO: Decodable {
+            let path: String?
+            let content: String?
+        }
+        let dto = try JSONDecoder().decode(NoteDTO.self, from: data)
+        return (path: dto.path ?? path, content: dto.content ?? "")
+    }
+
+    public func createPdfCompanionNotebook(
+        profile: ServerProfile,
+        vaultID: String,
+        hostID: String?,
+        name: String,
+        dir: String?,
+        existingPdfPath: String
+    ) async throws -> String {
+        let (originGuard, cookie) = try await authContext(for: profile)
+        guard let req = NativeNotesTier2RequestBuilder.createPdfCompanionNotebookRequest(
+            baseURLString: profile.urlString,
+            hostID: hostID,
+            vaultID: vaultID,
+            name: name,
+            dir: dir,
+            existingPdfPath: existingPdfPath,
+            cookieHeader: cookie
+        ) else {
+            throw NativeNotesError.forbiddenPath(existingPdfPath)
+        }
+        let (data, http) = try await perform(req, originGuard: originGuard)
+        try checkStatus(http.statusCode, data: data)
+        struct RespDTO: Decodable {
+            struct NotebookDTO: Decodable { let path: String }
+            let notebook: NotebookDTO
+        }
+        let decoded = try JSONDecoder().decode(RespDTO.self, from: data)
+        return NativeNotesPathPolicy.normalizeSafeVaultPath(decoded.notebook.path) ?? decoded.notebook.path
+    }
+
     public func saveNotebookPage(
         profile: ServerProfile,
         vaultID: String,
@@ -3454,6 +4172,8 @@ public struct NativeNotesTier2Client: NativeNotesTier2Service, Sendable {
         notebookPath: String,
         pageResult: NativePdfInkPageResult,
         existingStrokes: [NativePdfInkStroke],
+        existingTombstones: [[String: String]],
+        preservedExtrasJSON: [String: Data],
         baseVersion: String?
     ) async throws -> String? {
         let (originGuard, cookie) = try await authContext(for: profile)
@@ -3464,6 +4184,8 @@ public struct NativeNotesTier2Client: NativeNotesTier2Service, Sendable {
             notebookPath: notebookPath,
             pageResult: pageResult,
             existingStrokes: existingStrokes,
+            existingTombstones: existingTombstones,
+            preservedExtrasJSON: preservedExtrasJSON,
             baseVersion: baseVersion,
             cookieHeader: cookie
         ) else {
@@ -3473,6 +4195,76 @@ public struct NativeNotesTier2Client: NativeNotesTier2Service, Sendable {
         try checkStatus(http.statusCode, data: data)
         struct RespDTO: Decodable { let version: String? }
         return (try? JSONDecoder().decode(RespDTO.self, from: data))?.version
+    }
+
+    public func savePdfHighlightAnnotation(
+        profile: ServerProfile,
+        vaultID: String,
+        hostID: String?,
+        notePath: String,
+        action: NativePdfInkActionPayload
+    ) async throws -> String? {
+        let (originGuard, cookie) = try await authContext(for: profile)
+        struct ListDTO: Decodable {
+            let state: String?
+            let version: String?
+            let error: String?
+        }
+        struct CreateDTO: Decodable {
+            struct AnnDTO: Decodable { let id: String }
+            let annotation: AnnDTO?
+            let version: String?
+        }
+
+        func fetchSidecarState() async throws -> (version: String?, state: String, error: String?) {
+            guard let listReq = NativeNotesTier2RequestBuilder.listNoteAnnotationsRawRequest(
+                baseURLString: profile.urlString,
+                hostID: hostID,
+                vaultID: vaultID,
+                notePath: notePath,
+                cookieHeader: cookie
+            ) else {
+                throw NativeNotesError.forbiddenPath(notePath)
+            }
+            let (data, http) = try await perform(listReq, originGuard: originGuard)
+            try checkStatus(http.statusCode, data: data)
+            let dto = try JSONDecoder().decode(ListDTO.self, from: data)
+            let state = dto.state ?? "invalid"
+            return (dto.version, state, dto.error)
+        }
+
+        for attempt in 0..<2 {
+            let sidecar = try await fetchSidecarState()
+            if sidecar.state != "ok" {
+                throw NativeNotesError.serverError(
+                    statusCode: 409,
+                    message: sidecar.error ?? "Annotation sidecar is invalid and read-only."
+                )
+            }
+            guard let postReq = NativeNotesTier2RequestBuilder.createPdfHighlightAnnotationRequest(
+                baseURLString: profile.urlString,
+                hostID: hostID,
+                vaultID: vaultID,
+                notePath: notePath,
+                baseVersion: sidecar.version,
+                action: action,
+                cookieHeader: cookie
+            ) else {
+                throw NativeNotesError.forbiddenPath(notePath)
+            }
+            let (data, http) = try await perform(postReq, originGuard: originGuard)
+            if http.statusCode == 409 && attempt == 0 {
+                continue
+            }
+            try checkStatus(http.statusCode, data: data)
+            let created = try? JSONDecoder().decode(CreateDTO.self, from: data)
+            return created?.annotation?.id
+        }
+        throw NativeNotesError.versionConflict(
+            currentVersion: nil,
+            actorLabel: nil,
+            message: "Annotation sidecar changed concurrently on the server."
+        )
     }
 
     // MARK: - Private HTTP Helpers

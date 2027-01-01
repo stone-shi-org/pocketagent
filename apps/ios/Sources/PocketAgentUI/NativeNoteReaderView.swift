@@ -634,6 +634,7 @@ public struct NativeNoteReaderView: View {
                     hostID: doc.hostID,
                     notePath: doc.path,
                     isLocked: appLock.isLocked,
+                    hasUnsavedLocalDraft: editorStore.matches(document: doc) && editorStore.hasUnsavedChanges,
                     nativeDiffViewerBuilder: { compare, onCloseDiff in
                         AnyView(
                             NativeVersionDiffHostView(
@@ -647,7 +648,7 @@ public struct NativeNoteReaderView: View {
                             )
                         )
                     },
-                    onVersionRestored: {
+                    onVersionRestored: { confirmedDiscardDraft in
                         Task {
                             await notesStore.openNote(
                                 profile: profile,
@@ -657,7 +658,9 @@ public struct NativeNoteReaderView: View {
                             )
                             if let refreshed = notesStore.activeDocument,
                                editorStore.matches(document: refreshed) {
-                                editorStore.applyRemoteReload(document: refreshed)
+                                if !editorStore.hasUnsavedChanges || confirmedDiscardDraft {
+                                    editorStore.applyRemoteReload(document: refreshed)
+                                }
                             }
                         }
                     },

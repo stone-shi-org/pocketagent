@@ -16,9 +16,12 @@ public struct SharedNotesVersionHistorySheet: View {
     public let hostID: String?
     public let notePath: String
     public let isLocked: Bool
+    /// When `true`, Quick Edit currently holds unsaved in-memory edits for `notePath`.
+    /// Restoring displays an explicit warning and requires confirming draft discard.
+    public let hasUnsavedLocalDraft: Bool
     /// Platform-supplied native diff viewer (`NativeDiffViewerView` / `MacNativeDiffViewerView`).
     public let nativeDiffViewerBuilder: ((NativeDocVersionCompareSnapshot, @escaping () -> Void) -> AnyView)?
-    public let onVersionRestored: () -> Void
+    public let onVersionRestored: (_ confirmedDiscardDraft: Bool) -> Void
     public let onDismiss: () -> Void
 
     @State private var pendingRestoreVersion: NativeDocFileVersion?
@@ -32,8 +35,9 @@ public struct SharedNotesVersionHistorySheet: View {
         hostID: String?,
         notePath: String,
         isLocked: Bool,
+        hasUnsavedLocalDraft: Bool = false,
         nativeDiffViewerBuilder: ((NativeDocVersionCompareSnapshot, @escaping () -> Void) -> AnyView)? = nil,
-        onVersionRestored: @escaping () -> Void,
+        onVersionRestored: @escaping (_ confirmedDiscardDraft: Bool) -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.tier2Store = tier2Store
@@ -43,6 +47,7 @@ public struct SharedNotesVersionHistorySheet: View {
         self.hostID = hostID
         self.notePath = notePath
         self.isLocked = isLocked
+        self.hasUnsavedLocalDraft = hasUnsavedLocalDraft
         self.nativeDiffViewerBuilder = nativeDiffViewerBuilder
         self.onVersionRestored = onVersionRestored
         self.onDismiss = onDismiss
@@ -92,6 +97,15 @@ public struct SharedNotesVersionHistorySheet: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Close version history")
+            }
+
+            if hasUnsavedLocalDraft {
+                SharedNotesBannerCard(
+                    icon: "exclamationmark.triangle.fill",
+                    tint: NotesPlatformColor.warn,
+                    message: "Quick Edit has unsaved changes. Restoring a version will discard your unsaved draft.",
+                    identifier: "\(NotesPlatform.accessibilityPrefix).versions.unsavedDraftWarning"
+                )
             }
 
             if let err = tier2Store.versionsError {
@@ -182,14 +196,15 @@ public struct SharedNotesVersionHistorySheet: View {
             }
         }
         .alert(
-            "Restore Version?",
+            hasUnsavedLocalDraft ? "Discard Unsaved Draft & Restore?" : "Restore Version?",
             isPresented: Binding(
                 get: { pendingRestoreVersion != nil && !isLocked },
                 set: { if !$0 { pendingRestoreVersion = nil } }
             ),
             presenting: pendingRestoreVersion
         ) { ver in
-            Button("Restore Version", role: .destructive) {
+            let confirmedDiscard = hasUnsavedLocalDraft
+            Button(confirmedDiscard ? "Discard Draft & Restore" : "Restore Version", role: .destructive) {
                 Task {
                     let restored = await tier2Store.restoreVersion(
                         profile: profile,
@@ -201,14 +216,18 @@ public struct SharedNotesVersionHistorySheet: View {
                     )
                     if restored != nil {
                         NotesPlatform.triggerHaptic(.success, isLocked: isLocked)
-                        onVersionRestored()
+                        onVersionRestored(confirmedDiscard)
                         onDismiss()
                     }
                 }
             }
             Button("Cancel", role: .cancel) {}
         } message: { ver in
-            Text("Restore \"\(NativeNotesPathPolicy.baseName(of: notePath))\" to the snapshot from \(formatTimestamp(ver.createdAt))? A new version entry will be saved so history is preserved.")
+            if hasUnsavedLocalDraft {
+                Text("You have unsaved Quick Edit changes to \"\(NativeNotesPathPolicy.baseName(of: notePath))\". Restoring the snapshot from \(formatTimestamp(ver.createdAt)) will discard your unsaved draft. A new version entry will be saved so history is preserved.")
+            } else {
+                Text("Restore \"\(NativeNotesPathPolicy.baseName(of: notePath))\" to the snapshot from \(formatTimestamp(ver.createdAt))? A new version entry will be saved so history is preserved.")
+            }
         }
         .accessibilityIdentifier("\(NotesPlatform.accessibilityPrefix).versionHistorySheet")
     }

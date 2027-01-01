@@ -192,7 +192,9 @@ public struct NativeNotesBrowserView: View {
                 )
             }
 
-            if let pdfBanner = directPdfInkBanner, !appLock.isLocked {
+            if let pendingPdf = tier2Store.pendingUnsavedPdfSession, !appLock.isLocked {
+                pendingUnsavedPdfBanner(pendingPdf)
+            } else if let pdfBanner = directPdfInkBanner, !appLock.isLocked {
                 SharedNotesBannerCard(
                     icon: isOpeningDirectPdfInk ? "doc.richtext" : "info.circle.fill",
                     tint: PocketTheme.accent,
@@ -1357,6 +1359,109 @@ public struct NativeNotesBrowserView: View {
         }
     }
 
+    private func pendingUnsavedPdfBanner(_ pending: NativePendingPdfUnsavedSession) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(PocketTheme.warn)
+                Text(pending.errorSummary)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(PocketTheme.text)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    Task { @MainActor in
+                        if let report = await tier2Store.retryPendingUnsavedPdfSession(
+                            profile: profile,
+                            entries: notesStore.entries
+                        ) {
+                            handleDirectPdfSaveReport(report)
+                        }
+                    }
+                } label: {
+                    Label(
+                        tier2Store.isSavingDirectPdfInk ? "Retrying…" : "Retry Save",
+                        systemImage: "arrow.clockwise"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .frame(minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(tier2Store.isSavingDirectPdfInk)
+                .accessibilityIdentifier("nativeNotes.pdfRetrySaveButton")
+
+                if !pending.unsavedPages.isEmpty {
+                    Button {
+                        launchDirectPdfInk(
+                            pdfPath: pending.pdfPath,
+                            notebookPath: pending.notebookPath,
+                            title: nil,
+                            seedPages: pending.seedPagesForReopen
+                        )
+                    } label: {
+                        Text("Reopen PDF")
+                            .font(.caption.weight(.semibold))
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(tier2Store.isSavingDirectPdfInk)
+                }
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    tier2Store.discardPendingUnsavedPdfSession()
+                    directPdfInkBanner = nil
+                } label: {
+                    Text("Discard")
+                        .font(.caption.weight(.semibold))
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .disabled(tier2Store.isSavingDirectPdfInk)
+                .accessibilityIdentifier("nativeNotes.pdfDiscardUnsavedButton")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(PocketTheme.warn.opacity(0.12))
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityIdentifier("nativeNotes.pendingUnsavedPdfBanner")
+    }
+
+    private func handleDirectPdfSaveReport(_ report: NativeDirectPdfSaveReport) {
+        if report.createdCompanion {
+            Task { @MainActor in
+                await notesStore.openVault(
+                    profile: profile,
+                    vaultID: vaultID,
+                    vaultName: vaultName,
+                    hostID: hostID,
+                    isOnline: networkObserver.isOnline
+                )
+            }
+        }
+        if report.hasFailures {
+            HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
+            directPdfInkBanner = nil
+        } else {
+            var parts: [String] = []
+            if !report.savedPages.isEmpty {
+                let n = report.savedPages.count
+                parts.append("Saved \(n) annotated PDF page\(n == 1 ? "" : "s")")
+            }
+            if report.savedHighlightAnnotation {
+                parts.append("Saved PDF highlight annotation")
+            }
+            if !parts.isEmpty {
+                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                directPdfInkBanner = parts.joined(separator: " · ") + "."
+            }
+        }
+    }
+
     private func performOpenFile(path: String) {
         // Direct iPad .pdf and PDF-backed .ink.md launch into 120 Hz NativePdfInkView (no WebView bounce).
         if NativePdfInkPresenter.isSupportedOnCurrentDevice
@@ -1365,7 +1470,7 @@ public struct NativeNotesBrowserView: View {
             && !notesStore.isOfflineMode
             && presenterViewController != nil {
             if NativeNotesPathPolicy.isPdfPath(path) {
-                launchDirectPdfInk(pdfPath: path, notebookPath: nil, title: nil)
+                launchDirectStandalonePdf(pdfPath: path)
                 return
             }
             if NativeNotesPathPolicy.isInkNotebookPath(path) {
@@ -1396,6 +1501,39 @@ public struct NativeNotesBrowserView: View {
         }
     }
 
+    private func launchDirectStandalonePdf(pdfPath: String) {
+        guard !appLock.isLocked else { return }
+        isOpeningDirectPdfInk = true
+        directPdfInkBanner = "Opening PDF…"
+        Task { @MainActor in
+            let lookup = await tier2Store.findVerifiedStandalonePdfCompanion(
+                profile: profile,
+                vaultID: vaultID,
+                hostID: hostID,
+                pdfPath: pdfPath,
+                entries: notesStore.entries
+            )
+            isOpeningDirectPdfInk = false
+            directPdfInkBanner = nil
+            guard !appLock.isLocked else { return }
+            let pendingSeeds: [NativePdfInkPageSeed]
+            if let pending = tier2Store.pendingUnsavedPdfSession,
+               pending.vaultID == vaultID,
+               pending.hostID == hostID,
+               pending.pdfPath == pdfPath {
+                pendingSeeds = pending.seedPagesForReopen
+            } else {
+                pendingSeeds = []
+            }
+            launchDirectPdfInk(
+                pdfPath: pdfPath,
+                notebookPath: lookup.verifiedNotebookPath,
+                title: nil,
+                seedPages: pendingSeeds
+            )
+        }
+    }
+
     private func launchDirectInkNotebookIfPdfBacked(notebookPath: String) {
         guard !appLock.isLocked else { return }
         isOpeningDirectPdfInk = true
@@ -1421,10 +1559,20 @@ public struct NativeNotesBrowserView: View {
                 ) {
                     isOpeningDirectPdfInk = false
                     directPdfInkBanner = nil
+                    let pendingSeeds: [NativePdfInkPageSeed]
+                    if let pending = tier2Store.pendingUnsavedPdfSession,
+                       pending.vaultID == vaultID,
+                       pending.hostID == hostID,
+                       pending.notebookPath == manifest.notebookPath {
+                        pendingSeeds = pending.seedPagesForReopen
+                    } else {
+                        pendingSeeds = []
+                    }
                     launchDirectPdfInk(
                         pdfPath: manifest.pdfRelPath,
                         notebookPath: manifest.notebookPath,
-                        title: manifest.title
+                        title: manifest.title,
+                        seedPages: pendingSeeds
                     )
                     return
                 }
@@ -1446,7 +1594,8 @@ public struct NativeNotesBrowserView: View {
     private func launchDirectPdfInk(
         pdfPath: String,
         notebookPath: String?,
-        title: String?
+        title: String?,
+        seedPages: [NativePdfInkPageSeed] = []
     ) {
         guard !appLock.isLocked,
               let originGuard = OriginGuard(allowedURLString: profile.urlString),
@@ -1458,6 +1607,7 @@ public struct NativeNotesBrowserView: View {
                   pdfPath: pdfPath,
                   notebookPath: notebookPath,
                   title: title,
+                  pages: seedPages,
                   originGuard: originGuard
               ) else {
             let route = AttentionInboxRequestBuilder.buildNoteHashRoute(
@@ -1484,18 +1634,21 @@ public struct NativeNotesBrowserView: View {
             activeDirectPdfInkHandle = nil
             guard !appLock.isLocked else { return }
 
-            if result.status == "done", !result.pages.isEmpty, let nbPath = notebookPath {
+            let highlightAction = (result.action?.kind == .highlightAnnotate) ? result.action : nil
+            if result.status == "done" && (!result.pages.isEmpty || highlightAction != nil) {
+                directPdfInkBanner = "Saving PDF annotations…"
                 Task { @MainActor in
-                    let saved = await tier2Store.saveDirectPdfNotebookPages(
+                    let report = await tier2Store.saveDirectPdfSessionResult(
                         profile: profile,
                         vaultID: vaultID,
                         hostID: hostID,
-                        notebookPath: nbPath,
-                        pages: result.pages
+                        pdfPath: pdfPath,
+                        notebookPath: notebookPath,
+                        entries: notesStore.entries,
+                        pages: result.pages,
+                        highlightAction: highlightAction
                     )
-                    if saved > 0 {
-                        directPdfInkBanner = "Saved \(saved) annotated PDF page\(saved == 1 ? "" : "s")."
-                    }
+                    handleDirectPdfSaveReport(report)
                 }
             }
 
