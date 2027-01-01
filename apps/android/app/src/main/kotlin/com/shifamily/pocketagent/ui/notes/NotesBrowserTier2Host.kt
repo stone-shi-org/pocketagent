@@ -31,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.shifamily.pocketagent.audio.AudioFocusManager
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
@@ -162,6 +163,8 @@ internal fun NotesBrowserTier2DialogsHost(
     activeDoc: NativeNoteDocument?,
     isLocked: Boolean,
     isOnline: Boolean,
+    audioFocusManager: AudioFocusManager? = null,
+    hasUnsavedDraftForVersionHistory: Boolean = false,
     quickLookTempStaging: QuickLookTempStaging,
     cookieHeaderProvider: (Origin) -> String?,
     translateRequest: Pair<String, NativeNoteTranslateContext?>?,
@@ -177,7 +180,7 @@ internal fun NotesBrowserTier2DialogsHost(
     onDismissVaultHealth: () -> Unit,
     onOpenNoteFromHealth: (String) -> Unit,
     onDismissVersionHistory: () -> Unit,
-    onVersionRestored: () -> Unit,
+    onVersionRestored: (confirmedDiscardDraft: Boolean) -> Unit,
     onDismissVaultSettings: () -> Unit,
     onToggleVaultChatIncludeNoteChip: (Boolean) -> Unit,
     onClearVaultChatSelectionChip: () -> Unit,
@@ -226,6 +229,7 @@ internal fun NotesBrowserTier2DialogsHost(
             hostId = hostId,
             notePath = versionHistoryPath,
             isLocked = isLocked,
+            hasUnsavedLocalDraft = hasUnsavedDraftForVersionHistory,
             quickLookTempStaging = quickLookTempStaging,
             cookieHeaderProvider = cookieHeaderProvider,
             onVersionRestored = onVersionRestored,
@@ -275,6 +279,7 @@ internal fun NotesBrowserTier2DialogsHost(
                     prefillNonce = vaultChatPrefillNonce,
                     isLocked = isLocked,
                     cookieHeaderProvider = cookieHeaderProvider,
+                    audioFocusManager = audioFocusManager,
                     onToggleIncludeNoteChip = onToggleVaultChatIncludeNoteChip,
                     onClearSelectionChip = onClearVaultChatSelectionChip,
                     onOpenFullWebView = onOpenFullWebView,

@@ -863,6 +863,80 @@ object NativeNotePromptContextFormatter {
     }
 }
 
+/**
+ * Pure index mapping between `NativeNoteReaderScreen`'s `LazyColumn` items and parsed
+ * markdown block indices, accounting for the optional Knowledge Studio lesson header strip
+ * (`item 0 = header`, optional `item 1 = lesson-strip`, then `parsed.blocks`) (`PA-459`).
+ */
+object NativeNoteReaderListIndexMapper {
+    fun leadingItemCount(showsLessonHeaderStrip: Boolean): Int =
+        if (showsLessonHeaderStrip) 2 else 1
+
+    fun listItemIndexForBlock(blockIndex: Int, showsLessonHeaderStrip: Boolean): Int =
+        blockIndex.coerceAtLeast(0) + leadingItemCount(showsLessonHeaderStrip)
+
+    fun firstVisibleBlockIndex(firstVisibleListItemIndex: Int, showsLessonHeaderStrip: Boolean): Int =
+        (firstVisibleListItemIndex - leadingItemCount(showsLessonHeaderStrip)).coerceAtLeast(0)
+}
+
+/**
+ * Pure helper computing standing safety/policy disclosures for the Embedded Vault AI Chat
+ * drawer (`NotesVaultChatDrawer`), ensuring provider notices, desktop-control notices,
+ * Auto-approve, and Edits auto-approved stay always visible while unlocked (`PA-459`).
+ */
+object NativeVaultChatDisclosureHelper {
+    fun buildStandingDisclosures(
+        isLocked: Boolean,
+        target: FastPathTargetSelection?,
+        sessionMetadata: NativeChatSessionMetadata?,
+        effectiveModeId: String?,
+        currentModeLabel: String?,
+        plannerMetadata: NativeChatPlannerMetadata?,
+        attachedDocWorkspace: NativeChatAttachedDocWorkspace?,
+        skipApprovalsEnabled: Boolean = false,
+    ): List<NativeDisclosureItem> {
+        if (isLocked || target == null) return emptyList()
+        return when (target) {
+            is FastPathTargetSelection.CodingSession -> NativeDisclosureBuilder.buildCodingSessionDisclosures(
+                session = sessionMetadata,
+                currentModeId = effectiveModeId,
+                currentModeLabel = currentModeLabel,
+                fallbackSkipPermissions = skipApprovalsEnabled || target.skipPermissionsEnabled,
+                fallbackAgentDisplayName = target.agentDisplayName,
+            )
+            is FastPathTargetSelection.PlannerChat -> NativeDisclosureBuilder.buildPlannerChatDisclosures(
+                chat = plannerMetadata,
+                attachedDocWorkspace = attachedDocWorkspace,
+                fallbackSkipToolApprovals = skipApprovalsEnabled || target.skipToolApprovalsEnabled,
+            )
+            else -> emptyList()
+        }
+    }
+
+    fun pillSummary(
+        isLocked: Boolean,
+        target: FastPathTargetSelection?,
+        sessionMetadata: NativeChatSessionMetadata?,
+        effectiveModeId: String?,
+        currentModeLabel: String?,
+        plannerMetadata: NativeChatPlannerMetadata?,
+        attachedDocWorkspace: NativeChatAttachedDocWorkspace?,
+        skipApprovalsEnabled: Boolean = false,
+    ): NativeDisclosurePillSummary? {
+        val items = buildStandingDisclosures(
+            isLocked = isLocked,
+            target = target,
+            sessionMetadata = sessionMetadata,
+            effectiveModeId = effectiveModeId,
+            currentModeLabel = currentModeLabel,
+            plannerMetadata = plannerMetadata,
+            attachedDocWorkspace = attachedDocWorkspace,
+            skipApprovalsEnabled = skipApprovalsEnabled,
+        )
+        return NativeDisclosureBuilder.pillSummary(items)
+    }
+}
+
 // ---- 7. Request Builders, Decoders & Same-Origin Tier 2 Client ----
 
 object NativeNotesTier2RequestBuilder {

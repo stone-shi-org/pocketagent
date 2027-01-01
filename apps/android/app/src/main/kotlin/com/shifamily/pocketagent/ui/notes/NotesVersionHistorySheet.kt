@@ -83,9 +83,10 @@ fun NotesVersionHistoryDialog(
     hostId: String?,
     notePath: String,
     isLocked: Boolean,
+    hasUnsavedLocalDraft: Boolean = false,
     quickLookTempStaging: QuickLookTempStaging,
     cookieHeaderProvider: (Origin) -> String?,
-    onVersionRestored: () -> Unit,
+    onVersionRestored: (confirmedDiscardDraft: Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
     if (isLocked) return
@@ -168,6 +169,26 @@ fun NotesVersionHistoryDialog(
                     }
                 }
 
+                if (hasUnsavedLocalDraft) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = colors.Warn.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, colors.Warn.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp)
+                            .testTag("notesVersionHistory.unsavedDraftWarning"),
+                    ) {
+                        Text(
+                            text = "Quick Edit has unsaved changes. Restoring a version will discard your unsaved draft.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.Warn,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+
                 state.versionsError?.let { err ->
                     Text(err, style = MaterialTheme.typography.bodySmall, color = colors.Danger, modifier = Modifier.padding(vertical = 4.dp))
                 }
@@ -226,12 +247,17 @@ fun NotesVersionHistoryDialog(
     }
 
     pendingRestore?.let { target ->
+        val confirmDiscard = hasUnsavedLocalDraft
         AlertDialog(
             onDismissRequest = { pendingRestore = null },
-            title = { Text("Restore this version?") },
+            title = { Text(if (confirmDiscard) "Discard unsaved draft & restore?" else "Restore this version?") },
             text = {
                 Text(
-                    "Replace the current note content with the ${target.displayAction.lowercase()} snapshot from ${target.displayActor}? A new snapshot will be recorded so nothing is lost.",
+                    if (confirmDiscard) {
+                        "You have unsaved Quick Edit edits to this note. Restoring the ${target.displayAction.lowercase()} snapshot from ${target.displayActor} will discard your unsaved draft. A new snapshot will be recorded so history is preserved."
+                    } else {
+                        "Replace the current note content with the ${target.displayAction.lowercase()} snapshot from ${target.displayActor}? A new snapshot will be recorded so nothing is lost."
+                    },
                 )
             },
             confirmButton = {
@@ -247,7 +273,7 @@ fun NotesVersionHistoryDialog(
                                 explicitConfirmation = true,
                             )
                             if (res != null) {
-                                onVersionRestored()
+                                onVersionRestored(confirmDiscard)
                                 tier2Store.loadFileVersions(profile, vaultId, hostId, notePath)
                             }
                         }
@@ -256,7 +282,11 @@ fun NotesVersionHistoryDialog(
                         .heightIn(min = 48.dp)
                         .testTag("notesVersionHistory.confirmRestoreButton"),
                 ) {
-                    Text("Restore", color = colors.Warn, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = if (confirmDiscard) "Discard Draft & Restore" else "Restore",
+                        color = if (confirmDiscard) colors.Danger else colors.Warn,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             },
             dismissButton = {

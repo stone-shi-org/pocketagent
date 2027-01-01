@@ -141,6 +141,7 @@ import com.shifamily.pocketagent.core.NativeNoteMarkdownBlock
 import com.shifamily.pocketagent.core.NativeNoteMarkdownParser
 import com.shifamily.pocketagent.core.NativeNoteOutlineExtractor
 import com.shifamily.pocketagent.core.NativeNoteOutlineHeading
+import com.shifamily.pocketagent.core.NativeNoteReaderListIndexMapper
 import com.shifamily.pocketagent.core.NativeNoteRichDocumentParser
 import com.shifamily.pocketagent.core.NativeNoteSelectionContext
 import com.shifamily.pocketagent.core.NativeNoteTranslateContext
@@ -378,10 +379,21 @@ fun NativeNoteReaderScreen(
     val clampedFindIndex = if (readFindMatches.isEmpty()) 0 else activeFindMatchIndex.coerceIn(0, readFindMatches.lastIndex)
     val activeReadFindMatch = readFindMatches.getOrNull(clampedFindIndex)
 
+    val lessonStripHandler = onSelectMastery
+    val activeLessonContext = if (lessonContext?.shouldShowLessonHeaderStrip == true && lessonStripHandler != null) {
+        lessonContext
+    } else {
+        null
+    }
+    val showsLessonHeaderStrip = activeLessonContext != null
+
     val listState = rememberLazyListState()
-    val activeOutlineHeadingId by remember(outlineHeadings) {
+    val activeOutlineHeadingId by remember(outlineHeadings, showsLessonHeaderStrip) {
         derivedStateOf {
-            val firstBlockIdx = (listState.firstVisibleItemIndex - 1).coerceAtLeast(0)
+            val firstBlockIdx = NativeNoteReaderListIndexMapper.firstVisibleBlockIndex(
+                firstVisibleListItemIndex = listState.firstVisibleItemIndex,
+                showsLessonHeaderStrip = showsLessonHeaderStrip,
+            )
             outlineHeadings.lastOrNull { (it.blockIndex ?: Int.MAX_VALUE) <= firstBlockIdx }?.id
                 ?: outlineHeadings.firstOrNull()?.id
         }
@@ -414,20 +426,23 @@ fun NativeNoteReaderScreen(
         activeFindMatchIndex = 0
     }
 
-    LaunchedEffect(showFindBar, activeReadFindMatch?.blockIndex, activeReadFindMatch?.index) {
+    LaunchedEffect(showFindBar, activeReadFindMatch?.blockIndex, activeReadFindMatch?.index, showsLessonHeaderStrip) {
         val match = activeReadFindMatch
         if (showFindBar && match != null) {
-            listState.animateScrollToItem(match.blockIndex + 1)
+            listState.animateScrollToItem(
+                NativeNoteReaderListIndexMapper.listItemIndexForBlock(match.blockIndex, showsLessonHeaderStrip),
+            )
         }
     }
 
     // Scroll to heading anchor when navigating via `[[Note#Heading]]` or `[[#Heading]]`.
-    LaunchedEffect(document.id, uiState.activeHeadingAnchor) {
+    LaunchedEffect(document.id, uiState.activeHeadingAnchor, showsLessonHeaderStrip) {
         val anchor = uiState.activeHeadingAnchor ?: return@LaunchedEffect
         val blockIdx = parsed.blockIndexForAnchorSlug(anchor) ?: return@LaunchedEffect
         highlightedBlockIndex = blockIdx
-        // +1 accounts for the document header item at index 0.
-        listState.animateScrollToItem(blockIdx + 1)
+        listState.animateScrollToItem(
+            NativeNoteReaderListIndexMapper.listItemIndexForBlock(blockIdx, showsLessonHeaderStrip),
+        )
         delay(2_000L)
         if (highlightedBlockIndex == blockIdx) {
             highlightedBlockIndex = null
@@ -435,11 +450,13 @@ fun NativeNoteReaderScreen(
     }
 
     // Scroll to line match when navigating from a Backlinks mention (`PA-458`).
-    LaunchedEffect(document.id, uiState.activeScrollTargetLine, uiState.scrollTargetNonce) {
+    LaunchedEffect(document.id, uiState.activeScrollTargetLine, uiState.scrollTargetNonce, showsLessonHeaderStrip) {
         val targetLine = uiState.activeScrollTargetLine ?: return@LaunchedEffect
         val blockIdx = parsed.blockIndexForLine(targetLine) ?: return@LaunchedEffect
         highlightedBlockIndex = blockIdx
-        listState.animateScrollToItem(blockIdx + 1)
+        listState.animateScrollToItem(
+            NativeNoteReaderListIndexMapper.listItemIndexForBlock(blockIdx, showsLessonHeaderStrip),
+        )
         delay(2_400L)
         if (highlightedBlockIndex == blockIdx) {
             highlightedBlockIndex = null
@@ -454,7 +471,9 @@ fun NativeNoteReaderScreen(
             ?: return
         scope.launch {
             highlightedBlockIndex = blockIdx
-            listState.animateScrollToItem(blockIdx + 1)
+            listState.animateScrollToItem(
+                NativeNoteReaderListIndexMapper.listItemIndexForBlock(blockIdx, showsLessonHeaderStrip),
+            )
             delay(1_800L)
             if (highlightedBlockIndex == blockIdx) {
                 highlightedBlockIndex = null
@@ -1052,13 +1071,10 @@ fun NativeNoteReaderScreen(
                     }
                 }
 
-                if (lessonContext != null &&
-                    lessonContext.shouldShowLessonHeaderStrip &&
-                    onSelectMastery != null
-                ) {
+                if (activeLessonContext != null && lessonStripHandler != null) {
                     item(key = "lesson-strip:${document.id}") {
                         NotesLessonHeaderStrip(
-                            context = lessonContext,
+                            context = activeLessonContext,
                             isUpdatingMastery = isUpdatingMastery,
                             conflictMessage = masteryConflictMessage,
                             errorMessage = masteryErrorMessage,
@@ -1066,7 +1082,7 @@ fun NativeNoteReaderScreen(
                             isOnline = isOnline && !document.isOfflineFallback,
                             onSelectMastery = { level ->
                                 onHaptic(NativeHapticStyle.SELECTION)
-                                onSelectMastery(level)
+                                lessonStripHandler(level)
                             },
                             onNavigateNote = { targetPath ->
                                 onHaptic(NativeHapticStyle.LIGHT)

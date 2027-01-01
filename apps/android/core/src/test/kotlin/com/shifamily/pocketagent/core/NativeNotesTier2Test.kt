@@ -1,7 +1,11 @@
 package com.shifamily.pocketagent.core
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlin.coroutines.coroutineContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -333,6 +337,214 @@ class NativeNotesTier2Test {
         editorStore.scheduleAutosaveIfEnabled(this, profile, debounceMs = 15L)
         delay(40)
         assertEquals(savesAtConflict, fakeEditorService.saveCalls)
+    }
+
+    // ---- 8. Round-1 Rework Regression Tests (Findings 1, 3, 6) ----
+
+    @Test
+    fun `autosave completes with cancellation-honoring service and resets isSaving on external cancel`() = runBlocking {
+        val svc = CancellationHonoringNoteEditorService()
+        val editorStore = NativeNoteEditorStore(svc)
+        assertTrue(editorStore.beginEditing(sampleDoc))
+        editorStore.setAutosaveEnabled(true)
+
+        editorStore.updateDraftText(sampleDoc.content + "\nAutosaved safely")
+        var callbackVersion: String? = null
+        editorStore.scheduleAutosaveIfEnabled(this, profile, debounceMs = 15L) { snap ->
+            callbackVersion = snap.version
+        }
+        delay(100)
+
+        assertEquals(0, svc.cancelledCalls)
+        assertEquals(1, svc.completedSaves)
+        assertFalse(editorStore.currentState.isSaving)
+        assertFalse(editorStore.currentState.isDirty)
+        assertEquals("ver_honored_1", callbackVersion)
+
+        // Manual save right after autosave must succeed cleanly
+        editorStore.updateDraftText(editorStore.currentState.draftText + "\nManual edit")
+        val manualOutcome = editorStore.save(profile)
+        assertTrue(manualOutcome is NativeNoteSaveOutcome.Saved)
+        assertFalse(editorStore.currentState.isSaving)
+        assertEquals(2, svc.completedSaves)
+
+        // Zero-delay autosave also must not self-cancel under CoroutineStart.LAZY handoff
+        editorStore.updateDraftText(editorStore.currentState.draftText + "\nZero-delay autosave")
+        editorStore.scheduleAutosaveIfEnabled(this, profile, debounceMs = 0L)
+        delay(80)
+        assertEquals(0, svc.cancelledCalls)
+        assertEquals(3, svc.completedSaves)
+        assertFalse(editorStore.currentState.isSaving)
+        assertFalse(editorStore.currentState.isDirty)
+
+        // External coroutine cancellation during in-flight save must reset isSaving so later manual saves work
+        svc.saveDelayMs = 100L
+        editorStore.updateDraftText(editorStore.currentState.draftText + "\nWill cancel")
+        val externalJob = launch {
+            editorStore.save(profile)
+        }
+        delay(20)
+        externalJob.cancel()
+        externalJob.join()
+        assertFalse(editorStore.currentState.isSaving)
+
+        svc.saveDelayMs = 5L
+        val recoveryOutcome = editorStore.save(profile)
+        assertTrue(recoveryOutcome is NativeNoteSaveOutcome.Saved)
+        assertFalse(editorStore.currentState.isSaving)
+    }
+
+    @Test
+    fun `lesson strip list index mapper shifts jumps and active heading by 1 when shown`() {
+        // Without lesson header strip: item 0 = header, block 0 = item 1
+        assertEquals(1, NativeNoteReaderListIndexMapper.leadingItemCount(showsLessonHeaderStrip = false))
+        assertEquals(1, NativeNoteReaderListIndexMapper.listItemIndexForBlock(0, showsLessonHeaderStrip = false))
+        assertEquals(6, NativeNoteReaderListIndexMapper.listItemIndexForBlock(5, showsLessonHeaderStrip = false))
+        assertEquals(0, NativeNoteReaderListIndexMapper.firstVisibleBlockIndex(0, showsLessonHeaderStrip = false))
+        assertEquals(0, NativeNoteReaderListIndexMapper.firstVisibleBlockIndex(1, showsLessonHeaderStrip = false))
+        assertEquals(4, NativeNoteReaderListIndexMapper.firstVisibleBlockIndex(5, showsLessonHeaderStrip = false))
+
+        // With lesson header strip: item 0 = header, item 1 = lesson strip, block 0 = item 2
+        assertEquals(2, NativeNoteReaderListIndexMapper.leadingItemCount(showsLessonHeaderStrip = true))
+        assertEquals(2, NativeNoteReaderListIndexMapper.listItemIndexForBlock(0, showsLessonHeaderStrip = true))
+        assertEquals(7, NativeNoteReaderListIndexMapper.listItemIndexForBlock(5, showsLessonHeaderStrip = true))
+        assertEquals(0, NativeNoteReaderListIndexMapper.firstVisibleBlockIndex(0, showsLessonHeaderStrip = true))
+        assertEquals(0, NativeNoteReaderListIndexMapper.firstVisibleBlockIndex(1, showsLessonHeaderStrip = true))
+        assertEquals(0, NativeNoteReaderListIndexMapper.firstVisibleBlockIndex(2, showsLessonHeaderStrip = true))
+        assertEquals(3, NativeNoteReaderListIndexMapper.firstVisibleBlockIndex(5, showsLessonHeaderStrip = true))
+    }
+
+    @Test
+    fun `vault chat standing disclosure helper surfaces auto-approve desktop control and provider notices`() {
+        val codingTarget = FastPathTargetSelection.CodingSession(
+            sessionId = "sess1",
+            hostId = null,
+            title = "Vault Coder",
+            agentDisplayName = "Claude",
+            cwd = "/vault",
+            isLive = true,
+            skipPermissionsEnabled = true,
+        )
+        val codingMeta = NativeChatSessionMetadata(
+            id = "sess1",
+            title = "Vault Coder",
+            agent = "claude",
+            agentDisplayName = "Claude",
+            cwd = "/vault",
+            status = "running",
+            skipPermissionsEnabled = true,
+            providerDisclosure = "Routed via OpenRouter custom provider.",
+            desktopMcpAttached = true,
+        )
+        val codingSummary = NativeVaultChatDisclosureHelper.pillSummary(
+            isLocked = false,
+            target = codingTarget,
+            sessionMetadata = codingMeta,
+            effectiveModeId = null,
+            currentModeLabel = null,
+            plannerMetadata = null,
+            attachedDocWorkspace = null,
+        )
+        assertNotNull(codingSummary)
+        val codingIds = codingSummary!!.sortedItems.map { it.id }.toSet()
+        assertTrue("auto-approve" in codingIds)
+        assertTrue("desktop-mcp" in codingIds)
+        assertTrue("provider-disclosure" in codingIds)
+
+        val plannerTarget = FastPathTargetSelection.PlannerChat(
+            chatId = "chat1",
+            hostId = null,
+            title = "Study Coach",
+            workspaceName = "Knowledge Vault",
+            skipToolApprovalsEnabled = false,
+        )
+        val plannerMeta = NativeChatPlannerMetadata(
+            id = "chat1",
+            title = "Study Coach",
+            skipToolApprovalsEnabled = false,
+        )
+        val attachedWs = NativeChatAttachedDocWorkspace(
+            id = "v1",
+            name = "Knowledge Vault",
+            autoApproveEdits = true,
+            versionStoreAvailable = true,
+        )
+        val plannerSummary = NativeVaultChatDisclosureHelper.pillSummary(
+            isLocked = false,
+            target = plannerTarget,
+            sessionMetadata = null,
+            effectiveModeId = null,
+            currentModeLabel = null,
+            plannerMetadata = plannerMeta,
+            attachedDocWorkspace = attachedWs,
+        )
+        assertNotNull(plannerSummary)
+        assertTrue(plannerSummary!!.sortedItems.any { it.id == "workspace-auto-approve-edits" })
+
+        // App Lock suppresses all disclosures
+        assertNull(
+            NativeVaultChatDisclosureHelper.pillSummary(
+                isLocked = true,
+                target = codingTarget,
+                sessionMetadata = codingMeta,
+                effectiveModeId = null,
+                currentModeLabel = null,
+                plannerMetadata = null,
+                attachedDocWorkspace = null,
+            ),
+        )
+    }
+
+    private class CancellationHonoringNoteEditorService : NativeNoteEditorService {
+        var completedSaves = 0
+        var cancelledCalls = 0
+        var saveDelayMs = 15L
+
+        override suspend fun saveNote(
+            profile: ServerProfile,
+            vaultId: String,
+            path: String,
+            content: String,
+            baseVersion: String,
+            hostId: String?,
+        ): NativeNoteSaveOutcome {
+            try {
+                coroutineContext.ensureActive()
+                delay(saveDelayMs)
+                coroutineContext.ensureActive()
+            } catch (ce: CancellationException) {
+                cancelledCalls += 1
+                throw ce
+            }
+            completedSaves += 1
+            return NativeNoteSaveOutcome.Saved(
+                NativeNoteSavedSnapshot(
+                    vaultId = vaultId,
+                    hostId = hostId,
+                    path = path,
+                    content = content,
+                    version = "ver_honored_$completedSaves",
+                    size = content.length,
+                    mtimeMs = 9999.0,
+                    unchanged = false,
+                ),
+            )
+        }
+
+        override suspend fun fetchLatestNote(
+            profile: ServerProfile,
+            vaultId: String,
+            vaultName: String?,
+            path: String,
+            hostId: String?,
+        ): NativeNoteDocument = NativeNoteDocument(
+            vaultId = vaultId,
+            vaultName = vaultName,
+            hostId = hostId,
+            path = path,
+            content = "Server",
+            version = "ver_server_1234",
+        )
     }
 
     // ---- Test Fakes ----

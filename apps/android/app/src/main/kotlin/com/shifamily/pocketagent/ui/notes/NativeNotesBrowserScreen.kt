@@ -1381,6 +1381,11 @@ fun NativeNotesBrowserScreen(
                 activeDoc = activeDoc,
                 isLocked = isLocked,
                 isOnline = isOnline,
+                audioFocusManager = audioFocusManager,
+                hasUnsavedDraftForVersionHistory = editorState != null &&
+                    versionHistoryPath != null &&
+                    editorState.matches(vaultId, hostId, versionHistoryPath!!) &&
+                    editorState.hasUnsavedChanges,
                 quickLookTempStaging = effectiveQuickLookStaging,
                 cookieHeaderProvider = effectiveCookieProvider,
                 translateRequest = translateRequest,
@@ -1402,10 +1407,17 @@ fun NativeNotesBrowserScreen(
                     openEntry(targetPath)
                 },
                 onDismissVersionHistory = { versionHistoryPath = null },
-                onVersionRestored = {
+                onVersionRestored = { confirmedDiscardDraft ->
                     versionHistoryPath = null
                     scope.launch {
                         notesStore.openNote(profile = profile, path = activeDoc.path, pushHistory = false, isOnline = isOnline)
+                        val refreshed = notesStore.currentState.activeDocument
+                        val edStore = editorStore
+                        if (refreshed != null && edStore != null && edStore.currentState.matches(refreshed)) {
+                            if (!edStore.currentState.hasUnsavedChanges || confirmedDiscardDraft) {
+                                edStore.applyRemoteReload(refreshed)
+                            }
+                        }
                     }
                     onHaptic(NativeHapticStyle.SUCCESS)
                 },
@@ -1707,6 +1719,7 @@ fun NativeNotesBrowserScreen(
                     prefillNonce = vaultChatPrefillNonce,
                     isLocked = isLocked,
                     cookieHeaderProvider = effectiveCookieProvider,
+                    audioFocusManager = audioFocusManager,
                     onToggleIncludeNoteChip = { vaultChatIncludeNoteChip = it },
                     onClearSelectionChip = { vaultChatSelection = null },
                     onOpenFullWebView = onOpenFullWebView,
@@ -1734,6 +1747,11 @@ fun NativeNotesBrowserScreen(
             activeDoc = activeDoc,
             isLocked = isLocked,
             isOnline = isOnline,
+            audioFocusManager = audioFocusManager,
+            hasUnsavedDraftForVersionHistory = editorState != null &&
+                versionHistoryPath != null &&
+                editorState.matches(vaultId, hostId, versionHistoryPath!!) &&
+                editorState.hasUnsavedChanges,
             quickLookTempStaging = effectiveQuickLookStaging,
             cookieHeaderProvider = effectiveCookieProvider,
             translateRequest = translateRequest,
@@ -1755,12 +1773,19 @@ fun NativeNotesBrowserScreen(
                 openEntry(targetPath)
             },
             onDismissVersionHistory = { versionHistoryPath = null },
-            onVersionRestored = {
+            onVersionRestored = { confirmedDiscardDraft ->
                 val targetPath = versionHistoryPath ?: activeDoc?.path
                 versionHistoryPath = null
                 if (targetPath != null) {
                     scope.launch {
                         notesStore.openNote(profile = profile, path = targetPath, pushHistory = false, isOnline = isOnline)
+                        val refreshed = notesStore.currentState.activeDocument
+                        val edStore = editorStore
+                        if (refreshed != null && edStore != null && edStore.currentState.matches(refreshed)) {
+                            if (!edStore.currentState.hasUnsavedChanges || confirmedDiscardDraft) {
+                                edStore.applyRemoteReload(refreshed)
+                            }
+                        }
                     }
                 }
                 onHaptic(NativeHapticStyle.SUCCESS)

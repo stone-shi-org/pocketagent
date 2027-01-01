@@ -1417,7 +1417,7 @@ private fun ChatScreenHeader(
 }
 
 @Composable
-private fun ChatStandingDisclosureBanner(summary: NativeDisclosurePillSummary) {
+internal fun ChatStandingDisclosureBanner(summary: NativeDisclosurePillSummary) {
     var expanded by remember(summary) { mutableStateOf(false) }
     val primary = summary.primary
     val toneColor = when (primary.variant) {
@@ -1640,7 +1640,7 @@ private fun copyToClipboard(context: Context, label: String, text: String) {
  * Streams a `content://` URI directly into RAM (`ByteArray`) with zero temporary disk files,
  * capped at [SharePayloadExtractor.MAX_ATTACHMENT_BYTES].
  */
-private fun readUriIntoAttachment(
+internal fun readUriIntoAttachment(
     context: Context,
     uri: Uri,
     fallbackMime: String,

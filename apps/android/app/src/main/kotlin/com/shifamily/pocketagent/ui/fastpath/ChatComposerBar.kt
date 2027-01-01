@@ -119,13 +119,13 @@ data class ChatComposerCallbacks(
     val onSendOrSubmit: () -> Unit,
     val onInterrupt: () -> Unit,
     val onRemoveAttachment: (String) -> Unit,
-    val onOpenChooseFiles: () -> Unit,
-    val onOpenPhotoPicker: () -> Unit,
-    val onOpenCamera: () -> Unit,
-    val onOpenDocScanner: () -> Unit,
-    val onOpenLiveTextOcr: () -> Unit,
-    val onOpenVoiceMode: () -> Unit,
-    val onToggleDictation: () -> Unit,
+    val onOpenChooseFiles: (() -> Unit)?,
+    val onOpenPhotoPicker: (() -> Unit)?,
+    val onOpenCamera: (() -> Unit)?,
+    val onOpenDocScanner: (() -> Unit)?,
+    val onOpenLiveTextOcr: (() -> Unit)?,
+    val onOpenVoiceMode: (() -> Unit)?,
+    val onToggleDictation: (() -> Unit)?,
     val onStopDictation: () -> Unit,
     val onSelectModel: (String) -> Unit,
     val onSelectEffort: (String?) -> Unit,
@@ -139,7 +139,7 @@ data class ChatComposerCallbacks(
     val onDismissDictationError: () -> Unit,
     val onDismissRecoveredDraft: () -> Unit,
     val onDiscardRecoveredDraft: () -> Unit,
-    val onEditQueuedPrompt: (NativeQueuedPromptItem) -> Unit,
+    val onEditQueuedPrompt: ((NativeQueuedPromptItem) -> Unit)?,
     val onMoveQueuedPrompt: (NativeQueuedPromptItem, NativePromptQueueMoveDirection) -> Unit,
     val onForceQueuedPrompt: (NativeQueuedPromptItem) -> Unit,
     val onCancelQueuedPrompt: (NativeQueuedPromptItem) -> Unit,
@@ -649,74 +649,94 @@ fun ChatComposerBar(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                // '+' Attach menu including "Choose Files..."
-                                Box {
-                                    IconButton(
-                                        onClick = { showAttachMenu = true },
-                                        enabled = composerInputEnabled,
-                                        modifier = Modifier
-                                            .size(48.dp)
-                                            .testTag("fastpath.chat.attachButton"),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Add,
-                                            contentDescription = "Attach file, photo, or scan",
-                                            tint = LocalPocketColors.current.Text,
-                                        )
-                                    }
-                                    DropdownMenu(
-                                        expanded = showAttachMenu,
-                                        onDismissRequest = { showAttachMenu = false },
-                                    ) {
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
-                                            text = { Text("Choose Files…") },
-                                            onClick = {
-                                                showAttachMenu = false
-                                                callbacks.onOpenChooseFiles()
-                                            },
-                                            modifier = Modifier.testTag("fastpath.chat.attach.chooseFiles"),
-                                        )
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, contentDescription = null) },
-                                            text = { Text("Photo Library") },
-                                            onClick = {
-                                                showAttachMenu = false
-                                                callbacks.onOpenPhotoPicker()
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Rounded.CameraAlt, contentDescription = null) },
-                                            text = { Text("Camera Photo") },
-                                            onClick = {
-                                                showAttachMenu = false
-                                                callbacks.onOpenCamera()
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null) },
-                                            text = { Text("Scan Document (ML Kit)") },
-                                            onClick = {
-                                                showAttachMenu = false
-                                                callbacks.onOpenDocScanner()
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Rounded.TextFields, contentDescription = null) },
-                                            text = { Text("Live Text OCR") },
-                                            onClick = {
-                                                showAttachMenu = false
-                                                callbacks.onOpenLiveTextOcr()
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            leadingIcon = { Icon(Icons.Rounded.GraphicEq, contentDescription = null) },
-                                            text = { Text("Voice Mode") },
-                                            onClick = {
-                                                showAttachMenu = false
-                                                callbacks.onOpenVoiceMode()
-                                            },
-                                        )
+                                // '+' Attach menu including only supported actions (hidden if none supported)
+                                val hasAnyAttachAction = callbacks.onOpenChooseFiles != null ||
+                                    callbacks.onOpenPhotoPicker != null ||
+                                    callbacks.onOpenCamera != null ||
+                                    callbacks.onOpenDocScanner != null ||
+                                    callbacks.onOpenLiveTextOcr != null ||
+                                    callbacks.onOpenVoiceMode != null
+                                if (hasAnyAttachAction) {
+                                    Box {
+                                        IconButton(
+                                            onClick = { showAttachMenu = true },
+                                            enabled = composerInputEnabled,
+                                            modifier = Modifier
+                                                .size(48.dp)
+                                                .testTag("fastpath.chat.attachButton"),
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Add,
+                                                contentDescription = "Attach file, photo, or scan",
+                                                tint = LocalPocketColors.current.Text,
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = showAttachMenu,
+                                            onDismissRequest = { showAttachMenu = false },
+                                        ) {
+                                            callbacks.onOpenChooseFiles?.let { onChoose ->
+                                                DropdownMenuItem(
+                                                    leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
+                                                    text = { Text("Choose Files…") },
+                                                    onClick = {
+                                                        showAttachMenu = false
+                                                        onChoose()
+                                                    },
+                                                    modifier = Modifier.testTag("fastpath.chat.attach.chooseFiles"),
+                                                )
+                                            }
+                                            callbacks.onOpenPhotoPicker?.let { onPhoto ->
+                                                DropdownMenuItem(
+                                                    leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, contentDescription = null) },
+                                                    text = { Text("Photo Library") },
+                                                    onClick = {
+                                                        showAttachMenu = false
+                                                        onPhoto()
+                                                    },
+                                                )
+                                            }
+                                            callbacks.onOpenCamera?.let { onCamera ->
+                                                DropdownMenuItem(
+                                                    leadingIcon = { Icon(Icons.Rounded.CameraAlt, contentDescription = null) },
+                                                    text = { Text("Camera Photo") },
+                                                    onClick = {
+                                                        showAttachMenu = false
+                                                        onCamera()
+                                                    },
+                                                )
+                                            }
+                                            callbacks.onOpenDocScanner?.let { onScan ->
+                                                DropdownMenuItem(
+                                                    leadingIcon = { Icon(Icons.Rounded.DocumentScanner, contentDescription = null) },
+                                                    text = { Text("Scan Document (ML Kit)") },
+                                                    onClick = {
+                                                        showAttachMenu = false
+                                                        onScan()
+                                                    },
+                                                )
+                                            }
+                                            callbacks.onOpenLiveTextOcr?.let { onOcr ->
+                                                DropdownMenuItem(
+                                                    leadingIcon = { Icon(Icons.Rounded.TextFields, contentDescription = null) },
+                                                    text = { Text("Live Text OCR") },
+                                                    onClick = {
+                                                        showAttachMenu = false
+                                                        onOcr()
+                                                    },
+                                                )
+                                            }
+                                            callbacks.onOpenVoiceMode?.let { onVoice ->
+                                                DropdownMenuItem(
+                                                    leadingIcon = { Icon(Icons.Rounded.GraphicEq, contentDescription = null) },
+                                                    text = { Text("Voice Mode") },
+                                                    onClick = {
+                                                        showAttachMenu = false
+                                                        onVoice()
+                                                    },
+                                                )
+                                            }
+                                        }
                                     }
                                 }
 
@@ -781,19 +801,21 @@ fun ChatComposerBar(
                                 }
                             }
 
-                            // Dictation mic button (48dp)
-                            IconButton(
-                                onClick = callbacks.onToggleDictation,
-                                enabled = composerInputEnabled,
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .testTag("fastpath.chat.dictateButton"),
-                            ) {
-                                Icon(
-                                    imageVector = if (isDictationListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
-                                    contentDescription = if (isDictationListening) "Stop dictation" else "Dictate",
-                                    tint = if (isDictationListening) LocalPocketColors.current.Danger else LocalPocketColors.current.TextDim,
-                                )
+                            // Dictation mic button (48dp; hidden when unsupported in embedded surface)
+                            callbacks.onToggleDictation?.let { onToggleDictation ->
+                                IconButton(
+                                    onClick = onToggleDictation,
+                                    enabled = composerInputEnabled,
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("fastpath.chat.dictateButton"),
+                                ) {
+                                    Icon(
+                                        imageVector = if (isDictationListening) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                                        contentDescription = if (isDictationListening) "Stop dictation" else "Dictate",
+                                        tint = if (isDictationListening) LocalPocketColors.current.Danger else LocalPocketColors.current.TextDim,
+                                    )
+                                }
                             }
 
                             // Send or Interrupt button (48dp)
@@ -1605,7 +1627,7 @@ private fun ChatPromptQueueTray(
     canMoveDown: (NativeQueuedPromptItem) -> Boolean,
     onMoveUp: (NativeQueuedPromptItem) -> Unit,
     onMoveDown: (NativeQueuedPromptItem) -> Unit,
-    onEdit: (NativeQueuedPromptItem) -> Unit,
+    onEdit: ((NativeQueuedPromptItem) -> Unit)?,
     onForceSend: (NativeQueuedPromptItem) -> Unit,
     onCancel: (NativeQueuedPromptItem) -> Unit,
 ) {
@@ -1729,7 +1751,7 @@ private fun ChatPromptQueueTray(
                                 )
                             }
                         }
-                        if (item.canEdit) {
+                        if (item.canEdit && onEdit != null) {
                             IconButton(
                                 onClick = { onEdit(item) },
                                 enabled = !isMutating,
