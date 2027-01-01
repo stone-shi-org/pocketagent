@@ -438,6 +438,13 @@ struct MacMenuCommands: Commands {
             .keyboardShortcut("[", modifiers: [.command])
             .disabled(appState.isLocked)
 
+            Button("Forward") {
+                guard !appState.isLocked else { return }
+                NotificationCenter.default.post(name: .pocketAgentMacGoForwardActiveWindow, object: nil)
+            }
+            .keyboardShortcut("]", modifiers: [.command])
+            .disabled(appState.isLocked)
+
             Button("Open Parent Chat") {
                 postToolbarMenuAction(.openParentChat)
             }

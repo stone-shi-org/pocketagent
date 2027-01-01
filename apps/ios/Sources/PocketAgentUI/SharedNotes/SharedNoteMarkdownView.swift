@@ -2,28 +2,39 @@ import Foundation
 import PocketAgentCore
 import SwiftUI
 
-// MARK: - Shared Native Markdown Reader (iOS / iPadOS / macOS, PA-456)
+// MARK: - Shared Native Rich Markdown Reader (iOS / iPadOS / macOS, PA-456 / PA-457)
 
 /// Cross-platform rich SwiftUI Markdown renderer powering iOS/iPadOS `NativeNoteReaderView`,
 /// `OfflineReaderView`, `NativeFlashcardStudyView`, and macOS `MacNoteReaderView`,
 /// `MacNoteEditorView` split preview, `MacOfflineReaderView`, and `MacFlashcardStudyView`.
 ///
 /// Renders:
-/// - Headings with deterministic anchor slugs (`ScrollViewReader` wikilink jumps)
+/// - Headings with deterministic anchor slugs & unique outline IDs (`ScrollViewReader` jumps)
+/// - Inline vault images (`![[image.png|width]]` & relative `![alt](path)`) via memory-only
+///   `MacChatImageCache` + Quick Look, with quiet non-fetching links for remote `http(s)` images
+/// - Nested Markdown note embeds (`![[Other Note]]` / `![[Other Note#Heading]]`) bounded to
+///   depth <= 3 with cycle detection and clickable navigation headers
+/// - Offline sandboxed Mermaid diagrams & inline/display KaTeX math via `MacSandboxedRichRenderer`
 /// - GFM pipe tables with column alignment and horizontal scrolling
 /// - Dark `#0b0e13` syntax-tinted code cards reusing `CodeReaderSyntaxHighlighter` + 1-tap Copy
 /// - Foldable Obsidian callouts (`> [!note|tip|warning|danger|important|question|quote|...]`)
-/// - Clickable `[[wikilinks]]` / `![[embeds]]` and `#tag` chips
-/// - Live tappable `- [ ]` / `- [x]` checkboxes wired to `POST .../tasks/toggle`
+/// - Clickable `[[wikilinks]]` and `#tag` chips
+/// - Live tappable `- [ ]` / `- [x]` checkboxes wired to `POST .../tasks/toggle` (exact line numbers)
+/// - Case-insensitive in-note Find highlighting across rendered blocks
 public struct SharedNoteMarkdownView: View {
     public let markdown: String
     public let inFlightCheckboxLines: Set<Int>
     public let isInteractiveCheckboxesEnabled: Bool
     public let isLocked: Bool
     public let highlightedLine: Int?
+    public let highlightedHeadingID: String?
+    public let findQuery: String
+    public let activeFindMatch: NativeNoteReadFindMatch?
+    public let richContext: SharedNoteRichContext?
     public let onToggleCheckbox: ((Int) -> Void)?
     public let onTapWikilink: ((String) -> Void)?
     public let onTapTag: ((String) -> Void)?
+    public let onCopyRichSource: ((String, String) -> Void)?
 
     @State private var collapsedCalloutIndices: Set<Int> = []
     @State private var initializedCalloutIndices: Set<Int> = []
@@ -35,33 +46,50 @@ public struct SharedNoteMarkdownView: View {
         isInteractiveCheckboxesEnabled: Bool = true,
         isLocked: Bool = false,
         highlightedLine: Int? = nil,
+        highlightedHeadingID: String? = nil,
+        findQuery: String = "",
+        activeFindMatch: NativeNoteReadFindMatch? = nil,
+        richContext: SharedNoteRichContext? = nil,
         onToggleCheckbox: ((Int) -> Void)? = nil,
         onTapWikilink: ((String) -> Void)? = nil,
-        onTapTag: ((String) -> Void)? = nil
+        onTapTag: ((String) -> Void)? = nil,
+        onCopyRichSource: ((String, String) -> Void)? = nil
     ) {
         self.markdown = markdown
         self.inFlightCheckboxLines = inFlightCheckboxLines
         self.isInteractiveCheckboxesEnabled = isInteractiveCheckboxesEnabled
         self.isLocked = isLocked
         self.highlightedLine = highlightedLine
+        self.highlightedHeadingID = highlightedHeadingID
+        self.findQuery = findQuery
+        self.activeFindMatch = activeFindMatch
+        self.richContext = richContext
         self.onToggleCheckbox = onToggleCheckbox
         self.onTapWikilink = onTapWikilink
         self.onTapTag = onTapTag
+        self.onCopyRichSource = onCopyRichSource
+    }
+
+    private var trimmedFindQuery: String {
+        findQuery.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     public var body: some View {
-        let parsed = NativeNoteMarkdownParser.parse(markdown)
-        let highlightedBlockIndex = highlightedLine.flatMap { parsed.blockIndex(forLine: $0) }
+        let parsed = NativeNoteRichDocumentParser.parse(markdown)
+        let highlightedLineBlock = highlightedLine.flatMap { parsed.blockIndex(forLine: $0) }
+        let highlightedHeadingBlock = highlightedHeadingID.flatMap { parsed.blockIndex(forHeadingID: $0) }
         VStack(alignment: .leading, spacing: 11) {
-            ForEach(Array(parsed.blocks.enumerated()), id: \.offset) { idx, block in
-                let isHighlighted = highlightedBlockIndex == idx
-                renderBlock(block, blockIndex: idx)
-                    .padding(.vertical, isHighlighted ? 4 : 0)
-                    .padding(.horizontal, isHighlighted ? 6 : 0)
+            ForEach(parsed.blocks) { richBlock in
+                let idx = richBlock.id
+                let isSectionHighlighted = highlightedLineBlock == idx || highlightedHeadingBlock == idx
+                let isActiveFindBlock = activeFindMatch?.blockIndex == idx
+                renderRichBlock(richBlock, isActiveFindBlock: isActiveFindBlock)
+                    .padding(.vertical, (isSectionHighlighted || isActiveFindBlock) ? 4 : 0)
+                    .padding(.horizontal, (isSectionHighlighted || isActiveFindBlock) ? 6 : 0)
                     .background(
-                        isHighlighted
-                            ? NotesPlatformColor.accent.opacity(0.11)
-                            : Color.clear,
+                        isActiveFindBlock
+                            ? NotesPlatformColor.warn.opacity(0.14)
+                            : (isSectionHighlighted ? NotesPlatformColor.accent.opacity(0.11) : Color.clear),
                         in: RoundedRectangle(cornerRadius: 7, style: .continuous)
                     )
                     .id("note-block-\(idx)")
@@ -77,25 +105,96 @@ public struct SharedNoteMarkdownView: View {
         }
     }
 
+    private func handleCopyRichSource(_ source: String, _ message: String) {
+        guard !isLocked else { return }
+        if let onCopyRichSource {
+            onCopyRichSource(source, message)
+        } else {
+            NotesPlatform.copyToPasteboard(source, isLocked: isLocked)
+            NotesPlatform.triggerHaptic(.light, isLocked: isLocked)
+        }
+    }
+
     @ViewBuilder
-    private func renderBlock(_ block: NativeNoteMarkdownBlock, blockIndex: Int) -> some View {
+    private func renderRichBlock(_ richBlock: NativeRichNoteBlock, isActiveFindBlock: Bool) -> some View {
+        let blockIndex = richBlock.id
+        switch richBlock.segment {
+        case .mermaidDiagram(let source, let isComplete):
+            MacMermaidDiagramCardView(
+                blockID: "note-mmd-\(richContext?.embedDepth ?? 0)-\(blockIndex)",
+                source: source,
+                isComplete: isComplete,
+                isStreaming: false,
+                isLocked: isLocked,
+                onCopySource: { text, message in
+                    handleCopyRichSource(text, message)
+                }
+            )
+
+        case .mathBlock(let tex):
+            MacMathBlockCardView(
+                blockID: "note-math-\(richContext?.embedDepth ?? 0)-\(blockIndex)",
+                tex: tex,
+                isStreaming: false,
+                isLocked: isLocked,
+                onCopySource: { text, message in
+                    handleCopyRichSource(text, message)
+                }
+            )
+
+        case .markdown(let block):
+            renderMarkdownBlock(
+                block,
+                blockIndex: blockIndex,
+                headingID: richBlock.headingID,
+                isActiveFindBlock: isActiveFindBlock
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func renderMarkdownBlock(
+        _ block: NativeNoteMarkdownBlock,
+        blockIndex: Int,
+        headingID: String?,
+        isActiveFindBlock: Bool
+    ) -> some View {
         switch block {
         case .heading(let level, let text, let anchorSlug):
-            inlineMarkdownText(text)
+            let headingAttr = applyFindHighlight(
+                to: parsedInlineAttributed(text, color: NotesPlatformColor.text),
+                isActiveFindBlock: isActiveFindBlock
+            )
+            Text(headingAttr)
                 .font(headingFont(for: level))
                 .foregroundStyle(NotesPlatformColor.text)
                 .textSelection(.enabled)
                 .padding(.top, level <= 2 ? 8 : 3)
-                .id(anchorSlug)
+                .id(headingID ?? anchorSlug)
 
         case .paragraph(let segments):
-            renderInlineSegments(segments, font: .body, baseColor: NotesPlatformColor.text)
+            renderRichFlowSegments(
+                segments,
+                font: .body,
+                baseColor: NotesPlatformColor.text,
+                isActiveFindBlock: isActiveFindBlock
+            )
 
         case .codeBlock(let language, let code):
-            codeCard(language: language, code: code, blockIndex: blockIndex)
+            codeCard(
+                language: language,
+                code: code,
+                blockIndex: blockIndex,
+                isActiveFindBlock: isActiveFindBlock
+            )
 
         case .table(let headers, let alignments, let rows):
-            tableView(headers: headers, alignments: alignments, rows: rows)
+            tableView(
+                headers: headers,
+                alignments: alignments,
+                rows: rows,
+                isActiveFindBlock: isActiveFindBlock
+            )
 
         case .callout(let kind, let title, let foldable, let initiallyCollapsed, let bodyLines):
             calloutView(
@@ -104,7 +203,8 @@ public struct SharedNoteMarkdownView: View {
                 foldable: foldable,
                 initiallyCollapsed: initiallyCollapsed,
                 bodyLines: bodyLines,
-                blockIndex: blockIndex
+                blockIndex: blockIndex,
+                isActiveFindBlock: isActiveFindBlock
             )
 
         case .blockquote(let segments):
@@ -112,7 +212,13 @@ public struct SharedNoteMarkdownView: View {
                 RoundedRectangle(cornerRadius: 2)
                     .fill(NotesPlatformColor.accent.opacity(0.65))
                     .frame(width: 3)
-                renderInlineSegments(segments, font: .body, baseColor: NotesPlatformColor.textDim, italic: true)
+                renderRichFlowSegments(
+                    segments,
+                    font: .body,
+                    baseColor: NotesPlatformColor.textDim,
+                    italic: true,
+                    isActiveFindBlock: isActiveFindBlock
+                )
             }
             .padding(.vertical, 2)
 
@@ -121,7 +227,8 @@ public struct SharedNoteMarkdownView: View {
                 line: line,
                 checked: checked,
                 segments: segments,
-                indentLevel: indentLevel
+                indentLevel: indentLevel,
+                isActiveFindBlock: isActiveFindBlock
             )
 
         case .bulletItem(let segments, let indentLevel):
@@ -129,7 +236,12 @@ public struct SharedNoteMarkdownView: View {
                 Text("•")
                     .font(.body.weight(.bold))
                     .foregroundStyle(NotesPlatformColor.accent)
-                renderInlineSegments(segments, font: .body, baseColor: NotesPlatformColor.text)
+                renderRichFlowSegments(
+                    segments,
+                    font: .body,
+                    baseColor: NotesPlatformColor.text,
+                    isActiveFindBlock: isActiveFindBlock
+                )
             }
             .padding(.leading, CGFloat(indentLevel) * 16)
 
@@ -139,7 +251,12 @@ public struct SharedNoteMarkdownView: View {
                     .font(.body.monospacedDigit().weight(.semibold))
                     .foregroundStyle(NotesPlatformColor.accent)
                     .frame(minWidth: NotesPlatform.isMac ? 22 : 20, alignment: .trailing)
-                renderInlineSegments(segments, font: .body, baseColor: NotesPlatformColor.text)
+                renderRichFlowSegments(
+                    segments,
+                    font: .body,
+                    baseColor: NotesPlatformColor.text,
+                    isActiveFindBlock: isActiveFindBlock
+                )
             }
             .padding(.leading, CGFloat(indentLevel) * 16)
 
@@ -148,7 +265,202 @@ public struct SharedNoteMarkdownView: View {
         }
     }
 
-    // MARK: - Inline Segments with Clickable Wikilinks & #Tags
+    // MARK: - Rich Inline Flow (Vault Images, Nested Note Embeds, Inline KaTeX, Wikilinks, Tags)
+
+    private enum InlineFlowItem {
+        case prose([NativeMarkdownInlineSegment])
+        case vaultImage(NativeVaultImageResolution)
+        case noteEmbed(NativeNoteEmbedTarget)
+    }
+
+    private func splitIntoFlowItems(_ segments: [NativeMarkdownInlineSegment]) -> [InlineFlowItem] {
+        var items: [InlineFlowItem] = []
+        var pendingProse: [NativeMarkdownInlineSegment] = []
+
+        func flushProse() {
+            let hasVisibleContent = pendingProse.contains { seg in
+                switch seg {
+                case .text(let raw):
+                    return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                case .wikilink, .tag:
+                    return true
+                }
+            }
+            if hasVisibleContent {
+                items.append(.prose(pendingProse))
+            }
+            pendingProse.removeAll(keepingCapacity: true)
+        }
+
+        for seg in segments {
+            switch seg {
+            case .text(let raw):
+                if raw.contains("![") {
+                    let tokens = NativeChatImageRefParser.splitMarkdownProseAndImages(raw)
+                    for token in tokens {
+                        switch token {
+                        case .text(let piece):
+                            if !piece.isEmpty {
+                                pendingProse.append(.text(piece))
+                            }
+                        case .image(let alt, let href):
+                            flushProse()
+                            if let ctx = richContext {
+                                let res = NativeVaultImageResolver.resolveMarkdownImage(
+                                    alt: alt,
+                                    href: href,
+                                    entries: ctx.entries,
+                                    sourcePath: ctx.sourcePath,
+                                    aliasesByPath: ctx.aliasesByPath,
+                                    vaultID: ctx.vaultID,
+                                    hostID: ctx.hostID,
+                                    baseURLString: ctx.profile.urlString,
+                                    isTreeTruncated: ctx.isTreeTruncated
+                                )
+                                items.append(.vaultImage(res))
+                            } else if href.lowercased().hasPrefix("http://") || href.lowercased().hasPrefix("https://"),
+                                      let url = URL(string: href) {
+                                let label = alt.isEmpty ? (url.lastPathComponent.isEmpty ? href : url.lastPathComponent) : alt
+                                items.append(.vaultImage(.remoteLink(url: url, label: label)))
+                            } else {
+                                items.append(.vaultImage(.unavailable(
+                                    name: NativeNotesPathPolicy.baseName(of: href),
+                                    altText: alt
+                                )))
+                            }
+                        }
+                    }
+                } else {
+                    pendingProse.append(seg)
+                }
+
+            case .wikilink(let rawInner, _, _, _, let isEmbed):
+                if isEmbed, let ctx = richContext {
+                    // 1. Check Obsidian image embed `![[image.png|width]]`
+                    if let imgRes = NativeVaultImageResolver.resolveObsidianImageEmbed(
+                        rawInner: rawInner,
+                        entries: ctx.entries,
+                        sourcePath: ctx.sourcePath,
+                        aliasesByPath: ctx.aliasesByPath,
+                        vaultID: ctx.vaultID,
+                        hostID: ctx.hostID,
+                        baseURLString: ctx.profile.urlString,
+                        isTreeTruncated: ctx.isTreeTruncated
+                    ) {
+                        flushProse()
+                        items.append(.vaultImage(imgRes))
+                        continue
+                    }
+                    // 2. Check nested Markdown note embed `![[Other Note]]` / `![[Other Note#Heading]]`
+                    if let noteTarget = NativeNoteEmbedResolver.resolveNoteEmbed(
+                        rawInner: rawInner,
+                        entries: ctx.entries,
+                        sourcePath: ctx.sourcePath,
+                        aliasesByPath: ctx.aliasesByPath
+                    ) {
+                        flushProse()
+                        items.append(.noteEmbed(noteTarget))
+                        continue
+                    }
+                }
+                pendingProse.append(seg)
+
+            case .tag:
+                pendingProse.append(seg)
+            }
+        }
+
+        flushProse()
+        return items
+    }
+
+    @ViewBuilder
+    private func renderRichFlowSegments(
+        _ segments: [NativeMarkdownInlineSegment],
+        font: Font,
+        baseColor: Color,
+        strikethrough: Bool = false,
+        italic: Bool = false,
+        isActiveFindBlock: Bool = false
+    ) -> some View {
+        let items = splitIntoFlowItems(segments)
+        if items.count == 1, case .prose(let proseSegs) = items[0] {
+            renderInlineSegments(
+                proseSegs,
+                font: font,
+                baseColor: baseColor,
+                strikethrough: strikethrough,
+                italic: italic,
+                isActiveFindBlock: isActiveFindBlock
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    switch item {
+                    case .prose(let proseSegs):
+                        renderInlineSegments(
+                            proseSegs,
+                            font: font,
+                            baseColor: baseColor,
+                            strikethrough: strikethrough,
+                            italic: italic,
+                            isActiveFindBlock: isActiveFindBlock
+                        )
+                    case .vaultImage(let resolution):
+                        if let ctx = richContext {
+                            SharedNotesVaultImageView(
+                                resolution: resolution,
+                                profile: ctx.profile,
+                                cookieProvider: ctx.cookieProvider,
+                                isLocked: isLocked
+                            )
+                        } else {
+                            standaloneImageFallbackView(resolution)
+                        }
+                    case .noteEmbed(let target):
+                        if let ctx = richContext {
+                            SharedNotesEmbeddedNoteCardView(
+                                target: target,
+                                richContext: ctx,
+                                isLocked: isLocked,
+                                onTapWikilink: onTapWikilink,
+                                onTapTag: onTapTag,
+                                onCopyRichSource: onCopyRichSource
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func standaloneImageFallbackView(_ resolution: NativeVaultImageResolution) -> some View {
+        switch resolution {
+        case .remoteLink(let url, let label):
+            Link(destination: url) {
+                HStack(spacing: 6) {
+                    Image(systemName: "link")
+                        .font(.caption)
+                    Text("\(label) (remote image)")
+                        .font(.callout)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(NotesPlatformColor.accent)
+            }
+        case .unavailable(let name, let alt), .sameOriginVaultImage(_, _, let name, _, let alt, _):
+            HStack(spacing: 6) {
+                Image(systemName: "photo")
+                    .font(.caption)
+                    .foregroundStyle(NotesPlatformColor.textDim)
+                Text(alt.isEmpty ? name : alt)
+                    .font(.caption)
+                    .foregroundStyle(NotesPlatformColor.textDim)
+            }
+        }
+    }
+
+    // MARK: - Inline Segments with Inline KaTeX Math, Clickable Wikilinks, #Tags & Find Highlight
 
     @ViewBuilder
     private func renderInlineSegments(
@@ -156,100 +468,120 @@ public struct SharedNoteMarkdownView: View {
         font: Font,
         baseColor: Color,
         strikethrough: Bool = false,
-        italic: Bool = false
+        italic: Bool = false,
+        isActiveFindBlock: Bool = false
     ) -> some View {
-        let hasInteractiveTokens = segments.contains { seg in
-            switch seg {
-            case .wikilink, .tag: return true
-            case .text: return false
-            }
+        let hasInlineMath: Bool = segments.contains { seg in
+            guard case .text(let raw) = seg else { return false }
+            return raw.contains("$") || raw.contains("\\(") || raw.contains("\\[")
         }
-
-        if !hasInteractiveTokens {
-            let joined = segments.compactMap { seg -> String? in
-                if case .text(let s) = seg { return s }
-                return nil
-            }.joined()
-            styledMarkdownText(joined, font: font, color: baseColor, strikethrough: strikethrough, italic: italic)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-        } else {
-            let inlineText = combinedAttributedText(
-                from: segments,
-                baseColor: baseColor,
-                strikethrough: strikethrough,
-                italic: italic
-            )
-            let wikilinks: [(rawInner: String, displayText: String, isEmbed: Bool)] = segments.compactMap { seg in
-                if case .wikilink(let inner, let display, _, _, let isEmbed) = seg {
-                    return (inner, display, isEmbed)
-                }
-                return nil
+        let wikilinks: [(rawInner: String, displayText: String, isEmbed: Bool)] = segments.compactMap { seg in
+            if case .wikilink(let inner, let display, _, _, let isEmbed) = seg {
+                return (inner, display, isEmbed)
             }
-            let tags: [String] = segments.compactMap { seg in
-                if case .tag(let tag) = seg { return tag }
-                return nil
-            }
+            return nil
+        }
+        let tags: [String] = segments.compactMap { seg in
+            if case .tag(let tag) = seg { return tag }
+            return nil
+        }
+        let hasInteractiveChips = (!wikilinks.isEmpty && onTapWikilink != nil)
+            || (!tags.isEmpty && onTapTag != nil)
 
-            VStack(alignment: .leading, spacing: NotesPlatform.isMac ? 5 : 6) {
+        VStack(alignment: .leading, spacing: NotesPlatform.isMac ? 5 : 6) {
+            if hasInlineMath {
+                SharedNoteInlineMathTextView(
+                    segments: segments,
+                    font: font,
+                    baseColor: baseColor,
+                    strikethrough: strikethrough,
+                    italic: italic,
+                    findQuery: trimmedFindQuery,
+                    isActiveFindBlock: isActiveFindBlock,
+                    isLocked: isLocked,
+                    onCopySource: { text, msg in
+                        handleCopyRichSource(text, msg)
+                    }
+                )
+            } else {
+                let inlineText = applyFindHighlight(
+                    to: combinedAttributedText(
+                        from: segments,
+                        baseColor: baseColor,
+                        strikethrough: strikethrough,
+                        italic: italic
+                    ),
+                    isActiveFindBlock: isActiveFindBlock
+                )
                 Text(inlineText)
                     .font(font)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
+            }
 
-                if (!wikilinks.isEmpty && onTapWikilink != nil) || (!tags.isEmpty && onTapTag != nil) {
-                    let prefix = NotesPlatform.accessibilityPrefix
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            if let onTapWikilink {
-                                ForEach(Array(wikilinks.enumerated()), id: \.offset) { _, link in
-                                    Button {
-                                        guard !isLocked else { return }
-                                        NotesPlatform.triggerHaptic(.selection, isLocked: isLocked)
-                                        onTapWikilink(link.rawInner)
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: link.isEmbed ? "doc.on.doc" : "link")
-                                                .font(.caption2.weight(.semibold))
-                                            Text(link.displayText)
-                                                .font(.caption.weight(.medium))
-                                                .lineLimit(1)
-                                        }
-                                        .foregroundStyle(NotesPlatformColor.accent)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, NotesPlatform.isMac ? 3 : 4)
-                                        .background(NotesPlatformColor.accent.opacity(0.11), in: Capsule())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .notesPointerCapsule()
-                                    .help("Open \(link.displayText)")
-                                    .accessibilityIdentifier("\(prefix).wikilink.\(link.displayText)")
-                                }
-                            }
-
-                            if let onTapTag {
-                                ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
-                                    Button {
-                                        guard !isLocked else { return }
-                                        NotesPlatform.triggerHaptic(.light, isLocked: isLocked)
-                                        onTapTag(tag)
-                                    } label: {
-                                        Text("#\(tag)")
+            if hasInteractiveChips {
+                let prefix = NotesPlatform.accessibilityPrefix
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if let onTapWikilink {
+                            ForEach(Array(wikilinks.enumerated()), id: \.offset) { _, link in
+                                Button {
+                                    guard !isLocked else { return }
+                                    NotesPlatform.triggerHaptic(.selection, isLocked: isLocked)
+                                    onTapWikilink(link.rawInner)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: link.isEmbed ? "doc.on.doc" : "link")
                                             .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(NotesPlatformColor.textDim)
-                                            .padding(.horizontal, 7)
-                                            .padding(.vertical, NotesPlatform.isMac ? 2 : 3)
-                                            .background(NotesPlatformColor.elevated, in: Capsule())
+                                        Text(link.displayText)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
                                     }
-                                    .buttonStyle(.plain)
-                                    .help("Filter notes by #\(tag)")
+                                    .foregroundStyle(NotesPlatformColor.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, NotesPlatform.isMac ? 3 : 4)
+                                    .frame(minHeight: NotesPlatform.isMac ? 22 : 34)
+                                    .background(NotesPlatformColor.accent.opacity(0.11), in: Capsule())
                                 }
+                                .buttonStyle(.plain)
+                                .notesPointerCapsule()
+                                .help("Open \(link.displayText)")
+                                .accessibilityIdentifier("\(prefix).wikilink.\(link.displayText)")
+                            }
+                        }
+
+                        if let onTapTag {
+                            ForEach(Array(tags.enumerated()), id: \.offset) { _, tag in
+                                Button {
+                                    guard !isLocked else { return }
+                                    NotesPlatform.triggerHaptic(.light, isLocked: isLocked)
+                                    onTapTag(tag)
+                                } label: {
+                                    Text("#\(tag)")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(NotesPlatformColor.textDim)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, NotesPlatform.isMac ? 2 : 3)
+                                        .frame(minHeight: NotesPlatform.isMac ? 22 : 34)
+                                        .background(NotesPlatformColor.elevated, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Filter notes by #\(tag)")
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    private func parsedInlineAttributed(_ raw: String, color: Color) -> AttributedString {
+        var part = (try? AttributedString(
+            markdown: raw,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )) ?? AttributedString(raw)
+        part.foregroundColor = color
+        return part
     }
 
     private func combinedAttributedText(
@@ -286,34 +618,35 @@ public struct SharedNoteMarkdownView: View {
         return result
     }
 
-    private func styledMarkdownText(
-        _ raw: String,
-        font: Font,
-        color: Color,
-        strikethrough: Bool,
-        italic: Bool
-    ) -> Text {
-        let base = inlineMarkdownText(raw)
-            .font(font)
-            .foregroundStyle(color)
-        if strikethrough && italic {
-            return base.strikethrough(true, color: color).italic()
-        } else if strikethrough {
-            return base.strikethrough(true, color: color)
-        } else if italic {
-            return base.italic()
-        }
-        return base
+    private func applyFindHighlight(
+        to input: AttributedString,
+        isActiveFindBlock: Bool
+    ) -> AttributedString {
+        Self.highlightFindMatches(
+            in: input,
+            query: trimmedFindQuery,
+            isActiveBlock: isActiveFindBlock
+        )
     }
 
-    private func inlineMarkdownText(_ raw: String) -> Text {
-        if let attributed = try? AttributedString(
-            markdown: raw,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return Text(attributed)
+    fileprivate static func highlightFindMatches(
+        in input: AttributedString,
+        query: String,
+        isActiveBlock: Bool
+    ) -> AttributedString {
+        guard !query.isEmpty else { return input }
+        var out = input
+        var searchStart = out.startIndex
+        var hitIndex = 0
+        while searchStart < out.endIndex,
+              let range = out[searchStart..<out.endIndex].range(of: query, options: .caseInsensitive) {
+            out[range].backgroundColor = (isActiveBlock && hitIndex == 0)
+                ? Color.orange.opacity(0.55)
+                : Color.yellow.opacity(0.35)
+            hitIndex += 1
+            searchStart = range.upperBound
         }
-        return Text(raw)
+        return out
     }
 
     // MARK: - Live Tappable Checkbox
@@ -322,7 +655,8 @@ public struct SharedNoteMarkdownView: View {
         line: Int,
         checked: Bool,
         segments: [NativeMarkdownInlineSegment],
-        indentLevel: Int
+        indentLevel: Int,
+        isActiveFindBlock: Bool
     ) -> some View {
         let isBusy = inFlightCheckboxLines.contains(line)
         let prefix = NotesPlatform.accessibilityPrefix
@@ -346,6 +680,7 @@ public struct SharedNoteMarkdownView: View {
                             .frame(width: iconSize, height: iconSize)
                     }
                 }
+                .frame(minWidth: NotesPlatform.isMac ? iconSize : 32, minHeight: NotesPlatform.isMac ? iconSize : 32)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -354,20 +689,26 @@ public struct SharedNoteMarkdownView: View {
             .accessibilityValue(checked ? "Checked" : "Unchecked")
             .accessibilityIdentifier("\(prefix).checkbox.\(line)")
 
-            renderInlineSegments(
+            renderRichFlowSegments(
                 segments,
                 font: .body,
                 baseColor: checked ? NotesPlatformColor.textDim : NotesPlatformColor.text,
-                strikethrough: checked
+                strikethrough: checked,
+                isActiveFindBlock: isActiveFindBlock
             )
-            .padding(.top, NotesPlatform.isMac ? 0 : 1)
+            .padding(.top, NotesPlatform.isMac ? 0 : 4)
         }
         .padding(.leading, CGFloat(indentLevel) * 16)
     }
 
     // MARK: - Dark Syntax-Tinted Code Card (Reuses CodeReaderSyntaxHighlighter)
 
-    private func codeCard(language: String?, code: String, blockIndex: Int) -> some View {
+    private func codeCard(
+        language: String?,
+        code: String,
+        blockIndex: Int,
+        isActiveFindBlock: Bool
+    ) -> some View {
         let consoleBg = Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0)
         let isCopied = copiedCodeBlockIndex == blockIndex
         let prefix = NotesPlatform.accessibilityPrefix
@@ -404,7 +745,11 @@ public struct SharedNoteMarkdownView: View {
             .background(Color.white.opacity(0.06))
 
             ScrollView(.horizontal, showsIndicators: true) {
-                Text(syntaxTintedCode(code, language: language))
+                let highlighted = applyFindHighlight(
+                    to: syntaxTintedCode(code, language: language),
+                    isActiveFindBlock: isActiveFindBlock
+                )
+                Text(highlighted)
                     .font(.system(size: NotesPlatform.codeFontSize, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(12)
@@ -457,7 +802,8 @@ public struct SharedNoteMarkdownView: View {
     private func tableView(
         headers: [[NativeMarkdownInlineSegment]],
         alignments: [NativeMarkdownTableAlignment],
-        rows: [[[NativeMarkdownInlineSegment]]]
+        rows: [[[NativeMarkdownInlineSegment]]],
+        isActiveFindBlock: Bool
     ) -> some View {
         let prefix = NotesPlatform.accessibilityPrefix
         let maxColWidth: CGFloat = NotesPlatform.isMac ? 260 : 220
@@ -478,14 +824,19 @@ public struct SharedNoteMarkdownView: View {
                 HStack(alignment: .top, spacing: 0) {
                     ForEach(Array(headers.enumerated()), id: \.offset) { col, cellSegments in
                         let colWidth = col < columnWidths.count ? columnWidths[col] : 112
-                        renderInlineSegments(cellSegments, font: .caption.weight(.bold), baseColor: NotesPlatformColor.text)
-                            .frame(
-                                width: max(40, colWidth - 20),
-                                alignment: frameAlignment(for: col < alignments.count ? alignments[col] : .leading)
-                            )
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
+                        renderInlineSegments(
+                            cellSegments,
+                            font: .caption.weight(.bold),
+                            baseColor: NotesPlatformColor.text,
+                            isActiveFindBlock: isActiveFindBlock
+                        )
+                        .frame(
+                            width: max(40, colWidth - 20),
+                            alignment: frameAlignment(for: col < alignments.count ? alignments[col] : .leading)
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
                     }
                 }
                 .frame(width: totalWidth, alignment: .leading)
@@ -500,7 +851,8 @@ public struct SharedNoteMarkdownView: View {
                             renderInlineSegments(
                                 cellSegments,
                                 font: NotesPlatform.isMac ? .callout : .footnote,
-                                baseColor: NotesPlatformColor.text
+                                baseColor: NotesPlatformColor.text,
+                                isActiveFindBlock: isActiveFindBlock
                             )
                             .frame(
                                 width: max(40, colWidth - 20),
@@ -562,7 +914,8 @@ public struct SharedNoteMarkdownView: View {
         foldable: Bool,
         initiallyCollapsed: Bool,
         bodyLines: [String],
-        blockIndex: Int
+        blockIndex: Int,
+        isActiveFindBlock: Bool
     ) -> some View {
         let style = calloutStyle(for: kind)
         let isCollapsed: Bool = {
@@ -593,7 +946,7 @@ public struct SharedNoteMarkdownView: View {
                     Image(systemName: style.icon)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(style.tint)
-                    Text(title)
+                    Text(applyFindHighlight(to: AttributedString(title), isActiveFindBlock: isActiveFindBlock))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(NotesPlatformColor.text)
                     Spacer()
@@ -609,10 +962,11 @@ public struct SharedNoteMarkdownView: View {
 
             if !isCollapsed && !bodyLines.isEmpty {
                 let joined = bodyLines.joined(separator: "\n")
-                renderInlineSegments(
+                renderRichFlowSegments(
                     NativeNoteMarkdownParser.parseInlineSegments(joined),
                     font: NotesPlatform.isMac ? .callout : .subheadline,
-                    baseColor: NotesPlatformColor.text
+                    baseColor: NotesPlatformColor.text,
+                    isActiveFindBlock: isActiveFindBlock
                 )
             }
         }
@@ -667,6 +1021,180 @@ public struct SharedNoteMarkdownView: View {
         case 3: return .headline.weight(.semibold)
         case 4: return .subheadline.weight(.semibold)
         default: return .footnote.weight(.bold)
+        }
+    }
+}
+
+// MARK: - Inline KaTeX Math + Markdown Segments Renderer (Reuses MacSandboxedRichRenderer)
+
+private struct SharedNoteInlineMathTextView: View {
+    let segments: [NativeMarkdownInlineSegment]
+    let font: Font
+    let baseColor: Color
+    let strikethrough: Bool
+    let italic: Bool
+    let findQuery: String
+    let isActiveFindBlock: Bool
+    let isLocked: Bool
+    let onCopySource: (String, String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    @State private var renderedByKey: [String: MacSandboxedRichRenderer.RenderedSnapshot] = [:]
+
+    private var isDark: Bool { colorScheme == .dark }
+    private var isIncreaseContrast: Bool { colorSchemeContrast == .increased }
+
+    private enum ExpandedToken {
+        case text(String)
+        case math(tex: String, displayMode: Bool, raw: String)
+        case wikilink(display: String)
+        case tag(String)
+    }
+
+    private var expandedTokens: [ExpandedToken] {
+        var out: [ExpandedToken] = []
+        for seg in segments {
+            switch seg {
+            case .text(let raw):
+                for tok in NativeChatMathParser.splitInlineMath(raw) {
+                    switch tok {
+                    case .text(let t): out.append(.text(t))
+                    case .math(let tex, let display, let r): out.append(.math(tex: tex, displayMode: display, raw: r))
+                    }
+                }
+            case .wikilink(_, let display, _, _, _):
+                out.append(.wikilink(display: display))
+            case .tag(let tag):
+                out.append(.tag(tag))
+            }
+        }
+        return out
+    }
+
+    private var mathItems: [(key: String, tex: String, displayMode: Bool)] {
+        var items: [(String, String, Bool)] = []
+        var seen: Set<String> = []
+        for tok in expandedTokens {
+            if case .math(let tex, let displayMode, _) = tok {
+                let key = "\(displayMode ? "b" : "i"):\(tex)"
+                if seen.insert(key).inserted {
+                    items.append((key, tex, displayMode))
+                }
+            }
+        }
+        return items
+    }
+
+    private var shouldAttemptRender: Bool {
+        !isLocked && MacSandboxedRichRenderer.shared.hasBundledKaTeXAssets
+    }
+
+    var body: some View {
+        composedText
+            .font(font)
+            .lineSpacing(4.0)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .contextMenu {
+                if let first = mathItems.first {
+                    Button("Copy LaTeX source") {
+                        onCopySource(first.tex, "Copied LaTeX source")
+                    }
+                }
+            }
+            .task(id: "\(mathItems.map(\.key).joined(separator: "|")):\(isDark):\(isIncreaseContrast):\(shouldAttemptRender)") {
+                guard shouldAttemptRender, !mathItems.isEmpty else {
+                    renderedByKey.removeAll()
+                    return
+                }
+                var updated: [String: MacSandboxedRichRenderer.RenderedSnapshot] = [:]
+                for item in mathItems {
+                    guard NativeChatMermaidDetector.shouldRenderMath(
+                        tex: item.tex,
+                        isStreaming: false,
+                        isLocked: isLocked
+                    ) else {
+                        continue
+                    }
+                    let kind: NativeRichRenderKind = item.displayMode ? .mathBlock : .mathInline
+                    if let hit = MacSandboxedRichRenderer.shared.cachedSnapshot(
+                        kind: kind,
+                        source: item.tex,
+                        isDark: isDark,
+                        isIncreaseContrast: isIncreaseContrast,
+                        maxWidth: 640
+                    ) {
+                        updated[item.key] = hit
+                    } else if let rendered = await MacSandboxedRichRenderer.shared.renderMath(
+                        tex: item.tex,
+                        displayMode: item.displayMode,
+                        isDark: isDark,
+                        isIncreaseContrast: isIncreaseContrast,
+                        maxWidth: 640,
+                        isLockedProvider: { isLocked }
+                    ) {
+                        guard !Task.isCancelled else { return }
+                        updated[item.key] = rendered
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                renderedByKey = updated
+            }
+    }
+
+    private var composedText: Text {
+        expandedTokens.reduce(Text("")) { partial, token in
+            switch token {
+            case .text(let segment):
+                var part = (try? AttributedString(
+                    markdown: segment,
+                    options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                )) ?? AttributedString(segment)
+                part.foregroundColor = baseColor
+                if strikethrough { part.strikethroughStyle = .single }
+                if italic { part.inlinePresentationIntent = .emphasized }
+                let highlighted = SharedNoteMarkdownView.highlightFindMatches(
+                    in: part,
+                    query: findQuery,
+                    isActiveBlock: isActiveFindBlock
+                )
+                return partial + Text(highlighted)
+
+            case .math(let tex, let displayMode, let raw):
+                let key = "\(displayMode ? "b" : "i"):\(tex)"
+                if let snap = renderedByKey[key] {
+                    return partial + Text(Image(chatPlatformImage: snap.image)).baselineOffset(-snap.descent)
+                }
+                var fallback = Text(verbatim: raw)
+                    .font(.system(size: NotesPlatform.codeFontSize, design: .monospaced))
+                    .foregroundStyle(baseColor)
+                if italic { fallback = fallback.italic() }
+                if strikethrough { fallback = fallback.strikethrough(true, color: baseColor) }
+                return partial + fallback
+
+            case .wikilink(let display):
+                var part = AttributedString(display)
+                part.foregroundColor = NotesPlatformColor.accent
+                part.underlineStyle = .single
+                let highlighted = SharedNoteMarkdownView.highlightFindMatches(
+                    in: part,
+                    query: findQuery,
+                    isActiveBlock: isActiveFindBlock
+                )
+                return partial + Text(highlighted)
+
+            case .tag(let tag):
+                var part = AttributedString("#\(tag)")
+                part.foregroundColor = NotesPlatformColor.accent.opacity(0.85)
+                let highlighted = SharedNoteMarkdownView.highlightFindMatches(
+                    in: part,
+                    query: findQuery,
+                    isActiveBlock: isActiveFindBlock
+                )
+                return partial + Text(highlighted)
+            }
         }
     }
 }

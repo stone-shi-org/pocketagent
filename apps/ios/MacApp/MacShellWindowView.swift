@@ -960,6 +960,19 @@ struct MacWebViewRepresentable: NSViewRepresentable {
             })
 
             observers.append(nc.addObserver(
+                forName: .pocketAgentMacGoForwardActiveWindow,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.appState.isLocked, !self.isHiddenForFastPath, let webView = self.webView, webView.window?.isKeyWindow == true else { return }
+                    if webView.canGoForward {
+                        webView.goForward()
+                    }
+                }
+            })
+
+            observers.append(nc.addObserver(
                 forName: .pocketAgentMacAttentionAction,
                 object: nil,
                 queue: .main

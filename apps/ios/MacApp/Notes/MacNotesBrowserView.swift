@@ -220,6 +220,23 @@ public struct MacNotesBrowserView: View {
                                     focusPath: notesStore.activeDocument?.path
                                 ))
                             }
+                        },
+                        onSelectBreadcrumbFolder: { folderPath in
+                            notesStore.setSidebarMode(.files)
+                            notesStore.clearTagFilter()
+                            if !folderPath.isEmpty {
+                                let ancestors = NativeNotesTreePathHelper.ancestorFolders(of: folderPath)
+                                expandedFolderPaths.formUnion(ancestors)
+                                expandedFolderPaths.insert(folderPath)
+                                appState.notesTreePreferences.setExpandedFolderPaths(
+                                    expandedFolderPaths,
+                                    serverID: profile.id,
+                                    hostID: hostID,
+                                    vaultID: vaultID,
+                                    isLocked: appState.isLocked
+                                )
+                            }
+                            setShowTreeSidebar(true, persist: true)
                         }
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

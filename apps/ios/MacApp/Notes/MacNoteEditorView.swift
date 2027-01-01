@@ -26,9 +26,16 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
     @Binding var selectionLocationUTF16: Int
     @Binding var selectionLengthUTF16: Int
     let isEditable: Bool
+    var findMatches: [NativeNoteFindMatch] = []
+    var activeFindMatchIndex: Int = -1
+    var findScrollNonce: UInt64 = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
+    }
+
+    private var findSignature: String {
+        "\(findMatches.count):\(activeFindMatchIndex):\(findMatches.first?.utf16Location ?? -1):\(findMatches.first?.utf16Length ?? 0)"
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -83,6 +90,8 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
         textView.setAccessibilityIdentifier("macNoteEditor.textView")
 
         scrollView.documentView = textView
+        context.coordinator.lastFindSignature = findSignature
+        context.coordinator.lastFindScrollNonce = findScrollNonce
         context.coordinator.replaceTextAndTint(in: textView, rawText: text)
         return scrollView
     }
@@ -90,6 +99,15 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? NSTextView else { return }
+        let currentFindSig = findSignature
+        if context.coordinator.lastFindSignature != currentFindSig {
+            context.coordinator.lastFindSignature = currentFindSig
+            if !textView.hasMarkedText() {
+                context.coordinator.isEditingInternally = true
+                context.coordinator.applySyntaxAttributesInPlace(to: textView, rawText: textView.string)
+                context.coordinator.isEditingInternally = false
+            }
+        }
         Self.syncFromBinding(
             textView: textView,
             coordinator: context.coordinator,
@@ -98,6 +116,23 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
             selectionLengthUTF16: selectionLengthUTF16,
             isEditable: isEditable
         )
+        if context.coordinator.lastFindScrollNonce != findScrollNonce {
+            context.coordinator.lastFindScrollNonce = findScrollNonce
+            if !textView.hasMarkedText(),
+               activeFindMatchIndex >= 0,
+               activeFindMatchIndex < findMatches.count {
+                let match = findMatches[activeFindMatchIndex]
+                let total = (textView.string as NSString).length
+                let loc = max(0, min(total, match.utf16Location))
+                let len = max(0, min(total - loc, match.utf16Length))
+                let targetRange = NSRange(location: loc, length: len)
+                context.coordinator.isEditingInternally = true
+                textView.setSelectedRange(targetRange)
+                textView.scrollRangeToVisible(targetRange)
+                textView.showFindIndicator(for: targetRange)
+                context.coordinator.isEditingInternally = false
+            }
+        }
     }
 
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
@@ -164,6 +199,8 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
 
         var parent: MacMarkdownNSTextView
         var isEditingInternally = false
+        var lastFindSignature: String = ""
+        var lastFindScrollNonce: UInt64 = 0
 
         init(parent: MacMarkdownNSTextView) {
             self.parent = parent
@@ -297,6 +334,18 @@ struct MacMarkdownNSTextView: NSViewRepresentable {
                     }
                 }
             }
+
+            // Overlay case-insensitive in-note Find highlights (PA-457).
+            if !parent.findMatches.isEmpty {
+                let inactiveBg = NSColor.systemYellow.withAlphaComponent(0.35)
+                let activeBg = NSColor.systemOrange.withAlphaComponent(0.60)
+                for match in parent.findMatches {
+                    guard match.utf16Location >= 0,
+                          match.utf16Location + match.utf16Length <= fullLength else { continue }
+                    let bg = (match.index == parent.activeFindMatchIndex) ? activeBg : inactiveBg
+                    storage.addAttribute(.backgroundColor, value: bg, range: match.nsRange)
+                }
+            }
             storage.endEditing()
             textView.typingAttributes = baseAttributes
         }
@@ -341,6 +390,10 @@ public struct MacNoteEditorView: View {
     @State private var pendingPreviewWikilink: String?
     @State private var isDropTargeted = false
     @State private var attachmentErrorMessage: String?
+    @State private var showFindBar = false
+    @State private var findQuery: String = ""
+    @State private var activeFindMatchIndex: Int = -1
+    @State private var findScrollNonce: UInt64 = 0
 
     public init(
         appState: MacAppState,
@@ -444,6 +497,43 @@ public struct MacNoteEditorView: View {
                 .background(Color.accentColor.opacity(0.08))
             }
 
+            let editorFindMatches = showFindBar
+                ? NativeNoteFindEngine.findMatches(in: editorStore.draftText, query: findQuery)
+                : []
+            let clampedFindIdx = (activeFindMatchIndex >= 0 && activeFindMatchIndex < editorFindMatches.count)
+                ? activeFindMatchIndex
+                : (editorFindMatches.isEmpty ? -1 : 0)
+
+            if showFindBar {
+                SharedNotesFindBar(
+                    query: $findQuery,
+                    matchCount: editorFindMatches.count,
+                    activeMatchIndex: clampedFindIdx,
+                    isLocked: appState.isLocked,
+                    onNext: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: editorFindMatches.count,
+                            delta: 1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onPrevious: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: editorFindMatches.count,
+                            delta: -1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onClose: {
+                        showFindBar = false
+                        findQuery = ""
+                        activeFindMatchIndex = -1
+                    }
+                )
+            }
+
             formattingToolbar
 
             if let token = activeWikilinkToken, !wikilinkSuggestions.isEmpty {
@@ -452,8 +542,15 @@ public struct MacNoteEditorView: View {
 
             Divider()
 
-            editorWorkspace
+            editorWorkspace(findMatches: editorFindMatches, activeFindIndex: clampedFindIdx)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onChange(of: findQuery) { _, _ in
+                    let matches = NativeNoteFindEngine.findMatches(in: editorStore.draftText, query: findQuery)
+                    activeFindMatchIndex = matches.isEmpty ? -1 : 0
+                    if !matches.isEmpty {
+                        findScrollNonce &+= 1
+                    }
+                }
         }
         .background(Color(nsColor: .textBackgroundColor))
         .accessibilityIdentifier("macNoteEditor.container")
@@ -618,17 +715,26 @@ public struct MacNoteEditorView: View {
         pendingPreviewWikilink = nil
         isDropTargeted = false
         attachmentErrorMessage = nil
+        showFindBar = false
+        findQuery = ""
+        activeFindMatchIndex = -1
     }
 
     // MARK: - Workspace (Editor Only vs Split Live Preview)
 
     @ViewBuilder
-    private var editorWorkspace: some View {
+    private func editorWorkspace(
+        findMatches: [NativeNoteFindMatch],
+        activeFindIndex: Int
+    ) -> some View {
         let editorPane = MacMarkdownNSTextView(
             text: $editorStore.draftText,
             selectionLocationUTF16: $selectionLocationUTF16,
             selectionLengthUTF16: $selectionLengthUTF16,
-            isEditable: !appState.isLocked && editorStore.parkedConflict == nil
+            isEditable: !appState.isLocked && editorStore.parkedConflict == nil,
+            findMatches: findMatches,
+            activeFindMatchIndex: activeFindIndex,
+            findScrollNonce: findScrollNonce
         )
         .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
 
@@ -651,6 +757,22 @@ public struct MacNoteEditorView: View {
                             markdown: editorStore.draftText,
                             isInteractiveCheckboxesEnabled: false,
                             isLocked: appState.isLocked,
+                            findQuery: showFindBar ? findQuery : "",
+                            richContext: notesStore.activeVault.map { vault in
+                                SharedNoteRichContext(
+                                    profile: profile,
+                                    cookieProvider: appState.cookieProvider,
+                                    vaultID: vault.vaultID,
+                                    hostID: vault.hostID,
+                                    sourcePath: editorStore.notePath,
+                                    entries: notesStore.entries,
+                                    aliasesByPath: notesStore.aliasesByPath,
+                                    embeddedNoteContents: notesStore.embeddedNoteContents,
+                                    failedEmbeddedNotePaths: notesStore.failedEmbeddedNotePaths,
+                                    isTreeTruncated: notesStore.isTreeTruncated,
+                                    isOnline: appState.networkObserver.isOnline
+                                )
+                            },
                             onTapWikilink: onOpenWikilinkFromPreview.map { handler in
                                 { rawInner in
                                     if editorStore.hasUnsavedChanges {
@@ -716,6 +838,24 @@ public struct MacNoteEditorView: View {
             }
 
             Spacer(minLength: 4)
+
+            Button {
+                guard !appState.isLocked else { return }
+                showFindBar.toggle()
+                if !showFindBar {
+                    findQuery = ""
+                    activeFindMatchIndex = -1
+                }
+            } label: {
+                Label("Find", systemImage: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(showFindBar ? .accentColor : nil)
+            .controlSize(.small)
+            .keyboardShortcut("f", modifiers: [.command])
+            .help("Find in note (⌘F)")
+            .accessibilityIdentifier("macNoteEditor.findButton")
 
             Button {
                 layoutMode = (layoutMode == .editorOnly) ? .sideBySidePreview : .editorOnly

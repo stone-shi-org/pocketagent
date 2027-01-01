@@ -14,6 +14,9 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
     @Binding var selectionLengthUTF16: Int
     let isEditable: Bool
     var colorScheme: ColorScheme = .light
+    var findMatches: [NativeNoteFindMatch] = []
+    var activeFindMatchIndex: Int = -1
+    var findScrollNonce: UInt64 = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -36,8 +39,14 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
         tv.accessibilityIdentifier = "nativeNoteEditor.textView"
         tv.isEditable = isEditable
         context.coordinator.lastAppliedColorScheme = colorScheme
+        context.coordinator.lastFindSignature = findSignature
+        context.coordinator.lastFindScrollNonce = findScrollNonce
         context.coordinator.applySyntaxTinting(to: tv, rawText: text, preserveSelection: false)
         return tv
+    }
+
+    private var findSignature: String {
+        "\(findMatches.count):\(activeFindMatchIndex):\(findMatches.first?.utf16Location ?? -1):\(findMatches.first?.utf16Length ?? 0)"
     }
 
     func updateUIView(_ uiView: UITextView, context: Context) {
@@ -45,8 +54,11 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
         uiView.backgroundColor = UIColor(PocketTheme.background)
         uiView.textColor = UIColor(PocketTheme.text)
         uiView.tintColor = UIColor(PocketTheme.accent)
-        if context.coordinator.lastAppliedColorScheme != colorScheme {
+        let currentFindSig = findSignature
+        if context.coordinator.lastAppliedColorScheme != colorScheme
+            || context.coordinator.lastFindSignature != currentFindSig {
             context.coordinator.lastAppliedColorScheme = colorScheme
+            context.coordinator.lastFindSignature = currentFindSig
             if uiView.markedTextRange == nil {
                 context.coordinator.isEditingInternally = true
                 context.coordinator.applySyntaxTinting(to: uiView, rawText: text, preserveSelection: true)
@@ -61,6 +73,22 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
             selectionLengthUTF16: selectionLengthUTF16,
             isEditable: isEditable
         )
+        if context.coordinator.lastFindScrollNonce != findScrollNonce {
+            context.coordinator.lastFindScrollNonce = findScrollNonce
+            if uiView.markedTextRange == nil,
+               activeFindMatchIndex >= 0,
+               activeFindMatchIndex < findMatches.count {
+                let match = findMatches[activeFindMatchIndex]
+                let total = (uiView.text as NSString).length
+                let loc = max(0, min(total, match.utf16Location))
+                let len = max(0, min(total - loc, match.utf16Length))
+                let targetRange = NSRange(location: loc, length: len)
+                context.coordinator.isEditingInternally = true
+                uiView.selectedRange = targetRange
+                uiView.scrollRangeToVisible(targetRange)
+                context.coordinator.isEditingInternally = false
+            }
+        }
     }
 
     @MainActor
@@ -113,6 +141,8 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
         var parent: SyntaxTintedMarkdownTextView
         var isEditingInternally = false
         var lastAppliedColorScheme: ColorScheme?
+        var lastFindSignature: String = ""
+        var lastFindScrollNonce: UInt64 = 0
 
         init(parent: SyntaxTintedMarkdownTextView) {
             self.parent = parent
@@ -228,6 +258,18 @@ struct SyntaxTintedMarkdownTextView: UIViewRepresentable {
                 }
             }
 
+            // Overlay case-insensitive in-note Find highlights (PA-457).
+            if !parent.findMatches.isEmpty {
+                let inactiveBg = UIColor.systemYellow.withAlphaComponent(0.35)
+                let activeBg = UIColor.systemOrange.withAlphaComponent(0.65)
+                for match in parent.findMatches {
+                    guard match.utf16Location >= 0,
+                          match.utf16Location + match.utf16Length <= fullLength else { continue }
+                    let bg = (match.index == parent.activeFindMatchIndex) ? activeBg : inactiveBg
+                    attributed.addAttribute(.backgroundColor, value: bg, range: match.nsRange)
+                }
+            }
+
             textView.attributedText = attributed
             if preserveSelection {
                 let clampedLoc = max(0, min(fullLength, previousRange.location))
@@ -270,6 +312,10 @@ public struct NativeNoteEditorView: View {
     @State private var showingFileImporter = false
     @State private var isDropTargeted = false
     @State private var attachmentErrorMessage: String?
+    @State private var showingFindBar = false
+    @State private var findQuery: String = ""
+    @State private var activeFindMatchIndex: Int = -1
+    @State private var findScrollNonce: UInt64 = 0
 
     public init(
         editorStore: NativeNoteEditorStore,
@@ -367,6 +413,43 @@ public struct NativeNoteEditorView: View {
                 .background(PocketTheme.accent.opacity(0.08))
             }
 
+            let editorFindMatches = showingFindBar
+                ? NativeNoteFindEngine.findMatches(in: editorStore.draftText, query: findQuery)
+                : []
+            let clampedFindIdx = (activeFindMatchIndex >= 0 && activeFindMatchIndex < editorFindMatches.count)
+                ? activeFindMatchIndex
+                : (editorFindMatches.isEmpty ? -1 : 0)
+
+            if showingFindBar {
+                SharedNotesFindBar(
+                    query: $findQuery,
+                    matchCount: editorFindMatches.count,
+                    activeMatchIndex: clampedFindIdx,
+                    isLocked: appLock.isLocked,
+                    onNext: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: editorFindMatches.count,
+                            delta: 1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onPrevious: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: editorFindMatches.count,
+                            delta: -1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onClose: {
+                        showingFindBar = false
+                        findQuery = ""
+                        activeFindMatchIndex = -1
+                    }
+                )
+            }
+
             formattingToolbar
 
             if let token = activeWikilinkToken, !wikilinkSuggestions.isEmpty {
@@ -380,10 +463,20 @@ public struct NativeNoteEditorView: View {
                 selectionLocationUTF16: $selectionLocationUTF16,
                 selectionLengthUTF16: $selectionLengthUTF16,
                 isEditable: !appLock.isLocked && editorStore.parkedConflict == nil,
-                colorScheme: colorScheme
+                colorScheme: colorScheme,
+                findMatches: editorFindMatches,
+                activeFindMatchIndex: clampedFindIdx,
+                findScrollNonce: findScrollNonce
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(PocketTheme.background)
+            .onChange(of: findQuery) { _, _ in
+                let matches = NativeNoteFindEngine.findMatches(in: editorStore.draftText, query: findQuery)
+                activeFindMatchIndex = matches.isEmpty ? -1 : 0
+                if !matches.isEmpty {
+                    findScrollNonce &+= 1
+                }
+            }
         }
         .background(PocketTheme.background)
         .accessibilityIdentifier("nativeNoteEditor.container")
@@ -417,6 +510,9 @@ public struct NativeNoteEditorView: View {
                 showingFileImporter = false
                 isDropTargeted = false
                 attachmentErrorMessage = nil
+                showingFindBar = false
+                findQuery = ""
+                activeFindMatchIndex = -1
             }
         }
         .onDrop(of: SharedNotesAttachmentLoader.acceptedDropTypes, isTargeted: $isDropTargeted) { providers in
@@ -602,12 +698,33 @@ public struct NativeNoteEditorView: View {
             Spacer(minLength: 4)
 
             Button {
+                guard !appLock.isLocked else { return }
+                HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                showingFindBar.toggle()
+                if !showingFindBar {
+                    findQuery = ""
+                    activeFindMatchIndex = -1
+                }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(showingFindBar ? PocketTheme.accent : PocketTheme.textDim)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("f", modifiers: [.command])
+            .accessibilityLabel("Find in note")
+            .accessibilityIdentifier("nativeNoteEditor.findButton")
+
+            Button {
                 onOpenFullWebEditor()
             } label: {
                 Image(systemName: "safari")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(PocketTheme.textDim)
-                    .padding(6)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open Full Web Editor")

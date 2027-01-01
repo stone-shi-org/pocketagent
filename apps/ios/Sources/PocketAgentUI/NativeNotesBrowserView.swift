@@ -698,7 +698,25 @@ public struct NativeNotesBrowserView: View {
                         await notesStore.jumpToTagFilter(tag, profile: profile, isOnline: networkObserver.isOnline)
                     }
                 },
-                onAskVaultAI: onAskVaultAI
+                onAskVaultAI: onAskVaultAI,
+                onSelectBreadcrumbFolder: { folderPath in
+                    notesStore.setSidebarMode(.files)
+                    notesStore.clearTagFilter()
+                    if !folderPath.isEmpty {
+                        let ancestors = NativeNotesTreePathHelper.ancestorFolders(of: folderPath)
+                        expandedFolderPaths.formUnion(ancestors)
+                        expandedFolderPaths.insert(folderPath)
+                        treePreferences.setExpandedFolderPaths(
+                            expandedFolderPaths,
+                            serverID: profile.id,
+                            hostID: hostID,
+                            vaultID: vaultID,
+                            isLocked: appLock.isLocked
+                        )
+                    }
+                    showingReaderInSinglePane = false
+                    setShowTreeSidebar(true, persist: true)
+                }
             )
         }
     }

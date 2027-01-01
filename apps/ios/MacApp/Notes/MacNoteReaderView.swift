@@ -15,9 +15,14 @@ public struct MacNoteMarkdownView: View {
     public let isInteractiveCheckboxesEnabled: Bool
     public let isLocked: Bool
     public let highlightedLine: Int?
+    public let highlightedHeadingID: String?
+    public let findQuery: String
+    public let activeFindMatch: NativeNoteReadFindMatch?
+    public let richContext: SharedNoteRichContext?
     public let onToggleCheckbox: ((Int) -> Void)?
     public let onTapWikilink: ((String) -> Void)?
     public let onTapTag: ((String) -> Void)?
+    public let onCopyRichSource: ((String, String) -> Void)?
 
     public init(
         markdown: String,
@@ -25,18 +30,28 @@ public struct MacNoteMarkdownView: View {
         isInteractiveCheckboxesEnabled: Bool = true,
         isLocked: Bool = false,
         highlightedLine: Int? = nil,
+        highlightedHeadingID: String? = nil,
+        findQuery: String = "",
+        activeFindMatch: NativeNoteReadFindMatch? = nil,
+        richContext: SharedNoteRichContext? = nil,
         onToggleCheckbox: ((Int) -> Void)? = nil,
         onTapWikilink: ((String) -> Void)? = nil,
-        onTapTag: ((String) -> Void)? = nil
+        onTapTag: ((String) -> Void)? = nil,
+        onCopyRichSource: ((String, String) -> Void)? = nil
     ) {
         self.markdown = markdown
         self.inFlightCheckboxLines = inFlightCheckboxLines
         self.isInteractiveCheckboxesEnabled = isInteractiveCheckboxesEnabled
         self.isLocked = isLocked
         self.highlightedLine = highlightedLine
+        self.highlightedHeadingID = highlightedHeadingID
+        self.findQuery = findQuery
+        self.activeFindMatch = activeFindMatch
+        self.richContext = richContext
         self.onToggleCheckbox = onToggleCheckbox
         self.onTapWikilink = onTapWikilink
         self.onTapTag = onTapTag
+        self.onCopyRichSource = onCopyRichSource
     }
 
     public var body: some View {
@@ -46,9 +61,14 @@ public struct MacNoteMarkdownView: View {
             isInteractiveCheckboxesEnabled: isInteractiveCheckboxesEnabled,
             isLocked: isLocked,
             highlightedLine: highlightedLine,
+            highlightedHeadingID: highlightedHeadingID,
+            findQuery: findQuery,
+            activeFindMatch: activeFindMatch,
+            richContext: richContext,
             onToggleCheckbox: onToggleCheckbox,
             onTapWikilink: onTapWikilink,
-            onTapTag: onTapTag
+            onTapTag: onTapTag,
+            onCopyRichSource: onCopyRichSource
         )
     }
 }
@@ -83,9 +103,19 @@ public struct MacNoteReaderView: View {
     public let onTapTag: ((String) -> Void)?
     public let onAskVaultAI: ((String, String, String?) -> Void)?
     public let onStartFlashcardStudy: (() -> Void)?
+    public let onSelectBreadcrumbFolder: ((String) -> Void)?
 
     @State private var showAnnotationsPanel: Bool = false
     @State private var showBacklinksPanel: Bool = false
+    @State private var showOutlinePanel: Bool = false
+    @State private var activeOutlineHeadingID: String?
+    @State private var highlightedOutlineHeadingID: String?
+    @State private var outlineJumpNonce: UInt64 = 0
+    @State private var showFindBar: Bool = false
+    @State private var findQuery: String = ""
+    @State private var activeFindMatchIndex: Int = -1
+    @State private var findScrollNonce: UInt64 = 0
+    @State private var richCopyToast: String?
     @State private var dictationBaseText: String = ""
     @State private var pendingQuickEditDocument: NativeNoteDocument?
     @State private var showOnDeviceSummary: Bool = false
@@ -106,7 +136,8 @@ public struct MacNoteReaderView: View {
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         onTapTag: ((String) -> Void)? = nil,
         onAskVaultAI: ((String, String, String?) -> Void)? = nil,
-        onStartFlashcardStudy: (() -> Void)? = nil
+        onStartFlashcardStudy: (() -> Void)? = nil,
+        onSelectBreadcrumbFolder: ((String) -> Void)? = nil
     ) {
         self.appState = appState
         self.notesStore = notesStore
@@ -127,6 +158,7 @@ public struct MacNoteReaderView: View {
         self.onTapTag = onTapTag
         self.onAskVaultAI = onAskVaultAI
         self.onStartFlashcardStudy = onStartFlashcardStudy
+        self.onSelectBreadcrumbFolder = onSelectBreadcrumbFolder
     }
 
     private var resolvedColorBadge: HostColorBadgeInfo? {
@@ -185,9 +217,13 @@ public struct MacNoteReaderView: View {
         .accessibilityIdentifier("macNotes.readerView")
         .task(id: "\(profile.id.uuidString):\(notesStore.activeDocument?.id ?? ""):\(notesStore.activeDocument?.version ?? ""):\(isOnline)") {
             guard !appState.isLocked,
-                  let doc = notesStore.activeDocument,
-                  !doc.isOfflineFallback else {
+                  let doc = notesStore.activeDocument else {
                 annotationsStore.clearAll()
+                return
+            }
+            if doc.isOfflineFallback {
+                annotationsStore.clearAll()
+                await notesStore.loadEmbeddedNotes(for: doc, profile: profile, isOnline: false)
                 return
             }
             async let annTask: Void = annotationsStore.load(
@@ -201,7 +237,12 @@ public struct MacNoteReaderView: View {
                 notePath: doc.path,
                 isOnline: isOnline
             )
-            _ = await (annTask, blTask)
+            async let embedTask: Void = notesStore.loadEmbeddedNotes(
+                for: doc,
+                profile: profile,
+                isOnline: isOnline
+            )
+            _ = await (annTask, blTask, embedTask)
         }
         .onAppear {
             dictation.onTranscriptUpdate = { recognized in
@@ -251,6 +292,16 @@ public struct MacNoteReaderView: View {
                   notesStore.canNavigateBack else { return }
             Task { @MainActor in
                 await notesStore.navigateBack(profile: profile, isOnline: isOnline)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacGoForwardActiveWindow)) { _ in
+            guard bridgeController.isKeyWindow,
+                  !appState.isLocked,
+                  notesStore.activeDocument != nil,
+                  !editorStore.isEditing,
+                  notesStore.canNavigateForward else { return }
+            Task { @MainActor in
+                await notesStore.navigateForward(profile: profile, isOnline: isOnline)
             }
         }
         .onChange(of: appState.isLocked) { _, locked in
@@ -386,6 +437,13 @@ public struct MacNoteReaderView: View {
         pendingQuickEditDocument = nil
         showAnnotationsPanel = false
         showBacklinksPanel = false
+        showOutlinePanel = false
+        activeOutlineHeadingID = nil
+        highlightedOutlineHeadingID = nil
+        showFindBar = false
+        findQuery = ""
+        activeFindMatchIndex = -1
+        richCopyToast = nil
         showOnDeviceSummary = false
         summaryManager.clearAll()
         if isEmbeddedInShell {
@@ -401,21 +459,97 @@ public struct MacNoteReaderView: View {
             isLocked: appState.isLocked,
             isAuthenticated: appState.isAuthenticated
         )
+        let parsedRich = NativeNoteRichDocumentParser.parse(doc.content)
+        let outlineHeadings = NativeNoteOutlineExtractor.extract(
+            from: doc.content,
+            richDocument: parsedRich
+        )
+        let readFindMatches = showFindBar
+            ? NativeNoteFindEngine.findReadModeMatches(in: parsedRich, query: findQuery)
+            : []
+        let clampedFindIdx = (activeFindMatchIndex >= 0 && activeFindMatchIndex < readFindMatches.count)
+            ? activeFindMatchIndex
+            : (readFindMatches.isEmpty ? -1 : 0)
+        let activeReadMatch = clampedFindIdx >= 0 ? readFindMatches[clampedFindIdx] : nil
+
         return VStack(spacing: 0) {
             if !isEmbeddedInShell {
-                documentHeaderBar(doc)
+                documentHeaderBar(doc, outlineCount: outlineHeadings.count)
                 Divider()
+            }
+
+            if showFindBar {
+                SharedNotesFindBar(
+                    query: $findQuery,
+                    matchCount: readFindMatches.count,
+                    activeMatchIndex: clampedFindIdx,
+                    isLocked: appState.isLocked,
+                    onNext: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: readFindMatches.count,
+                            delta: 1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onPrevious: {
+                        activeFindMatchIndex = NativeNoteFindEngine.stepIndex(
+                            current: clampedFindIdx,
+                            matchCount: readFindMatches.count,
+                            delta: -1
+                        )
+                        findScrollNonce &+= 1
+                    },
+                    onClose: {
+                        showFindBar = false
+                        findQuery = ""
+                        activeFindMatchIndex = -1
+                    }
+                )
             }
 
             GeometryReader { proxy in
                 let dockAnnotationsSide = showAnnotationsPanel && proxy.size.width >= 760
-                let dockBacklinksSide = showBacklinksPanel && !dockAnnotationsSide && proxy.size.width >= 760
+                let dockOutlineSide = showOutlinePanel && !dockAnnotationsSide && proxy.size.width >= 760
+                let dockBacklinksSide = showBacklinksPanel && !dockAnnotationsSide && !dockOutlineSide && proxy.size.width >= 760
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
                         ScrollViewReader { scrollProxy in
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 14) {
+                                    // Back / Forward history + clickable folder/note breadcrumbs (PA-457)
+                                    SharedNotesBreadcrumbBar(
+                                        vaultName: doc.vaultName ?? notesStore.activeVault?.name,
+                                        notePath: doc.path,
+                                        canGoBack: notesStore.canNavigateBack,
+                                        canGoForward: notesStore.canNavigateForward,
+                                        isLocked: appState.isLocked,
+                                        onBack: {
+                                            Task { @MainActor in
+                                                await notesStore.navigateBack(profile: profile, isOnline: isOnline)
+                                            }
+                                        },
+                                        onForward: {
+                                            Task { @MainActor in
+                                                await notesStore.navigateForward(profile: profile, isOnline: isOnline)
+                                            }
+                                        },
+                                        onSelectFolder: { folderPath in
+                                            onSelectBreadcrumbFolder?(folderPath)
+                                        }
+                                    )
+
                                     bannersSection(for: doc)
+
+                                    if let toast = richCopyToast {
+                                        SharedNotesBannerCard(
+                                            icon: "checkmark.circle.fill",
+                                            tint: .green,
+                                            message: toast,
+                                            identifier: "macNotes.copyToastBanner",
+                                            onDismiss: { richCopyToast = nil }
+                                        )
+                                    }
 
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(doc.title)
@@ -452,19 +586,39 @@ public struct MacNoteReaderView: View {
                                             }
                                             if isEmbeddedInShell {
                                                 Spacer(minLength: 4)
-                                                if notesStore.canNavigateBack {
-                                                    Button("Back") {
-                                                        guard !appState.isLocked else { return }
-                                                        Task { @MainActor in
-                                                            await notesStore.navigateBack(profile: profile, isOnline: isOnline)
+                                                Button {
+                                                    guard !appState.isLocked else { return }
+                                                    showFindBar.toggle()
+                                                    if !showFindBar {
+                                                        findQuery = ""
+                                                        activeFindMatchIndex = -1
+                                                    }
+                                                } label: {
+                                                    Label("Find", systemImage: "magnifyingglass")
+                                                        .font(.caption.weight(.medium))
+                                                        .foregroundStyle(showFindBar ? Color.accentColor : .secondary)
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .keyboardShortcut("f", modifiers: [.command])
+                                                .help("Find in note (⌘F)")
+                                                .accessibilityIdentifier("macNotes.findButton")
+
+                                                SharedNotesOutlineTriggerButton(
+                                                    headingCount: outlineHeadings.count,
+                                                    isActive: showOutlinePanel,
+                                                    isLocked: appState.isLocked,
+                                                    action: {
+                                                        withAnimation(.easeInOut(duration: 0.16)) {
+                                                            showOutlinePanel.toggle()
+                                                            if showOutlinePanel {
+                                                                showBacklinksPanel = false
+                                                                showAnnotationsPanel = false
+                                                            }
                                                         }
                                                     }
-                                                    .buttonStyle(.borderless)
-                                                    .font(.caption.weight(.medium))
-                                                    .foregroundStyle(.secondary)
-                                                    .help("Back to previous note (⌘[)")
-                                                    .accessibilityIdentifier("macNotes.backButton")
-                                                }
+                                                )
+                                                .keyboardShortcut("o", modifiers: [.command, .shift])
+
                                                 if canEdit {
                                                     Button("Quick Edit") {
                                                         guard !appState.isLocked else { return }
@@ -483,6 +637,7 @@ public struct MacNoteReaderView: View {
                                                 }
                                                 Button {
                                                     showAnnotationsPanel.toggle()
+                                                    if showAnnotationsPanel { showOutlinePanel = false }
                                                 } label: {
                                                     Text(annotationsStore.annotations.isEmpty
                                                         ? "Annotations"
@@ -506,6 +661,7 @@ public struct MacNoteReaderView: View {
                                                         action: {
                                                             withAnimation(.easeInOut(duration: 0.16)) {
                                                                 showBacklinksPanel.toggle()
+                                                                if showBacklinksPanel { showOutlinePanel = false }
                                                             }
                                                         }
                                                     )
@@ -526,6 +682,33 @@ public struct MacNoteReaderView: View {
                                             && !NativeNotesPathPolicy.isForbiddenSystemPath(doc.path),
                                         isLocked: appState.isLocked,
                                         highlightedLine: notesStore.activeScrollTargetLine,
+                                        highlightedHeadingID: highlightedOutlineHeadingID,
+                                        findQuery: showFindBar ? findQuery : "",
+                                        activeFindMatch: activeReadMatch,
+                                        richContext: SharedNoteRichContext(
+                                            profile: profile,
+                                            cookieProvider: appState.cookieProvider,
+                                            vaultID: doc.vaultID,
+                                            hostID: doc.hostID,
+                                            sourcePath: doc.path,
+                                            entries: notesStore.entries,
+                                            aliasesByPath: notesStore.aliasesByPath,
+                                            embeddedNoteContents: notesStore.embeddedNoteContents,
+                                            failedEmbeddedNotePaths: notesStore.failedEmbeddedNotePaths,
+                                            isTreeTruncated: notesStore.isTreeTruncated,
+                                            isOnline: isOnline,
+                                            onNavigateEmbeddedNote: { targetPath, heading in
+                                                Task { @MainActor in
+                                                    await notesStore.openNote(
+                                                        profile: profile,
+                                                        path: targetPath,
+                                                        headingAnchor: heading,
+                                                        pushHistory: true,
+                                                        isOnline: isOnline
+                                                    )
+                                                }
+                                            }
+                                        ),
                                         onToggleCheckbox: { line in
                                             Task { @MainActor in
                                                 _ = await notesStore.toggleCheckbox(line: line, profile: profile)
@@ -534,7 +717,17 @@ public struct MacNoteReaderView: View {
                                         onTapWikilink: { rawInner in
                                             followWikilink(rawInner, from: doc)
                                         },
-                                        onTapTag: onTapTag
+                                        onTapTag: onTapTag,
+                                        onCopyRichSource: { source, message in
+                                            NotesPlatform.copyToPasteboard(source, isLocked: appState.isLocked)
+                                            richCopyToast = message
+                                            Task { @MainActor in
+                                                try? await Task.sleep(for: .milliseconds(1600))
+                                                if richCopyToast == message {
+                                                    richCopyToast = nil
+                                                }
+                                            }
+                                        }
                                     )
                                     .padding(20)
                                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -542,6 +735,16 @@ public struct MacNoteReaderView: View {
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                                             .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
                                     )
+
+                                    if showOutlinePanel && !dockOutlineSide {
+                                        outlinePanelView(headings: outlineHeadings)
+                                            .frame(minHeight: 180, maxHeight: 320)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                                            )
+                                    }
 
                                     if showBacklinksPanel && !dockBacklinksSide {
                                         backlinksPanelView(for: doc)
@@ -566,7 +769,9 @@ public struct MacNoteReaderView: View {
                                             tabID: "note:\(doc.vaultID):\(doc.hostID ?? "local"):\(doc.path)",
                                             initialScrollState: initialScrollState,
                                             isContentReady: !notesStore.isLoadingNote,
-                                            hasActiveJumpTarget: notesStore.activeHeadingAnchor != nil || notesStore.activeScrollTargetLine != nil,
+                                            hasActiveJumpTarget: notesStore.activeHeadingAnchor != nil
+                                                || notesStore.activeScrollTargetLine != nil
+                                                || activeOutlineHeadingID != nil,
                                             onScrollStateChanged: { next in
                                                 onScrollStateChanged?(next)
                                             }
@@ -578,8 +783,14 @@ public struct MacNoteReaderView: View {
                             .background(Color(nsColor: .windowBackgroundColor))
                             .onChange(of: notesStore.activeHeadingAnchor) { _, newAnchor in
                                 if let anchor = newAnchor {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        scrollProxy.scrollTo(anchor, anchor: .top)
+                                    if let idx = parsedRich.blockIndex(forAnchorSlug: anchor) {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            scrollProxy.scrollTo("note-block-\(idx)", anchor: .top)
+                                        }
+                                    } else {
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            scrollProxy.scrollTo(anchor, anchor: .top)
+                                        }
                                     }
                                 }
                             }
@@ -587,13 +798,50 @@ public struct MacNoteReaderView: View {
                                 scrollToTargetLineIfNeeded(doc: doc, proxy: scrollProxy)
                             }
                             .onChange(of: doc.id) { _, _ in
+                                findQuery = ""
+                                activeFindMatchIndex = -1
+                                showFindBar = false
+                                activeOutlineHeadingID = nil
+                                highlightedOutlineHeadingID = nil
                                 scrollToTargetLineIfNeeded(doc: doc, proxy: scrollProxy)
+                            }
+                            .onChange(of: outlineJumpNonce) { _, _ in
+                                guard let targetID = activeOutlineHeadingID else { return }
+                                let targetBlock = parsedRich.blockIndex(forHeadingID: targetID)
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    if let targetBlock {
+                                        scrollProxy.scrollTo("note-block-\(targetBlock)", anchor: .top)
+                                    } else {
+                                        scrollProxy.scrollTo(targetID, anchor: .top)
+                                    }
+                                }
+                            }
+                            .onChange(of: findQuery) { _, _ in
+                                activeFindMatchIndex = readFindMatches.isEmpty ? -1 : 0
+                                if let first = readFindMatches.first {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        scrollProxy.scrollTo("note-block-\(first.blockIndex)", anchor: .center)
+                                    }
+                                }
+                            }
+                            .onChange(of: findScrollNonce) { _, _ in
+                                if let match = activeReadMatch {
+                                    withAnimation(.easeInOut(duration: 0.16)) {
+                                        scrollProxy.scrollTo("note-block-\(match.blockIndex)", anchor: .center)
+                                    }
+                                }
                             }
                         }
 
                         quickAppendBar(for: doc)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if dockOutlineSide {
+                        Divider()
+                        outlinePanelView(headings: outlineHeadings)
+                            .frame(width: 260)
+                    }
 
                     if dockBacklinksSide {
                         Divider()
@@ -647,9 +895,35 @@ public struct MacNoteReaderView: View {
         )
     }
 
+    private func outlinePanelView(headings: [NativeNoteOutlineHeading]) -> some View {
+        SharedNotesOutlinePanel(
+            headings: headings,
+            activeHeadingID: activeOutlineHeadingID,
+            isLocked: appState.isLocked,
+            isSheet: false,
+            onSelectHeading: { heading in
+                activeOutlineHeadingID = heading.id
+                highlightedOutlineHeadingID = heading.id
+                outlineJumpNonce &+= 1
+                let jumpedID = heading.id
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(2200))
+                    if highlightedOutlineHeadingID == jumpedID {
+                        highlightedOutlineHeadingID = nil
+                    }
+                }
+            },
+            onClose: {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    showOutlinePanel = false
+                }
+            }
+        )
+    }
+
     private func scrollToTargetLineIfNeeded(doc: NativeNoteDocument, proxy: ScrollViewProxy) {
         guard let targetLine = notesStore.activeScrollTargetLine else { return }
-        let parsed = NativeNoteMarkdownParser.parse(doc.content)
+        let parsed = NativeNoteRichDocumentParser.parse(doc.content)
         guard let blockIdx = parsed.blockIndex(forLine: targetLine) else { return }
         withAnimation(.easeInOut(duration: 0.2)) {
             proxy.scrollTo("note-block-\(blockIdx)", anchor: .center)
@@ -683,7 +957,7 @@ public struct MacNoteReaderView: View {
 
     // MARK: - Header & Banners
 
-    private func documentHeaderBar(_ doc: NativeNoteDocument) -> some View {
+    private func documentHeaderBar(_ doc: NativeNoteDocument, outlineCount: Int) -> some View {
         let canEdit = MacNotesPolicy.canOpenQuickEdit(
             document: doc,
             isLocked: appState.isLocked,
@@ -696,22 +970,6 @@ public struct MacNoteReaderView: View {
         let handoffTitle = MacNotesPolicy.handoffLabel(for: doc.path)
 
         return HStack(spacing: 8) {
-            if notesStore.canNavigateBack {
-                Button {
-                    guard !appState.isLocked else { return }
-                    Task { @MainActor in
-                        await notesStore.navigateBack(profile: profile, isOnline: isOnline)
-                    }
-                } label: {
-                    Label("Back", systemImage: "chevron.left")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Back to previous note (⌘[)")
-                .accessibilityIdentifier("macNotes.backButton")
-            }
-
             if let badge = resolvedColorBadge {
                 MacHostColorBadgePill(badge: badge, compact: true)
             }
@@ -726,6 +984,40 @@ public struct MacNoteReaderView: View {
             }
 
             Spacer(minLength: 4)
+
+            Button {
+                guard !appState.isLocked else { return }
+                showFindBar.toggle()
+                if !showFindBar {
+                    findQuery = ""
+                    activeFindMatchIndex = -1
+                }
+            } label: {
+                Label("Find", systemImage: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(showFindBar ? .accentColor : nil)
+            .controlSize(.small)
+            .keyboardShortcut("f", modifiers: [.command])
+            .help("Find in note (⌘F)")
+            .accessibilityIdentifier("macNotes.findButton")
+
+            SharedNotesOutlineTriggerButton(
+                headingCount: outlineCount,
+                isActive: showOutlinePanel,
+                isLocked: appState.isLocked,
+                action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showOutlinePanel.toggle()
+                        if showOutlinePanel {
+                            showBacklinksPanel = false
+                            showAnnotationsPanel = false
+                        }
+                    }
+                }
+            )
+            .keyboardShortcut("o", modifiers: [.command, .shift])
 
             if summaryManager.shouldShowAction(isLocked: appState.isLocked),
                doc.content.trimmingCharacters(in: .whitespacesAndNewlines).count >= OnDeviceSummaryConfig.minInputChars {
