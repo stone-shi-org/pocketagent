@@ -1932,6 +1932,22 @@ public protocol NativeNotesService: Sendable {
         hostID: String?
     ) async -> NativeQuickAppendOutcome
     func searchNotes(profile: ServerProfile, vaultID: String, query: String, hostID: String?) async throws -> [NativeNoteSearchResult]
+
+    // PA-456: File/Folder CRUD, Pin/Star, Trash, Attachment Upload & Vault SSE
+    func createNote(profile: ServerProfile, vaultID: String, vaultName: String?, path: String, content: String, hostID: String?) async throws -> NativeNoteDocument
+    func createFolder(profile: ServerProfile, vaultID: String, path: String, hostID: String?) async throws -> String
+    func previewRename(profile: ServerProfile, vaultID: String, fromPath: String, toPath: String, hostID: String?) async throws -> NativeRenamePreview
+    func executeRename(profile: ServerProfile, vaultID: String, fromPath: String, toPath: String, updateLinks: Bool, hostID: String?) async throws -> NativeRenameResult
+    func undoVaultChange(profile: ServerProfile, vaultID: String, changeId: String, confirmConflicts: Bool, hostID: String?) async throws -> NativeUndoChangeResult
+    func deleteEntry(profile: ServerProfile, vaultID: String, path: String, baseVersion: String?, hostID: String?) async throws -> String
+    func listTrash(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> [NativeTrashEntry]
+    func restoreTrash(profile: ServerProfile, vaultID: String, versionId: String, path: String?, overwrite: Bool, hostID: String?) async throws -> NativeTrashRestoreResult
+    func purgeTrashItem(profile: ServerProfile, vaultID: String, versionId: String, hostID: String?) async throws -> NativeTrashPurgeResult
+    func emptyTrash(profile: ServerProfile, vaultID: String, hostID: String?) async throws -> NativeTrashPurgeResult
+    func setNotePin(profile: ServerProfile, vaultID: String, path: String, pinned: Bool, hostID: String?) async throws -> Bool
+    func setNoteStar(profile: ServerProfile, vaultID: String, path: String, starred: Bool, hostID: String?) async throws -> Bool
+    func uploadAttachment(profile: ServerProfile, vaultID: String, fileName: String, mimeType: String?, notePath: String?, data: Data, hostID: String?) async throws -> NativeNoteAttachmentUploadResult
+    func subscribeVaultEvents(profile: ServerProfile, vaultID: String, hostID: String?, onEvent: @escaping @Sendable (NativeVaultEvent) -> Void) async throws
 }
 
 // Private wire DTOs matching `packages/protocol/src/notes.ts` and `notes-tasks.ts`.
@@ -2030,13 +2046,20 @@ private struct NativeAPIErrorEnvelopeDTO: Decodable {
 
 public struct NativeNotesClient: NativeNotesService, Sendable {
     private let transport: HeadlessHTTPTransport
+    private let sseTransport: HeadlessHTTPTransport
     private let cookieProvider: SessionCookieProvider
 
     public init(
         transport: HeadlessHTTPTransport = URLSessionHeadlessTransport(),
+        sseTransport: HeadlessHTTPTransport? = nil,
         cookieProvider: SessionCookieProvider
     ) {
         self.transport = transport
+        self.sseTransport = sseTransport ?? (
+            transport is URLSessionHeadlessTransport
+                ? NativeChatClient.defaultStreamingTransport()
+                : transport
+        )
         self.cookieProvider = cookieProvider
     }
 
@@ -2332,6 +2355,72 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
         }
     }
 
+    // MARK: - Internal HTTP Helpers (Shared with NativeNotesLifecycleAndSSE)
+
+    func authContextInternal(for profile: ServerProfile) async throws -> (OriginGuard, String) {
+        try await authContext(for: profile)
+    }
+
+    func performInternal(
+        _ request: URLRequest,
+        originGuard: OriginGuard
+    ) async throws -> (Data, HTTPURLResponse) {
+        try await perform(request, originGuard: originGuard)
+    }
+
+    func performUploadInternal(
+        _ request: URLRequest,
+        originGuard: OriginGuard
+    ) async throws -> (Data, HTTPURLResponse) {
+        do {
+            return try await sseTransport.data(for: request, originGuard: originGuard)
+        } catch let err as HeadlessClientError {
+            switch err {
+            case .crossOriginRedirectRefused:
+                throw NativeNotesError.crossOriginRedirectRefused
+            case .signedOut:
+                throw NativeNotesError.unauthorized
+            default:
+                throw NativeNotesError.offline(err.localizedDescription)
+            }
+        } catch {
+            throw NativeNotesError.offline(error.localizedDescription)
+        }
+    }
+
+    func streamSSEInternal(
+        _ request: URLRequest,
+        originGuard: OriginGuard,
+        maxBytes: Int,
+        onLine: @Sendable (String) -> Bool
+    ) async throws -> HTTPURLResponse {
+        do {
+            return try await sseTransport.streamSSE(
+                for: request,
+                originGuard: originGuard,
+                maxBytes: maxBytes,
+                onLine: onLine
+            )
+        } catch let err as HeadlessClientError {
+            switch err {
+            case .crossOriginRedirectRefused:
+                throw NativeNotesError.crossOriginRedirectRefused
+            case .signedOut:
+                throw NativeNotesError.unauthorized
+            default:
+                throw NativeNotesError.offline(err.localizedDescription)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw NativeNotesError.offline(error.localizedDescription)
+        }
+    }
+
+    func checkStatusInternal(_ statusCode: Int, data: Data) throws {
+        try checkStatus(statusCode, data: data)
+    }
+
     // MARK: - Private HTTP Helpers
 
     private func authContext(for profile: ServerProfile) async throws -> (OriginGuard, String) {
@@ -2399,43 +2488,64 @@ public struct NativeNotesClient: NativeNotesService, Sendable {
 /// - **`.obsidian/` no-write/no-read**: strictly blocks `.obsidian/` and `.git/` paths.
 @MainActor
 public final class NativeNotesBrowserStore: ObservableObject {
-    @Published public private(set) var activeVault: NativeNoteVault?
-    @Published public private(set) var entries: [NativeVaultTreeEntry] = []
-    @Published public private(set) var treeNodes: [NativeVaultTreeNode] = []
-    @Published public private(set) var aliasesByPath: [String: [String]] = [:]
-    @Published public private(set) var activeDocument: NativeNoteDocument?
-    @Published public private(set) var navigationBackstack: [String] = []
-    @Published public private(set) var activeHeadingAnchor: String?
+    @Published public internal(set) var activeVault: NativeNoteVault?
+    @Published public internal(set) var entries: [NativeVaultTreeEntry] = []
+    @Published public internal(set) var treeNodes: [NativeVaultTreeNode] = []
+    @Published public internal(set) var aliasesByPath: [String: [String]] = [:]
+    @Published public internal(set) var activeDocument: NativeNoteDocument?
+    @Published public internal(set) var navigationBackstack: [String] = []
+    @Published public internal(set) var activeHeadingAnchor: String?
 
     @Published public var searchQuery: String = ""
-    @Published public private(set) var onlineSearchResults: [NativeNoteSearchResult] = []
-    @Published public private(set) var isSearchingOnline: Bool = false
+    @Published public internal(set) var onlineSearchResults: [NativeNoteSearchResult] = []
+    @Published public internal(set) var isSearchingOnline: Bool = false
 
     @Published public var quickAppendDraft: String = ""
-    @Published public private(set) var isAppendingQuickNote: Bool = false
-    @Published public private(set) var inFlightCheckboxLines: Set<Int> = []
+    @Published public internal(set) var isAppendingQuickNote: Bool = false
+    @Published public internal(set) var inFlightCheckboxLines: Set<Int> = []
 
-    @Published public private(set) var isLoadingTree: Bool = false
-    @Published public private(set) var isLoadingNote: Bool = false
-    @Published public private(set) var isOfflineMode: Bool = false
-    @Published public private(set) var isTreeTruncated: Bool = false
-    @Published public private(set) var conflictBannerMessage: String?
-    @Published public private(set) var statusBannerMessage: String?
-    @Published public private(set) var errorMessage: String?
-    @Published public private(set) var isLocked: Bool = false
-    @Published public private(set) var isAuthenticated: Bool = true
+    @Published public internal(set) var isLoadingTree: Bool = false
+    @Published public internal(set) var isLoadingNote: Bool = false
+    @Published public internal(set) var isOfflineMode: Bool = false
+    @Published public internal(set) var isTreeTruncated: Bool = false
+    @Published public internal(set) var conflictBannerMessage: String?
+    @Published public internal(set) var statusBannerMessage: String?
+    @Published public internal(set) var errorMessage: String?
+    @Published public internal(set) var isLocked: Bool = false
+    @Published public internal(set) var isAuthenticated: Bool = true
     /// Monotonic token bumped when an external launcher (such as Global Search `PA-399`)
     /// requests re-opening a note path so repeated taps on the same search hit reliably
     /// re-open the note even when the vault target ID is unchanged.
-    @Published public private(set) var openNoteRequestNonce: UInt64 = 0
+    @Published public internal(set) var openNoteRequestNonce: UInt64 = 0
+
+    // PA-456: File/Folder CRUD, Pin/Star Filter, Trash, Attachment Upload & Vault SSE state (all strictly memory-only)
+    @Published public internal(set) var treeFilter: NativeVaultTreeFilter = .all
+    @Published public internal(set) var isMutatingVault: Bool = false
+    @Published public internal(set) var undoToast: NativeVaultUndoToast?
+    @Published public internal(set) var trashEntries: [NativeTrashEntry] = []
+    @Published public internal(set) var isLoadingTrash: Bool = false
+    @Published public internal(set) var trashErrorMessage: String?
+    @Published public internal(set) var isUploadingAttachment: Bool = false
+    @Published public internal(set) var sseState: NativeVaultSSEState = .disconnected
+    @Published public internal(set) var remoteUpdateNotice: NativeRemoteNoteUpdateNotice?
+    @Published public internal(set) var isLoadingRemoteCompare: Bool = false
 
     public var onUnauthorized: (@MainActor () -> Void)?
+    public var isActiveNoteDirtyProvider: (@MainActor (_ vaultID: String, _ hostID: String?, _ path: String) -> Bool)?
+    public var onCleanActiveNoteReloaded: (@MainActor (_ document: NativeNoteDocument) -> Void)?
+    public var onRemotePathRenamed: (@MainActor (_ vaultID: String, _ hostID: String?, _ fromPath: String, _ toPath: String) -> Void)?
+    public var onRemotePathDeleted: (@MainActor (_ vaultID: String, _ hostID: String?, _ deletedPath: String) -> Void)?
+    public var onRemoteAnnotationsChanged: (@MainActor (_ vaultID: String, _ hostID: String?, _ path: String) -> Void)?
 
-    private let service: NativeNotesService
-    private let offlineCache: OfflineNotesCache
-    private var stateGeneration: UInt64 = 0
-    private var noteLoadToken: UInt64 = 0
-    private var searchTask: Task<Void, Never>?
+    let service: NativeNotesService
+    let offlineCache: OfflineNotesCache
+    var stateGeneration: UInt64 = 0
+    var noteLoadToken: UInt64 = 0
+    var searchTask: Task<Void, Never>?
+    var sseGeneration: UInt64 = 0
+    var sseConnectCount: Int = 0
+    var sseTask: Task<Void, Never>?
+    var sseTreeRefreshTask: Task<Void, Never>?
 
     public init(
         service: NativeNotesService,
@@ -2510,6 +2620,7 @@ public final class NativeNotesBrowserStore: ObservableObject {
     // MARK: - Lifecycle & App Lock Wipes
 
     public func clearAll() {
+        stopVaultEvents()
         stateGeneration &+= 1
         noteLoadToken &+= 1
         searchTask?.cancel()
@@ -2535,6 +2646,15 @@ public final class NativeNotesBrowserStore: ObservableObject {
         statusBannerMessage = nil
         errorMessage = nil
         openNoteRequestNonce = 0
+        treeFilter = .all
+        isMutatingVault = false
+        undoToast = nil
+        trashEntries = []
+        isLoadingTrash = false
+        trashErrorMessage = nil
+        isUploadingAttachment = false
+        remoteUpdateNotice = nil
+        isLoadingRemoteCompare = false
     }
 
     public func setLocked(_ locked: Bool) {
@@ -2630,10 +2750,16 @@ public final class NativeNotesBrowserStore: ObservableObject {
         navigationBackstack = []
 
         if activeVault?.vaultID != vaultID || activeVault?.hostID != hostID {
+            stopVaultEvents()
             activeDocument = nil
             entries = []
             treeNodes = []
             aliasesByPath = [:]
+            treeFilter = .all
+            undoToast = nil
+            trashEntries = []
+            trashErrorMessage = nil
+            remoteUpdateNotice = nil
         }
 
         activeVault = NativeNoteVault(
@@ -3143,6 +3269,11 @@ public final class NativeNotesBrowserStore: ObservableObject {
             track: cached.track,
             trackTitle: cached.trackTitle
         )
+    }
+
+    /// Internal bridge so `NativeNotesLifecycleAndSSE` can reuse opt-in offline caching.
+    func persistToOptInCacheIfEnabledInternal(_ doc: NativeNoteDocument, profile: ServerProfile) {
+        persistToOptInCacheIfEnabled(doc, profile: profile)
     }
 
     /// Persists an opened Markdown note to `OfflineNotesCache` STRICTLY when

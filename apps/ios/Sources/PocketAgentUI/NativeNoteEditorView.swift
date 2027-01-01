@@ -1,8 +1,10 @@
 #if canImport(UIKit)
 import Foundation
+import PhotosUI
 import PocketAgentCore
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Syntax-Tinted Markdown UITextView (120 Hz Native Quick-Editor)
 
@@ -260,7 +262,14 @@ public struct NativeNoteEditorView: View {
     @State private var dictationInsertLocation: Int = 0
     @State private var showCloudSpeechAlert = false
     @State private var showingConflictCompareSheet = false
+    @State private var showingRemoteCompareSheet = false
     @State private var showingDiscardAlert = false
+    @State private var showingPhotoPicker = false
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var showingCameraPicker = false
+    @State private var showingFileImporter = false
+    @State private var isDropTargeted = false
+    @State private var attachmentErrorMessage: String?
 
     public init(
         editorStore: NativeNoteEditorStore,
@@ -304,7 +313,32 @@ public struct NativeNoteEditorView: View {
 
             if let conflict = editorStore.parkedConflict {
                 conflictBanner(conflict)
-            } else if let err = editorStore.errorMessage ?? speechRecognizer.errorMessage {
+            } else if let remoteNotice = matchingRemoteUpdateNotice {
+                SharedNotesRemoteUpdateBanner(
+                    notice: remoteNotice,
+                    isLoadingCompare: notesStore.isLoadingRemoteCompare,
+                    isLocked: appLock.isLocked,
+                    onReload: {
+                        Task {
+                            if let latest = await notesStore.reloadActiveNoteFromRemoteNotice(profile: profile) {
+                                editorStore.applyRemoteReload(document: latest)
+                                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                            }
+                        }
+                    },
+                    onCompare: {
+                        Task {
+                            _ = await notesStore.fetchServerContentForRemoteCompare(profile: profile)
+                            if !appLock.isLocked && matchingRemoteUpdateNotice != nil {
+                                showingRemoteCompareSheet = true
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        notesStore.dismissRemoteUpdateNotice()
+                    }
+                )
+            } else if let err = attachmentErrorMessage ?? editorStore.errorMessage ?? speechRecognizer.errorMessage {
                 statusStrip(icon: "exclamationmark.circle.fill", tint: PocketTheme.danger, text: err)
                     .accessibilityIdentifier("nativeNoteEditor.errorBanner")
             } else if let status = editorStore.statusMessage {
@@ -375,7 +409,125 @@ public struct NativeNoteEditorView: View {
             if locked {
                 speechRecognizer.handleAppLock()
                 showingConflictCompareSheet = false
+                showingRemoteCompareSheet = false
                 showingDiscardAlert = false
+                showingPhotoPicker = false
+                selectedPhotoItems = []
+                showingCameraPicker = false
+                showingFileImporter = false
+                isDropTargeted = false
+                attachmentErrorMessage = nil
+            }
+        }
+        .onDrop(of: SharedNotesAttachmentLoader.acceptedDropTypes, isTargeted: $isDropTargeted) { providers in
+            guard !appLock.isLocked, editorStore.parkedConflict == nil else { return false }
+            SharedNotesAttachmentLoader.loadDroppedProviders(providers) { items in
+                guard !appLock.isLocked else { return }
+                Task { @MainActor in
+                    await uploadPickedAttachments(items)
+                }
+            }
+            return true
+        }
+        .photosPicker(
+            isPresented: $showingPhotoPicker,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: 5,
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItems) { _, items in
+            guard !items.isEmpty, !appLock.isLocked else {
+                selectedPhotoItems = []
+                return
+            }
+            selectedPhotoItems = []
+            Task { @MainActor in
+                await importAndUploadPhotos(items)
+            }
+        }
+        .fileImporter(
+            isPresented: $showingFileImporter,
+            allowedContentTypes: [.image, .pdf, .item],
+            allowsMultipleSelection: true
+        ) { result in
+            guard !appLock.isLocked else { return }
+            switch result {
+            case .success(let urls):
+                var loaded: [SharedNotesPickedAttachment] = []
+                for url in urls.prefix(5) {
+                    do {
+                        loaded.append(try SharedNotesAttachmentLoader.readFileURLIntoRAM(url))
+                    } catch {
+                        attachmentErrorMessage = error.localizedDescription
+                    }
+                }
+                if !loaded.isEmpty {
+                    Task { @MainActor in
+                        await uploadPickedAttachments(loaded)
+                    }
+                }
+            case .failure(let error):
+                attachmentErrorMessage = error.localizedDescription
+            }
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { showingCameraPicker && !appLock.isLocked },
+            set: { showingCameraPicker = $0 }
+        )) {
+            SharedNotesIOSCameraPicker(
+                onCaptured: { attachment in
+                    showingCameraPicker = false
+                    Task { @MainActor in
+                        await uploadPickedAttachments([attachment])
+                    }
+                },
+                onCancel: {
+                    showingCameraPicker = false
+                }
+            )
+            .ignoresSafeArea()
+        }
+        .sheet(isPresented: Binding(
+            get: { showingRemoteCompareSheet && !appLock.isLocked && matchingRemoteUpdateNotice != nil },
+            set: { showingRemoteCompareSheet = $0 }
+        )) {
+            if let notice = matchingRemoteUpdateNotice {
+                SharedNoteConflictComparisonSheet(
+                    title: "Updated Remotely",
+                    subtitle: "This note was edited remotely by \(notice.actorLabel). Reload the remote copy or explicitly overwrite it with your draft.",
+                    localDraft: editorStore.draftText,
+                    serverContent: notice.serverContent,
+                    serverLabel: "Latest Server Version (\(notice.actorLabel))",
+                    isReloading: notesStore.isLoadingRemoteCompare || editorStore.isSaving,
+                    showOverwriteAction: notice.version.count >= 8,
+                    onClose: {
+                        showingRemoteCompareSheet = false
+                    },
+                    onReloadServer: {
+                        showingRemoteCompareSheet = false
+                        Task {
+                            if let latest = await notesStore.reloadActiveNoteFromRemoteNotice(profile: profile) {
+                                editorStore.applyRemoteReload(document: latest)
+                                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                            }
+                        }
+                    },
+                    onOverwriteWithMine: {
+                        showingRemoteCompareSheet = false
+                        Task {
+                            let outcome = await editorStore.overwriteRemoteUpdateWithMine(
+                                profile: profile,
+                                serverVersion: notice.version,
+                                explicitConfirmation: true
+                            )
+                            if case .saved(let snapshot) = outcome {
+                                notesStore.dismissRemoteUpdateNotice()
+                                onSaved(snapshot)
+                                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+                            }
+                        }
+                    }
+                )
             }
         }
         .onDisappear {
@@ -506,6 +658,43 @@ public struct NativeNoteEditorView: View {
                 }
                 toolbarChip("B", id: "bold") { applyToolbar(.bold) }
                 toolbarChip("I", id: "italic") { applyToolbar(.italic) }
+
+                Menu {
+                    Button {
+                        showingPhotoPicker = true
+                    } label: {
+                        Label("Photos", systemImage: "photo.on.rectangle")
+                    }
+                    if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                        Button {
+                            showingCameraPicker = true
+                        } label: {
+                            Label("Camera", systemImage: "camera")
+                        }
+                    }
+                    Button {
+                        showingFileImporter = true
+                    } label: {
+                        Label("Files", systemImage: "folder")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if notesStore.isUploadingAttachment {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: "paperclip")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        Text("Attach")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(PocketTheme.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(PocketTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .disabled(appLock.isLocked || editorStore.parkedConflict != nil || notesStore.isUploadingAttachment)
+                .accessibilityIdentifier("nativeNoteEditor.toolbar.attach")
 
                 Button {
                     guard !appLock.isLocked else { return }
@@ -738,6 +927,64 @@ public struct NativeNoteEditorView: View {
         )
     }
 
+    private var matchingRemoteUpdateNotice: NativeRemoteNoteUpdateNotice? {
+        guard let notice = notesStore.remoteUpdateNotice,
+              editorStore.matches(vaultID: notice.vaultID, hostID: notice.hostID, path: notice.path) else {
+            return nil
+        }
+        return notice
+    }
+
+    private func importAndUploadPhotos(_ items: [PhotosPickerItem]) async {
+        var attachments: [SharedNotesPickedAttachment] = []
+        let stamp = Int(Date().timeIntervalSince1970)
+        for (idx, item) in items.enumerated() {
+            guard !appLock.isLocked else { return }
+            if let raw = try? await item.loadTransferable(type: Data.self),
+               !raw.isEmpty,
+               raw.count <= NativeNotesPathPolicy.maxAttachmentUploadBytes {
+                let isPNG = raw.prefix(4) == Data([0x89, 0x50, 0x4E, 0x47])
+                let ext = isPNG ? "png" : "jpg"
+                let mime = isPNG ? "image/png" : "image/jpeg"
+                attachments.append(SharedNotesPickedAttachment(
+                    fileName: "photo-\(stamp)-\(idx + 1).\(ext)",
+                    mimeType: mime,
+                    data: raw
+                ))
+            }
+        }
+        await uploadPickedAttachments(attachments)
+    }
+
+    private func uploadPickedAttachments(_ items: [SharedNotesPickedAttachment]) async {
+        guard !appLock.isLocked, !items.isEmpty else { return }
+        attachmentErrorMessage = nil
+        for item in items {
+            guard !appLock.isLocked else { return }
+            if let uploaded = await notesStore.uploadAttachment(
+                profile: profile,
+                fileName: item.fileName,
+                mimeType: item.mimeType,
+                data: item.data,
+                notePath: editorStore.notePath
+            ) {
+                let res = NativeMarkdownEditorFormatter.insertAttachmentEmbed(
+                    uploaded.effectiveEmbedText,
+                    in: editorStore.draftText,
+                    selectionLocationUTF16: selectionLocationUTF16,
+                    selectionLengthUTF16: selectionLengthUTF16
+                )
+                editorStore.draftText = res.text
+                selectionLocationUTF16 = res.selectionLocationUTF16
+                selectionLengthUTF16 = res.selectionLengthUTF16
+                HapticsManager.shared.trigger(.success, isLocked: appLock.isLocked)
+            } else {
+                attachmentErrorMessage = notesStore.errorMessage ?? "Could not upload attachment."
+                HapticsManager.shared.trigger(.error, isLocked: appLock.isLocked)
+            }
+        }
+    }
+
     private func statusStrip(icon: String, tint: Color, text: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
@@ -747,6 +994,7 @@ public struct NativeNoteEditorView: View {
                 .foregroundStyle(PocketTheme.text)
             Spacer()
             Button {
+                attachmentErrorMessage = nil
                 editorStore.dismissMessages()
             } label: {
                 Image(systemName: "xmark")

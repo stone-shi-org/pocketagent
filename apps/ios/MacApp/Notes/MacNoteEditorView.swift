@@ -3,6 +3,7 @@ import AppKit
 import Foundation
 import PocketAgentCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - CJK-IME-Safe Syntax-Tinted NSTextView (TextKit 1)
 
@@ -335,8 +336,11 @@ public struct MacNoteEditorView: View {
     @State private var dictationBaseText: String = ""
     @State private var dictationInsertLocation: Int = 0
     @State private var showingConflictCompareSheet = false
+    @State private var showingRemoteCompareSheet = false
     @State private var showingDiscardAlert = false
     @State private var pendingPreviewWikilink: String?
+    @State private var isDropTargeted = false
+    @State private var attachmentErrorMessage: String?
 
     public init(
         appState: MacAppState,
@@ -377,12 +381,44 @@ public struct MacNoteEditorView: View {
     }
 
     public var body: some View {
+        attachEditorSheets(
+            to: attachEditorAlerts(
+                to: attachEditorLifecycle(to: editorMainContent)
+            )
+        )
+    }
+
+    private var editorMainContent: some View {
         VStack(spacing: 0) {
             editorHeaderBar
 
             if let conflict = editorStore.parkedConflict {
                 conflictBanner(conflict)
-            } else if let err = editorStore.errorMessage ?? dictation.errorMessage {
+            } else if let remoteNotice = matchingRemoteUpdateNotice {
+                SharedNotesRemoteUpdateBanner(
+                    notice: remoteNotice,
+                    isLoadingCompare: notesStore.isLoadingRemoteCompare,
+                    isLocked: appState.isLocked,
+                    onReload: {
+                        Task { @MainActor in
+                            if let latest = await notesStore.reloadActiveNoteFromRemoteNotice(profile: profile) {
+                                editorStore.applyRemoteReload(document: latest)
+                            }
+                        }
+                    },
+                    onCompare: {
+                        Task { @MainActor in
+                            _ = await notesStore.fetchServerContentForRemoteCompare(profile: profile)
+                            if !appState.isLocked && matchingRemoteUpdateNotice != nil {
+                                showingRemoteCompareSheet = true
+                            }
+                        }
+                    },
+                    onDismiss: {
+                        notesStore.dismissRemoteUpdateNotice()
+                    }
+                )
+            } else if let err = attachmentErrorMessage ?? editorStore.errorMessage ?? dictation.errorMessage {
                 statusStrip(icon: "exclamationmark.circle.fill", tint: .red, text: err)
                     .accessibilityIdentifier("macNoteEditor.errorBanner")
             } else if let status = editorStore.statusMessage {
@@ -421,101 +457,167 @@ public struct MacNoteEditorView: View {
         }
         .background(Color(nsColor: .textBackgroundColor))
         .accessibilityIdentifier("macNoteEditor.container")
-        .onAppear {
-            selectionLocationUTF16 = (editorStore.draftText as NSString).length
-            selectionLengthUTF16 = 0
-            dictation.onTranscriptUpdate = { recognized in
-                guard !appState.isLocked else { return }
-                let ns = dictationBaseText as NSString
-                let insertLoc = max(0, min(ns.length, dictationInsertLocation))
-                let prefix = ns.substring(to: insertLoc)
-                let suffix = ns.substring(from: insertLoc)
-                let mergedPrefix = OnDeviceSpeechPolicy.mergeDictatedText(base: prefix, dictated: recognized)
-                editorStore.draftText = mergedPrefix + suffix
-                selectionLocationUTF16 = (mergedPrefix as NSString).length
+    }
+
+    private func attachEditorLifecycle<Content: View>(to content: Content) -> some View {
+        content
+            .onAppear {
+                selectionLocationUTF16 = (editorStore.draftText as NSString).length
                 selectionLengthUTF16 = 0
-            }
-        }
-        .onChange(of: appState.isLocked) { _, locked in
-            if locked { clearTransientEditorUI() }
-        }
-        .onChange(of: appState.memoryWipeSequence) { _, _ in
-            clearTransientEditorUI()
-        }
-        .onChange(of: appState.authLogoutSequence) { _, _ in
-            clearTransientEditorUI()
-        }
-        .onDisappear {
-            dictation.cancel()
-            dictationBaseText = ""
-        }
-        .alert(
-            "On-Device Dictation Unavailable",
-            isPresented: Binding(
-                get: { dictation.cloudDisclosureMessage != nil && !appState.isLocked },
-                set: { if !$0 { dictation.cloudDisclosureMessage = nil } }
-            )
-        ) {
-            Button("Use Cloud Dictation") {
-                dictation.cloudDisclosureMessage = nil
-                Task { @MainActor in
-                    await dictation.start(allowCloudFallback: true)
+                dictation.onTranscriptUpdate = { recognized in
+                    guard !appState.isLocked else { return }
+                    let ns = dictationBaseText as NSString
+                    let insertLoc = max(0, min(ns.length, dictationInsertLocation))
+                    let prefix = ns.substring(to: insertLoc)
+                    let suffix = ns.substring(from: insertLoc)
+                    let mergedPrefix = OnDeviceSpeechPolicy.mergeDictatedText(base: prefix, dictated: recognized)
+                    editorStore.draftText = mergedPrefix + suffix
+                    selectionLocationUTF16 = (mergedPrefix as NSString).length
+                    selectionLengthUTF16 = 0
                 }
             }
-            Button("Cancel", role: .cancel) {
-                dictation.cloudDisclosureMessage = nil
+            .onChange(of: appState.isLocked) { _, locked in
+                if locked { clearTransientEditorUI() }
             }
-        } message: {
-            Text(dictation.cloudDisclosureMessage ?? "On-device speech recognition is unavailable.")
-        }
-        .alert("Discard Unsaved Edits?", isPresented: Binding(
-            get: { showingDiscardAlert && !appState.isLocked },
-            set: { if !$0 { showingDiscardAlert = false } }
-        )) {
-            Button("Discard & Return to Read", role: .destructive) {
-                showingDiscardAlert = false
-                editorStore.exitEditMode()
-                onExitEditMode()
+            .onChange(of: appState.memoryWipeSequence) { _, _ in
+                clearTransientEditorUI()
             }
-            Button("Keep Editing", role: .cancel) {
-                showingDiscardAlert = false
+            .onChange(of: appState.authLogoutSequence) { _, _ in
+                clearTransientEditorUI()
             }
-        } message: {
-            Text("You have unsaved changes in this note. Save first or discard them?")
-        }
-        .alert("Discard Unsaved Edits?", isPresented: Binding(
-            get: { pendingPreviewWikilink != nil && !appState.isLocked },
-            set: { if !$0 { pendingPreviewWikilink = nil } }
-        )) {
-            Button("Discard & Follow Link", role: .destructive) {
-                if let target = pendingPreviewWikilink {
-                    pendingPreviewWikilink = nil
+            .onDisappear {
+                dictation.cancel()
+                dictationBaseText = ""
+            }
+            .onDrop(of: SharedNotesAttachmentLoader.acceptedDropTypes, isTargeted: $isDropTargeted) { providers in
+                guard !appState.isLocked, editorStore.parkedConflict == nil else { return false }
+                SharedNotesAttachmentLoader.loadDroppedProviders(providers) { items in
+                    guard !appState.isLocked else { return }
+                    Task { @MainActor in
+                        await uploadPickedAttachments(items)
+                    }
+                }
+                return true
+            }
+    }
+
+    private func attachEditorAlerts<Content: View>(to content: Content) -> some View {
+        content
+            .alert(
+                "On-Device Dictation Unavailable",
+                isPresented: Binding(
+                    get: { dictation.cloudDisclosureMessage != nil && !appState.isLocked },
+                    set: { if !$0 { dictation.cloudDisclosureMessage = nil } }
+                )
+            ) {
+                Button("Use Cloud Dictation") {
+                    dictation.cloudDisclosureMessage = nil
+                    Task { @MainActor in
+                        await dictation.start(allowCloudFallback: true)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    dictation.cloudDisclosureMessage = nil
+                }
+            } message: {
+                Text(dictation.cloudDisclosureMessage ?? "On-device speech recognition is unavailable.")
+            }
+            .alert("Discard Unsaved Edits?", isPresented: Binding(
+                get: { showingDiscardAlert && !appState.isLocked },
+                set: { if !$0 { showingDiscardAlert = false } }
+            )) {
+                Button("Discard & Return to Read", role: .destructive) {
+                    showingDiscardAlert = false
                     editorStore.exitEditMode()
-                    onOpenWikilinkFromPreview?(target)
+                    onExitEditMode()
+                }
+                Button("Keep Editing", role: .cancel) {
+                    showingDiscardAlert = false
+                }
+            } message: {
+                Text("You have unsaved changes in this note. Save first or discard them?")
+            }
+            .alert("Discard Unsaved Edits?", isPresented: Binding(
+                get: { pendingPreviewWikilink != nil && !appState.isLocked },
+                set: { if !$0 { pendingPreviewWikilink = nil } }
+            )) {
+                Button("Discard & Follow Link", role: .destructive) {
+                    if let target = pendingPreviewWikilink {
+                        pendingPreviewWikilink = nil
+                        editorStore.exitEditMode()
+                        onOpenWikilinkFromPreview?(target)
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    pendingPreviewWikilink = nil
+                }
+            } message: {
+                Text("Following this wikilink will leave the current note and discard your unsaved edits.")
+            }
+    }
+
+    private func attachEditorSheets<Content: View>(to content: Content) -> some View {
+        content
+            .sheet(isPresented: Binding(
+                get: { showingRemoteCompareSheet && !appState.isLocked && matchingRemoteUpdateNotice != nil },
+                set: { showingRemoteCompareSheet = $0 }
+            )) {
+                if let notice = matchingRemoteUpdateNotice {
+                    SharedNoteConflictComparisonSheet(
+                        title: "Updated Remotely",
+                        subtitle: "This note was edited remotely by \(notice.actorLabel). Reload the remote copy or explicitly overwrite it with your draft.",
+                        localDraft: editorStore.draftText,
+                        serverContent: notice.serverContent,
+                        serverLabel: "Latest Server Version (\(notice.actorLabel))",
+                        isReloading: notesStore.isLoadingRemoteCompare || editorStore.isSaving,
+                        showOverwriteAction: notice.version.count >= 8,
+                        onClose: {
+                            showingRemoteCompareSheet = false
+                        },
+                        onReloadServer: {
+                            showingRemoteCompareSheet = false
+                            Task { @MainActor in
+                                if let latest = await notesStore.reloadActiveNoteFromRemoteNotice(profile: profile) {
+                                    editorStore.applyRemoteReload(document: latest)
+                                }
+                            }
+                        },
+                        onOverwriteWithMine: {
+                            showingRemoteCompareSheet = false
+                            Task { @MainActor in
+                                let outcome = await editorStore.overwriteRemoteUpdateWithMine(
+                                    profile: profile,
+                                    serverVersion: notice.version,
+                                    explicitConfirmation: true
+                                )
+                                if case .saved(let snapshot) = outcome {
+                                    notesStore.dismissRemoteUpdateNotice()
+                                    onSaved(snapshot)
+                                }
+                            }
+                        }
+                    )
                 }
             }
-            Button("Cancel", role: .cancel) {
-                pendingPreviewWikilink = nil
+            .sheet(isPresented: Binding(
+                get: { showingConflictCompareSheet && !appState.isLocked && editorStore.parkedConflict != nil },
+                set: { showingConflictCompareSheet = $0 }
+            )) {
+                if let conflict = editorStore.parkedConflict {
+                    conflictComparisonSheet(conflict)
+                }
             }
-        } message: {
-            Text("Following this wikilink will leave the current note and discard your unsaved edits.")
-        }
-        .sheet(isPresented: Binding(
-            get: { showingConflictCompareSheet && !appState.isLocked && editorStore.parkedConflict != nil },
-            set: { showingConflictCompareSheet = $0 }
-        )) {
-            if let conflict = editorStore.parkedConflict {
-                conflictComparisonSheet(conflict)
-            }
-        }
     }
 
     private func clearTransientEditorUI() {
         dictation.cancel()
         dictationBaseText = ""
         showingConflictCompareSheet = false
+        showingRemoteCompareSheet = false
         showingDiscardAlert = false
         pendingPreviewWikilink = nil
+        isDropTargeted = false
+        attachmentErrorMessage = nil
     }
 
     // MARK: - Workspace (Editor Only vs Split Live Preview)
@@ -707,6 +809,28 @@ public struct MacNoteEditorView: View {
                 }
 
                 Divider().frame(height: 16).padding(.horizontal, 2)
+
+                Button {
+                    guard !appState.isLocked else { return }
+                    let picked = SharedNotesMacAttachmentPanel.pickFilesIntoRAM(isLocked: appState.isLocked)
+                    if !picked.isEmpty {
+                        Task { @MainActor in
+                            await uploadPickedAttachments(picked)
+                        }
+                    }
+                } label: {
+                    if notesStore.isUploadingAttachment {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Label("Attach", systemImage: "paperclip")
+                            .font(.caption.weight(.medium))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(appState.isLocked || editorStore.parkedConflict != nil || notesStore.isUploadingAttachment)
+                .help("Upload image or file into vault and insert ![[filename]]")
+                .accessibilityIdentifier("macNoteEditor.toolbar.attach")
 
                 Button {
                     guard !appState.isLocked else { return }
@@ -909,6 +1033,41 @@ public struct MacNoteEditorView: View {
         )
     }
 
+    private var matchingRemoteUpdateNotice: NativeRemoteNoteUpdateNotice? {
+        guard let notice = notesStore.remoteUpdateNotice,
+              editorStore.matches(vaultID: notice.vaultID, hostID: notice.hostID, path: notice.path) else {
+            return nil
+        }
+        return notice
+    }
+
+    private func uploadPickedAttachments(_ items: [SharedNotesPickedAttachment]) async {
+        guard !appState.isLocked, !items.isEmpty else { return }
+        attachmentErrorMessage = nil
+        for item in items {
+            guard !appState.isLocked else { return }
+            if let uploaded = await notesStore.uploadAttachment(
+                profile: profile,
+                fileName: item.fileName,
+                mimeType: item.mimeType,
+                data: item.data,
+                notePath: editorStore.notePath
+            ) {
+                let res = NativeMarkdownEditorFormatter.insertAttachmentEmbed(
+                    uploaded.effectiveEmbedText,
+                    in: editorStore.draftText,
+                    selectionLocationUTF16: selectionLocationUTF16,
+                    selectionLengthUTF16: selectionLengthUTF16
+                )
+                editorStore.draftText = res.text
+                selectionLocationUTF16 = res.selectionLocationUTF16
+                selectionLengthUTF16 = res.selectionLengthUTF16
+            } else {
+                attachmentErrorMessage = notesStore.errorMessage ?? "Could not upload attachment."
+            }
+        }
+    }
+
     private func statusStrip(icon: String, tint: Color, text: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: icon)
@@ -918,6 +1077,7 @@ public struct MacNoteEditorView: View {
                 .lineLimit(2)
             Spacer()
             Button {
+                attachmentErrorMessage = nil
                 editorStore.dismissMessages()
                 dictation.errorMessage = nil
             } label: {

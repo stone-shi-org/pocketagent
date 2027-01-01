@@ -451,6 +451,33 @@ public enum NativeMarkdownEditorFormatter {
 
         return Array(scored.prefix(max(1, limit)).map(\.suggestion))
     }
+
+    /// Inserts an uploaded vault attachment embed (e.g. `![[image.png]]`) cleanly at the
+    /// current UTF-16 selection range in Quick Editor (`PA-456`).
+    public static func insertAttachmentEmbed(
+        _ embedText: String,
+        in text: String,
+        selectionLocationUTF16: Int,
+        selectionLengthUTF16: Int
+    ) -> NativeMarkdownEditResult {
+        let trimmed = embedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ns = text as NSString
+        let total = ns.length
+        let loc = max(0, min(total, selectionLocationUTF16))
+        let len = max(0, min(total - loc, selectionLengthUTF16))
+        guard !trimmed.isEmpty else {
+            return NativeMarkdownEditResult(text: text, selectionLocationUTF16: loc + len, selectionLengthUTF16: 0)
+        }
+        let needsLeadingNewline = loc > 0 && ns.character(at: loc - 1) != 0x0A
+        let needsTrailingNewline = (loc + len) < total && ns.character(at: loc + len) != 0x0A
+        let replacement = "\(needsLeadingNewline ? "\n" : "")\(trimmed)\(needsTrailingNewline ? "\n" : "")"
+        let updated = ns.replacingCharacters(in: NSRange(location: loc, length: len), with: replacement)
+        return NativeMarkdownEditResult(
+            text: updated,
+            selectionLocationUTF16: loc + (replacement as NSString).length,
+            selectionLengthUTF16: 0
+        )
+    }
 }
 
 // MARK: - Authenticated Save-Note Request Builder (PUT /api/notes/vaults/:id/note)
@@ -834,6 +861,95 @@ public final class NativeNoteEditorStore: ObservableObject {
     public func dismissMessages() {
         statusMessage = nil
         errorMessage = nil
+    }
+
+    /// Silently syncs a clean (undirtied, no parked conflict) quick-editor session with a
+    /// freshly reloaded remote SSE update (`PA-456`). Never touches dirty drafts.
+    public func syncCleanExternalUpdate(document: NativeNoteDocument) {
+        guard !isLocked,
+              isAuthenticated,
+              matches(document: document),
+              !isDirty,
+              parkedConflict == nil,
+              !isSaving else {
+            return
+        }
+        baseVersion = document.version
+        originalContent = document.content
+        draftText = document.content
+    }
+
+    /// Explicitly reloads the remote server copy after the user chooses **Reload** on
+    /// SSE's non-destructive "Updated remotely — Reload / Compare" banner (`PA-456`).
+    public func applyRemoteReload(document: NativeNoteDocument) {
+        guard !isLocked, isAuthenticated, matches(document: document) else { return }
+        baseVersion = document.version
+        originalContent = document.content
+        draftText = document.content
+        parkedConflict = nil
+        errorMessage = nil
+        statusMessage = "Reloaded latest version from server."
+    }
+
+    /// Explicitly confirms overwriting a remote SSE update with the user's local draft,
+    /// using the freshly fetched `serverVersion` as `baseVersion` (`PA-456`).
+    @discardableResult
+    public func overwriteRemoteUpdateWithMine(
+        profile: ServerProfile?,
+        serverVersion: String,
+        explicitConfirmation: Bool
+    ) async -> NativeNoteSaveOutcome {
+        guard explicitConfirmation else {
+            return .failed("Explicit confirmation is required before overwriting a remote update.")
+        }
+        guard AppLockPolicy.allowsNoteEditorMutation(isLocked: isLocked),
+              isAuthenticated else {
+            clearAll()
+            return .failed("Unlock PocketAgent before saving edits.")
+        }
+        guard let profile,
+              let vaultID,
+              let notePath else {
+            return .failed("No note is open for editing.")
+        }
+        let trimmedVersion = serverVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedVersion.count >= 8 else {
+            return .failed("Missing latest server version.")
+        }
+        guard !isSaving else {
+            return .failed("Save already in progress.")
+        }
+        return await performSave(
+            profile: profile,
+            vaultID: vaultID,
+            path: notePath,
+            content: draftText,
+            expectedVersion: trimmedVersion
+        )
+    }
+
+    /// Remaps the open editor's `notePath` when the open file or its ancestor folder is
+    /// renamed or moved (`PA-456`).
+    public func remapOpenPathAfterRename(
+        fromPath: String,
+        toPath: String,
+        vaultID: String,
+        hostID: String?
+    ) {
+        guard !isLocked,
+              isEditing,
+              self.vaultID == vaultID,
+              self.hostID == hostID,
+              let currentPath = self.notePath,
+              let remapped = NativeNotesTreePathHelper.remapPathOnRename(
+                  currentPath,
+                  fromPath: fromPath,
+                  toPath: toPath
+              ),
+              remapped != currentPath else {
+            return
+        }
+        self.notePath = remapped
     }
 
     // MARK: - Enter Edit Mode
