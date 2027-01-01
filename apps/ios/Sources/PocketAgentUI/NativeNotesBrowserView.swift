@@ -1136,7 +1136,7 @@ public struct NativeNotesBrowserView: View {
             await notesStore.openNote(
                 profile: profile,
                 path: path,
-                pushHistory: false,
+                pushHistory: true,
                 isOnline: networkObserver.isOnline
             )
         }

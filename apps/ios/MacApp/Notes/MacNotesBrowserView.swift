@@ -1202,7 +1202,7 @@ public struct MacNotesBrowserView: View {
             await notesStore.openNote(
                 profile: profile,
                 path: path,
-                pushHistory: false,
+                pushHistory: true,
                 isOnline: isOnline
             )
             if appState.offlineNotesCache.isEnabled && !appState.isLocked {
