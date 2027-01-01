@@ -120,7 +120,7 @@ import com.shifamily.pocketagent.core.OpsCiBuildState
 import com.shifamily.pocketagent.core.ServerProfile
 import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
-import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.launch
 
@@ -443,7 +443,7 @@ fun AttentionInboxScreen(
         modifier = modifier
             .fillMaxSize()
             .testTag("inbox.sheet"),
-        color = PocketColors.Elevated,
+        color = LocalPocketColors.current.Elevated,
     ) {
         Column(
             modifier = Modifier
@@ -455,7 +455,7 @@ fun AttentionInboxScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(PocketColors.Background)
+                    .background(LocalPocketColors.current.Background)
                     .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -482,13 +482,13 @@ fun AttentionInboxScreen(
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
                             strokeWidth = 2.dp,
-                            color = PocketColors.Accent,
+                            color = LocalPocketColors.current.Accent,
                         )
                     } else {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = "Refresh",
-                            tint = PocketColors.Text,
+                            tint = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -501,7 +501,7 @@ fun AttentionInboxScreen(
                         text = "Attention Inbox",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -509,7 +509,7 @@ fun AttentionInboxScreen(
                         Text(
                             text = profile.name,
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -532,7 +532,7 @@ fun AttentionInboxScreen(
                         Icon(
                             imageVector = Icons.Rounded.Inbox,
                             contentDescription = "Import Triage",
-                            tint = PocketColors.Text,
+                            tint = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -553,7 +553,7 @@ fun AttentionInboxScreen(
                         Icon(
                             imageVector = Icons.Rounded.VpnKey,
                             contentDescription = "Approve Device",
-                            tint = PocketColors.Text,
+                            tint = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -574,7 +574,7 @@ fun AttentionInboxScreen(
                         Icon(
                             imageVector = Icons.Rounded.Schedule,
                             contentDescription = "Ops Console",
-                            tint = PocketColors.Text,
+                            tint = LocalPocketColors.current.Text,
                         )
                     }
                 }
@@ -588,11 +588,11 @@ fun AttentionInboxScreen(
                     Text(
                         text = "Done",
                         fontWeight = FontWeight.SemiBold,
-                        color = PocketColors.Accent,
+                        color = LocalPocketColors.current.Accent,
                     )
                 }
             }
-            HorizontalDivider(color = PocketColors.Border)
+            HorizontalDivider(color = LocalPocketColors.current.Border)
 
             if (isLocked || uiState.isLocked) {
                 Box(
@@ -608,13 +608,13 @@ fun AttentionInboxScreen(
                         Icon(
                             imageVector = Icons.Rounded.Lock,
                             contentDescription = null,
-                            tint = PocketColors.TextDim,
+                            tint = LocalPocketColors.current.TextDim,
                             modifier = Modifier.size(34.dp),
                         )
                         Text(
                             text = "Unlock PocketAgent to view your Attention Inbox.",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             textAlign = TextAlign.Center,
                         )
                     }
@@ -651,16 +651,16 @@ fun AttentionInboxScreen(
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
                                         color = if (feedbackIsError) {
-                                            PocketColors.Danger.copy(alpha = 0.09f)
+                                            LocalPocketColors.current.Danger.copy(alpha = 0.09f)
                                         } else {
-                                            PocketColors.Ok.copy(alpha = 0.10f)
+                                            LocalPocketColors.current.Ok.copy(alpha = 0.10f)
                                         },
                                         border = BorderStroke(
                                             1.dp,
                                             if (feedbackIsError) {
-                                                PocketColors.Danger.copy(alpha = 0.30f)
+                                                LocalPocketColors.current.Danger.copy(alpha = 0.30f)
                                             } else {
-                                                PocketColors.Ok.copy(alpha = 0.30f)
+                                                LocalPocketColors.current.Ok.copy(alpha = 0.30f)
                                             },
                                         ),
                                         modifier = Modifier
@@ -679,13 +679,13 @@ fun AttentionInboxScreen(
                                                     Icons.Rounded.CheckCircle
                                                 },
                                                 contentDescription = null,
-                                                tint = if (feedbackIsError) PocketColors.Danger else PocketColors.Ok,
+                                                tint = if (feedbackIsError) LocalPocketColors.current.Danger else LocalPocketColors.current.Ok,
                                                 modifier = Modifier.size(18.dp),
                                             )
                                             Text(
                                                 text = msg,
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = PocketColors.Text,
+                                                color = LocalPocketColors.current.Text,
                                                 modifier = Modifier.weight(1f),
                                             )
                                             IconButton(
@@ -695,7 +695,7 @@ fun AttentionInboxScreen(
                                                 Icon(
                                                     imageVector = Icons.Rounded.Close,
                                                     contentDescription = "Dismiss banner",
-                                                    tint = PocketColors.TextDim,
+                                                    tint = LocalPocketColors.current.TextDim,
                                                     modifier = Modifier.size(16.dp),
                                                 )
                                             }
@@ -708,8 +708,8 @@ fun AttentionInboxScreen(
                                 item(key = "banner.error") {
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
-                                        color = PocketColors.Danger.copy(alpha = 0.08f),
-                                        border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.32f)),
+                                        color = LocalPocketColors.current.Danger.copy(alpha = 0.08f),
+                                        border = BorderStroke(1.dp, LocalPocketColors.current.Danger.copy(alpha = 0.32f)),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag("inbox.errorBanner"),
@@ -722,13 +722,13 @@ fun AttentionInboxScreen(
                                             Icon(
                                                 imageVector = Icons.Rounded.ErrorOutline,
                                                 contentDescription = null,
-                                                tint = PocketColors.Danger,
+                                                tint = LocalPocketColors.current.Danger,
                                                 modifier = Modifier.size(18.dp),
                                             )
                                             Text(
                                                 text = err,
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = PocketColors.Danger,
+                                                color = LocalPocketColors.current.Danger,
                                             )
                                         }
                                     }
@@ -739,8 +739,8 @@ fun AttentionInboxScreen(
                                 item(key = "state.loading") {
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
-                                        color = PocketColors.Background,
-                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        color = LocalPocketColors.current.Background,
+                                        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Row(
@@ -751,12 +751,12 @@ fun AttentionInboxScreen(
                                             CircularProgressIndicator(
                                                 modifier = Modifier.size(20.dp),
                                                 strokeWidth = 2.dp,
-                                                color = PocketColors.Accent,
+                                                color = LocalPocketColors.current.Accent,
                                             )
                                             Text(
                                                 text = "Loading approvals, CI builds, and digest…",
                                                 style = MaterialTheme.typography.bodyMedium,
-                                                color = PocketColors.TextDim,
+                                                color = LocalPocketColors.current.TextDim,
                                             )
                                         }
                                     }
@@ -766,8 +766,8 @@ fun AttentionInboxScreen(
                                     val hasWarnings = uiState.partialWarnings.isNotEmpty()
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
-                                        color = PocketColors.Background,
-                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        color = LocalPocketColors.current.Background,
+                                        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag(if (hasWarnings) "inbox.offlineState" else "inbox.emptyState"),
@@ -782,14 +782,14 @@ fun AttentionInboxScreen(
                                             Icon(
                                                 imageVector = if (hasWarnings) Icons.Rounded.WifiOff else Icons.Rounded.Verified,
                                                 contentDescription = null,
-                                                tint = if (hasWarnings) PocketColors.Warn else PocketColors.Ok,
+                                                tint = if (hasWarnings) LocalPocketColors.current.Warn else LocalPocketColors.current.Ok,
                                                 modifier = Modifier.size(36.dp),
                                             )
                                             Text(
                                                 text = if (hasWarnings) "Could not refresh inbox" else "All clear",
                                                 style = MaterialTheme.typography.titleMedium,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = PocketColors.Text,
+                                                color = LocalPocketColors.current.Text,
                                             )
                                             Text(
                                                 text = if (hasWarnings) {
@@ -798,7 +798,7 @@ fun AttentionInboxScreen(
                                                     "No blocking approvals, failed CI builds, due reviews, or unchecked digest items right now. Pull down to refresh."
                                                 },
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = PocketColors.TextDim,
+                                                color = LocalPocketColors.current.TextDim,
                                                 textAlign = TextAlign.Center,
                                             )
                                         }
@@ -812,7 +812,7 @@ fun AttentionInboxScreen(
                                     InboxSectionHeader(
                                         title = "Browser Help Needed",
                                         icon = Icons.Rounded.Public,
-                                        accent = PocketColors.Warn,
+                                        accent = LocalPocketColors.current.Warn,
                                         badgeText = "${uiState.browserHelps.size}",
                                         testTag = "inbox.browserHelpsSection",
                                     )
@@ -858,7 +858,7 @@ fun AttentionInboxScreen(
                                     InboxSectionHeader(
                                         title = "Pending Tool Approvals",
                                         icon = Icons.Rounded.FrontHand,
-                                        accent = PocketColors.Danger,
+                                        accent = LocalPocketColors.current.Danger,
                                         badgeText = "${uiState.approvals.size}",
                                         testTag = "inbox.approvalsSection",
                                     )
@@ -910,7 +910,7 @@ fun AttentionInboxScreen(
                                     Text(
                                         text = "Swipe right to Allow or left to Deny, or tap a row to inspect the full session. Approvals never auto-approve or time out.",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                         modifier = Modifier.padding(horizontal = 4.dp),
                                     )
                                 }
@@ -922,7 +922,7 @@ fun AttentionInboxScreen(
                                     InboxSectionHeader(
                                         title = "Failed CI Builds",
                                         icon = Icons.Rounded.Cancel,
-                                        accent = PocketColors.Warn,
+                                        accent = LocalPocketColors.current.Warn,
                                         badgeText = "${uiState.ciFailures.size}",
                                         testTag = "inbox.ciSection",
                                         trailingAction = {
@@ -938,14 +938,14 @@ fun AttentionInboxScreen(
                                                     CircularProgressIndicator(
                                                         modifier = Modifier.size(12.dp),
                                                         strokeWidth = 2.dp,
-                                                        color = PocketColors.Accent,
+                                                        color = LocalPocketColors.current.Accent,
                                                     )
                                                 } else {
                                                     Text(
                                                         text = "Clear all",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         fontWeight = FontWeight.SemiBold,
-                                                        color = PocketColors.Accent,
+                                                        color = LocalPocketColors.current.Accent,
                                                     )
                                                 }
                                             }
@@ -1002,7 +1002,7 @@ fun AttentionInboxScreen(
                                     InboxSectionHeader(
                                         title = "Due Learning Reviews",
                                         icon = Icons.AutoMirrored.Rounded.MenuBook,
-                                        accent = PocketColors.Accent,
+                                        accent = LocalPocketColors.current.Accent,
                                         badgeText = "${uiState.dueReviews.size}",
                                         testTag = "inbox.reviewsSection",
                                     )
@@ -1010,8 +1010,8 @@ fun AttentionInboxScreen(
                                 item(key = "section.reviews.card") {
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
-                                        color = PocketColors.Background,
-                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        color = LocalPocketColors.current.Background,
+                                        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Column {
@@ -1039,7 +1039,7 @@ fun AttentionInboxScreen(
                                                     Box(
                                                         modifier = Modifier
                                                             .size(30.dp)
-                                                            .background(PocketColors.Accent, RoundedCornerShape(8.dp)),
+                                                            .background(LocalPocketColors.current.Accent, RoundedCornerShape(8.dp)),
                                                         contentAlignment = Alignment.Center,
                                                     ) {
                                                         Icon(
@@ -1055,12 +1055,12 @@ fun AttentionInboxScreen(
                                                             text = "Study $count Due Flashcard${if (count == 1) "" else "s"}",
                                                             style = MaterialTheme.typography.bodyMedium,
                                                             fontWeight = FontWeight.SemiBold,
-                                                            color = PocketColors.Accent,
+                                                            color = LocalPocketColors.current.Accent,
                                                         )
                                                         Text(
                                                             text = "120 Hz swipeable recall deck · ${firstReview.vaultName}",
                                                             style = MaterialTheme.typography.labelSmall,
-                                                            color = PocketColors.TextDim,
+                                                            color = LocalPocketColors.current.TextDim,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis,
                                                         )
@@ -1068,16 +1068,16 @@ fun AttentionInboxScreen(
                                                     Icon(
                                                         imageVector = Icons.Rounded.PlayArrow,
                                                         contentDescription = "Start study",
-                                                        tint = PocketColors.Accent,
+                                                        tint = LocalPocketColors.current.Accent,
                                                         modifier = Modifier.size(20.dp),
                                                     )
                                                 }
-                                                HorizontalDivider(color = PocketColors.Border)
+                                                HorizontalDivider(color = LocalPocketColors.current.Border)
                                             }
                                             uiState.dueReviews.forEachIndexed { idx, review ->
                                                 if (idx > 0) {
                                                     HorizontalDivider(
-                                                        color = PocketColors.Border,
+                                                        color = LocalPocketColors.current.Border,
                                                         modifier = Modifier.padding(start = 52.dp),
                                                     )
                                                 }
@@ -1125,7 +1125,7 @@ fun AttentionInboxScreen(
                                     InboxSectionHeader(
                                         title = "Daily Digest Triage",
                                         icon = Icons.Rounded.Checklist,
-                                        accent = PocketColors.Text,
+                                        accent = LocalPocketColors.current.Text,
                                         badgeText = "${digest.checkedCount}/${digest.items.size}",
                                         testTag = "inbox.digestSection",
                                     )
@@ -1133,15 +1133,15 @@ fun AttentionInboxScreen(
                                 item(key = "section.digest.card") {
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
-                                        color = PocketColors.Background,
-                                        border = BorderStroke(1.dp, PocketColors.Border),
+                                        color = LocalPocketColors.current.Background,
+                                        border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                         modifier = Modifier.fillMaxWidth(),
                                     ) {
                                         Column {
                                             digest.items.forEachIndexed { idx, checkboxItem ->
                                                 if (idx > 0) {
                                                     HorizontalDivider(
-                                                        color = PocketColors.Border,
+                                                        color = LocalPocketColors.current.Border,
                                                         modifier = Modifier.padding(start = 46.dp),
                                                     )
                                                 }
@@ -1152,7 +1152,7 @@ fun AttentionInboxScreen(
                                                     onClick = { handleToggleDigestItem(checkboxItem, digest) },
                                                 )
                                             }
-                                            HorizontalDivider(color = PocketColors.Border)
+                                            HorizontalDivider(color = LocalPocketColors.current.Border)
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -1176,14 +1176,14 @@ fun AttentionInboxScreen(
                                                     Icon(
                                                         imageVector = Icons.Rounded.Description,
                                                         contentDescription = null,
-                                                        tint = PocketColors.Accent,
+                                                        tint = LocalPocketColors.current.Accent,
                                                         modifier = Modifier.size(18.dp),
                                                     )
                                                     Text(
                                                         text = "Open ${digest.path}",
                                                         style = MaterialTheme.typography.bodySmall,
                                                         fontWeight = FontWeight.Medium,
-                                                        color = PocketColors.Accent,
+                                                        color = LocalPocketColors.current.Accent,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
@@ -1191,7 +1191,7 @@ fun AttentionInboxScreen(
                                                 Icon(
                                                     imageVector = Icons.Rounded.NorthEast,
                                                     contentDescription = null,
-                                                    tint = PocketColors.Accent,
+                                                    tint = LocalPocketColors.current.Accent,
                                                     modifier = Modifier.size(16.dp),
                                                 )
                                             }
@@ -1202,7 +1202,7 @@ fun AttentionInboxScreen(
                                     Text(
                                         text = "Tap items from ${digest.path} to check them off natively. Changes save directly to your vault note.",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                         modifier = Modifier.padding(horizontal = 4.dp),
                                     )
                                 }
@@ -1213,8 +1213,8 @@ fun AttentionInboxScreen(
                                 item(key = "section.warnings") {
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
-                                        color = PocketColors.Background,
-                                        border = BorderStroke(1.dp, PocketColors.Warn.copy(alpha = 0.35f)),
+                                        color = LocalPocketColors.current.Background,
+                                        border = BorderStroke(1.dp, LocalPocketColors.current.Warn.copy(alpha = 0.35f)),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .testTag("inbox.partialWarningsSection"),
@@ -1227,7 +1227,7 @@ fun AttentionInboxScreen(
                                                 text = "PARTIAL LOAD WARNINGS",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = PocketColors.Warn,
+                                                color = LocalPocketColors.current.Warn,
                                             )
                                             for (warning in uiState.partialWarnings) {
                                                 Row(
@@ -1237,13 +1237,13 @@ fun AttentionInboxScreen(
                                                     Icon(
                                                         imageVector = Icons.Rounded.WarningAmber,
                                                         contentDescription = null,
-                                                        tint = PocketColors.Warn,
+                                                        tint = LocalPocketColors.current.Warn,
                                                         modifier = Modifier.size(14.dp),
                                                     )
                                                     Text(
                                                         text = warning,
                                                         style = MaterialTheme.typography.labelSmall,
-                                                        color = PocketColors.Text,
+                                                        color = LocalPocketColors.current.Text,
                                                     )
                                                 }
                                             }
@@ -1364,9 +1364,9 @@ private fun ApprovalTriageCard(
         backgroundContent = {
             val dir = dismissState.dismissDirection
             val bgColor = when (dir) {
-                SwipeToDismissBoxValue.StartToEnd -> PocketColors.Ok
-                SwipeToDismissBoxValue.EndToStart -> PocketColors.Danger
-                SwipeToDismissBoxValue.Settled -> PocketColors.Elevated
+                SwipeToDismissBoxValue.StartToEnd -> LocalPocketColors.current.Ok
+                SwipeToDismissBoxValue.EndToStart -> LocalPocketColors.current.Danger
+                SwipeToDismissBoxValue.Settled -> LocalPocketColors.current.Elevated
             }
             val alignment = when (dir) {
                 SwipeToDismissBoxValue.StartToEnd -> Alignment.CenterStart
@@ -1424,8 +1424,8 @@ private fun ApprovalTriageCard(
         content = {
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable(enabled = !isBusy && !isLocked, onClick = onOpenSession)
@@ -1442,7 +1442,7 @@ private fun ApprovalTriageCard(
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
-                                .background(PocketColors.Danger.copy(alpha = 0.12f), CircleShape),
+                                .background(LocalPocketColors.current.Danger.copy(alpha = 0.12f), CircleShape),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -1452,7 +1452,7 @@ private fun ApprovalTriageCard(
                                     Icons.Rounded.AutoAwesome
                                 },
                                 contentDescription = null,
-                                tint = PocketColors.Danger,
+                                tint = LocalPocketColors.current.Danger,
                                 modifier = Modifier.size(18.dp),
                             )
                         }
@@ -1469,7 +1469,7 @@ private fun ApprovalTriageCard(
                                     text = item.title,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
@@ -1485,9 +1485,9 @@ private fun ApprovalTriageCard(
                                         Text(
                                             text = host,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = PocketColors.TextDim,
+                                            color = LocalPocketColors.current.TextDim,
                                             modifier = Modifier
-                                                .background(PocketColors.Elevated, CircleShape)
+                                                .background(LocalPocketColors.current.Elevated, CircleShape)
                                                 .padding(horizontal = 6.dp, vertical = 2.dp),
                                             maxLines = 1,
                                         )
@@ -1506,7 +1506,7 @@ private fun ApprovalTriageCard(
                                         "${item.agentKind.shortLabel} · Swipe right Allow / left Deny · Tap to inspect"
                                 },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -1516,13 +1516,13 @@ private fun ApprovalTriageCard(
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
-                                color = PocketColors.Accent,
+                                color = LocalPocketColors.current.Accent,
                             )
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.ChevronRight,
                                 contentDescription = "Open session",
-                                tint = PocketColors.TextDim,
+                                tint = LocalPocketColors.current.TextDim,
                                 modifier = Modifier.size(18.dp),
                             )
                         }
@@ -1537,7 +1537,7 @@ private fun ApprovalTriageCard(
                                 onClick = onDeny,
                                 enabled = canSwipe,
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, PocketColors.Danger.copy(alpha = 0.45f)),
+                                border = BorderStroke(1.dp, LocalPocketColors.current.Danger.copy(alpha = 0.45f)),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 modifier = Modifier
                                     .weight(1f)
@@ -1547,7 +1547,7 @@ private fun ApprovalTriageCard(
                                 Icon(
                                     imageVector = Icons.Rounded.Cancel,
                                     contentDescription = null,
-                                    tint = PocketColors.Danger,
+                                    tint = LocalPocketColors.current.Danger,
                                     modifier = Modifier.size(15.dp),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
@@ -1555,7 +1555,7 @@ private fun ApprovalTriageCard(
                                     text = "Deny",
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Danger,
+                                    color = LocalPocketColors.current.Danger,
                                 )
                             }
 
@@ -1564,7 +1564,7 @@ private fun ApprovalTriageCard(
                                 enabled = canSwipe,
                                 shape = RoundedCornerShape(10.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = PocketColors.Ok,
+                                    containerColor = LocalPocketColors.current.Ok,
                                     contentColor = Color.White,
                                 ),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
@@ -1593,7 +1593,7 @@ private fun ApprovalTriageCard(
                                     onClick = onOpenDiff,
                                     enabled = !isBusy && !isLocked,
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, PocketColors.Border),
+                                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                     modifier = Modifier
                                         .height(36.dp)
@@ -1602,7 +1602,7 @@ private fun ApprovalTriageCard(
                                     Icon(
                                         imageVector = Icons.Rounded.Code,
                                         contentDescription = null,
-                                        tint = PocketColors.Accent,
+                                        tint = LocalPocketColors.current.Accent,
                                         modifier = Modifier.size(15.dp),
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
@@ -1610,7 +1610,7 @@ private fun ApprovalTriageCard(
                                         text = "Diff",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = PocketColors.Accent,
+                                        color = LocalPocketColors.current.Accent,
                                     )
                                 }
                             }
@@ -1624,7 +1624,7 @@ private fun ApprovalTriageCard(
                                 onClick = onOpenDiff,
                                 enabled = !isBusy && !isLocked,
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, PocketColors.Border),
+                                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 modifier = Modifier
                                     .height(34.dp)
@@ -1633,7 +1633,7 @@ private fun ApprovalTriageCard(
                                 Icon(
                                     imageVector = Icons.Rounded.Code,
                                     contentDescription = null,
-                                    tint = PocketColors.Accent,
+                                    tint = LocalPocketColors.current.Accent,
                                     modifier = Modifier.size(15.dp),
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
@@ -1641,7 +1641,7 @@ private fun ApprovalTriageCard(
                                     text = "Review Diff",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Accent,
+                                    color = LocalPocketColors.current.Accent,
                                 )
                             }
                         }
@@ -1691,7 +1691,7 @@ private fun CIFailureCard(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
-                        if (isEndToStart) PocketColors.TextDim else PocketColors.Elevated,
+                        if (isEndToStart) LocalPocketColors.current.TextDim else LocalPocketColors.current.Elevated,
                         RoundedCornerShape(14.dp),
                     )
                     .padding(horizontal = 20.dp),
@@ -1721,8 +1721,8 @@ private fun CIFailureCard(
         content = {
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Background,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Background,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("inbox.ciRow.${item.watchId}"),
@@ -1738,7 +1738,7 @@ private fun CIFailureCard(
                         Icon(
                             imageVector = Icons.Rounded.Cancel,
                             contentDescription = null,
-                            tint = PocketColors.Danger,
+                            tint = LocalPocketColors.current.Danger,
                             modifier = Modifier
                                 .padding(top = 2.dp)
                                 .size(18.dp),
@@ -1755,7 +1755,7 @@ private fun CIFailureCard(
                                     text = item.repoName.ifEmpty { "CI Build" },
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
@@ -1766,9 +1766,9 @@ private fun CIFailureCard(
                                         style = MaterialTheme.typography.labelSmall,
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = PocketColors.Danger,
+                                        color = LocalPocketColors.current.Danger,
                                         modifier = Modifier
-                                            .background(PocketColors.Danger.copy(alpha = 0.12f), CircleShape)
+                                            .background(LocalPocketColors.current.Danger.copy(alpha = 0.12f), CircleShape)
                                             .padding(horizontal = 6.dp, vertical = 2.dp),
                                         maxLines = 1,
                                     )
@@ -1777,9 +1777,9 @@ private fun CIFailureCard(
                                     Text(
                                         text = host,
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = PocketColors.TextDim,
+                                        color = LocalPocketColors.current.TextDim,
                                         modifier = Modifier
-                                            .background(PocketColors.Elevated, CircleShape)
+                                            .background(LocalPocketColors.current.Elevated, CircleShape)
                                             .padding(horizontal = 6.dp, vertical = 2.dp),
                                         maxLines = 1,
                                     )
@@ -1788,7 +1788,7 @@ private fun CIFailureCard(
                             Text(
                                 text = "${item.branch} · ${item.chatTitle}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -1805,13 +1805,13 @@ private fun CIFailureCard(
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(14.dp),
                                     strokeWidth = 2.dp,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             } else {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = "Dismiss",
-                                    tint = PocketColors.TextDim,
+                                    tint = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.size(16.dp),
                                 )
                             }
@@ -1830,8 +1830,8 @@ private fun CIFailureCard(
                             enabled = !isLocked,
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = PocketColors.Accent,
-                                contentColor = PocketColors.OnAccent,
+                                containerColor = LocalPocketColors.current.Accent,
+                                contentColor = LocalPocketColors.current.OnAccent,
                             ),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             modifier = Modifier
@@ -1860,12 +1860,12 @@ private fun CIFailureCard(
                             CircularProgressIndicator(
                                 modifier = Modifier.size(14.dp),
                                 strokeWidth = 2.dp,
-                                color = PocketColors.Accent,
+                                color = LocalPocketColors.current.Accent,
                             )
                             Text(
                                 text = "Sending logs…",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                     }
@@ -1875,14 +1875,14 @@ private fun CIFailureCard(
                             onClick = { onOpenRoute(sendState.targetRoute) },
                             enabled = !isLocked,
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, PocketColors.Ok.copy(alpha = 0.45f)),
+                            border = BorderStroke(1.dp, LocalPocketColors.current.Ok.copy(alpha = 0.45f)),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             modifier = Modifier.height(36.dp),
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.CheckCircle,
                                 contentDescription = null,
-                                tint = PocketColors.Ok,
+                                tint = LocalPocketColors.current.Ok,
                                 modifier = Modifier.size(14.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
@@ -1890,7 +1890,7 @@ private fun CIFailureCard(
                                 text = if (sendState.delivery == "queued") "Queued · Open" else "Sent · Open",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = PocketColors.Ok,
+                                color = LocalPocketColors.current.Ok,
                             )
                         }
                     }
@@ -1903,7 +1903,7 @@ private fun CIFailureCard(
                             Text(
                                 text = sendState.message,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.Danger,
+                                color = LocalPocketColors.current.Danger,
                             )
                             OutlinedButton(
                                 onClick = onSendFailure,
@@ -1916,7 +1916,7 @@ private fun CIFailureCard(
                                     text = "Retry Send",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                             }
                         }
@@ -1930,7 +1930,7 @@ private fun CIFailureCard(
                         onClick = onViewLogs,
                         enabled = !isLocked,
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                        border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         modifier = Modifier
                             .height(36.dp)
@@ -1940,7 +1940,7 @@ private fun CIFailureCard(
                             text = "Logs",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.Medium,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                     }
                     Spacer(modifier = Modifier.width(6.dp))
@@ -1950,7 +1950,7 @@ private fun CIFailureCard(
                     onClick = { onOpenRoute(item.chatRoute) },
                     enabled = !isLocked,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                    border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                     modifier = Modifier
                         .height(36.dp)
@@ -1960,7 +1960,7 @@ private fun CIFailureCard(
                         text = "Open session",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Medium,
-                        color = PocketColors.Text,
+                        color = LocalPocketColors.current.Text,
                     )
                 }
             }
@@ -1988,7 +1988,7 @@ private fun DueReviewRow(
     ) {
         Box(
             modifier = Modifier
-                .background(PocketColors.Accent.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
+                .background(LocalPocketColors.current.Accent.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
                 .padding(horizontal = 7.dp, vertical = 4.dp),
         ) {
             Text(
@@ -1996,7 +1996,7 @@ private fun DueReviewRow(
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
-                color = PocketColors.Accent,
+                color = LocalPocketColors.current.Accent,
             )
         }
         Column(
@@ -2007,7 +2007,7 @@ private fun DueReviewRow(
                 text = review.title,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
-                color = PocketColors.Text,
+                color = LocalPocketColors.current.Text,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -2019,21 +2019,21 @@ private fun DueReviewRow(
                     Text(
                         text = review.trackTitle,
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = "·",
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                     )
                 }
                 Text(
                     text = if (review.clampedOverdueDays > 0) "${review.clampedOverdueDays}d overdue" else "Due today",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
-                    color = if (review.clampedOverdueDays > 0) PocketColors.Warn else PocketColors.Accent,
+                    color = if (review.clampedOverdueDays > 0) LocalPocketColors.current.Warn else LocalPocketColors.current.Accent,
                 )
             }
         }
@@ -2046,7 +2046,7 @@ private fun DueReviewRow(
                 Icon(
                     imageVector = Icons.Rounded.NorthEast,
                     contentDescription = "Open note",
-                    tint = PocketColors.TextDim,
+                    tint = LocalPocketColors.current.TextDim,
                     modifier = Modifier.size(16.dp),
                 )
             }
@@ -2054,7 +2054,7 @@ private fun DueReviewRow(
             Icon(
                 imageVector = Icons.Rounded.ChevronRight,
                 contentDescription = null,
-                tint = PocketColors.TextDim,
+                tint = LocalPocketColors.current.TextDim,
                 modifier = Modifier.size(18.dp),
             )
         }
@@ -2090,13 +2090,13 @@ private fun DigestCheckboxRow(
                 CircularProgressIndicator(
                     modifier = Modifier.size(16.dp),
                     strokeWidth = 2.dp,
-                    color = PocketColors.Accent,
+                    color = LocalPocketColors.current.Accent,
                 )
             } else {
                 Icon(
                     imageVector = if (item.checked) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
                     contentDescription = null,
-                    tint = if (item.checked) PocketColors.Ok else PocketColors.TextDim,
+                    tint = if (item.checked) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                     modifier = Modifier.size(22.dp),
                 )
             }
@@ -2108,16 +2108,16 @@ private fun DigestCheckboxRow(
             Text(
                 text = item.label,
                 style = MaterialTheme.typography.bodyMedium,
-                color = if (item.checked) PocketColors.TextDim else PocketColors.Text,
+                color = if (item.checked) LocalPocketColors.current.TextDim else LocalPocketColors.current.Text,
                 textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
             )
             item.section?.takeIf { it.isNotEmpty() }?.let { section ->
                 Text(
                     text = section,
                     style = MaterialTheme.typography.labelSmall,
-                    color = PocketColors.TextDim,
+                    color = LocalPocketColors.current.TextDim,
                     modifier = Modifier
-                        .background(PocketColors.Elevated, CircleShape)
+                        .background(LocalPocketColors.current.Elevated, CircleShape)
                         .padding(horizontal = 7.dp, vertical = 2.dp),
                 )
             }

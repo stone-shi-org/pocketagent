@@ -1519,16 +1519,19 @@ private fun TabletWideEmptyHomeView(
                     Button(
                         onClick = onNewCodingSession,
                         shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = colors.Accent),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.Accent,
+                            contentColor = colors.OnAccent,
+                        ),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                         modifier = Modifier
                             .weight(1f)
                             .heightIn(min = TabletWideLayoutPolicy.MIN_TAP_TARGET_DP.dp)
                             .testTag("tabletWide.emptyHome.newSessionButton"),
                     ) {
-                        Icon(Icons.Rounded.Terminal, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Terminal, contentDescription = null, tint = colors.OnAccent, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("New Session", color = Color.White, maxLines = 1)
+                        Text("New Session", color = colors.OnAccent, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = onNewPocketAgentChat,

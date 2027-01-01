@@ -1372,6 +1372,106 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         )
     }
 
+    val loadError = shellState.loadError
+    if (!appLockState.isLocked && loadError == null && !fastPathState.shouldShowNativeSurface) {
+        LaunchSkeletonOverlay(
+            visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
+                hasActiveProfile = true,
+                isLocked = appLockState.isLocked,
+                hasLoadError = false,
+                hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
+            ),
+            isSplitLayout = layoutProfile.supportsMultiWindow,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset),
+        )
+    }
+
+    if (shellState.isLoading &&
+        shellState.hasFinishedInitialPaint &&
+        !appLockState.isLocked &&
+        !fastPathState.shouldShowNativeSurface
+    ) {
+        LinearProgressIndicator(
+            progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
+            color = PocketColors.Accent,
+            trackColor = Color.Transparent,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset)
+                .height(2.dp)
+                .align(Alignment.TopCenter),
+        )
+    }
+
+    if (loadError != null && !appLockState.isLocked && !fastPathState.shouldShowNativeSurface) {
+        val canRequestLocalNet = LocalNetworkPermission.isRequiredOnThisDevice() &&
+            !snapshots.hasLocalNetworkPermission &&
+            (loadError.kind == HealthProbeErrorKind.LocalNetworkPermission ||
+                loadError.kind == HealthProbeErrorKind.Unreachable ||
+                loadError.kind == HealthProbeErrorKind.Offline ||
+                loadError.kind == HealthProbeErrorKind.Timeout)
+        ConnectionBanner(
+            failure = loadError,
+            serverName = activeProfile.name,
+            serverUrl = if (shellState.hasLoadedOnce) {
+                shellState.currentUrl ?: activeProfile.urlString
+            } else {
+                activeProfile.urlString
+            },
+            onRetry = {
+                if (!appLockManager.isLocked) {
+                    uiState.reloadToken += 1
+                }
+            },
+            onSwitchServer = {
+                if (!appLockManager.isLocked) {
+                    uiState.showingSwitcher = true
+                }
+            },
+            onRequestLocalNetworkPermission = if (canRequestLocalNet) {
+                {
+                    if (!appLockManager.isLocked) {
+                        actions.requestLocalNetworkPermission()
+                    }
+                }
+            } else {
+                null
+            },
+            onOpenAppSettings = if (canRequestLocalNet) {
+                {
+                    if (!appLockManager.isLocked) {
+                        actions.openAppSettingsForLocalNetwork()
+                    }
+                }
+            } else {
+                null
+            },
+            onQuickCapture = {
+                if (!appLockManager.isLocked) {
+                    uiState.quickCaptureInitialHostId = null
+                    uiState.showingQuickCapture = true
+                }
+            },
+            onOpenOfflineReader = if (snapshots.offlineNotesState.isEnabled &&
+                snapshots.offlineNotesState.stats.noteCount > 0
+            ) {
+                {
+                    if (!appLockManager.isLocked) {
+                        uiState.showingOfflineReader = true
+                    }
+                }
+            } else {
+                null
+            },
+            offlineNotesCount = snapshots.offlineNotesState.stats.noteCount,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = wideWebTopInset, start = animatedWideWebStartInset),
+        )
+    }
+
     if (usesWideTabletLayout) {
         RootShellTabletWideSlot(
             activity = deps.activity,
@@ -1545,103 +1645,6 @@ private fun BoxScope.RootShellMainWorkspaceStage(
         reducedMotion = services.reducedMotion,
         modifier = Modifier.fillMaxSize(),
     )
-
-    if (!appLockState.isLocked && shellState.loadError == null && !fastPathState.shouldShowNativeSurface) {
-        LaunchSkeletonOverlay(
-            visible = ShellSurfacePolicy.shouldShowLaunchSkeleton(
-                hasActiveProfile = true,
-                isLocked = appLockState.isLocked,
-                hasLoadError = shellState.loadError != null,
-                hasFinishedInitialPaint = shellState.hasFinishedInitialPaint,
-            ),
-            isSplitLayout = layoutProfile.supportsMultiWindow,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(top = wideWebTopInset, start = animatedWideWebStartInset),
-        )
-    }
-
-    if (shellState.isLoading &&
-        shellState.hasFinishedInitialPaint &&
-        !appLockState.isLocked &&
-        !fastPathState.shouldShowNativeSurface
-    ) {
-        LinearProgressIndicator(
-            progress = { shellState.estimatedProgress.coerceIn(0.08f, 1f) },
-            color = PocketColors.Accent,
-            trackColor = Color.Transparent,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = wideWebTopInset, start = animatedWideWebStartInset)
-                .height(2.dp)
-                .align(Alignment.TopCenter),
-        )
-    }
-
-    val loadError = shellState.loadError
-    if (loadError != null && !appLockState.isLocked && !fastPathState.shouldShowNativeSurface) {
-        val canRequestLocalNet = LocalNetworkPermission.isRequiredOnThisDevice() &&
-            !snapshots.hasLocalNetworkPermission &&
-            (loadError.kind == HealthProbeErrorKind.LocalNetworkPermission ||
-                loadError.kind == HealthProbeErrorKind.Unreachable ||
-                loadError.kind == HealthProbeErrorKind.Offline ||
-                loadError.kind == HealthProbeErrorKind.Timeout)
-        ConnectionBanner(
-            failure = loadError,
-            serverName = activeProfile.name,
-            serverUrl = if (shellState.hasLoadedOnce) {
-                shellState.currentUrl ?: activeProfile.urlString
-            } else {
-                activeProfile.urlString
-            },
-            onRetry = {
-                if (!appLockManager.isLocked) {
-                    uiState.reloadToken += 1
-                }
-            },
-            onSwitchServer = {
-                if (!appLockManager.isLocked) {
-                    uiState.showingSwitcher = true
-                }
-            },
-            onRequestLocalNetworkPermission = if (canRequestLocalNet) {
-                {
-                    if (!appLockManager.isLocked) {
-                        actions.requestLocalNetworkPermission()
-                    }
-                }
-            } else {
-                null
-            },
-            onOpenAppSettings = if (canRequestLocalNet) {
-                {
-                    if (!appLockManager.isLocked) {
-                        actions.openAppSettingsForLocalNetwork()
-                    }
-                }
-            } else {
-                null
-            },
-            onQuickCapture = {
-                if (!appLockManager.isLocked) {
-                    uiState.quickCaptureInitialHostId = null
-                    uiState.showingQuickCapture = true
-                }
-            },
-            onOpenOfflineReader = if (snapshots.offlineNotesState.isEnabled &&
-                snapshots.offlineNotesState.stats.noteCount > 0
-            ) {
-                {
-                    if (!appLockManager.isLocked) {
-                        uiState.showingOfflineReader = true
-                    }
-                }
-            } else {
-                null
-            },
-            offlineNotesCount = snapshots.offlineNotesState.stats.noteCount,
-        )
-    }
 
     // Top native chrome overlays: ApprovalBanner + VoiceHUD (hidden under lock/error)
     if (!appLockState.isLocked && loadError == null && !hasNativeModal) {

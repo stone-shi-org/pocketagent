@@ -94,7 +94,7 @@ import com.shifamily.pocketagent.security.AppLockUiState
 import com.shifamily.pocketagent.security.ExternalAutomationUiState
 import com.shifamily.pocketagent.sync.ProfileBackupUiState
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
-import com.shifamily.pocketagent.ui.theme.PocketColors
+import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -190,8 +190,8 @@ fun ServerSwitcherSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = PocketColors.Background,
-        contentColor = PocketColors.Text,
+        containerColor = LocalPocketColors.current.Background,
+        contentColor = LocalPocketColors.current.Text,
     ) {
         Column(
             modifier = Modifier
@@ -208,13 +208,13 @@ fun ServerSwitcherSheet(
                     text = "Servers & Security",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.SemiBold,
-                    color = PocketColors.Text,
+                    color = LocalPocketColors.current.Text,
                 )
                 if (!layoutPostureLabel.isNullOrBlank()) {
                     Text(
                         text = layoutPostureLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = PocketColors.TextDim,
+                        color = LocalPocketColors.current.TextDim,
                         modifier = Modifier.testTag("switcher.layoutPostureLabel"),
                     )
                 }
@@ -224,8 +224,8 @@ fun ServerSwitcherSheet(
                 SectionHeader("Current Page")
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = PocketColors.Elevated,
-                    border = BorderStroke(1.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Elevated,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         if (supportsMultiWindow && onOpenNewWindow != null) {
@@ -238,7 +238,7 @@ fun ServerSwitcherSheet(
                                     onDismiss()
                                 },
                             )
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                         }
                         if (onOpenMeetingRecorder != null) {
                             val meetingLabel = when {
@@ -250,7 +250,7 @@ fun ServerSwitcherSheet(
                             SwitcherActionRow(
                                 icon = Icons.Rounded.Mic,
                                 label = meetingLabel,
-                                tint = if (meetingRecorderActive) PocketColors.Danger else PocketColors.Text,
+                                tint = if (meetingRecorderActive) LocalPocketColors.current.Danger else LocalPocketColors.current.Text,
                                 enabled = AppLockPolicy.allowsMeetingRecorderPresentation(isLocked = appLockState.isLocked),
                                 testTag = "switcher.meetingRecorderButton",
                                 onClick = {
@@ -260,7 +260,7 @@ fun ServerSwitcherSheet(
                                     }
                                 },
                             )
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                         }
                         if (onOpenOpsConsole != null) {
                             SwitcherActionRow(
@@ -275,7 +275,7 @@ fun ServerSwitcherSheet(
                                     }
                                 },
                             )
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                         }
                         if (onOpenFleetAdmin != null) {
                             SwitcherActionRow(
@@ -290,7 +290,7 @@ fun ServerSwitcherSheet(
                                     }
                                 },
                             )
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                         }
                         if (onOpenDeviceApproval != null) {
                             SwitcherActionRow(
@@ -305,7 +305,7 @@ fun ServerSwitcherSheet(
                                     }
                                 },
                             )
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                         }
                         if (onOpenCommandPalette != null) {
                             SwitcherActionRow(
@@ -318,7 +318,7 @@ fun ServerSwitcherSheet(
                                     onOpenCommandPalette()
                                 },
                             )
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                         }
                         if (onOpenKeyboardShortcuts != null) {
                             SwitcherActionRow(
@@ -331,7 +331,7 @@ fun ServerSwitcherSheet(
                                     onOpenKeyboardShortcuts()
                                 },
                             )
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                         }
                         SwitcherActionRow(
                             icon = Icons.Rounded.Refresh,
@@ -342,11 +342,11 @@ fun ServerSwitcherSheet(
                                 onDismiss()
                             },
                         )
-                        HorizontalDivider(color = PocketColors.Border)
+                        HorizontalDivider(color = LocalPocketColors.current.Border)
                         SwitcherActionRow(
                             icon = if (copiedUrl) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                             label = if (copiedUrl) "URL Copied" else "Copy Current URL",
-                            tint = if (copiedUrl) PocketColors.Ok else PocketColors.Text,
+                            tint = if (copiedUrl) LocalPocketColors.current.Ok else LocalPocketColors.current.Text,
                             enabled = urlToCopy != null,
                             testTag = "switcher.copyUrlButton",
                             onClick = {
@@ -358,7 +358,7 @@ fun ServerSwitcherSheet(
                             },
                         )
                         if (onShareRouteQr != null) {
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                             SwitcherActionRow(
                                 icon = Icons.Rounded.QrCode2,
                                 label = "Share View as QR",
@@ -372,11 +372,11 @@ fun ServerSwitcherSheet(
                                 },
                             )
                         }
-                        HorizontalDivider(color = PocketColors.Border)
+                        HorizontalDivider(color = LocalPocketColors.current.Border)
                         SwitcherActionRow(
                             icon = if (cacheCleared) Icons.Rounded.Check else Icons.Rounded.DeleteSweep,
                             label = if (cacheCleared) "Web Cache Cleared" else "Clear Web Cache",
-                            tint = if (cacheCleared) PocketColors.Ok else PocketColors.Text,
+                            tint = if (cacheCleared) LocalPocketColors.current.Ok else LocalPocketColors.current.Text,
                             enabled = !appLockState.isLocked && !isClearingCache,
                             trailingBusy = isClearingCache,
                             testTag = "switcher.clearCacheButton",
@@ -398,7 +398,7 @@ fun ServerSwitcherSheet(
                             },
                         )
                         if (onOpenDiagnostics != null) {
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                             SwitcherActionRow(
                                 icon = Icons.Rounded.MonitorHeart,
                                 label = "Diagnostics",
@@ -413,12 +413,12 @@ fun ServerSwitcherSheet(
                             )
                         }
                         if (urlToCopy != null) {
-                            HorizontalDivider(color = PocketColors.Border)
+                            HorizontalDivider(color = LocalPocketColors.current.Border)
                             Text(
                                 text = urlToCopy,
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -432,8 +432,8 @@ fun ServerSwitcherSheet(
                 SectionHeader("Troubleshooting")
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = PocketColors.Elevated,
-                    border = BorderStroke(1.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Elevated,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 ) {
                     SwitcherActionRow(
                         icon = Icons.Rounded.MonitorHeart,
@@ -453,12 +453,12 @@ fun ServerSwitcherSheet(
             SectionHeader("Saved Servers")
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     profiles.forEachIndexed { idx, profile ->
-                        if (idx > 0) HorizontalDivider(color = PocketColors.Border)
+                        if (idx > 0) HorizontalDivider(color = LocalPocketColors.current.Border)
                         val isActive = profile.id == activeProfileId
                         Row(
                             modifier = Modifier
@@ -483,7 +483,7 @@ fun ServerSwitcherSheet(
                                         Icon(
                                             imageVector = Icons.Rounded.Check,
                                             contentDescription = "Active",
-                                            tint = PocketColors.Accent,
+                                            tint = LocalPocketColors.current.Accent,
                                             modifier = Modifier.size(16.dp),
                                         )
                                     }
@@ -491,7 +491,7 @@ fun ServerSwitcherSheet(
                                         text = profile.name,
                                         style = MaterialTheme.typography.bodyLarge,
                                         fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
-                                        color = PocketColors.Text,
+                                        color = LocalPocketColors.current.Text,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f, fill = false),
@@ -512,7 +512,7 @@ fun ServerSwitcherSheet(
                                     text = profile.urlString,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontFamily = FontFamily.Monospace,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -524,7 +524,7 @@ fun ServerSwitcherSheet(
                                 Text(
                                     text = metaParts.joinToString(" · "),
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             }
                             IconButton(
@@ -536,7 +536,7 @@ fun ServerSwitcherSheet(
                                 Icon(
                                     imageVector = Icons.Rounded.Edit,
                                     contentDescription = "Edit",
-                                    tint = PocketColors.TextDim,
+                                    tint = LocalPocketColors.current.TextDim,
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
@@ -549,7 +549,7 @@ fun ServerSwitcherSheet(
                                 Icon(
                                     imageVector = Icons.Rounded.DeleteOutline,
                                     contentDescription = "Delete",
-                                    tint = PocketColors.Danger,
+                                    tint = LocalPocketColors.current.Danger,
                                     modifier = Modifier.size(20.dp),
                                 )
                             }
@@ -557,13 +557,13 @@ fun ServerSwitcherSheet(
                     }
 
                     if (profiles.isNotEmpty()) {
-                        HorizontalDivider(color = PocketColors.Border)
+                        HorizontalDivider(color = LocalPocketColors.current.Border)
                     }
 
                     SwitcherActionRow(
                         icon = Icons.Rounded.AddCircleOutline,
                         label = "Add Server",
-                        tint = PocketColors.Accent,
+                        tint = LocalPocketColors.current.Accent,
                         testTag = "switcher.addServerButton",
                         onClick = onAddServer,
                     )
@@ -573,8 +573,8 @@ fun ServerSwitcherSheet(
             SectionHeader("Notifications")
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(
                     modifier = Modifier
@@ -597,20 +597,20 @@ fun ServerSwitcherSheet(
                                 text = "Background Live Connection",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Keep a low-priority LAN/Tailscale stream to /api/push/events for instant generic approval alerts without Firebase.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
                             checked = liveConnectionState.enabled,
                             onCheckedChange = { requested -> onToggleLiveConnection(requested) },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.liveConnectionToggle")
@@ -621,13 +621,13 @@ fun ServerSwitcherSheet(
                         text = "Status: ${liveConnectionState.statusBadgeLabel()}",
                         style = MaterialTheme.typography.labelSmall,
                         color = when (liveConnectionState.status) {
-                            LiveConnectionStatus.CONNECTED -> PocketColors.Ok
-                            LiveConnectionStatus.AUTH_REQUIRED -> PocketColors.Danger
-                            else -> PocketColors.TextDim
+                            LiveConnectionStatus.CONNECTED -> LocalPocketColors.current.Ok
+                            LiveConnectionStatus.AUTH_REQUIRED -> LocalPocketColors.current.Danger
+                            else -> LocalPocketColors.current.TextDim
                         },
                         modifier = Modifier.testTag("switcher.liveConnectionStatus"),
                     )
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -643,7 +643,7 @@ fun ServerSwitcherSheet(
                                 text = "UnifiedPush",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = if (remotePushState.availableDistributors.isEmpty()) {
@@ -653,7 +653,7 @@ fun ServerSwitcherSheet(
                                     "Receive generic wake-up alerts via UnifiedPush ($names)."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -661,15 +661,15 @@ fun ServerSwitcherSheet(
                             enabled = remotePushState.unifiedPushEnabled || remotePushState.availableDistributors.isNotEmpty(),
                             onCheckedChange = { requested -> onToggleUnifiedPush(requested) },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.unifiedPushToggle")
                                 .semantics { contentDescription = "UnifiedPush" },
                         )
                     }
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -685,7 +685,7 @@ fun ServerSwitcherSheet(
                                 text = "Firebase Cloud Messaging (FCM)",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = if (remotePushState.fcmBuildConfigured) {
@@ -694,7 +694,7 @@ fun ServerSwitcherSheet(
                                     "Disabled in credential-free builds (no google-services.json bundled). Use Background Live Connection or UnifiedPush, or build with your own POCKETAGENT_FCM_* config."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -702,8 +702,8 @@ fun ServerSwitcherSheet(
                             enabled = remotePushState.fcmBuildConfigured,
                             onCheckedChange = { requested -> onToggleFcm(requested) },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.fcmToggle")
@@ -715,17 +715,17 @@ fun ServerSwitcherSheet(
                             text = "Remote push: ${remotePushState.statusSummary()}",
                             style = MaterialTheme.typography.labelSmall,
                             color = if (remotePushState.isRegisteredOnActiveServer) {
-                                PocketColors.Ok
+                                LocalPocketColors.current.Ok
                             } else if (remotePushState.lastError != null) {
-                                PocketColors.Danger
+                                LocalPocketColors.current.Danger
                             } else {
-                                PocketColors.TextDim
+                                LocalPocketColors.current.TextDim
                             },
                             modifier = Modifier.testTag("switcher.remotePushStatus"),
                         )
                     }
                     if (Build.VERSION.SDK_INT >= 36) {
-                        HorizontalDivider(color = PocketColors.Border)
+                        HorizontalDivider(color = LocalPocketColors.current.Border)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -741,7 +741,7 @@ fun ServerSwitcherSheet(
                                     text = "Live Updates (Android 16+)",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                                 Text(
                                     text = if (canPostPromotedLiveUpdates) {
@@ -750,22 +750,22 @@ fun ServerSwitcherSheet(
                                         "Enable promoted Live Updates in Android Settings for lock-screen & status chip progress."
                                     },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             }
                             if (!canPostPromotedLiveUpdates) {
                                 OutlinedButton(
                                     onClick = onOpenLiveUpdateSettings,
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                                     modifier = Modifier.testTag("switcher.liveUpdateSettingsButton"),
                                 ) {
-                                    Text("Settings", color = PocketColors.Text)
+                                    Text("Settings", color = LocalPocketColors.current.Text)
                                 }
                             }
                         }
                     }
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -781,12 +781,12 @@ fun ServerSwitcherSheet(
                                 text = "Floating Approval & Chat Bubbles",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Off by default. Pop urgent approvals or a pinned Pocket Agent chat into an Android Bubble over other apps. Strictly gated by App Lock, explicit Allow/Deny only (never auto-approves), zero secrets in metadata, and dismisses instantly on logout or server switch.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -794,8 +794,8 @@ fun ServerSwitcherSheet(
                             enabled = !appLockState.isLocked,
                             onCheckedChange = { requested -> onToggleFloatingBubbles(requested) },
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.floatingBubblesToggle")
@@ -814,24 +814,24 @@ fun ServerSwitcherSheet(
                                         onDismiss()
                                     },
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, PocketColors.Accent),
+                                    border = BorderStroke(1.dp, LocalPocketColors.current.Accent),
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("switcher.openFloatingBubbleButton"),
                                 ) {
-                                    Text("Open Bubble", color = PocketColors.Accent)
+                                    Text("Open Bubble", color = LocalPocketColors.current.Accent)
                                 }
                             }
                             if (!osBubblesAllowed && onOpenBubbleSettings != null) {
                                 OutlinedButton(
                                     onClick = onOpenBubbleSettings,
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("switcher.bubbleSettingsButton"),
                                 ) {
-                                    Text("Bubble Settings", color = PocketColors.Text)
+                                    Text("Bubble Settings", color = LocalPocketColors.current.Text)
                                 }
                             }
                         }
@@ -843,8 +843,8 @@ fun ServerSwitcherSheet(
                 SectionHeader("Offline Capture Queue")
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = PocketColors.Elevated,
-                    border = BorderStroke(1.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Elevated,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                     modifier = Modifier.testTag("switcher.captureQueueCard"),
                 ) {
                     Column(
@@ -865,7 +865,7 @@ fun ServerSwitcherSheet(
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium,
-                            color = PocketColors.Text,
+                            color = LocalPocketColors.current.Text,
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -875,24 +875,24 @@ fun ServerSwitcherSheet(
                                 OutlinedButton(
                                     onClick = onRetryCapturesNow,
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("switcher.retryCapturesButton"),
                                 ) {
-                                    Text("Retry Now", color = PocketColors.Text)
+                                    Text("Retry Now", color = LocalPocketColors.current.Text)
                                 }
                             }
                             if (captureQueueCounts.detachedCount > 0) {
                                 OutlinedButton(
                                     onClick = onDiscardDetachedCaptures,
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, PocketColors.Danger),
+                                    border = BorderStroke(1.dp, LocalPocketColors.current.Danger),
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("switcher.discardDetachedButton"),
                                 ) {
-                                    Text("Discard Detached", color = PocketColors.Danger)
+                                    Text("Discard Detached", color = LocalPocketColors.current.Danger)
                                 }
                             }
                         }
@@ -903,8 +903,8 @@ fun ServerSwitcherSheet(
             SectionHeader("Voice & Headphones")
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(
                     modifier = Modifier
@@ -927,12 +927,12 @@ fun ServerSwitcherSheet(
                                 text = "Announce Status on Headphones",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Off by default. Speaks strictly generic cues (\"Agent finished\", \"Approval needed\", \"Build failed\", \"Build passed\") with optional host label only on connected wired or Bluetooth headphones when no voice session is active. Never reads prompts, commands, diffs, file paths, or secrets.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -940,8 +940,8 @@ fun ServerSwitcherSheet(
                             onCheckedChange = { requested -> onToggleSpokenCues(requested) },
                             enabled = !appLockState.isLocked,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.spokenCuesToggle")
@@ -950,7 +950,7 @@ fun ServerSwitcherSheet(
                     }
 
                     if (spokenCueState.isEnabled) {
-                        HorizontalDivider(color = PocketColors.Border)
+                        HorizontalDivider(color = LocalPocketColors.current.Border)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -966,12 +966,12 @@ fun ServerSwitcherSheet(
                                     text = "Allow Cues While App Locked",
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                                 Text(
                                     text = "Off by default. When enabled, generic headphone cues still play while PocketAgent App Lock is engaged.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             }
                             Switch(
@@ -979,8 +979,8 @@ fun ServerSwitcherSheet(
                                 onCheckedChange = { requested -> onToggleSpokenCuesWhileLocked(requested) },
                                 enabled = !appLockState.isLocked,
                                 colors = SwitchDefaults.colors(
-                                    checkedThumbColor = PocketColors.OnAccent,
-                                    checkedTrackColor = PocketColors.Accent,
+                                    checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                    checkedTrackColor = LocalPocketColors.current.Accent,
                                 ),
                                 modifier = Modifier
                                     .testTag("switcher.spokenCuesLockedToggle")
@@ -994,7 +994,7 @@ fun ServerSwitcherSheet(
                                 "Waiting for wired or Bluetooth headphones (never speaks over built-in speaker)"
                             },
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (spokenCueState.hasHeadphoneRoute) PocketColors.Ok else PocketColors.TextDim,
+                            color = if (spokenCueState.hasHeadphoneRoute) LocalPocketColors.current.Ok else LocalPocketColors.current.TextDim,
                             modifier = Modifier.testTag("switcher.spokenCuesRouteStatus"),
                         )
                     }
@@ -1004,8 +1004,8 @@ fun ServerSwitcherSheet(
             SectionHeader("Display")
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(
                     modifier = Modifier
@@ -1028,12 +1028,12 @@ fun ServerSwitcherSheet(
                                 text = "Native Fast-Path Home & Chat",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Off by default. Launch straight into a 120 Hz native Compose Home/Fleet browser and streaming Chat while silently pre-warming WebView off-screen for 1-tap handoff to terminals, Notes/Ink, and Full View. Strictly memory-only (only this toggle is saved) and wiped immediately on App Lock or logout.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -1041,8 +1041,8 @@ fun ServerSwitcherSheet(
                             onCheckedChange = { requested -> onToggleFastPath(requested) },
                             enabled = !appLockState.isLocked,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.fastPathToggle")
@@ -1053,7 +1053,7 @@ fun ServerSwitcherSheet(
                                 },
                         )
                     }
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1069,12 +1069,12 @@ fun ServerSwitcherSheet(
                                 text = "Native PTY Terminal",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Uses the 120 Hz native Compose/Canvas PTY renderer with native touch selection, pinch-to-zoom, macro/trackpad bar, and foldable tabletop deck inside Native Fast-Path (1-tap Web xterm.js fallback always available). Defaults ON when Fast-Path is enabled; strictly memory-only and wiped on dismiss, App Lock, logout, or server switch.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -1082,8 +1082,8 @@ fun ServerSwitcherSheet(
                             onCheckedChange = { requested -> onToggleNativeTerminal(requested) },
                             enabled = !appLockState.isLocked,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.nativeTerminalToggle")
@@ -1094,7 +1094,7 @@ fun ServerSwitcherSheet(
                                 },
                         )
                     }
-                    HorizontalDivider(color = PocketColors.Border)
+                    HorizontalDivider(color = LocalPocketColors.current.Border)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1110,12 +1110,12 @@ fun ServerSwitcherSheet(
                                 text = "Keep Screen Awake",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Prevents screen timeout while monitoring a live session. Releases automatically when locked, backgrounded, or offline.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -1123,8 +1123,8 @@ fun ServerSwitcherSheet(
                             onCheckedChange = { requested -> onToggleKeepAwake(requested) },
                             enabled = !appLockState.isLocked && keepAwakeState.canEnable,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.keepAwakeToggle")
@@ -1138,7 +1138,7 @@ fun ServerSwitcherSheet(
                         Text(
                             text = "Kept awake by active live session (${keepAwakeState.activeLeaseCount})",
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.Ok,
+                            color = LocalPocketColors.current.Ok,
                             modifier = Modifier.testTag("switcher.keepAwakeLeaseNote"),
                         )
                     }
@@ -1149,8 +1149,8 @@ fun ServerSwitcherSheet(
                 SectionHeader("On-Device AI Summaries")
                 Surface(
                     shape = RoundedCornerShape(14.dp),
-                    color = PocketColors.Elevated,
-                    border = BorderStroke(1.dp, PocketColors.Border),
+                    color = LocalPocketColors.current.Elevated,
+                    border = BorderStroke(1.dp, LocalPocketColors.current.Border),
                 ) {
                     Column(
                         modifier = Modifier
@@ -1173,12 +1173,12 @@ fun ServerSwitcherSheet(
                                     text = "On-Device Summaries",
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.Medium,
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                 )
                                 Text(
                                     text = "Off by default. Adds 1-tap strictly on-device (Android AICore / ML Kit GenAI, zero cloud fallback) summarization for long terminal logs, multi-file Git diffs, and offline voice notes. Strictly memory-only, denied while App Locked, and never auto-sends or executes actions.",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = PocketColors.TextDim,
+                                    color = LocalPocketColors.current.TextDim,
                                 )
                             }
                             Switch(
@@ -1187,8 +1187,8 @@ fun ServerSwitcherSheet(
                                 enabled = !appLockState.isLocked &&
                                     onDeviceSummaryState.availability == OnDeviceSummaryAvailability.Available,
                                 colors = SwitchDefaults.colors(
-                                    checkedThumbColor = PocketColors.OnAccent,
-                                    checkedTrackColor = PocketColors.Accent,
+                                    checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                    checkedTrackColor = LocalPocketColors.current.Accent,
                                 ),
                                 modifier = Modifier
                                     .testTag("switcher.onDeviceSummaryToggle")
@@ -1212,9 +1212,9 @@ fun ServerSwitcherSheet(
                                 text = availabilityNote,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (onDeviceSummaryState.availability == OnDeviceSummaryAvailability.Available) {
-                                    PocketColors.Ok
+                                    LocalPocketColors.current.Ok
                                 } else {
-                                    PocketColors.Warn
+                                    LocalPocketColors.current.Warn
                                 },
                                 modifier = Modifier.testTag("switcher.onDeviceSummaryStatus"),
                             )
@@ -1226,8 +1226,8 @@ fun ServerSwitcherSheet(
             SectionHeader("Local Title Search")
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(
                     modifier = Modifier
@@ -1250,12 +1250,12 @@ fun ServerSwitcherSheet(
                                 text = "Index Titles for Quick Search",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Off by default. Stores only saved server names, recent note titles, and project/workspace names in an app-private, local-only Android AppSearch index (zero cloud sync, not exposed to system-wide search; never bodies, transcripts, prompts, terminal output, or secrets) to power in-app Quick Search (Ctrl+K). Wipes immediately on logout, server deletion, or toggle off.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -1263,8 +1263,8 @@ fun ServerSwitcherSheet(
                             onCheckedChange = { requested -> onToggleAppSearch(requested) },
                             enabled = !appLockState.isLocked,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.appSearchToggle")
@@ -1298,8 +1298,8 @@ fun ServerSwitcherSheet(
             SectionHeader("Offline Notes")
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(
                     modifier = Modifier
@@ -1322,12 +1322,12 @@ fun ServerSwitcherSheet(
                                 text = "Cache Recent Notes Offline",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Off by default. Stores up to 50 recent Markdown notes (10 MiB LRU per server) and Knowledge Studio metadata encrypted with Android Keystore + Tink AEAD in backup-excluded private storage — never terminal logs, transcripts, or secrets. Wipes immediately on logout, server deletion, or toggle off.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -1335,8 +1335,8 @@ fun ServerSwitcherSheet(
                             onCheckedChange = { requested -> onToggleOfflineNotes(requested) },
                             enabled = !appLockState.isLocked,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.offlineNotesToggle")
@@ -1351,7 +1351,7 @@ fun ServerSwitcherSheet(
                             text = "${stats.noteCount} cached note${if (stats.noteCount == 1) "" else "s"} · ${stats.lessonCount} study lesson${if (stats.lessonCount == 1) "" else "s"} · $kb KB" +
                                 if (offlineNotesState.pendingMasteryCount > 0) " · ${offlineNotesState.pendingMasteryCount} study sync pending" else "",
                             style = MaterialTheme.typography.labelSmall,
-                            color = PocketColors.TextDim,
+                            color = LocalPocketColors.current.TextDim,
                             modifier = Modifier.testTag("switcher.offlineNotesStats"),
                         )
                         Row(
@@ -1365,7 +1365,7 @@ fun ServerSwitcherSheet(
                                         onOpenOfflineReader()
                                     },
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                    border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.55f)),
                                     modifier = Modifier
                                         .weight(1f)
                                         .testTag("switcher.openOfflineReaderButton"),
@@ -1373,42 +1373,42 @@ fun ServerSwitcherSheet(
                                     Icon(
                                         imageVector = Icons.Rounded.Book,
                                         contentDescription = null,
-                                        tint = PocketColors.Accent,
+                                        tint = LocalPocketColors.current.Accent,
                                         modifier = Modifier.size(16.dp),
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Open Reader", color = PocketColors.Accent, maxLines = 1)
+                                    Text("Open Reader", color = LocalPocketColors.current.Accent, maxLines = 1)
                                 }
                             }
                             if (stats.noteCount > 0) {
                                 OutlinedButton(
                                     onClick = onClearOfflineNotes,
                                     shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                    border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                                     modifier = Modifier.testTag("switcher.clearOfflineNotesButton"),
                                 ) {
-                                    Text("Clear", color = PocketColors.Text)
+                                    Text("Clear", color = LocalPocketColors.current.Text)
                                 }
                             }
                         }
                     }
 
                     if (offlineNotesState.detachedStudyUpdates.isNotEmpty() && !appLockState.isLocked) {
-                        HorizontalDivider(color = PocketColors.Border)
+                        HorizontalDivider(color = LocalPocketColors.current.Border)
                         Text(
                             text = "${offlineNotesState.detachedStudyUpdates.size} unsent study edit(s) belong to a removed or URL-changed server and will not sync automatically.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.Warn,
+                            color = LocalPocketColors.current.Warn,
                         )
                         OutlinedButton(
                             onClick = { confirmingDiscardDetachedStudy = true },
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, PocketColors.Danger),
+                            border = BorderStroke(1.dp, LocalPocketColors.current.Danger),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag("switcher.discardDetachedStudyButton"),
                         ) {
-                            Text("Discard Detached Study Edits", color = PocketColors.Danger)
+                            Text("Discard Detached Study Edits", color = LocalPocketColors.current.Danger)
                         }
                     }
                 }
@@ -1430,7 +1430,7 @@ fun ServerSwitcherSheet(
                                 onDiscardDetachedStudyUpdates()
                             },
                         ) {
-                            Text("Discard", color = PocketColors.Danger)
+                            Text("Discard", color = LocalPocketColors.current.Danger)
                         }
                     },
                     dismissButton = {
@@ -1444,8 +1444,8 @@ fun ServerSwitcherSheet(
             SectionHeader("External Automation")
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(
                     modifier = Modifier
@@ -1468,12 +1468,12 @@ fun ServerSwitcherSheet(
                                 text = "Tasker & Intent Automation",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Off by default. Requires this install's secret automation_key extra to run headless Capture, Status Check, or Ask Pocket Agent. Never runs shell commands or auto-approves tool calls. Wipes automatically on disable, logout, or server removal.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -1484,8 +1484,8 @@ fun ServerSwitcherSheet(
                             },
                             enabled = !appLockState.isLocked,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.externalAutomationToggle")
@@ -1499,7 +1499,7 @@ fun ServerSwitcherSheet(
                                 text = "Key: $preview",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                                 modifier = Modifier.testTag("switcher.externalAutomationKeyPreview"),
                             )
                         }
@@ -1529,7 +1529,7 @@ fun ServerSwitcherSheet(
                                     }
                                 },
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.55f)),
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("switcher.copyAutomationKeyButton"),
@@ -1537,13 +1537,13 @@ fun ServerSwitcherSheet(
                                 Icon(
                                     imageVector = if (copiedAutomationKey) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                                     contentDescription = null,
-                                    tint = if (copiedAutomationKey) PocketColors.Ok else PocketColors.Accent,
+                                    tint = if (copiedAutomationKey) LocalPocketColors.current.Ok else LocalPocketColors.current.Accent,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = if (copiedAutomationKey) "Key Copied" else "Copy Key",
-                                    color = if (copiedAutomationKey) PocketColors.Ok else PocketColors.Accent,
+                                    color = if (copiedAutomationKey) LocalPocketColors.current.Ok else LocalPocketColors.current.Accent,
                                     maxLines = 1,
                                 )
                             }
@@ -1553,10 +1553,10 @@ fun ServerSwitcherSheet(
                                     onRotateExternalAutomationKey()
                                 },
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                                 modifier = Modifier.testTag("switcher.rotateAutomationKeyButton"),
                             ) {
-                                Text("Rotate", color = PocketColors.Text)
+                                Text("Rotate", color = LocalPocketColors.current.Text)
                             }
                         }
                     }
@@ -1566,8 +1566,8 @@ fun ServerSwitcherSheet(
             SectionHeader("Backup & Sync")
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(
                     modifier = Modifier
@@ -1590,12 +1590,12 @@ fun ServerSwitcherSheet(
                                 text = "Sync / Backup Server List & Macros",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Off by default. Exports or syncs ONLY normalized server URLs, labels, and non-secret terminal command macros — never cookies, auth tokens, .p12 client certificates, notes, or transcripts. Paused while App Lock is active.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -1604,8 +1604,8 @@ fun ServerSwitcherSheet(
                             enabled = AppLockPolicy.allowsProfileBackupAndSync(isLocked = appLockState.isLocked) &&
                                 !profileBackupState.isBusy,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.profileSyncToggle")
@@ -1622,7 +1622,7 @@ fun ServerSwitcherSheet(
                                 onClick = onExportEncryptedBackup,
                                 enabled = !profileBackupState.isBusy,
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, PocketColors.Accent.copy(alpha = 0.55f)),
+                                border = BorderStroke(1.dp, LocalPocketColors.current.Accent.copy(alpha = 0.55f)),
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("switcher.exportBackupButton"),
@@ -1630,17 +1630,17 @@ fun ServerSwitcherSheet(
                                 Icon(
                                     imageVector = Icons.Rounded.Upload,
                                     contentDescription = null,
-                                    tint = PocketColors.Accent,
+                                    tint = LocalPocketColors.current.Accent,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Export", color = PocketColors.Accent, maxLines = 1)
+                                Text("Export", color = LocalPocketColors.current.Accent, maxLines = 1)
                             }
                             OutlinedButton(
                                 onClick = onImportEncryptedBackup,
                                 enabled = !profileBackupState.isBusy,
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                                 modifier = Modifier
                                     .weight(1f)
                                     .testTag("switcher.importBackupButton"),
@@ -1648,11 +1648,11 @@ fun ServerSwitcherSheet(
                                 Icon(
                                     imageVector = Icons.Rounded.Download,
                                     contentDescription = null,
-                                    tint = PocketColors.Text,
+                                    tint = LocalPocketColors.current.Text,
                                     modifier = Modifier.size(16.dp),
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Import", color = PocketColors.Text, maxLines = 1)
+                                Text("Import", color = LocalPocketColors.current.Text, maxLines = 1)
                             }
                         }
 
@@ -1661,7 +1661,7 @@ fun ServerSwitcherSheet(
                                 onClick = onSyncProfilesNow,
                                 enabled = !profileBackupState.isBusy,
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                                border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("switcher.syncNowButton"),
@@ -1670,13 +1670,13 @@ fun ServerSwitcherSheet(
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(15.dp),
                                         strokeWidth = 2.dp,
-                                        color = PocketColors.Accent,
+                                        color = LocalPocketColors.current.Accent,
                                     )
                                 } else {
                                     Icon(
                                         imageVector = Icons.Rounded.CloudSync,
                                         contentDescription = null,
-                                        tint = PocketColors.Text,
+                                        tint = LocalPocketColors.current.Text,
                                         modifier = Modifier.size(16.dp),
                                     )
                                 }
@@ -1687,7 +1687,7 @@ fun ServerSwitcherSheet(
                                     } else {
                                         "Sync via Block Store (Local Device)"
                                     },
-                                    color = PocketColors.Text,
+                                    color = LocalPocketColors.current.Text,
                                     maxLines = 1,
                                 )
                             }
@@ -1695,7 +1695,7 @@ fun ServerSwitcherSheet(
                             Text(
                                 text = "Encrypted file Export / Import works offline on all devices. Android Block Store cloud sync is unavailable on this device.",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
 
@@ -1703,7 +1703,7 @@ fun ServerSwitcherSheet(
                             Text(
                                 text = status,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.Ok,
+                                color = LocalPocketColors.current.Ok,
                                 modifier = Modifier.testTag("switcher.profileSyncStatus"),
                             )
                         }
@@ -1711,7 +1711,7 @@ fun ServerSwitcherSheet(
                             Text(
                                 text = warn,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.Warn,
+                                color = LocalPocketColors.current.Warn,
                                 modifier = Modifier.testTag("switcher.profileSyncWarning"),
                             )
                         }
@@ -1719,7 +1719,7 @@ fun ServerSwitcherSheet(
                             Text(
                                 text = err,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = PocketColors.Danger,
+                                color = LocalPocketColors.current.Danger,
                                 modifier = Modifier.testTag("switcher.profileSyncError"),
                             )
                         }
@@ -1730,8 +1730,8 @@ fun ServerSwitcherSheet(
             SectionHeader("Security")
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = PocketColors.Elevated,
-                border = BorderStroke(1.dp, PocketColors.Border),
+                color = LocalPocketColors.current.Elevated,
+                border = BorderStroke(1.dp, LocalPocketColors.current.Border),
             ) {
                 Column(
                     modifier = Modifier
@@ -1754,12 +1754,12 @@ fun ServerSwitcherSheet(
                                 text = "App Lock",
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium,
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                             )
                             Text(
                                 text = "Require ${appLockState.authDisplayName} when opening PocketAgent and hide Recents previews when locked.",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = PocketColors.TextDim,
+                                color = LocalPocketColors.current.TextDim,
                             )
                         }
                         Switch(
@@ -1767,8 +1767,8 @@ fun ServerSwitcherSheet(
                             onCheckedChange = { requested -> onToggleAppLock(requested) },
                             enabled = !appLockState.isAuthenticating,
                             colors = SwitchDefaults.colors(
-                                checkedThumbColor = PocketColors.OnAccent,
-                                checkedTrackColor = PocketColors.Accent,
+                                checkedThumbColor = LocalPocketColors.current.OnAccent,
+                                checkedTrackColor = LocalPocketColors.current.Accent,
                             ),
                             modifier = Modifier
                                 .testTag("switcher.appLockToggle")
@@ -1780,7 +1780,7 @@ fun ServerSwitcherSheet(
                         Text(
                             text = appLockState.lastErrorMessage,
                             style = MaterialTheme.typography.bodySmall,
-                            color = PocketColors.Danger,
+                            color = LocalPocketColors.current.Danger,
                             modifier = Modifier.testTag("switcher.appLockError"),
                         )
                     }
@@ -1792,7 +1792,7 @@ fun ServerSwitcherSheet(
                                 onLockNow()
                             },
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, PocketColors.BorderStrong),
+                            border = BorderStroke(1.dp, LocalPocketColors.current.BorderStrong),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(42.dp)
@@ -1801,13 +1801,13 @@ fun ServerSwitcherSheet(
                             Icon(
                                 imageVector = Icons.Rounded.Lock,
                                 contentDescription = null,
-                                tint = PocketColors.Text,
+                                tint = LocalPocketColors.current.Text,
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "Lock Now",
-                                color = PocketColors.Text,
+                                color = LocalPocketColors.current.Text,
                                 fontWeight = FontWeight.Medium,
                             )
                         }
@@ -1824,7 +1824,7 @@ private fun SectionHeader(title: String) {
         text = title.uppercase(),
         style = MaterialTheme.typography.labelMedium,
         fontWeight = FontWeight.SemiBold,
-        color = PocketColors.TextDim,
+        color = LocalPocketColors.current.TextDim,
     )
 }
 
@@ -1832,7 +1832,7 @@ private fun SectionHeader(title: String) {
 private fun SwitcherActionRow(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
-    tint: androidx.compose.ui.graphics.Color = PocketColors.Text,
+    tint: androidx.compose.ui.graphics.Color = LocalPocketColors.current.Text,
     enabled: Boolean = true,
     trailingBusy: Boolean = false,
     testTag: String,
@@ -1854,21 +1854,21 @@ private fun SwitcherActionRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (enabled) tint else PocketColors.TextDim,
+            tint = if (enabled) tint else LocalPocketColors.current.TextDim,
             modifier = Modifier.size(20.dp),
         )
         Text(
             text = label,
             style = MaterialTheme.typography.bodyLarge,
             fontWeight = FontWeight.Medium,
-            color = if (enabled) tint else PocketColors.TextDim,
+            color = if (enabled) tint else LocalPocketColors.current.TextDim,
             modifier = Modifier.weight(1f),
         )
         if (trailingBusy) {
             CircularProgressIndicator(
                 modifier = Modifier.size(16.dp),
                 strokeWidth = 2.dp,
-                color = PocketColors.Accent,
+                color = LocalPocketColors.current.Accent,
             )
         }
     }
