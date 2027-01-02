@@ -171,15 +171,16 @@ final class MacSidebarModelTests: XCTestCase {
         XCTAssertEqual(search("nothing"), [])
     }
 
-    // MARK: - PA-435: Trailing Dot Priority & Accessibility Labels
+    // MARK: - PA-463: Unified 4-State Trailing Dot Priority & Accessibility Labels
 
-    func testTrailingDotPriorityOrangeAlwaysBeatsBlueAndIdleShowsNone() {
-        // Orange strictly beats blue in every combination.
-        let both = MacSidebarTrailingDot.resolve(needsYou: true, isRunning: true, isUnread: true)
-        XCTAssertEqual(both, .needsYou)
+    func testTrailingDotPriorityMatchesWebFourStateScheme() {
+        // Approval (orange) strictly beats running, unread, and idle.
+        let both = MacSidebarTrailingDot.resolve(needsYou: true, isRunning: true, isUnread: true, isLiveIdle: true)
+        XCTAssertEqual(both, .approval)
         XCTAssertEqual(both.tone, .orange)
-        XCTAssertEqual(both.accessibilityLabel, "Needs your approval")
+        XCTAssertEqual(both.accessibilityLabel, "Waiting for approval")
         XCTAssertTrue(both.isVisible)
+        XCTAssertEqual(both.pulseDurationSeconds, 0.9)
 
         XCTAssertEqual(
             MacSidebarTrailingDot.resolve(needsYou: true, isRunning: true, isUnread: false).tone,
@@ -194,34 +195,47 @@ final class MacSidebarModelTests: XCTestCase {
             .orange
         )
 
-        // Blue for running, unread, or both — each with a descriptive accessibility label.
+        // Running (blue) beats unread (green) and idle (yellow).
         let running = MacSidebarTrailingDot.resolve(needsYou: false, isRunning: true, isUnread: false)
-        XCTAssertEqual(running, .active(.running))
+        XCTAssertEqual(running, .running)
         XCTAssertEqual(running.tone, .blue)
         XCTAssertEqual(running.accessibilityLabel, "Running")
-
-        let unread = MacSidebarTrailingDot.resolve(needsYou: false, isRunning: false, isUnread: true)
-        XCTAssertEqual(unread, .active(.unread))
-        XCTAssertEqual(unread.tone, .blue)
-        XCTAssertEqual(unread.accessibilityLabel, "Unread")
+        XCTAssertEqual(running.pulseDurationSeconds, 1.2)
 
         let runningAndUnread = MacSidebarTrailingDot.resolve(needsYou: false, isRunning: true, isUnread: true)
-        XCTAssertEqual(runningAndUnread, .active(.runningAndUnread))
+        XCTAssertEqual(runningAndUnread, .running)
         XCTAssertEqual(runningAndUnread.tone, .blue)
-        XCTAssertEqual(runningAndUnread.accessibilityLabel, "Running, unread")
+        XCTAssertEqual(runningAndUnread.accessibilityLabel, "Running")
 
-        // Idle shows no dot at all.
-        let idle = MacSidebarTrailingDot.resolve(needsYou: false, isRunning: false, isUnread: false)
-        XCTAssertEqual(idle, .none)
-        XCTAssertNil(idle.tone)
-        XCTAssertNil(idle.accessibilityLabel)
-        XCTAssertFalse(idle.isVisible)
+        // Unread reply (green, pulsing 1.6s) beats idle (yellow).
+        let unread = MacSidebarTrailingDot.resolve(needsYou: false, isRunning: false, isUnread: true, isLiveIdle: true)
+        XCTAssertEqual(unread, .unread)
+        XCTAssertEqual(unread.tone, .green)
+        XCTAssertEqual(unread.accessibilityLabel, "Unread reply")
+        XCTAssertEqual(unread.pulseDurationSeconds, 1.6)
+
+        // Live & idle (yellow, steady).
+        let liveIdle = MacSidebarTrailingDot.resolve(needsYou: false, isRunning: false, isUnread: false, isLiveIdle: true)
+        XCTAssertEqual(liveIdle, .idle)
+        XCTAssertEqual(liveIdle.tone, .yellow)
+        XCTAssertEqual(liveIdle.accessibilityLabel, "Live, idle")
+        XCTAssertFalse(liveIdle.isPulsing)
+        XCTAssertTrue(liveIdle.isVisible)
+
+        // Non-live / finished shows no dot at all.
+        let none = MacSidebarTrailingDot.resolve(needsYou: false, isRunning: false, isUnread: false)
+        XCTAssertEqual(none, .none)
+        XCTAssertNil(none.tone)
+        XCTAssertNil(none.accessibilityLabel)
+        XCTAssertFalse(none.isVisible)
     }
 
     func testSessionPlannerAndCollapsedFolderDotResolvers() {
-        // Live but idle session shows NO dot (calm sidebar, no green/orange/red).
+        // Live & idle session shows steady yellow .idle; finished session shows .none.
         let liveIdle = session("s-idle", live: true, awaiting: false)
-        XCTAssertEqual(MacSidebarTrailingDot.forSession(liveIdle), .none)
+        XCTAssertEqual(MacSidebarTrailingDot.forSession(liveIdle), .idle)
+        let finished = session("s-done", live: false, awaiting: false)
+        XCTAssertEqual(MacSidebarTrailingDot.forSession(finished), .none)
 
         // Running + approval -> orange beats blue.
         let busyWaiting = FleetSessionItem(
@@ -238,9 +252,9 @@ final class MacSidebarModelTests: XCTestCase {
             awaitingApproval: true,
             unread: true
         )
-        XCTAssertEqual(MacSidebarTrailingDot.forSession(busyWaiting), .needsYou)
+        XCTAssertEqual(MacSidebarTrailingDot.forSession(busyWaiting), .approval)
 
-        // Planner chat with pending override (e.g. browser help) gets orange.
+        // Planner chat with pending override (e.g. browser help) gets orange; busy beats unread.
         let busyPlanner = FleetPlannerChatItem(
             chatID: "p-1",
             workspaceName: "Default",
@@ -249,13 +263,13 @@ final class MacSidebarModelTests: XCTestCase {
             awaitingApproval: false,
             unread: true
         )
-        XCTAssertEqual(MacSidebarTrailingDot.forPlannerChat(busyPlanner), .active(.runningAndUnread))
+        XCTAssertEqual(MacSidebarTrailingDot.forPlannerChat(busyPlanner), .running)
         XCTAssertEqual(
             MacSidebarTrailingDot.forPlannerChat(busyPlanner, hasPendingApprovalOverride: true),
-            .needsYou
+            .approval
         )
 
-        // Collapsed project folder summarizes nested worktree running/unread/approval;
+        // Collapsed project folder summarizes nested worktree approval > running > unread > idle;
         // expanded folder shows no dot so only the child row displays it.
         let busySession = FleetSessionItem(
             sessionID: "s-busy",
@@ -288,7 +302,7 @@ final class MacSidebarModelTests: XCTestCase {
                 isExpanded: false,
                 awaitingApproval: false
             ),
-            .active(.running)
+            .running
         )
         XCTAssertEqual(
             MacSidebarTrailingDot.forCollapsedProject(
@@ -297,15 +311,15 @@ final class MacSidebarModelTests: XCTestCase {
                 isExpanded: false,
                 awaitingApproval: true
             ),
-            .needsYou
+            .approval
         )
 
-        // Collapsed Scheduled folder: orange beats blue; expanded shows none.
+        // Collapsed Scheduled folder: approval > running > unread; expanded shows none.
         let schedBusy = FleetPlannerChatItem(chatID: "sc-1", workspaceName: "Ops", isBusy: true)
         let schedPart = FleetPlannerChatPartition(regular: [], scheduled: [schedBusy])
         XCTAssertEqual(
             MacSidebarTrailingDot.forCollapsedScheduledFolder(schedPart, isExpanded: false),
-            .active(.running)
+            .running
         )
         XCTAssertEqual(
             MacSidebarTrailingDot.forCollapsedScheduledFolder(
@@ -313,7 +327,7 @@ final class MacSidebarModelTests: XCTestCase {
                 isExpanded: false,
                 pendingApprovalChatIDs: ["sc-1"]
             ),
-            .needsYou
+            .approval
         )
         XCTAssertEqual(
             MacSidebarTrailingDot.forCollapsedScheduledFolder(
@@ -729,16 +743,16 @@ final class MacSidebarModelTests: XCTestCase {
         XCTAssertEqual(summary.otherHubHostApprovalsTooltip, "Approvals waiting on Homesrv (2)")
         XCTAssertEqual(summary.inboxCount, 10) // 2 approvals + 1 browser help + 3 CI + 4 due reviews
         XCTAssertTrue(summary.inboxNeedsYou)
-        XCTAssertEqual(summary.inboxDot, .needsYou)
+        XCTAssertEqual(summary.inboxDot, .approval)
 
         XCTAssertEqual(
             summary.attentionRows.map(\.kind),
             [.opsConsole, .sharedBrowsers, .flashcards, .offlineReader]
         )
-        XCTAssertEqual(summary.attentionRows[0].dot, .needsYou) // CI failed
-        XCTAssertEqual(summary.attentionRows[1].dot, .needsYou) // Shared browser needs help
+        XCTAssertEqual(summary.attentionRows[0].dot, .approval) // CI failed
+        XCTAssertEqual(summary.attentionRows[1].dot, .approval) // Shared browser needs help
         XCTAssertEqual(summary.attentionRows[2].dot, .none)     // Due flashcards (calm count)
-        XCTAssertEqual(summary.attentionRows[3].dot, .needsYou) // Offline sync conflict
+        XCTAssertEqual(summary.attentionRows[3].dot, .approval) // Offline sync conflict
 
         // Locked clears all counts and attention rows.
         let locked = MacSidebarTopSummary.build(
@@ -832,7 +846,7 @@ final class MacSidebarModelTests: XCTestCase {
         )
         XCTAssertEqual(
             label1,
-            "Fix sidebar selection, Claude Code chat, Pinned, Auto-approve enabled, Needs your approval"
+            "Fix sidebar selection, Claude Code chat, Pinned, Auto-approve enabled, Waiting for approval"
         )
 
         // Blank agent display name falls back cleanly to "Coding chat".
@@ -861,7 +875,7 @@ final class MacSidebarModelTests: XCTestCase {
             conversationID: "conv-1",
             title: "Renew certificates",
             agentDisplayName: "Codex",
-            isLive: false,
+            isLive: true,
             unread: true,
             pinned: true,
             cwd: "/src/home-infra"
@@ -871,7 +885,7 @@ final class MacSidebarModelTests: XCTestCase {
                 for: codingRef,
                 dot: MacSidebarTrailingDot.forProjectChat(codingRef)
             ),
-            "Renew certificates, Codex chat, Pinned, Unread"
+            "Renew certificates, Codex chat, Pinned, Unread reply"
         )
 
         let terminalRef = FleetProjectChatRef(

@@ -205,60 +205,69 @@ class TabletSidebarModelTest {
     }
 
     @Test
-    fun trailingDotPriorityStrictlyPrefersOrangeBeforeBlueAndIdleShowsNone() {
-        val both = TabletSidebarTrailingDot.resolve(needsYou = true, isRunning = true, isUnread = true)
-        assertEquals(TabletSidebarTrailingDot.NeedsYou, both)
+    fun trailingDotPriorityMatchesWebFourStateScheme() {
+        val both = TabletSidebarTrailingDot.resolve(needsYou = true, isRunning = true, isUnread = true, isLiveIdle = true)
+        assertEquals(TabletSidebarTrailingDot.APPROVAL, both)
         assertEquals(TabletSidebarDotTone.ORANGE, both.tone)
-        assertEquals("Needs your approval", both.accessibilityLabel)
+        assertEquals("Waiting for approval", both.accessibilityLabel)
         assertTrue(both.isVisible)
 
         val running = TabletSidebarTrailingDot.resolve(needsYou = false, isRunning = true, isUnread = false)
-        assertEquals(TabletSidebarTrailingDot.Active(TabletSidebarActiveDotReason.RUNNING), running)
+        assertEquals(TabletSidebarTrailingDot.RUNNING, running)
         assertEquals(TabletSidebarDotTone.BLUE, running.tone)
         assertEquals("Running", running.accessibilityLabel)
 
-        val unread = TabletSidebarTrailingDot.resolve(needsYou = false, isRunning = false, isUnread = true)
-        assertEquals(TabletSidebarTrailingDot.Active(TabletSidebarActiveDotReason.UNREAD), unread)
-        assertEquals("Unread", unread.accessibilityLabel)
+        val unread = TabletSidebarTrailingDot.resolve(needsYou = false, isRunning = false, isUnread = true, isLiveIdle = true)
+        assertEquals(TabletSidebarTrailingDot.UNREAD, unread)
+        assertEquals(TabletSidebarDotTone.GREEN, unread.tone)
+        assertEquals("Unread reply", unread.accessibilityLabel)
 
         val runningUnread = TabletSidebarTrailingDot.resolve(needsYou = false, isRunning = true, isUnread = true)
-        assertEquals("Running, unread", runningUnread.accessibilityLabel)
+        assertEquals(TabletSidebarTrailingDot.RUNNING, runningUnread)
+        assertEquals("Running", runningUnread.accessibilityLabel)
 
-        val idle = TabletSidebarTrailingDot.resolve(needsYou = false, isRunning = false, isUnread = false)
-        assertEquals(TabletSidebarTrailingDot.None, idle)
-        assertNull(idle.tone)
-        assertFalse(idle.isVisible)
+        val liveIdle = TabletSidebarTrailingDot.resolve(needsYou = false, isRunning = false, isUnread = false, isLiveIdle = true)
+        assertEquals(TabletSidebarTrailingDot.IDLE, liveIdle)
+        assertEquals(TabletSidebarDotTone.YELLOW, liveIdle.tone)
+        assertEquals("Live, idle", liveIdle.accessibilityLabel)
+        assertFalse(liveIdle.isPulsing)
 
-        // Live but idle session has no dot; collapsed project summarizes subtree into one dot
-        assertEquals(TabletSidebarTrailingDot.None, TabletSidebarTrailingDot.forSession(session("idle", live = true, busy = false)))
+        val none = TabletSidebarTrailingDot.resolve(needsYou = false, isRunning = false, isUnread = false)
+        assertEquals(TabletSidebarTrailingDot.NONE, none)
+        assertNull(none.tone)
+        assertFalse(none.isVisible)
+
+        // Live & idle session shows steady yellow IDLE; finished shows NONE; collapsed project rolls up highest priority
+        assertEquals(TabletSidebarTrailingDot.IDLE, TabletSidebarTrailingDot.forSession(session("idle", live = true, busy = false)))
+        assertEquals(TabletSidebarTrailingDot.NONE, TabletSidebarTrailingDot.forSession(session("done", live = false, busy = false)))
         val busyWtSession = session("s-wt", cwd = "/src/app-wt", live = true, busy = true)
         val tree = project("app", worktrees = listOf(project("app-wt", chats = listOf(ref("1", session = "s-wt")))))
         assertEquals(
-            TabletSidebarTrailingDot.None,
+            TabletSidebarTrailingDot.NONE,
             TabletSidebarTrailingDot.forCollapsedProject(tree, listOf(busyWtSession), isExpanded = true, awaitingApproval = false),
         )
         assertEquals(
-            TabletSidebarTrailingDot.Active(TabletSidebarActiveDotReason.RUNNING),
+            TabletSidebarTrailingDot.RUNNING,
             TabletSidebarTrailingDot.forCollapsedProject(tree, listOf(busyWtSession), isExpanded = false, awaitingApproval = false),
         )
         assertEquals(
-            TabletSidebarTrailingDot.NeedsYou,
+            TabletSidebarTrailingDot.APPROVAL,
             TabletSidebarTrailingDot.forCollapsedProject(tree, listOf(busyWtSession), isExpanded = false, awaitingApproval = true),
         )
 
-        // Collapsed Scheduled folder summarizes approvals before running/unread
+        // Collapsed Scheduled folder summarizes approval > running > unread
         val schedBusy = FleetPlannerChatItem(chatId = "sc-1", workspaceName = "Ops", isBusy = true)
         val partition = FleetPlannerChatPartition(regular = emptyList(), scheduled = listOf(schedBusy))
         assertEquals(
-            TabletSidebarTrailingDot.Active(TabletSidebarActiveDotReason.RUNNING),
+            TabletSidebarTrailingDot.RUNNING,
             TabletSidebarTrailingDot.forCollapsedScheduledFolder(partition, isExpanded = false),
         )
         assertEquals(
-            TabletSidebarTrailingDot.NeedsYou,
+            TabletSidebarTrailingDot.APPROVAL,
             TabletSidebarTrailingDot.forCollapsedScheduledFolder(partition, isExpanded = false, pendingApprovalChatIds = setOf("sc-1")),
         )
         assertEquals(
-            TabletSidebarTrailingDot.None,
+            TabletSidebarTrailingDot.NONE,
             TabletSidebarTrailingDot.forCollapsedScheduledFolder(partition, isExpanded = true, pendingApprovalChatIds = setOf("sc-1")),
         )
     }
@@ -295,7 +304,7 @@ class TabletSidebarModelTest {
         assertEquals(3, active.activityRunningCount)
         assertEquals(4 + 2 + 1 + 4 + 1, active.inboxCount)
         assertTrue(active.inboxNeedsYou)
-        assertEquals(TabletSidebarTrailingDot.NeedsYou, active.inboxDot)
+        assertEquals(TabletSidebarTrailingDot.APPROVAL, active.inboxDot)
         assertEquals(
             listOf(
                 TabletSidebarAttentionToolKind.OPS_CONSOLE,
@@ -329,7 +338,7 @@ class TabletSidebarModelTest {
         )
         assertTrue(quiet.attentionRows.isEmpty())
         assertEquals(0, quiet.inboxCount)
-        assertEquals(TabletSidebarTrailingDot.None, quiet.inboxDot)
+        assertEquals(TabletSidebarTrailingDot.NONE, quiet.inboxDot)
 
         // Offline + cached notes surfaces Offline Reader row
         val offline = TabletSidebarTopSummary.build(

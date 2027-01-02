@@ -248,143 +248,29 @@ private extension MacSidebarChat {
     }
 }
 
-// MARK: - Quiet Sidebar Presentation, Dot Priority & Tooltips (PA-435)
+// MARK: - Unified 4-State Sidebar Trailing Dot & Collapsed Folder Rollup (PA-463 / PA-165)
 
-/// Semantic dot color for a sidebar row: orange strictly beats blue.
-public enum MacSidebarDotTone: String, Equatable, Hashable, Sendable {
-    case orange
-    case blue
-}
+/// Semantic dot color tone unified across all native clients (orange/blue/green/yellow).
+public typealias MacSidebarDotTone = NativeChatStatusDotTone
 
-/// Distinguishes why a calm blue (accent) trailing dot is shown for VoiceOver.
-public enum MacSidebarActiveDotReason: String, Equatable, Hashable, Sendable {
-    case running
-    case unread
-    case runningAndUnread
-}
-
-/// At most ONE trailing indicator dot per sidebar row (PA-435).
-///
-/// Priority order:
-/// 1. `.needsYou` (orange): awaiting approval or human help.
-/// 2. `.active` (blue / accent): running or unread.
-/// 3. `.none`: idle (no dot, even when a session is live and idle).
-public enum MacSidebarTrailingDot: Equatable, Hashable, Sendable {
-    case none
-    case active(MacSidebarActiveDotReason)
-    case needsYou
-
-    public var tone: MacSidebarDotTone? {
-        switch self {
-        case .none: return nil
-        case .active: return .blue
-        case .needsYou: return .orange
-        }
-    }
-
-    public var isVisible: Bool {
-        self != .none
-    }
-
-    public var accessibilityLabel: String? {
-        switch self {
-        case .none:
-            return nil
-        case .needsYou:
-            return "Needs your approval"
-        case .active(.running):
-            return "Running"
-        case .active(.unread):
-            return "Unread"
-        case .active(.runningAndUnread):
-            return "Running, unread"
-        }
-    }
-
-    /// Resolves at most one trailing dot, always prioritizing orange (`needsYou`)
-    /// before blue (`isRunning` / `isUnread`).
-    public static func resolve(
-        needsYou: Bool,
-        isRunning: Bool,
-        isUnread: Bool
-    ) -> MacSidebarTrailingDot {
-        if needsYou { return .needsYou }
-        if isRunning && isUnread { return .active(.runningAndUnread) }
-        if isRunning { return .active(.running) }
-        if isUnread { return .active(.unread) }
-        return .none
-    }
-
-    public static func forSession(_ session: FleetSessionItem) -> MacSidebarTrailingDot {
-        resolve(
-            needsYou: session.awaitingApproval,
-            isRunning: session.isLive && session.isBusy,
-            isUnread: session.unread
-        )
-    }
-
-    public static func forProjectChat(_ ref: FleetProjectChatRef) -> MacSidebarTrailingDot {
-        resolve(
-            needsYou: ref.awaitingApproval,
-            isRunning: ref.isBusy,
-            isUnread: ref.unread
-        )
-    }
-
-    public static func forPlannerChat(
-        _ chat: FleetPlannerChatItem,
-        hasPendingApprovalOverride: Bool = false
-    ) -> MacSidebarTrailingDot {
-        resolve(
-            needsYou: chat.awaitingApproval || hasPendingApprovalOverride,
-            isRunning: chat.isBusy,
-            isUnread: chat.unread
-        )
-    }
-
-    /// Collapsed project folders summarize their subtree into at most one dot
-    /// (orange approval beats blue running/unread). Expanded folders show `.none`.
-    public static func forCollapsedProject(
-        _ project: FleetProjectItem,
-        sessions: [FleetSessionItem],
-        isExpanded: Bool,
-        awaitingApproval: Bool
-    ) -> MacSidebarTrailingDot {
-        guard !isExpanded else { return .none }
-        let subtree = MacSidebarModel.collapsedFolderStatus(project: project, sessions: sessions)
-        return resolve(
-            needsYou: awaitingApproval || subtree.needsYou,
-            isRunning: subtree.isRunning,
-            isUnread: subtree.isUnread
-        )
-    }
-
-    public static func forCollapsedScheduledFolder(
-        _ partition: FleetPlannerChatPartition,
-        isExpanded: Bool,
-        pendingApprovalChatIDs: Set<String> = []
-    ) -> MacSidebarTrailingDot {
-        guard !isExpanded else { return .none }
-        let needsYou = partition.scheduledApprovalCount > 0
-            || partition.scheduled.contains { pendingApprovalChatIDs.contains($0.chatID) }
-        let isRunning = partition.scheduledBusyCount > 0
-        let isUnread = partition.scheduled.contains(where: \.unread)
-        return resolve(needsYou: needsYou, isRunning: isRunning, isUnread: isUnread)
-    }
-}
+/// At most ONE trailing indicator dot per sidebar row, unified with Web's 4-state scheme (PA-463):
+/// 1. `.approval` (orange, pulsing 0.9s): awaiting approval or human help.
+/// 2. `.running` (blue, pulsing 1.2s): running / busy / waiting on subagents or wake timer.
+/// 3. `.unread` (green, pulsing 1.6s): unread reply.
+/// 4. `.idle` (yellow `#D9A300`, steady): live coding session / shell that is idle & read.
+/// 5. `.none`: finished / offline / read non-busy Pocket Agent chat.
+public typealias MacSidebarTrailingDot = NativeChatStatusDotState
 
 public extension MacSidebarModel {
-    /// Summarizes whether any chat in `project` or its nested `worktrees` (including
-    /// live sessions matched by ID or adopted by directory) needs approval, is running,
-    /// or is unread, so collapsed project folders can show one trailing dot.
-    static func collapsedFolderStatus(
+    /// Rolls up the highest-priority 4-state dot across `project` and its nested
+    /// `worktrees` (including live sessions matched by ID or adopted by directory):
+    /// `approval > running > unread > idle > none`.
+    static func collapsedFolderDotState(
         project: FleetProjectItem,
         sessions: [FleetSessionItem]
-    ) -> (needsYou: Bool, isRunning: Bool, isUnread: Bool) {
+    ) -> NativeChatStatusDotState {
         var claimedIDs: Set<String> = []
-        var needsYou = false
-        var isRunning = false
-        var isUnread = false
+        var highest: NativeChatStatusDotState = .none
 
         func inspect(_ node: FleetProjectItem) {
             for ref in node.chats {
@@ -396,13 +282,65 @@ public extension MacSidebarModel {
                 }
                 if let match {
                     claimedIDs.insert(match.id)
-                    if match.awaitingApproval { needsYou = true }
-                    if match.isLive && match.isBusy { isRunning = true }
-                    if match.unread { isUnread = true }
+                    highest = max(highest, .forSession(match))
                 } else {
-                    if ref.awaitingApproval { needsYou = true }
-                    if ref.isBusy { isRunning = true }
-                    if ref.unread { isUnread = true }
+                    highest = max(highest, .forProjectChat(ref))
+                }
+                if highest == .approval { return }
+            }
+            for session in sessions where !claimedIDs.contains(session.id) {
+                guard (session.isLive || session.awaitingApproval),
+                      session.hostID == node.hostID,
+                      !session.cwd.isEmpty,
+                      session.cwd == node.cwd else { continue }
+                claimedIDs.insert(session.id)
+                highest = max(highest, .forSession(session))
+                if highest == .approval { return }
+            }
+            for worktree in node.worktrees {
+                inspect(worktree)
+                if highest == .approval { return }
+            }
+        }
+
+        inspect(project)
+        return highest
+    }
+
+    /// Summarizes whether any chat in `project` or its nested `worktrees` (including
+    /// live sessions matched by ID or adopted by directory) needs approval, is running,
+    /// is unread, or is live-idle.
+    static func collapsedFolderStatus(
+        project: FleetProjectItem,
+        sessions: [FleetSessionItem]
+    ) -> (needsYou: Bool, isRunning: Bool, isUnread: Bool, hasLiveIdle: Bool) {
+        var claimedIDs: Set<String> = []
+        var needsYou = false
+        var isRunning = false
+        var isUnread = false
+        var hasLiveIdle = false
+
+        func inspect(_ node: FleetProjectItem) {
+            for ref in node.chats {
+                let match = sessions.first { session in
+                    guard !claimedIDs.contains(session.id), session.hostID == ref.hostID else { return false }
+                    if let sid = ref.sessionID, session.sessionID == sid { return true }
+                    if let cid = ref.conversationID, session.conversationID == cid { return true }
+                    return false
+                }
+                let state: NativeChatStatusDotState
+                if let match {
+                    claimedIDs.insert(match.id)
+                    state = .forSession(match)
+                } else {
+                    state = .forProjectChat(ref)
+                }
+                switch state {
+                case .approval: needsYou = true
+                case .running: isRunning = true
+                case .unread: isUnread = true
+                case .idle: hasLiveIdle = true
+                case .none: break
                 }
             }
             for session in sessions where !claimedIDs.contains(session.id) {
@@ -411,9 +349,13 @@ public extension MacSidebarModel {
                       !session.cwd.isEmpty,
                       session.cwd == node.cwd else { continue }
                 claimedIDs.insert(session.id)
-                if session.awaitingApproval { needsYou = true }
-                if session.isLive && session.isBusy { isRunning = true }
-                if session.unread { isUnread = true }
+                switch NativeChatStatusDotState.forSession(session) {
+                case .approval: needsYou = true
+                case .running: isRunning = true
+                case .unread: isUnread = true
+                case .idle: hasLiveIdle = true
+                case .none: break
+                }
             }
             for worktree in node.worktrees {
                 inspect(worktree)
@@ -421,7 +363,7 @@ public extension MacSidebarModel {
         }
 
         inspect(project)
-        return (needsYou, isRunning, isUnread)
+        return (needsYou, isRunning, isUnread, hasLiveIdle)
     }
 }
 
@@ -456,12 +398,8 @@ public enum MacSidebarRowFormatter {
         if !rel.isEmpty {
             details.append(rel)
         }
-        if session.awaitingApproval {
-            details.append("Needs approval")
-        } else if session.isLive && session.isBusy {
-            details.append("Running")
-        } else if session.unread {
-            details.append("Unread")
+        if let dotLabel = NativeChatStatusDotState.forSession(session).accessibilityLabel {
+            details.append(dotLabel)
         }
         if session.skipPermissionsEnabled {
             details.append("Auto-approve")
@@ -493,12 +431,8 @@ public enum MacSidebarRowFormatter {
         if !rel.isEmpty {
             details.append(rel)
         }
-        if ref.awaitingApproval {
-            details.append("Needs approval")
-        } else if ref.isBusy {
-            details.append("Running")
-        } else if ref.unread {
-            details.append("Unread")
+        if let dotLabel = NativeChatStatusDotState.forProjectChat(ref).accessibilityLabel {
+            details.append(dotLabel)
         }
         if !details.isEmpty {
             lines.append(details.joined(separator: " · "))
@@ -527,12 +461,8 @@ public enum MacSidebarRowFormatter {
         if !rel.isEmpty {
             details.append(rel)
         }
-        if chat.awaitingApproval {
-            details.append("Needs approval")
-        } else if chat.isBusy {
-            details.append("Running")
-        } else if chat.unread {
-            details.append("Unread")
+        if let dotLabel = NativeChatStatusDotState.forPlannerChat(chat).accessibilityLabel {
+            details.append(dotLabel)
         }
         if chat.skipToolApprovalsEnabled {
             details.append("Auto-approve")
@@ -775,7 +705,7 @@ public struct MacSidebarTopSummary: Equatable, Hashable, Sendable {
 
         let inboxCount = effectiveApprovals + effectiveBrowserHelps + safeFailedCI + safeDueReviews + safeDigest
         let inboxNeedsYou = effectiveApprovals > 0 || effectiveBrowserHelps > 0 || safeFailedCI > 0
-        let inboxDot: MacSidebarTrailingDot = inboxNeedsYou ? .needsYou : .none
+        let inboxDot: MacSidebarTrailingDot = inboxNeedsYou ? .approval : .none
 
         var inboxParts: [String] = []
         if effectiveApprovals > 0 {
@@ -801,7 +731,7 @@ public struct MacSidebarTopSummary: Equatable, Hashable, Sendable {
             : "Inbox"
 
         let localRunning = sessions.filter { $0.isLive && $0.isBusy }.count
-            + plannerChats.filter(\.isBusy).count
+            + plannerChats.filter { $0.isBusy || $0.isWaitingOnBackgroundWork }.count
         let hubRunning = isHub
             ? hosts.reduce(0) { $0 + max(0, $1.runningCount) }
             : 0
@@ -822,7 +752,7 @@ public struct MacSidebarTopSummary: Equatable, Hashable, Sendable {
                 title: "Ops Console",
                 systemImage: "clock.badge.checkmark",
                 count: safeFailedCI,
-                dot: .needsYou,
+                dot: .approval,
                 tooltip: "Ops Console — \(safeFailedCI) \(noun) (⌘⌥O)",
                 accessibilityLabel: "Ops Console, \(safeFailedCI) \(noun)"
             ))
@@ -835,7 +765,7 @@ public struct MacSidebarTopSummary: Equatable, Hashable, Sendable {
                 title: "Shared Browsers",
                 systemImage: "globe",
                 count: effectiveBrowserHelps,
-                dot: .needsYou,
+                dot: .approval,
                 tooltip: "Shared Browsers — \(effectiveBrowserHelps) \(noun) (⌘⌥B)",
                 accessibilityLabel: "Shared Browsers, \(effectiveBrowserHelps) \(noun)"
             ))
@@ -864,7 +794,7 @@ public struct MacSidebarTopSummary: Equatable, Hashable, Sendable {
                 title: "Offline Reader",
                 systemImage: "book.pages",
                 count: safeConflicts,
-                dot: .needsYou,
+                dot: .approval,
                 tooltip: "Offline Reader — \(safeConflicts) \(noun)",
                 accessibilityLabel: "Offline Reader, \(safeConflicts) \(noun)"
             ))
@@ -875,7 +805,7 @@ public struct MacSidebarTopSummary: Equatable, Hashable, Sendable {
                 title: "Offline Reader",
                 systemImage: "book.pages",
                 count: safePendingSync,
-                dot: .active(.unread),
+                dot: .running,
                 tooltip: "Offline Reader — \(safePendingSync) \(noun)",
                 accessibilityLabel: "Offline Reader, \(safePendingSync) \(noun)"
             ))

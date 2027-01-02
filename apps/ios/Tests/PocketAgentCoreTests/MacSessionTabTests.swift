@@ -459,7 +459,7 @@ final class MacSessionTabTests: XCTestCase {
         let shellTab = MacSessionTab(target: terminalTarget("sh-1"), isPreview: false)
         let notesTab = MacSessionTab(target: notesTarget("v1"), isPreview: false)
 
-        // Evicted (connectedLiveStatus == nil) background tabs still show running, unread, needs-you.
+        // Evicted (connectedLiveStatus == nil) background tabs still show running, unread, approval.
         XCTAssertEqual(
             MacSessionTabStatusResolver.resolveDot(
                 for: runningTab,
@@ -468,7 +468,7 @@ final class MacSessionTabTests: XCTestCase {
                 plannerChats: [waitingPlanner],
                 projects: []
             ),
-            .active(.running)
+            .running
         )
         XCTAssertEqual(
             MacSessionTabStatusResolver.resolveDot(
@@ -478,7 +478,7 @@ final class MacSessionTabTests: XCTestCase {
                 plannerChats: [waitingPlanner],
                 projects: []
             ),
-            .active(.unread)
+            .unread
         )
         // Orange strictly beats blue even when the planner chat is also running + unread.
         let waitingDot = MacSessionTabStatusResolver.resolveDot(
@@ -489,10 +489,10 @@ final class MacSessionTabTests: XCTestCase {
             projects: [],
             inboxApprovals: [inboxApproval]
         )
-        XCTAssertEqual(waitingDot, .needsYou)
+        XCTAssertEqual(waitingDot, .approval)
         XCTAssertEqual(waitingDot.tone, .orange)
 
-        // Idle live shell and notes vault stay calm (no dot).
+        // Live & idle shell shows steady yellow .idle; notes vault shows .none.
         XCTAssertEqual(
             MacSessionTabStatusResolver.resolveDot(
                 for: shellTab,
@@ -501,7 +501,7 @@ final class MacSessionTabTests: XCTestCase {
                 plannerChats: [],
                 projects: []
             ),
-            .none
+            .idle
         )
         XCTAssertEqual(
             MacSessionTabStatusResolver.resolveDot(
@@ -524,7 +524,7 @@ final class MacSessionTabTests: XCTestCase {
                 projects: [],
                 connectedLiveStatus: MacTabConnectedLiveStatus(needsYou: true, isRunning: true)
             ),
-            .needsYou
+            .approval
         )
         XCTAssertEqual(
             MacSessionTabStatusResolver.resolveDot(

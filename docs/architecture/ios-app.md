@@ -647,10 +647,13 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         `agent-generic` (robot face) 24 px paths from `apps/web/src/components/Icon.tsx` as resolution-independent template
         `NSImage`s so they follow accent color, selection emphasis, light/dark mode, and System Settings → Appearance → Sidebar
         icon size; folder, terminal, notes, Inbox, and Activity icons stay. Full path, agent, model, git branch, and relative
-        time live in hover tooltips (`MacSidebarRowFormatter`). Each row shows at most one trailing dot
-        (`MacSidebarTrailingDot`) with strict priority **orange before blue** (orange = needs you, blue = running or unread,
-        none = idle) and an explicit VoiceOver accessibility label; collapsed project and scheduled folders summarize their
-        subtree into the same single dot. Auto-approve is disclosed as one quiet secondary `bolt.shield` icon (never a pill
+        time live in hover tooltips (`MacSidebarRowFormatter`). Each row shows at most one status dot
+        (`NativeChatStatusDotState` / `MacSidebarTrailingDot` rendered via shared `NativeChatStatusDot`, unified across
+        iPhone, iPad, and macOS in PA-463 to match Web PA-165) with strict priority **orange pulsing (`0.9s` approval) >
+        blue pulsing (`1.2s` running) > green pulsing (`1.6s` unread reply) > yellow steady (`#D9A300` live & idle) >
+        none (finished / read non-live)**, Reduce Motion / Increase Contrast / disappear & background pause safety, and
+        explicit VoiceOver labels (`"Waiting for approval"`, `"Running"`, `"Unread reply"`, `"Live, idle"`); collapsed
+        project and scheduled folders summarize their subtree into the highest-priority single dot. Auto-approve is disclosed as one quiet secondary `bolt.shield` icon (never a pill
         and never orange in the sidebar; the open chat composer and terminal toolbar keep orange disclosure), so with nothing
         waiting there is zero orange or red anywhere in the sidebar.
       - *Removed chrome & attention-only tools:* removes the sidebar New Session / New Chat buttons (toolbar + `File` menu),
@@ -937,7 +940,7 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
         `MacSessionTabStore` / `MacNativeChatView` so iPhone/iPad keep their unchanged default of clearing staged
         attachments on chat switch) in the window's shared `NativePromptQueueStore`, and (d) live running, unread, and needs-you
         status dots computed from `NativeHomeStore` + `AttentionInboxStore` via `MacSessionTabStatusResolver` (strictly
-        reusing `MacSidebarTrailingDot`'s orange-before-blue priority and VoiceOver copy). Re-selecting an evicted tab
+        reusing `NativeChatStatusDotState` / `MacSidebarTrailingDot`'s 4-state priority and VoiceOver copy). Re-selecting an evicted tab
         reconnects seamlessly and restores its draft, staged attachments, and scroll position; **Move to New Window**
         carries the draft, staged attachments, and scroll state in `MacMovedTabWindowPayload` (strictly in RAM) and clears
         the source window's copy immediately.

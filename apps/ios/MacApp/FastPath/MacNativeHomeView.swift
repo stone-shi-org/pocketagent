@@ -821,9 +821,11 @@ public struct MacNativeHomeView: View {
                         Text("\(otherApprovals)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(Color(nsColor: .systemOrange))
-                        Circle()
-                            .fill(Color(nsColor: .systemOrange))
-                            .frame(width: 7, height: 7)
+                        NativeChatStatusDot(
+                            state: .approval,
+                            size: 8,
+                            includeAccessibilityLabel: false
+                        )
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel(
@@ -2374,29 +2376,11 @@ public struct MacNativeHomeView: View {
 
     @ViewBuilder
     private func sidebarDotView(_ dot: MacSidebarTrailingDot, isSelected: Bool = false) -> some View {
-        if let tone = dot.tone, let label = dot.accessibilityLabel {
-            let fillColor: Color = {
-                switch tone {
-                case .orange:
-                    return Color(nsColor: .systemOrange)
-                case .blue:
-                    return isSelected ? Color.white : Color.accentColor
-                }
-            }()
-            Circle()
-                .fill(fillColor)
-                .frame(width: 7, height: 7)
-                .overlay {
-                    if isSelected && tone == .orange {
-                        Circle()
-                            .strokeBorder(Color.white.opacity(0.85), lineWidth: 1)
-                    } else if isIncreaseContrast {
-                        Circle()
-                            .strokeBorder(Color.primary.opacity(0.35), lineWidth: 0.75)
-                    }
-                }
-                .accessibilityLabel(label)
-        }
+        NativeChatStatusDot(
+            state: dot,
+            size: 8,
+            isOnSelectedAccentRow: isSelected
+        )
     }
 }
 

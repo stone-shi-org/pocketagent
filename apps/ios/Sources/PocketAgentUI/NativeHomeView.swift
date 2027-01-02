@@ -791,9 +791,7 @@ public struct NativeHomeView: View {
                 router.selectNativeTarget(item.nativeChatTarget)
             } label: {
                 HStack(spacing: 10) {
-                    Circle()
-                        .fill(PocketTheme.warn)
-                        .frame(width: 9, height: 9)
+                    NativeChatStatusDot(state: .approval, size: 9)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
                             .font(.subheadline.weight(.semibold))
@@ -1306,12 +1304,19 @@ public struct NativeHomeView: View {
             displayName: session.agentDisplayName
         )
 
+        let hasPendingApproval = homeStore.pendingApprovals.contains {
+            $0.agentKind == .coding && $0.sessionID == session.sessionID && $0.hostID == session.hostID
+        }
+        let dotState = NativeChatStatusDotState.forSession(
+            session,
+            hasPendingApprovalOverride: hasPendingApproval
+        )
+
         let rowBody = HStack(spacing: 10) {
-            sessionStatusDot(
-                isLive: session.isLive,
-                isBusy: session.isBusy,
-                awaitingApproval: session.awaitingApproval,
-                unread: session.unread
+            NativeChatStatusDot(
+                state: dotState,
+                size: 9,
+                isOnSelectedAccentRow: isSelected
             )
 
             VStack(alignment: .leading, spacing: 3) {
@@ -1452,10 +1457,23 @@ public struct NativeHomeView: View {
         let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
         let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: shell.updatedAtMs, nowMs: nowMs)
 
+        let hasPendingApproval = homeStore.pendingApprovals.contains {
+            $0.agentKind == .coding && $0.sessionID == shell.sessionID && $0.hostID == shell.hostID
+        }
+        let shellDot = NativeChatStatusDotState.forSession(
+            shell,
+            hasPendingApprovalOverride: hasPendingApproval
+        )
+
         let rowContent = HStack(spacing: 10) {
+            NativeChatStatusDot(
+                state: shellDot,
+                size: 9,
+                isOnSelectedAccentRow: isSelected
+            )
             Image(systemName: "terminal.fill")
                 .font(.subheadline)
-                .foregroundStyle(isSelected ? .white : (shell.isLive ? PocketTheme.ok : PocketTheme.textDim))
+                .foregroundStyle(isSelected ? .white : PocketTheme.textDim)
                 .frame(width: 18)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -1597,11 +1615,24 @@ public struct NativeHomeView: View {
         )
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
+        let pendingPlannerApprovalIDs = Set(
+            homeStore.pendingApprovals
+                .filter { $0.agentKind == .pocket }
+                .map(\.sessionID)
+        )
+        let isScheduledExpanded = homeStore.isSearching || isScheduledChatsExpanded
+        let scheduledDot = NativeChatStatusDotState.forCollapsedScheduledFolder(
+            partition,
+            isExpanded: isScheduledExpanded,
+            pendingApprovalChatIDs: pendingPlannerApprovalIDs
+        )
+
         return Section {
             ForEach(partition.regular) { chat in
                 plannerChatRow(
                     chat,
                     showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                    hasPendingApprovalOverride: pendingPlannerApprovalIDs.contains(chat.chatID),
                     nowMs: nowMs
                 )
             }
@@ -1616,6 +1647,7 @@ public struct NativeHomeView: View {
                         plannerChatRow(
                             chat,
                             showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                            hasPendingApprovalOverride: pendingPlannerApprovalIDs.contains(chat.chatID),
                             nowMs: nowMs
                         )
                     }
@@ -1633,15 +1665,7 @@ public struct NativeHomeView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(PocketTheme.elevated, in: Capsule())
-                        if partition.scheduledApprovalCount > 0 {
-                            Circle()
-                                .fill(PocketTheme.warn)
-                                .frame(width: 7, height: 7)
-                        } else if partition.scheduledBusyCount > 0 {
-                            Circle()
-                                .fill(PocketTheme.accent)
-                                .frame(width: 7, height: 7)
-                        }
+                        NativeChatStatusDot(state: scheduledDot, size: 8)
                         Spacer()
                     }
                 }
@@ -1663,6 +1687,7 @@ public struct NativeHomeView: View {
     private func plannerChatRow(
         _ chat: FleetPlannerChatItem,
         showAutoApproveShield: Bool,
+        hasPendingApprovalOverride: Bool = false,
         nowMs: Int64
     ) -> some View {
         let isSelected = router.selectedTarget == chat.nativeChatTarget
@@ -1670,13 +1695,17 @@ public struct NativeHomeView: View {
         let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
         let pinColor: Color = isSelected ? .white : PocketTheme.accent
         let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: chat.lastActivityAtMs, nowMs: nowMs)
+        let dotState = NativeChatStatusDotState.forPlannerChat(
+            chat,
+            hasPendingApprovalOverride: hasPendingApprovalOverride
+        )
 
         NavigationLink(value: chat.nativeChatTarget) {
                     HStack(spacing: 10) {
-                        plannerStatusDot(
-                            isBusy: chat.isBusy,
-                            awaitingApproval: chat.awaitingApproval,
-                            unread: chat.unread
+                        NativeChatStatusDot(
+                            state: dotState,
+                            size: 9,
+                            isOnSelectedAccentRow: isSelected
                         )
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
@@ -2054,6 +2083,12 @@ public struct NativeHomeView: View {
 
     private func projectRow(_ project: FleetProjectItem) -> some View {
         let isExpanded = expandedProjectIDs.contains(project.id)
+        let allSessions = homeStore.sessions + homeStore.shells
+        let collapsedDot = NativeChatStatusDotState.forCollapsedProject(
+            project,
+            sessions: allSessions,
+            isExpanded: isExpanded
+        )
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
@@ -2096,6 +2131,7 @@ public struct NativeHomeView: View {
                             }
                         }
                         Spacer()
+                        NativeChatStatusDot(state: collapsedDot, size: 8)
                         if !project.chats.isEmpty {
                             Text("\(project.chats.count)")
                                 .font(.caption2.monospacedDigit())
@@ -2197,13 +2233,19 @@ public struct NativeHomeView: View {
     }
 
     private func projectChatSubrow(_ ref: FleetProjectChatRef) -> some View {
-        HStack(spacing: 8) {
-            sessionStatusDot(
-                isLive: ref.isLive,
-                isBusy: ref.isBusy,
-                awaitingApproval: ref.awaitingApproval,
-                unread: ref.unread
-            )
+        let allSessions = homeStore.sessions + homeStore.shells
+        let matchedSession = allSessions.first { session in
+            guard session.hostID == ref.hostID else { return false }
+            if let sid = ref.sessionID, session.sessionID == sid { return true }
+            if let cid = ref.conversationID, session.conversationID == cid { return true }
+            return false
+        }
+        let dotState: NativeChatStatusDotState = matchedSession.map {
+            NativeChatStatusDotState.forSession($0)
+        } ?? .forProjectChat(ref)
+
+        return HStack(spacing: 8) {
+            NativeChatStatusDot(state: dotState, size: 8)
             VStack(alignment: .leading, spacing: 1) {
                 Text(ref.title)
                     .font(.footnote.weight(.medium))
@@ -2955,51 +2997,6 @@ public struct NativeHomeView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 28)
-    }
-
-    // MARK: - Status Dots
-
-    private func sessionStatusDot(
-        isLive: Bool,
-        isBusy: Bool,
-        awaitingApproval: Bool,
-        unread: Bool
-    ) -> some View {
-        let color: Color
-        if !isLive {
-            color = PocketTheme.borderStrong
-        } else if awaitingApproval {
-            color = PocketTheme.warn
-        } else if isBusy {
-            color = PocketTheme.accent
-        } else if unread {
-            color = PocketTheme.ok
-        } else {
-            color = Color(red: 0xD9 / 255.0, green: 0xA3 / 255.0, blue: 0x00 / 255.0)
-        }
-        return Circle()
-            .fill(color)
-            .frame(width: 9, height: 9)
-    }
-
-    private func plannerStatusDot(
-        isBusy: Bool,
-        awaitingApproval: Bool,
-        unread: Bool
-    ) -> some View {
-        let color: Color
-        if awaitingApproval {
-            color = PocketTheme.warn
-        } else if isBusy {
-            color = PocketTheme.accent
-        } else if unread {
-            color = PocketTheme.ok
-        } else {
-            color = PocketTheme.borderStrong
-        }
-        return Circle()
-            .fill(color)
-            .frame(width: 9, height: 9)
     }
 
     private var unsavedNoteDraftBannerSection: some View {

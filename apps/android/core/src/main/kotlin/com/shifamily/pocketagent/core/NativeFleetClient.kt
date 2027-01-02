@@ -6,6 +6,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -286,8 +288,13 @@ data class FleetPlannerChatItem(
     val parentChatId: String? = null,
     val cronJobId: String? = null,
     val lastActivityAtMs: Long = 0L,
+    val hasPendingWakeTimer: Boolean = false,
+    val pendingSubagentsCount: Int = 0,
 ) {
     val id: String = "${hostId ?: "local"}:planner:$chatId"
+    val safePendingSubagentsCount: Int = maxOf(0, pendingSubagentsCount)
+    val isWaitingOnBackgroundWork: Boolean
+        get() = hasPendingWakeTimer || safePendingSubagentsCount > 0
 
     val displayTitle: String
         get() {
@@ -804,7 +811,7 @@ data class FleetPlannerChatPartition(
     val regular: List<FleetPlannerChatItem>,
     val scheduled: List<FleetPlannerChatItem>,
 ) {
-    val scheduledBusyCount: Int get() = scheduled.count { it.isBusy }
+    val scheduledBusyCount: Int get() = scheduled.count { it.isBusy || it.isWaitingOnBackgroundWork }
     val scheduledApprovalCount: Int get() = scheduled.count { it.awaitingApproval }
 }
 
@@ -994,6 +1001,8 @@ private data class FleetPlannerChatsResponseDto(
         val pendingApprovalId: String? = null,
         val unread: Boolean? = null,
         val pinned: Boolean? = null,
+        val pendingWakeTimer: JsonElement? = null,
+        val pendingSubagentsCount: Int? = null,
     )
 }
 
@@ -1304,6 +1313,8 @@ class NativeFleetClient(
                 parentChatId = row.parentChatId,
                 cronJobId = row.cronJobId,
                 lastActivityAtMs = row.lastActivityAt ?: row.createdAt ?: 0L,
+                hasPendingWakeTimer = row.pendingWakeTimer != null && row.pendingWakeTimer !is JsonNull,
+                pendingSubagentsCount = maxOf(0, row.pendingSubagentsCount ?: 0),
             )
             plannerChats.add(item)
             if (item.awaitingApproval) {

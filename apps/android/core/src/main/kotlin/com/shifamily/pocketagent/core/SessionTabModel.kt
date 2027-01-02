@@ -820,13 +820,13 @@ object SessionTabStatusResolver {
         connectedLiveStatus: TabConnectedLiveStatus? = null,
         isLocked: Boolean = false,
     ): TabletSidebarTrailingDot {
-        if (isLocked) return TabletSidebarTrailingDot.None
+        if (isLocked) return TabletSidebarTrailingDot.NONE
 
         return when (val t = tab.target) {
             is FastPathTargetSelection.CodingSession -> {
                 val matched = sessions.firstOrNull { it.sessionId == t.sessionId && it.hostId == t.hostId }
                     ?: shells.firstOrNull { it.sessionId == t.sessionId && it.hostId == t.hostId }
-                val fleetDot = matched?.let(TabletSidebarTrailingDot::forSession) ?: TabletSidebarTrailingDot.None
+                val fleetDot = matched?.let(TabletSidebarTrailingDot::forSession) ?: TabletSidebarTrailingDot.NONE
                 val hasPending = pendingApprovals.any {
                     it.agentKind == NativeApprovalAgentKind.CODING && it.sessionId == t.sessionId && it.hostId == t.hostId
                 } || inboxApprovals.any {
@@ -838,7 +838,7 @@ object SessionTabStatusResolver {
             is FastPathTargetSelection.TerminalSession -> {
                 val matched = shells.firstOrNull { it.sessionId == t.sessionId && it.hostId == t.hostId }
                     ?: sessions.firstOrNull { it.sessionId == t.sessionId && it.hostId == t.hostId }
-                val fleetDot = matched?.let(TabletSidebarTrailingDot::forSession) ?: TabletSidebarTrailingDot.None
+                val fleetDot = matched?.let(TabletSidebarTrailingDot::forSession) ?: TabletSidebarTrailingDot.NONE
                 val hasPending = pendingApprovals.any {
                     it.agentKind == NativeApprovalAgentKind.CODING && it.sessionId == t.sessionId && it.hostId == t.hostId
                 } || inboxApprovals.any {
@@ -870,13 +870,13 @@ object SessionTabStatusResolver {
                     return merge(TabletSidebarTrailingDot.forSession(liveSession), false, connectedLiveStatus)
                 }
                 val ref = findProjectChatRef(t.conversationId, t.hostId, projects)
-                val fleetDot = ref?.let(TabletSidebarTrailingDot::forProjectChat) ?: TabletSidebarTrailingDot.None
+                val fleetDot = ref?.let(TabletSidebarTrailingDot::forProjectChat) ?: TabletSidebarTrailingDot.NONE
                 merge(fleetDot, false, connectedLiveStatus)
             }
 
             is FastPathTargetSelection.NotesVault,
             is FastPathTargetSelection.DocWorkspace,
-            -> TabletSidebarTrailingDot.None
+            -> TabletSidebarTrailingDot.NONE
         }
     }
 
@@ -935,23 +935,15 @@ object SessionTabStatusResolver {
         needsYouOverride: Boolean,
         live: TabConnectedLiveStatus?,
     ): TabletSidebarTrailingDot {
-        val fleetNeedsYou = fleetDot is TabletSidebarTrailingDot.NeedsYou
-        var fleetRunning = false
-        var fleetUnread = false
-        if (fleetDot is TabletSidebarTrailingDot.Active) {
-            when (fleetDot.reason) {
-                TabletSidebarActiveDotReason.RUNNING -> fleetRunning = true
-                TabletSidebarActiveDotReason.UNREAD -> fleetUnread = true
-                TabletSidebarActiveDotReason.RUNNING_AND_UNREAD -> {
-                    fleetRunning = true
-                    fleetUnread = true
-                }
-            }
-        }
-        return TabletSidebarTrailingDot.resolve(
-            needsYou = fleetNeedsYou || needsYouOverride || (live?.needsYou == true),
-            isRunning = fleetRunning || (live?.isRunning == true),
-            isUnread = fleetUnread || (live?.isUnread == true),
+        val overrideDot = if (needsYouOverride) NativeChatStatusDotState.APPROVAL else NativeChatStatusDotState.NONE
+        val liveDot = NativeChatStatusDotState.resolve(
+            needsYou = live?.needsYou == true,
+            isRunning = live?.isRunning == true,
+            isUnread = live?.isUnread == true,
+        )
+        return NativeChatStatusDotState.higherPriority(
+            fleetDot,
+            NativeChatStatusDotState.higherPriority(overrideDot, liveDot),
         )
     }
 

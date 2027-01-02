@@ -367,6 +367,8 @@ public struct FleetPlannerChatItem: Identifiable, Equatable, Hashable, Sendable 
     public let parentChatID: String?
     public let cronJobID: String?
     public let lastActivityAtMs: Int64
+    public let hasPendingWakeTimer: Bool
+    public let pendingSubagentsCount: Int
 
     public init(
         chatID: String,
@@ -384,7 +386,9 @@ public struct FleetPlannerChatItem: Identifiable, Equatable, Hashable, Sendable 
         skipToolApprovalsEnabled: Bool = false,
         parentChatID: String? = nil,
         cronJobID: String? = nil,
-        lastActivityAtMs: Int64 = 0
+        lastActivityAtMs: Int64 = 0,
+        hasPendingWakeTimer: Bool = false,
+        pendingSubagentsCount: Int = 0
     ) {
         self.id = "\(hostID ?? "local"):planner:\(chatID)"
         self.chatID = chatID
@@ -403,6 +407,12 @@ public struct FleetPlannerChatItem: Identifiable, Equatable, Hashable, Sendable 
         self.parentChatID = parentChatID
         self.cronJobID = cronJobID
         self.lastActivityAtMs = lastActivityAtMs
+        self.hasPendingWakeTimer = hasPendingWakeTimer
+        self.pendingSubagentsCount = max(0, pendingSubagentsCount)
+    }
+
+    public var isWaitingOnBackgroundWork: Bool {
+        hasPendingWakeTimer || pendingSubagentsCount > 0
     }
 
     public var displayTitle: String {
@@ -1007,7 +1017,7 @@ public struct FleetPlannerChatPartition: Equatable, Sendable {
     }
 
     public var scheduledBusyCount: Int {
-        scheduled.filter(\.isBusy).count
+        scheduled.filter { $0.isBusy || $0.isWaitingOnBackgroundWork }.count
     }
 
     public var scheduledApprovalCount: Int {
@@ -1250,6 +1260,8 @@ private struct FleetSessionsResponseDTO: Decodable {
 }
 
 private struct FleetPlannerChatsResponseDTO: Decodable {
+    struct PendingWakeTimerDTO: Decodable {}
+
     struct ChatDTO: Decodable {
         let id: String
         let workspaceId: String?
@@ -1266,6 +1278,8 @@ private struct FleetPlannerChatsResponseDTO: Decodable {
         let pendingApprovalId: String?
         let unread: Bool?
         let pinned: Bool?
+        let pendingWakeTimer: PendingWakeTimerDTO?
+        let pendingSubagentsCount: Int?
     }
     let chats: [ChatDTO]
 }
@@ -1622,7 +1636,9 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                     skipToolApprovalsEnabled: row.skipToolApprovalsEnabled ?? false,
                     parentChatID: row.parentChatId,
                     cronJobID: row.cronJobId,
-                    lastActivityAtMs: row.lastActivityAt ?? row.createdAt ?? 0
+                    lastActivityAtMs: row.lastActivityAt ?? row.createdAt ?? 0,
+                    hasPendingWakeTimer: row.pendingWakeTimer != nil,
+                    pendingSubagentsCount: row.pendingSubagentsCount ?? 0
                 )
                 plannerChats.append(item)
 

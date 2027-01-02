@@ -546,26 +546,7 @@ public struct IPadSessionTabBarView: View {
 
     @ViewBuilder
     private func tabStatusDotView(_ dot: MacSidebarTrailingDot) -> some View {
-        if let tone = dot.tone, let label = dot.accessibilityLabel {
-            let fillColor: Color = {
-                switch tone {
-                case .orange:
-                    return Color(.systemOrange)
-                case .blue:
-                    return Color.accentColor
-                }
-            }()
-            Circle()
-                .fill(fillColor)
-                .frame(width: 7, height: 7)
-                .overlay {
-                    if isIncreaseContrast {
-                        Circle()
-                            .strokeBorder(Color.primary.opacity(0.35), lineWidth: 0.75)
-                    }
-                }
-                .accessibilityLabel(label)
-        }
+        NativeChatStatusDot(state: dot, size: 8)
     }
 }
 

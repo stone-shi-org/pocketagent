@@ -50,6 +50,10 @@ public enum PocketTheme {
         light: UIColor(red: 0xB2 / 255.0, green: 0x6A / 255.0, blue: 0x00 / 255.0, alpha: 1.0),
         dark: UIColor(red: 0xFF / 255.0, green: 0x9F / 255.0, blue: 0x0A / 255.0, alpha: 1.0)
     )
+    public static let idle = adaptive(
+        light: UIColor(red: 0xD9 / 255.0, green: 0xA3 / 255.0, blue: 0x00 / 255.0, alpha: 1.0),
+        dark: UIColor(red: 0xF5 / 255.0, green: 0xD0 / 255.0, blue: 0x33 / 255.0, alpha: 1.0)
+    )
     public static let danger = adaptive(
         light: UIColor(red: 0xE0 / 255.0, green: 0x2D / 255.0, blue: 0x23 / 255.0, alpha: 1.0),
         dark: UIColor(red: 0xFF / 255.0, green: 0x45 / 255.0, blue: 0x3A / 255.0, alpha: 1.0)

@@ -597,9 +597,11 @@ public struct IPadWideSidebarView: View {
                         Text("\(otherApprovals)")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(Color(.systemOrange))
-                        Circle()
-                            .fill(Color(.systemOrange))
-                            .frame(width: 7, height: 7)
+                        NativeChatStatusDot(
+                            state: .approval,
+                            size: 8,
+                            includeAccessibilityLabel: false
+                        )
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("\(otherApprovals) waiting on another host")
@@ -2033,19 +2035,7 @@ public struct IPadWideSidebarView: View {
 
     @ViewBuilder
     private func sidebarDotView(_ dot: MacSidebarTrailingDot) -> some View {
-        if let tone = dot.tone, let label = dot.accessibilityLabel {
-            let fillColor: Color = tone == .orange ? Color(.systemOrange) : Color.accentColor
-            Circle()
-                .fill(fillColor)
-                .frame(width: 8, height: 8)
-                .overlay {
-                    if isIncreaseContrast {
-                        Circle()
-                            .strokeBorder(Color(.label).opacity(0.35), lineWidth: 0.75)
-                    }
-                }
-                .accessibilityLabel(label)
-        }
+        NativeChatStatusDot(state: dot, size: 8)
     }
 
     private func projectFileBrowserRequest(for project: FleetProjectItem) -> FileBrowserOpenRequest {

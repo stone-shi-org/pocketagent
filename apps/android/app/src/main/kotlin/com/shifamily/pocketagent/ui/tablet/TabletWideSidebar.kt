@@ -129,6 +129,7 @@ import com.shifamily.pocketagent.core.partitionPlannerChats
 import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.ui.chrome.DesktopTooltipBox
 import com.shifamily.pocketagent.ui.chrome.HostColorTagPickerDialog
+import com.shifamily.pocketagent.ui.chrome.NativeChatStatusDot
 import com.shifamily.pocketagent.ui.chrome.pocketSecondaryClick
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
@@ -614,9 +615,15 @@ fun TabletWideSidebar(
                                         isExpanded = scheduledOpen,
                                         pendingApprovalChatIds = pendingPlannerApprovalChatIds,
                                     )
+                                    val scheduledA11y = listOfNotNull(
+                                        "Scheduled",
+                                        "${plannerPartition.scheduled.size} chats",
+                                        if (scheduledOpen) "Expanded" else "Collapsed",
+                                        dot.accessibilityLabel,
+                                    ).joinToString(", ")
                                     TabletSidebarRowSurface(
                                         isSelected = false,
-                                        accessibilityLabel = "Scheduled, ${plannerPartition.scheduled.size} chats, ${if (scheduledOpen) "Expanded" else "Collapsed"}",
+                                        accessibilityLabel = scheduledA11y,
                                         testTag = "tabletWide.sidebar.scheduledFolder",
                                         enabled = !isLocked,
                                         onClick = {
@@ -1180,10 +1187,10 @@ private fun TabletSidebarTopChrome(
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                                 color = colors.Warn,
                             )
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .background(colors.Warn, CircleShape),
+                            NativeChatStatusDot(
+                                state = TabletSidebarTrailingDot.APPROVAL,
+                                size = 8.dp,
+                                includeSemantics = false,
                             )
                         }
                     }
