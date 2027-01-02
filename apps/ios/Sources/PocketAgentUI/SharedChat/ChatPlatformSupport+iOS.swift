@@ -911,10 +911,8 @@ struct ChatPlatformComposerTextInput: View {
     let onCompletionKey: @MainActor (NativeInlineCompletionKeyAction) -> Bool
     let onSelectionAndCompositionChanged: @MainActor (NativeInlineCompletionCaret, Bool) -> Void
 
-    @State private var measuredHeight: CGFloat = 34
-
-    private static let minInputHeight: CGFloat = 34
-    private static let maxInputHeight: CGFloat = 148
+    static let minInputHeight: CGFloat = 34
+    static let maxInputHeight: CGFloat = 148
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -922,6 +920,8 @@ struct ChatPlatformComposerTextInput: View {
                 Text(placeholder)
                     .font(.body)
                     .foregroundStyle(Color(uiColor: .placeholderText))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .padding(.vertical, 6)
                     .padding(.horizontal, 2)
                     .allowsHitTesting(false)
@@ -932,7 +932,6 @@ struct ChatPlatformComposerTextInput: View {
                 placeholder: placeholder,
                 text: $text,
                 inlineCompletion: inlineCompletion,
-                measuredHeight: $measuredHeight,
                 isDisabled: isDisabled,
                 isLocked: isLocked,
                 isSlashPickerOpen: isSlashPickerOpen,
@@ -953,18 +952,18 @@ struct ChatPlatformComposerTextInput: View {
                 onCompletionKey: onCompletionKey,
                 onSelectionAndCompositionChanged: onSelectionAndCompositionChanged
             )
-            .frame(height: max(Self.minInputHeight, min(Self.maxInputHeight, measuredHeight)))
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("macNativeChat.composerInput")
     }
 }
 
-private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
+struct ChatHardwareKeyboardTextView: UIViewRepresentable {
     let placeholder: String
     @Binding var text: String
     let inlineCompletion: NativeInlineCompletion?
-    @Binding var measuredHeight: CGFloat
     let isDisabled: Bool
     let isLocked: Bool
     let isSlashPickerOpen: Bool
@@ -985,8 +984,16 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
         Coordinator(parent: self)
     }
 
-    func makeUIView(context: Context) -> ComposerContainerUIView {
-        let container = ComposerContainerUIView()
+    static func configureContainer(
+        _ container: ComposerContainerUIView,
+        placeholder: String,
+        text: String,
+        isEditable: Bool
+    ) {
+        container.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        container.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        container.clipsToBounds = true
+
         let tv = container.textView
         let mirror = container.ghostMirrorTextView
 
@@ -997,6 +1004,12 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
             view.adjustsFontForContentSizeCategory = true
             view.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
             view.textContainer.lineFragmentPadding = 2
+            view.textContainer.widthTracksTextView = true
+            view.textContainer.lineBreakMode = .byWordWrapping
+            view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            view.showsHorizontalScrollIndicator = false
+            view.alwaysBounceHorizontal = false
             view.isScrollEnabled = false
         }
 
@@ -1006,7 +1019,6 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
         mirror.isAccessibilityElement = false
         mirror.accessibilityElementsHidden = true
         mirror.showsVerticalScrollIndicator = false
-        mirror.showsHorizontalScrollIndicator = false
 
         tv.textColor = .label
         tv.returnKeyType = .default
@@ -1016,15 +1028,62 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
         tv.accessibilityLabel = placeholder.isEmpty ? "Message" : placeholder
         tv.accessibilityHint = "Type a message to send"
         tv.accessibilityIdentifier = "macNativeChat.composerTextView"
+        tv.text = text
+        tv.isEditable = isEditable
+        tv.isSelectable = isEditable
+    }
+
+    func makeUIView(context: Context) -> ComposerContainerUIView {
+        let container = ComposerContainerUIView()
+        Self.configureContainer(
+            container,
+            placeholder: placeholder,
+            text: text,
+            isEditable: !isDisabled && !isLocked
+        )
+        let tv = container.textView
         tv.delegate = context.coordinator
         tv.coordinator = context.coordinator
-        tv.text = text
-        tv.isEditable = !isDisabled && !isLocked
-        tv.isSelectable = !isDisabled && !isLocked
-
         container.coordinator = context.coordinator
         context.coordinator.syncGhostMirror(for: container, text: text, completion: inlineCompletion)
         return container
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: ComposerContainerUIView,
+        context: Context
+    ) -> CGSize? {
+        Self.resolveFittingSize(
+            proposal: proposal,
+            uiView: uiView,
+            minHeight: minHeight,
+            maxHeight: maxHeight
+        )
+    }
+
+    static func resolveFittingSize(
+        proposal: ProposedViewSize,
+        uiView: ComposerContainerUIView,
+        minHeight: CGFloat,
+        maxHeight: CGFloat
+    ) -> CGSize {
+        let targetWidth: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            guard proposedWidth > 10 else {
+                return CGSize(width: max(0, proposedWidth), height: minHeight)
+            }
+            targetWidth = proposedWidth
+        } else {
+            targetWidth = uiView.bounds.width > 10 ? uiView.bounds.width : 240
+        }
+
+        let metrics = uiView.measureWrappedLayout(
+            forWidth: targetWidth,
+            minHeight: minHeight,
+            maxHeight: maxHeight
+        )
+        return CGSize(width: targetWidth, height: metrics.clampedHeight)
     }
 
     func updateUIView(_ uiView: ComposerContainerUIView, context: Context) {
@@ -1044,11 +1103,13 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
         if !canEdit && tv.isFirstResponder {
             tv.resignFirstResponder()
         }
+        var didReplaceText = false
         // Never overwrite text while CJK / dead-key IME has active marked text.
         if tv.markedTextRange == nil && tv.text != text {
             tv.text = text
             let endPos = (text as NSString).length
             tv.selectedRange = NSRange(location: endPos, length: 0)
+            didReplaceText = true
             let coordinator = context.coordinator
             Task { @MainActor [weak tv, weak coordinator] in
                 guard let tv else { return }
@@ -1056,11 +1117,19 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
             }
         }
         context.coordinator.syncGhostMirror(for: uiView, text: text, completion: inlineCompletion)
-        context.coordinator.recalculateHeightIfNeeded(for: uiView)
+        context.coordinator.updateScrollState(
+            for: uiView,
+            ensureCaretVisibleIfScrolling: didReplaceText
+        )
     }
 
     @MainActor
     final class ComposerContainerUIView: UIView {
+        struct WrappedLayoutMetrics: Equatable {
+            let clampedHeight: CGFloat
+            let needsScroll: Bool
+        }
+
         let ghostMirrorTextView = UITextView()
         let textView = ComposerUITextView()
         weak var coordinator: Coordinator?
@@ -1068,8 +1137,13 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
         override init(frame: CGRect) {
             super.init(frame: frame)
             backgroundColor = .clear
+            clipsToBounds = true
             addSubview(ghostMirrorTextView)
             addSubview(textView)
+            registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: ComposerContainerUIView, _) in
+                view.invalidateIntrinsicContentSize()
+                view.setNeedsLayout()
+            }
         }
 
         @available(*, unavailable)
@@ -1077,12 +1151,49 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
             fatalError("init(coder:) has not been implemented")
         }
 
+        override var intrinsicContentSize: CGSize {
+            CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
+        }
+
+        override func sizeThatFits(_ size: CGSize) -> CGSize {
+            let width = (size.width.isFinite && size.width > 10)
+                ? size.width
+                : (bounds.width > 10 ? bounds.width : 240)
+            let minH = coordinator?.parent.minHeight ?? ChatPlatformComposerTextInput.minInputHeight
+            let maxH = coordinator?.parent.maxHeight ?? ChatPlatformComposerTextInput.maxInputHeight
+            let metrics = measureWrappedLayout(forWidth: width, minHeight: minH, maxHeight: maxH)
+            return CGSize(width: width, height: metrics.clampedHeight)
+        }
+
+        func measureWrappedLayout(
+            forWidth width: CGFloat,
+            minHeight: CGFloat,
+            maxHeight: CGFloat
+        ) -> WrappedLayoutMetrics {
+            guard width.isFinite, width > 10 else {
+                return WrappedLayoutMetrics(clampedHeight: minHeight, needsScroll: false)
+            }
+            let constraint = CGSize(width: width, height: .greatestFiniteMagnitude)
+            let tvFit = textView.sizeThatFits(constraint)
+            let ghostFit = ghostMirrorTextView.isHidden
+                ? CGSize.zero
+                : ghostMirrorTextView.sizeThatFits(constraint)
+            let maxFitHeight = max(tvFit.height, ghostFit.height)
+            let clamped = max(minHeight, min(maxHeight, ceil(maxFitHeight)))
+            let needsScroll = maxFitHeight > maxHeight + 1
+            return WrappedLayoutMetrics(clampedHeight: clamped, needsScroll: needsScroll)
+        }
+
         override func layoutSubviews() {
             super.layoutSubviews()
-            ghostMirrorTextView.frame = bounds
-            textView.frame = bounds
+            if ghostMirrorTextView.frame != bounds {
+                ghostMirrorTextView.frame = bounds
+            }
+            if textView.frame != bounds {
+                textView.frame = bounds
+            }
+            coordinator?.updateScrollState(for: self)
             ghostMirrorTextView.contentOffset = textView.contentOffset
-            coordinator?.recalculateHeightIfNeeded(for: self)
         }
     }
 
@@ -1227,8 +1338,9 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ChatHardwareKeyboardTextView
-        private var lastReportedHeight: CGFloat = 0
+        private var lastMeasuredHeight: CGFloat = 0
         private var lastMirrorKey: String = ""
+        private var pendingScrollCaretIntoView: Bool = false
 
         init(parent: ChatHardwareKeyboardTextView) {
             self.parent = parent
@@ -1250,7 +1362,7 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
             }
             reportSelectionAndComposition(for: textView)
             if let container = textView.superview as? ComposerContainerUIView {
-                recalculateHeightIfNeeded(for: container)
+                updateScrollState(for: container, ensureCaretVisibleIfScrolling: true)
             }
         }
 
@@ -1321,28 +1433,42 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
             mirror.contentOffset = tv.contentOffset
         }
 
-        func recalculateHeightIfNeeded(for container: ComposerContainerUIView) {
+        func updateScrollState(
+            for container: ComposerContainerUIView,
+            ensureCaretVisibleIfScrolling: Bool = false
+        ) {
             let textView = container.textView
             let mirror = container.ghostMirrorTextView
             let width = container.bounds.width
             guard width > 10 else { return }
-            let tvFit = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-            let ghostFit = mirror.isHidden
-                ? CGSize.zero
-                : mirror.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-            let maxFitHeight = max(tvFit.height, ghostFit.height)
-            let clamped = max(parent.minHeight, min(parent.maxHeight, ceil(maxFitHeight)))
-            let needsScroll = maxFitHeight > parent.maxHeight + 1
-            if textView.isScrollEnabled != needsScroll {
-                textView.isScrollEnabled = needsScroll
-                mirror.isScrollEnabled = needsScroll
+            let metrics = container.measureWrappedLayout(
+                forWidth: width,
+                minHeight: parent.minHeight,
+                maxHeight: parent.maxHeight
+            )
+            if textView.isScrollEnabled != metrics.needsScroll {
+                if !metrics.needsScroll {
+                    textView.setContentOffset(.zero, animated: false)
+                    mirror.setContentOffset(.zero, animated: false)
+                }
+                textView.isScrollEnabled = metrics.needsScroll
+                mirror.isScrollEnabled = metrics.needsScroll
+                if metrics.needsScroll {
+                    pendingScrollCaretIntoView = true
+                }
+            }
+            if metrics.needsScroll && (ensureCaretVisibleIfScrolling || pendingScrollCaretIntoView) {
+                if textView.isFirstResponder {
+                    textView.scrollRangeToVisible(textView.selectedRange)
+                }
+                pendingScrollCaretIntoView = abs(container.bounds.height - metrics.clampedHeight) > 1
+            } else if !metrics.needsScroll {
+                pendingScrollCaretIntoView = false
             }
             mirror.contentOffset = textView.contentOffset
-            if abs(clamped - lastReportedHeight) > 0.5 {
-                lastReportedHeight = clamped
-                DispatchQueue.main.async { [weak self] in
-                    self?.parent.measuredHeight = clamped
-                }
+            if abs(metrics.clampedHeight - lastMeasuredHeight) > 0.5 {
+                lastMeasuredHeight = metrics.clampedHeight
+                container.invalidateIntrinsicContentSize()
             }
         }
     }
