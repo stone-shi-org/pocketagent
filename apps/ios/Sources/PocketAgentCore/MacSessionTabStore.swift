@@ -54,6 +54,11 @@ public final class MacSessionTabStore: ObservableObject {
     /// atomically on App Lock, logout, server switch, or server deletion.
     public let promptQueueStore: NativePromptQueueStore
 
+    /// Shared strictly RAM-only LRU cache of recently opened transcripts across this
+    /// window (`PA-466`). Wiped immediately on App Lock, logout, server switch, URL edit,
+    /// server delete, and OS memory warning.
+    public let transcriptCache: NativeTranscriptMemoryCache
+
     /// Shared strictly in-memory store for retained unsaved direct iPad PDF ink pages
     /// and Pencil Pro highlight annotations across this window (PA-459). Survives
     /// `NativeNotesBrowserView` destruction/recreation on tab switches and LRU eviction
@@ -116,12 +121,14 @@ public final class MacSessionTabStore: ObservableObject {
         maxConnectedTabs: Int = MacSessionTabLimits.defaultMaxConnectedTabs,
         protectsActiveTurnDraftAndQueueFromEviction: Bool = true,
         enablesMacNativeChatOptIns: Bool = true,
+        transcriptCache: NativeTranscriptMemoryCache = NativeTranscriptMemoryCache(),
         chatServiceFactory: (@MainActor () -> NativeChatService)? = nil,
         terminalServiceFactory: (@MainActor () -> NativeTerminalService)? = nil,
         networkOnlineProvider: @escaping @MainActor () -> Bool
     ) {
         self.cookieProvider = cookieProvider
         self.offlineNotesCache = offlineNotesCache
+        self.transcriptCache = transcriptCache
         self.protectsActiveTurnDraftAndQueueFromEviction = protectsActiveTurnDraftAndQueueFromEviction
         self.enablesMacNativeChatOptIns = enablesMacNativeChatOptIns
         self.chatServiceFactory = chatServiceFactory
@@ -138,7 +145,8 @@ public final class MacSessionTabStore: ObservableObject {
 
         let chat = NativeChatStore(
             service: chatServiceFactory?() ?? NativeChatClient(cookieProvider: cookieProvider),
-            promptQueueStore: queueStore
+            promptQueueStore: queueStore,
+            transcriptCache: transcriptCache
         )
         if enablesMacNativeChatOptIns {
             chat.setMacNativeChatOptIns(true)
@@ -881,6 +889,7 @@ public final class MacSessionTabStore: ObservableObject {
     public func setLocked(_ locked: Bool) {
         let result = state.setLocked(locked)
         if locked {
+            transcriptCache.removeAll()
             wipeAllPooledStores(alsoClearPromptQueue: false)
             promptQueueStore.setLocked(true)
             pendingPdfInkStore.setLocked(true)
@@ -921,6 +930,7 @@ public final class MacSessionTabStore: ObservableObject {
     public func setAuthenticated(_ authenticated: Bool) {
         isAuthenticated = authenticated
         if !authenticated {
+            transcriptCache.removeAll()
             _ = state.wipeAll()
             wipeAllPooledStores(alsoClearPromptQueue: false)
             pendingLaunchPrompts.removeAll()
@@ -953,6 +963,7 @@ public final class MacSessionTabStore: ObservableObject {
     }
 
     public func handleServerSwitched() {
+        transcriptCache.removeAll()
         _ = state.wipeAll()
         wipeAllPooledStores(alsoClearPromptQueue: false)
         pendingLaunchPrompts.removeAll()
@@ -967,6 +978,7 @@ public final class MacSessionTabStore: ObservableObject {
     }
 
     public func handleServerDeleted() {
+        transcriptCache.removeAll()
         _ = state.wipeAll()
         wipeAllPooledStores(alsoClearPromptQueue: false)
         pendingLaunchPrompts.removeAll()
@@ -981,6 +993,7 @@ public final class MacSessionTabStore: ObservableObject {
     }
 
     public func clearAll() {
+        transcriptCache.removeAll()
         _ = state.wipeAll()
         wipeAllPooledStores(alsoClearPromptQueue: true)
         pendingPdfInkStore.clearAll()
@@ -1086,13 +1099,19 @@ public final class MacSessionTabStore: ObservableObject {
         }
     }
 
+    /// Immediately purges all RAM-only cached transcripts on OS memory warning (`PA-466`).
+    public func handleMemoryWarning() {
+        transcriptCache.removeAll()
+    }
+
     private func ensureChatStore(for tabID: String) -> NativeChatStore {
         if let existing = chatStores[tabID] {
             return existing
         }
         let store = NativeChatStore(
             service: chatServiceFactory?() ?? NativeChatClient(cookieProvider: cookieProvider),
-            promptQueueStore: promptQueueStore
+            promptQueueStore: promptQueueStore,
+            transcriptCache: transcriptCache
         )
         if enablesMacNativeChatOptIns {
             store.setMacNativeChatOptIns(true)

@@ -903,6 +903,184 @@ public enum NativeChatLatestScrollPolicy {
     }
 }
 
+/// Reason a bounded settle-to-bottom window was started on a native chat transcript.
+public enum NativeChatBottomSettleReason: Equatable, Hashable, Sendable {
+    case userJumpToBottom
+    case initialOpen
+}
+
+/// Decision returned by `NativeChatBottomSettleState.evaluateTimerCheck`.
+public enum NativeChatBottomSettleTimerDecision: Equatable, Sendable {
+    case inactive
+    case wait(delaySeconds: TimeInterval)
+    case reapply(delaySeconds: TimeInterval)
+    case expired
+}
+
+/// Pure bounded settle-to-bottom state machine shared by iOS (`UIScrollView`),
+/// macOS (`NSScrollView`), and Android (`LazyColumn`) chat transcripts (`PA-466`).
+///
+/// Variable-height lazy rows, async images, and Mermaid/KaTeX diagrams can expand
+/// `contentSize.height` right after jumping to the bottom. Keeping a short,
+/// bounded window (~0.75 s) re-applies `maxY` on growth until `distanceFromBottom <= 2 pt`
+/// or the deadline expires, while cancelling immediately on user touch/drag so the
+/// app never fights manual scrolling.
+public struct NativeChatBottomSettleState: Equatable, Sendable {
+    public static let defaultWindowSeconds: TimeInterval = 0.75
+    public static let defaultInitialAnimationGuardSeconds: TimeInterval = 0.35
+    public static let bottomConvergenceTolerancePoints: Double = 2.0
+    public static let contentGrowthEpsilonPoints: Double = 0.5
+    public static let timerPollIntervalSeconds: TimeInterval = 0.08
+
+    public private(set) var reason: NativeChatBottomSettleReason?
+    public private(set) var startedAt: TimeInterval = 0
+    public private(set) var deadline: TimeInterval = 0
+    public private(set) var initialAnimationEndsAt: TimeInterval = 0
+    public private(set) var lastObservedContentHeight: Double = 0
+    public private(set) var lastAppliedContentHeight: Double = 0
+    public private(set) var reapplyCount: Int = 0
+    public private(set) var wasCancelledByUser: Bool = false
+
+    public let windowSeconds: TimeInterval
+    public let initialAnimationGuardSeconds: TimeInterval
+    public let maxReapplyCount: Int
+
+    public init(
+        windowSeconds: TimeInterval = Self.defaultWindowSeconds,
+        initialAnimationGuardSeconds: TimeInterval = Self.defaultInitialAnimationGuardSeconds,
+        maxReapplyCount: Int = 24
+    ) {
+        self.windowSeconds = max(0.05, windowSeconds)
+        self.initialAnimationGuardSeconds = max(0, initialAnimationGuardSeconds)
+        self.maxReapplyCount = max(1, maxReapplyCount)
+    }
+
+    public mutating func begin(
+        now: TimeInterval,
+        contentHeight: Double,
+        reason: NativeChatBottomSettleReason,
+        animateInitialJump: Bool
+    ) {
+        let safeHeight = contentHeight.isFinite ? max(0, contentHeight) : 0
+        self.reason = reason
+        self.startedAt = now
+        self.deadline = now + windowSeconds
+        self.initialAnimationEndsAt = now + (animateInitialJump ? initialAnimationGuardSeconds : 0)
+        self.lastObservedContentHeight = safeHeight
+        self.lastAppliedContentHeight = safeHeight
+        self.reapplyCount = 0
+        self.wasCancelledByUser = false
+    }
+
+    public mutating func cancel(userInterrupted: Bool) {
+        self.reason = nil
+        self.deadline = 0
+        self.initialAnimationEndsAt = 0
+        self.wasCancelledByUser = userInterrupted
+    }
+
+    public func isActive(at now: TimeInterval) -> Bool {
+        reason != nil && now < deadline
+    }
+
+    public mutating func shouldSuppressUnpin(at now: TimeInterval, isUserInteracting: Bool) -> Bool {
+        if isUserInteracting {
+            if reason != nil {
+                cancel(userInterrupted: true)
+            }
+            return false
+        }
+        guard reason != nil else { return false }
+        if now >= deadline {
+            cancel(userInterrupted: false)
+            return false
+        }
+        return true
+    }
+
+    public mutating func shouldReapplyOnContentResize(
+        now: TimeInterval,
+        newContentHeight: Double,
+        distanceFromBottom: Double,
+        isUserInteracting: Bool
+    ) -> Bool {
+        if isUserInteracting {
+            if reason != nil {
+                cancel(userInterrupted: true)
+            }
+            return false
+        }
+        guard reason != nil else { return false }
+        if now >= deadline {
+            cancel(userInterrupted: false)
+            return false
+        }
+        guard newContentHeight.isFinite, distanceFromBottom.isFinite else { return false }
+        let safeHeight = max(0, newContentHeight)
+        let grew = (safeHeight - lastObservedContentHeight) > Self.contentGrowthEpsilonPoints
+            || (safeHeight - lastAppliedContentHeight) > Self.contentGrowthEpsilonPoints
+        lastObservedContentHeight = safeHeight
+        guard grew, distanceFromBottom > Self.bottomConvergenceTolerancePoints else {
+            return false
+        }
+        guard reapplyCount < maxReapplyCount else {
+            cancel(userInterrupted: false)
+            return false
+        }
+        lastAppliedContentHeight = safeHeight
+        reapplyCount += 1
+        return true
+    }
+
+    public mutating func evaluateTimerCheck(
+        now: TimeInterval,
+        contentHeight: Double,
+        distanceFromBottom: Double,
+        isUserInteracting: Bool
+    ) -> NativeChatBottomSettleTimerDecision {
+        if isUserInteracting {
+            if reason != nil {
+                cancel(userInterrupted: true)
+            }
+            return .inactive
+        }
+        guard reason != nil else { return .inactive }
+        if now >= deadline {
+            cancel(userInterrupted: false)
+            return .expired
+        }
+        let safeHeight = contentHeight.isFinite ? max(0, contentHeight) : lastObservedContentHeight
+        let safeDistance = distanceFromBottom.isFinite ? max(0, distanceFromBottom) : 0
+        let remaining = max(0.01, deadline - now)
+        let nextDelay = min(Self.timerPollIntervalSeconds, remaining)
+
+        if now < initialAnimationEndsAt {
+            let grew = (safeHeight - lastAppliedContentHeight) > Self.contentGrowthEpsilonPoints
+            lastObservedContentHeight = safeHeight
+            if grew && safeDistance > Self.bottomConvergenceTolerancePoints && reapplyCount < maxReapplyCount {
+                lastAppliedContentHeight = safeHeight
+                reapplyCount += 1
+                return .reapply(delaySeconds: nextDelay)
+            }
+            let waitUntilGuardOrPoll = min(max(0.01, initialAnimationEndsAt - now), nextDelay)
+            return .wait(delaySeconds: waitUntilGuardOrPoll)
+        }
+
+        lastObservedContentHeight = safeHeight
+        if safeDistance > Self.bottomConvergenceTolerancePoints {
+            guard reapplyCount < maxReapplyCount else {
+                cancel(userInterrupted: false)
+                return .expired
+            }
+            lastAppliedContentHeight = safeHeight
+            reapplyCount += 1
+            return .reapply(delaySeconds: nextDelay)
+        }
+
+        return .wait(delaySeconds: nextDelay)
+    }
+}
+
 // MARK: - Conversation Markdown Export (Part 4 `/export` & Part 6)
 
 public enum NativeChatTranscriptExporter {

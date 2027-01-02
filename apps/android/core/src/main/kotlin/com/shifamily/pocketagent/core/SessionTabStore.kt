@@ -1022,6 +1022,13 @@ class SessionTabStore(
         }
     }
 
+    /** Immediately purges all RAM-only cached transcripts for this window (`PA-466`). */
+    fun handleMemoryWarning() {
+        val chats = synchronized(lock) { chatStores.values.toList() }
+        chats.forEach { it.handleMemoryWarning() }
+        fallbackChatStore.handleMemoryWarning()
+    }
+
     private fun wipeAllForBoundary(wipeFallbacks: () -> Unit) {
         val toWipe = synchronized(lock) {
             val (wiped, _) = _state.value.wipeAll()
@@ -1384,6 +1391,15 @@ class SessionTabStoreRegistry(
     fun releaseStore(windowInstanceId: String) {
         val removed = synchronized(lock) { stores.remove(windowInstanceId) }
         removed?.dispose()
+    }
+
+    /** Immediately purges all RAM-only cached transcripts across every pooled window (`PA-466`). */
+    fun handleMemoryWarning() {
+        val snapshot = synchronized(lock) { stores.values.toList() }
+        for (store in snapshot) {
+            store.handleMemoryWarning()
+        }
+        NativeTranscriptMemoryCache.shared.removeAll()
     }
 
     /**

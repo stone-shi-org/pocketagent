@@ -873,6 +873,13 @@ public struct MacNativeChatView: View {
                     stickyCache.headerHeights = stickyCache.headerHeights.filter { liveSet.contains($0.key) }
                     recomputeStickyOverlay(promptTurnIDs: updatedIDs, geometry: stickyCache.lastScrollGeometry)
                 }
+                .onChange(of: !chatStore.isLoadingHistory && !chatStore.timeline.isEmpty, initial: true) { _, isReady in
+                    guard isReady,
+                          isTranscriptPinnedToBottom,
+                          chatStore.highlightedTimelineItemID == nil,
+                          jumpHighlightedTurnID == nil else { return }
+                    proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
+                }
                 .onChange(of: chatStore.streamTick) { _, _ in
                     guard isTranscriptPinnedToBottom,
                           chatStore.highlightedTimelineItemID == nil,
@@ -2685,7 +2692,11 @@ public struct MacNativeChatView: View {
         Button {
             isTranscriptPinnedToBottom = true
             scrollToBottomTrigger &+= 1
-            if reduceMotion {
+            // On touch platforms, avoid wrapping `proxy.scrollTo` in a competing SwiftUI
+            // animation: it materializes `macNativeChat.bottomAnchor` while UIKit's
+            // `ChatPlatformScrollTracker` cancels momentum deceleration, drives `UIScrollView`
+            // directly to `maxY`, and runs the bounded content-size settle window (PA-466).
+            if reduceMotion || ChatPlatformCapabilities.isTouchPlatform {
                 proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
             } else {
                 withAnimation(.easeOut(duration: 0.2)) {

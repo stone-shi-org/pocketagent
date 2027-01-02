@@ -693,6 +693,8 @@ public final class NativeChatStore: ObservableObject {
 
     /// Strictly memory-only per-session draft & prompt queue store (PA-397).
     public let promptQueueStore: NativePromptQueueStore
+    /// Strictly RAM-only LRU cache of recently opened transcripts (PA-466).
+    public let transcriptCache: NativeTranscriptMemoryCache
 
     public var onUnauthorized: (@MainActor () -> Void)?
     /// Strictly memory-only visible note/selection context attached by Embedded Vault Chat (`PA-459`).
@@ -812,7 +814,8 @@ public final class NativeChatStore: ObservableObject {
         reconnectBackoff: NativeChatReconnectBackoffPolicy = .default,
         networkOnlineProvider: (@MainActor () -> Bool)? = nil,
         autocompleteCache: NativePromptAutocompleteSharedCache = .shared,
-        dictionaryCache: NativeWordDictionaryCache = .shared
+        dictionaryCache: NativeWordDictionaryCache = .shared,
+        transcriptCache: NativeTranscriptMemoryCache = NativeTranscriptMemoryCache()
     ) {
         self.service = service
         self.promptQueueStore = promptQueueStore
@@ -820,6 +823,7 @@ public final class NativeChatStore: ObservableObject {
         self.networkOnlineProvider = networkOnlineProvider
         self.autocompleteCache = autocompleteCache
         self.dictionaryCache = dictionaryCache
+        self.transcriptCache = transcriptCache
         if let networkOnlineProvider {
             self.isNetworkOnline = networkOnlineProvider()
         }
@@ -1398,11 +1402,16 @@ public final class NativeChatStore: ObservableObject {
         saveActiveDraftFirst: Bool
     ) {
         if saveActiveDraftFirst && !isLocked {
+            saveActiveTranscriptToCacheIfEligible()
             persistActiveDraftInMemory()
             persistActiveStagedAttachmentsInMemory()
             persistActiveUploadedAttachmentIDsInMemory()
         }
-        clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
+        clearLocalState(
+            clearPromptQueueStore: false,
+            clearTranscriptCache: false,
+            deferSessionEditSocketClose: false
+        )
     }
 
     /// Detaches the SwiftUI view when switching to another connected macOS session
@@ -1546,6 +1555,7 @@ public final class NativeChatStore: ObservableObject {
 
     private func clearLocalState(
         clearPromptQueueStore: Bool,
+        clearTranscriptCache: Bool? = nil,
         deferSessionEditSocketClose: Bool
     ) {
         stateGeneration &+= 1
@@ -1558,6 +1568,9 @@ public final class NativeChatStore: ObservableObject {
         resetAutocompleteLocalState(wipeSharedCache: clearPromptQueueStore)
         if clearPromptQueueStore {
             promptQueueStore.clearAll()
+        }
+        if clearTranscriptCache ?? clearPromptQueueStore {
+            transcriptCache.removeAll()
         }
         pendingLaunchInitialPrompt = nil
         pendingJumpTarget = nil
@@ -1666,8 +1679,17 @@ public final class NativeChatStore: ObservableObject {
             // can finish best-effort server-side restore without retaining local state.
             autocompleteImpressionTracker?.clearWithoutReporting()
             autocompleteCache.clearAll()
-            clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: true)
+            clearLocalState(
+                clearPromptQueueStore: false,
+                clearTranscriptCache: true,
+                deferSessionEditSocketClose: true
+            )
         }
+    }
+
+    /// Immediately purges all RAM-only cached transcripts in response to an OS memory warning (`PA-466`).
+    public func handleMemoryWarning() {
+        transcriptCache.removeAll()
     }
 
     /// Optimistically marks a `browser_help_request` resolved in this chat timeline
@@ -1692,7 +1714,11 @@ public final class NativeChatStore: ObservableObject {
         if !authenticated {
             autocompleteImpressionTracker?.clearWithoutReporting()
             autocompleteCache.clearAll()
-            clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
+            clearLocalState(
+                clearPromptQueueStore: false,
+                clearTranscriptCache: true,
+                deferSessionEditSocketClose: false
+            )
             requiresWebLogin = true
         } else {
             requiresWebLogin = false
@@ -1703,22 +1729,32 @@ public final class NativeChatStore: ObservableObject {
         promptQueueStore.handleServerSwitched()
         autocompleteImpressionTracker?.clearWithoutReporting()
         autocompleteCache.clearAll()
-        clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
+        clearLocalState(
+            clearPromptQueueStore: false,
+            clearTranscriptCache: true,
+            deferSessionEditSocketClose: false
+        )
     }
 
     public func handleServerDeleted() {
         promptQueueStore.handleServerDeleted()
         autocompleteImpressionTracker?.clearWithoutReporting()
         autocompleteCache.clearAll()
-        clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
+        clearLocalState(
+            clearPromptQueueStore: false,
+            clearTranscriptCache: true,
+            deferSessionEditSocketClose: false
+        )
     }
 
     /// Cancels live SSE/WS streams and any scheduled reconnect when `NativeChatView`
     /// disappears for `targetID` so dismissed chats never leak background tasks,
-    /// while retaining any unsent draft strictly in memory if unlocked (PA-397).
+    /// while retaining any unsent draft and parsed transcript snapshot strictly in
+    /// RAM if unlocked (`PA-397`, `PA-466`).
     public func disconnectStreamsForDisappear(targetID: String) {
         guard target?.id == targetID else { return }
         if !isLocked {
+            saveActiveTranscriptToCacheIfEligible()
             persistActiveDraftInMemory()
             persistActiveStagedAttachmentsInMemory()
             autocompleteImpressionTracker?.reset()
@@ -1861,14 +1897,23 @@ public final class NativeChatStore: ObservableObject {
             return
         }
 
-        // Retain the previous session's unsent draft & attachment state strictly in
-        // memory before switching to `newTarget` (if unlocked and on the same server profile).
-        if !isLocked, let prevProfile = activeProfile, prevProfile.id == profile.id {
+        // Retain the previous session's unsent draft, attachments, and parsed transcript
+        // snapshot strictly in RAM before switching to `newTarget` (if unlocked and on the
+        // same server profile and origin URL). Wipe the transcript cache on server/URL change.
+        if !isLocked,
+           let prevProfile = activeProfile,
+           prevProfile.id == profile.id,
+           prevProfile.urlString == profile.urlString {
+            saveActiveTranscriptToCacheIfEligible()
             persistActiveDraftInMemory()
             persistActiveStagedAttachmentsInMemory()
             persistActiveUploadedAttachmentIDsInMemory()
-        } else if let prevProfile = activeProfile, prevProfile.id != profile.id {
-            promptQueueStore.handleServerSwitched()
+        } else if let prevProfile = activeProfile,
+                  prevProfile.id != profile.id || prevProfile.urlString != profile.urlString {
+            transcriptCache.removeAll()
+            if prevProfile.id != profile.id {
+                promptQueueStore.handleServerSwitched()
+            }
         }
 
         teardownActiveStreams()
@@ -1896,6 +1941,10 @@ public final class NativeChatStore: ObservableObject {
         }
         resetAutocompleteForChatOpen(profile: profile, target: newTarget)
         lastSubmittedCodingPromptText = nil
+        let cachedSnapshot = transcriptCache.snapshot(
+            for: NativeTranscriptCacheKey(profileID: profile.id, targetID: newTarget.id),
+            originURLString: profile.urlString
+        )
         timeline = []
         promptHasImageIDs.removeAll()
         promptImagesByTimelineID.removeAll()
@@ -1912,7 +1961,7 @@ public final class NativeChatStore: ObservableObject {
         pendingBrowserHelps = []
         seenEventKeys = []
         activePlannerPostStreams = 0
-        isLoadingHistory = true
+        isLoadingHistory = cachedSnapshot == nil
         isStreaming = false
         isSending = false
         isResumingSession = false
@@ -1947,37 +1996,17 @@ public final class NativeChatStore: ObservableObject {
             sessionIsLive = false
         }
 
-        do {
-            let history: [NativeChatEvent]
-            if case .conversation(let convID, let hostID, _, _, _) = newTarget {
-                let fetched = try await service.fetchConversationHistoryWithMetadata(
-                    profile: profile,
-                    conversationID: convID,
-                    hostID: hostID
-                )
-                guard !isLocked, stateGeneration == capturedGen else { return }
-                conversationMetadata = fetched.conversation
-                hasLoadedSessionOrConvMetadata = true
-                history = fetched.events
+        let canSkipFullHistoryFetch: Bool
+        if let cachedSnapshot {
+            restoreTranscriptSnapshot(cachedSnapshot)
+            if case .codingSession(_, _, _, _, _, let targetIsLive, _) = newTarget,
+               targetIsLive,
+               sessionIsLive,
+               cachedSnapshot.hasStructuredCursor {
+                canSkipFullHistoryFetch = true
             } else {
-                history = try await service.fetchHistory(profile: profile, target: newTarget)
-                guard !isLocked, stateGeneration == capturedGen else { return }
+                canSkipFullHistoryFetch = false
             }
-            for event in history {
-                applyEvent(event, source: .history)
-            }
-            if case .plannerChat(let chatID, let hostID, _, _, _) = newTarget,
-               let initialQueued = try? await service.fetchPlannerQueuedPrompts(
-                   profile: profile,
-                   chatID: chatID,
-                   hostID: hostID
-               ) {
-                guard !isLocked, stateGeneration == capturedGen else { return }
-                promptQueueStore.applyPlannerQueueSnapshot(initialQueued, for: sessionKey)
-                syncPublishedQueueFromStore()
-            }
-            isLoadingHistory = false
-            highlightedTimelineItemID = nil
             if isViewAttached {
                 applyPendingJumpTargetIfMatching(profileID: profile.id, targetID: newTarget.id)
                 Task { [service] in
@@ -1988,28 +2017,86 @@ public final class NativeChatStore: ObservableObject {
             refreshTranscriptVocabularyIfIdle()
             scheduleAutocompleteAttachSync(profile: profile, target: newTarget, generation: capturedGen)
             recomputeInlineCompletion(scheduleModel: false)
-        } catch let err as NativeChatError where err == .unauthorized {
-            guard !isLocked, stateGeneration == capturedGen else { return }
-            clearAll()
-            requiresWebLogin = true
-            errorMessage = err.errorDescription
-            onUnauthorized?()
-            return
-        } catch let err as NativeChatError where Self.isNotFoundError(err) {
-            guard !isLocked, stateGeneration == capturedGen else { return }
-            restoreUnconsumedLaunchPromptToDraftIfMatching(
-                profile: profile,
-                targetID: newTarget.id,
-                generation: capturedGen
-            )
-            isLoadingHistory = false
-            isStreamClosedForSessionEnd = true
-            errorMessage = err.errorDescription
-            return
-        } catch {
-            guard !isLocked, stateGeneration == capturedGen else { return }
-            isLoadingHistory = false
-            errorMessage = error.localizedDescription
+        } else {
+            canSkipFullHistoryFetch = false
+        }
+
+        if !canSkipFullHistoryFetch {
+            do {
+                let history: [NativeChatEvent]
+                if case .conversation(let convID, let hostID, _, _, _) = newTarget {
+                    let fetched = try await service.fetchConversationHistoryWithMetadata(
+                        profile: profile,
+                        conversationID: convID,
+                        hostID: hostID
+                    )
+                    guard !isLocked, stateGeneration == capturedGen else { return }
+                    conversationMetadata = fetched.conversation
+                    hasLoadedSessionOrConvMetadata = true
+                    history = fetched.events
+                } else {
+                    history = try await service.fetchHistory(profile: profile, target: newTarget)
+                    guard !isLocked, stateGeneration == capturedGen else { return }
+                }
+                if cachedSnapshot != nil {
+                    if case .plannerChat = newTarget {
+                        applyRefetchedPlannerHistory(history)
+                    } else {
+                        applySilentRefetchedHistory(history)
+                    }
+                } else {
+                    for event in history {
+                        applyEvent(event, source: .history)
+                    }
+                }
+                if case .plannerChat(let chatID, let hostID, _, _, _) = newTarget,
+                   let initialQueued = try? await service.fetchPlannerQueuedPrompts(
+                       profile: profile,
+                       chatID: chatID,
+                       hostID: hostID
+                   ) {
+                    guard !isLocked, stateGeneration == capturedGen else { return }
+                    promptQueueStore.applyPlannerQueueSnapshot(initialQueued, for: sessionKey)
+                    syncPublishedQueueFromStore()
+                }
+                isLoadingHistory = false
+                if cachedSnapshot == nil {
+                    highlightedTimelineItemID = nil
+                }
+                if isViewAttached {
+                    applyPendingJumpTargetIfMatching(profileID: profile.id, targetID: newTarget.id)
+                    Task { [service] in
+                        await service.markRead(profile: profile, target: newTarget)
+                    }
+                }
+                scheduleHeaderMetadataRefresh(profile: profile, target: newTarget, generation: capturedGen)
+                refreshTranscriptVocabularyIfIdle()
+                scheduleAutocompleteAttachSync(profile: profile, target: newTarget, generation: capturedGen)
+                recomputeInlineCompletion(scheduleModel: false)
+            } catch let err as NativeChatError where err == .unauthorized {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                clearAll()
+                requiresWebLogin = true
+                errorMessage = err.errorDescription
+                onUnauthorized?()
+                return
+            } catch let err as NativeChatError where Self.isNotFoundError(err) {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                transcriptCache.remove(profileID: profile.id, targetID: newTarget.id)
+                restoreUnconsumedLaunchPromptToDraftIfMatching(
+                    profile: profile,
+                    targetID: newTarget.id,
+                    generation: capturedGen
+                )
+                isLoadingHistory = false
+                isStreamClosedForSessionEnd = true
+                errorMessage = err.errorDescription
+                return
+            } catch {
+                guard !isLocked, stateGeneration == capturedGen else { return }
+                isLoadingHistory = false
+                errorMessage = error.localizedDescription
+            }
         }
 
         // Start live stream subscription for Pocket Agent chats or live structured sessions.
@@ -5255,6 +5342,124 @@ public final class NativeChatStore: ObservableObject {
                 self.scheduleReconnect(generation: generation)
             }
         }
+    }
+
+    private func saveActiveTranscriptToCacheIfEligible() {
+        guard !isLocked,
+              let profile = activeProfile,
+              let currentTarget = target,
+              !timeline.isEmpty else {
+            return
+        }
+        switch currentTarget {
+        case .plannerChat, .codingSession, .conversation:
+            break
+        case .notesVault, .docWorkspace, .terminalSession:
+            return
+        }
+        let snapshot = NativeTranscriptSnapshot(
+            key: NativeTranscriptCacheKey(profileID: profile.id, targetID: currentTarget.id),
+            originURLString: profile.urlString,
+            timeline: timeline,
+            seenEventKeys: seenEventKeys,
+            promptHasImageIDs: promptHasImageIDs,
+            promptImagesByTimelineID: promptImagesByTimelineID,
+            compactionDetailsByID: compactionDetailsByID,
+            commandOutputIDs: commandOutputIDs,
+            pageDeltasByID: pageDeltasByID,
+            turnChangedFilesByFooterID: turnChangedFilesByFooterID,
+            toolMutationsByToolID: toolMutationsByToolID,
+            lastStructuredSeq: lastStructuredSeq,
+            lastStructuredEpoch: lastStructuredEpoch,
+            hasAttachedStructuredOnce: hasAttachedStructuredOnce,
+            sessionIsLive: sessionIsLive,
+            isStreamClosedForSessionEnd: isStreamClosedForSessionEnd,
+            latestTurnSuggestions: latestTurnSuggestions,
+            promptSuggestion: promptSuggestion,
+            touchedFiles: touchedFiles,
+            transcriptAgentSessionID: transcriptAgentSessionID,
+            transcriptCwd: transcriptCwd,
+            latestTurnID: latestTurnID,
+            sessionMetadata: sessionMetadata,
+            plannerMetadata: plannerMetadata,
+            conversationMetadata: conversationMetadata,
+            hasLoadedSessionOrConvMetadata: hasLoadedSessionOrConvMetadata,
+            availableModes: availableModes,
+            activeModeID: activeModeID,
+            availableModels: availableModels,
+            activeModelID: activeModelID,
+            activeEffort: activeEffort,
+            thinkingEnabled: thinkingEnabled,
+            contextUsage: contextUsage,
+            rateLimit: rateLimit,
+            artifactsSupported: artifactsSupported,
+            artifactsTotalCount: artifactsTotalCount,
+            primaryArtifactCount: primaryArtifactCount
+        )
+        transcriptCache.store(snapshot)
+    }
+
+    private func restoreTranscriptSnapshot(_ snapshot: NativeTranscriptSnapshot) {
+        timeline = snapshot.timeline
+        seenEventKeys = snapshot.seenEventKeys
+        promptHasImageIDs = snapshot.promptHasImageIDs
+        promptImagesByTimelineID = snapshot.promptImagesByTimelineID
+        compactionDetailsByID = snapshot.compactionDetailsByID
+        commandOutputIDs = snapshot.commandOutputIDs
+        pageDeltasByID = snapshot.pageDeltasByID
+        turnChangedFilesByFooterID = snapshot.turnChangedFilesByFooterID
+        toolMutationsByToolID = snapshot.toolMutationsByToolID
+        lastStructuredSeq = snapshot.lastStructuredSeq
+        lastStructuredEpoch = snapshot.lastStructuredEpoch
+        hasAttachedStructuredOnce = snapshot.hasAttachedStructuredOnce
+        sessionIsLive = snapshot.sessionIsLive
+        isStreamClosedForSessionEnd = snapshot.isStreamClosedForSessionEnd
+        latestTurnSuggestions = snapshot.latestTurnSuggestions
+        promptSuggestion = snapshot.promptSuggestion
+        touchedFiles = snapshot.touchedFiles
+        transcriptAgentSessionID = snapshot.transcriptAgentSessionID
+        transcriptCwd = snapshot.transcriptCwd
+        latestTurnID = snapshot.latestTurnID
+        sessionMetadata = snapshot.sessionMetadata
+        plannerMetadata = snapshot.plannerMetadata
+        conversationMetadata = snapshot.conversationMetadata
+        hasLoadedSessionOrConvMetadata = snapshot.hasLoadedSessionOrConvMetadata
+        availableModes = snapshot.availableModes
+        activeModeID = snapshot.activeModeID
+        availableModels = snapshot.availableModels
+        activeModelID = snapshot.activeModelID
+        activeEffort = snapshot.activeEffort
+        thinkingEnabled = snapshot.thinkingEnabled
+        contextUsage = snapshot.contextUsage
+        rateLimit = snapshot.rateLimit
+        artifactsSupported = snapshot.artifactsSupported
+        artifactsTotalCount = snapshot.artifactsTotalCount
+        primaryArtifactCount = snapshot.primaryArtifactCount
+        isLoadingHistory = false
+        isStreaming = false
+        streamTick &+= 1
+    }
+
+    private func applySilentRefetchedHistory(_ history: [NativeChatEvent]) {
+        timeline = []
+        promptHasImageIDs.removeAll()
+        promptImagesByTimelineID.removeAll()
+        compactionDetailsByID.removeAll()
+        commandOutputIDs.removeAll()
+        pageDeltasByID.removeAll()
+        turnChangedFilesByFooterID.removeAll()
+        toolMutationsByToolID.removeAll()
+        pendingApprovals = []
+        pendingBrowserHelps = []
+        seenEventKeys = []
+        touchedFiles = []
+        latestTurnSuggestions = []
+        promptSuggestion = nil
+        isStreaming = false
+        for event in history {
+            applyEvent(event, source: .history)
+        }
+        streamTick &+= 1
     }
 
     private func applyRefetchedPlannerHistory(_ history: [NativeChatEvent]) {

@@ -867,6 +867,7 @@ class NativeChatStore(
     private val jumpHighlightDurationMs: Long = DEFAULT_JUMP_HIGHLIGHT_DURATION_MS,
     private val autocompleteCache: NativePromptAutocompleteSharedCache = NativePromptAutocompleteSharedCache.shared,
     private val dictionaryCache: NativeWordDictionaryCache = NativeWordDictionaryCache.shared,
+    val transcriptCache: NativeTranscriptMemoryCache = NativeTranscriptMemoryCache(),
 ) {
     private val lock = Any()
     private val _state = MutableStateFlow(NativeChatUiState(isLocked = initialLocked))
@@ -1328,11 +1329,17 @@ class NativeChatStore(
             clearLocked(
                 locked = true,
                 clearPromptQueueStore = false,
+                clearTranscriptCache = true,
                 deferSessionEditSocketClose = true,
             )
         } else {
             _state.value = _state.value.copy(isLocked = false)
         }
+    }
+
+    /** Immediately purges all RAM-only cached transcripts on OS memory pressure (`PA-466`). */
+    fun handleMemoryWarning() {
+        transcriptCache.removeAll()
     }
 
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
@@ -1344,6 +1351,7 @@ class NativeChatStore(
                 locked = _state.value.isLocked,
                 requiresWebLogin = true,
                 clearPromptQueueStore = false,
+                clearTranscriptCache = true,
                 deferSessionEditSocketClose = false,
             )
         } else {
@@ -1358,6 +1366,7 @@ class NativeChatStore(
         clearLocked(
             locked = _state.value.isLocked,
             clearPromptQueueStore = false,
+            clearTranscriptCache = true,
             deferSessionEditSocketClose = false,
         )
     }
@@ -1369,18 +1378,20 @@ class NativeChatStore(
         clearLocked(
             locked = _state.value.isLocked,
             clearPromptQueueStore = false,
+            clearTranscriptCache = true,
             deferSessionEditSocketClose = false,
         )
     }
 
     /**
      * Tears down live streams and clears the active native chat [target] when leaving or
-     * disposing the chat screen, while retaining any unsent draft & attachments strictly in
-     * memory inside [promptQueueStore] (if unlocked) so accidental navigation recovers cleanly.
+     * disposing the chat screen, while retaining any unsent draft, attachments, and parsed
+     * transcript snapshot strictly in RAM (if unlocked) so reopening feels instant (`PA-397`, `PA-466`).
      */
     fun disconnectStreamsForDisappear(targetId: String) = synchronized(lock) {
         if (_state.value.target?.id != targetId) return@synchronized
         if (!_state.value.isLocked) {
+            saveActiveTranscriptToCacheIfEligibleLocked()
             persistActiveDraftInMemoryLocked()
             persistActiveStagedAttachmentsInMemoryLocked()
             persistActiveUploadedAttachmentIdsInMemoryLocked()
@@ -1394,6 +1405,7 @@ class NativeChatStore(
         clearLocked(
             locked = _state.value.isLocked,
             clearPromptQueueStore = false,
+            clearTranscriptCache = false,
             deferSessionEditSocketClose = true,
         )
         pendingAskAgentPrefill = preservedPrefill
@@ -1407,6 +1419,7 @@ class NativeChatStore(
      */
     fun disconnectAndWipePreservingSharedDraftStore(saveActiveDraftFirst: Boolean) = synchronized(lock) {
         if (saveActiveDraftFirst && !_state.value.isLocked) {
+            saveActiveTranscriptToCacheIfEligibleLocked()
             persistActiveDraftInMemoryLocked()
             persistActiveStagedAttachmentsInMemoryLocked()
             persistActiveUploadedAttachmentIdsInMemoryLocked()
@@ -1414,6 +1427,7 @@ class NativeChatStore(
         clearLocked(
             locked = _state.value.isLocked,
             clearPromptQueueStore = false,
+            clearTranscriptCache = false,
             deferSessionEditSocketClose = false,
         )
     }
@@ -1827,7 +1841,7 @@ class NativeChatStore(
             return
         }
         val sessionKey = NativePromptSessionKey(profileId = resolvedProfile.id, targetId = target.id)
-        val (capturedGen, historyWindow) = synchronized(lock) {
+        val (capturedGen, historyWindow, cachedSnapshot, canSkipFullHistoryFetch) = synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked) ||
                 !AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked)
@@ -1841,13 +1855,24 @@ class NativeChatStore(
                 inFlightSessionServerEditProfileId != null -> inFlightSessionServerEditProfileId == resolvedProfile.id
                 else -> false
             }
-            if (!cur.isLocked && prevProfile != null && prevProfile.id == resolvedProfile.id) {
+            if (!cur.isLocked &&
+                prevProfile != null &&
+                prevProfile.id == resolvedProfile.id &&
+                prevProfile.urlString == resolvedProfile.urlString
+            ) {
+                saveActiveTranscriptToCacheIfEligibleLocked()
                 persistActiveDraftInMemoryLocked()
                 persistActiveStagedAttachmentsInMemoryLocked()
                 persistActiveUploadedAttachmentIdsInMemoryLocked()
-            } else if ((prevProfile != null && prevProfile.id != resolvedProfile.id) ||
-                (inFlightSessionServerEditProfileId != null && inFlightSessionServerEditProfileId != resolvedProfile.id)
+            } else if (prevProfile != null &&
+                (prevProfile.id != resolvedProfile.id || prevProfile.urlString != resolvedProfile.urlString)
             ) {
+                transcriptCache.removeAll()
+                if (prevProfile.id != resolvedProfile.id) {
+                    promptQueueStore.handleServerSwitched()
+                }
+            } else if (inFlightSessionServerEditProfileId != null && inFlightSessionServerEditProfileId != resolvedProfile.id) {
+                transcriptCache.removeAll()
                 promptQueueStore.handleServerSwitched()
             }
             teardownStreamsLocked(deferSessionEditSocketClose = deferEditSocket)
@@ -1915,9 +1940,13 @@ class NativeChatStore(
             val queued = promptQueueStore.queuedPrompts(sessionKey)
             val restoredStaged = promptQueueStore.stagedAttachments(sessionKey)
             val restoredUploaded = promptQueueStore.uploadedAttachmentIds(sessionKey)
-            _state.value = NativeChatUiState(
+            val cached = transcriptCache.snapshot(
+                key = NativeTranscriptCacheKey(profileId = resolvedProfile.id, targetId = target.id),
+                originUrlString = resolvedProfile.urlString,
+            )
+            val baseUiState = NativeChatUiState(
                 target = target,
-                isLoadingHistory = true,
+                isLoadingHistory = cached == null,
                 sessionIsLive = live,
                 isLocked = cur.isLocked,
                 draftText = initialDraft,
@@ -1930,167 +1959,215 @@ class NativeChatStore(
                 skipApprovalsEnabled = target.initialSkipApprovalsEnabled(),
                 hasPendingInitialPrompt = matchedLaunchPrompt != null,
             )
-            if (prefillText.isNotEmpty() || matchedLaunchPrompt != null) {
-                promptQueueStore.saveDraft(initialDraft, sessionKey)
-            }
-            resetAutocompleteForChatOpenLocked(profile = resolvedProfile, target = target)
-            stateGeneration to jumpWindow
-        }
-
-        try {
-            val (parsedHistory, targetMetadata) = coroutineScope {
-                val metadataDeferred = if (target is FastPathTargetSelection.CodingSession ||
-                    target is FastPathTargetSelection.PlannerChat
-                ) {
-                    async {
-                        try {
-                            service.fetchFullTargetMetadata(profile = resolvedProfile, target = target)
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (err: NativeChatError) {
-                            if (err == NativeChatError.Unauthorized ||
-                                err == NativeChatError.CrossOriginRedirectRefused
-                            ) {
-                                throw err
-                            }
-                            null
-                        } catch (_: Exception) {
-                            null
-                        }
-                    }
-                } else {
-                    null
-                }
-                val fetchedHistory = service.fetchHistoryWithMetadata(
-                    profile = resolvedProfile,
-                    target = target,
-                    historyWindow = historyWindow,
-                )
-                val fetchedMetadata = metadataDeferred?.await()
-                fetchedHistory to fetchedMetadata
-            }
-            val history = parsedHistory.events
-            val stillValid = synchronized(lock) {
-                val cur = _state.value
-                if (cur.isLocked || stateGeneration != capturedGen) return
-                for (ev in history) {
-                    applyEventLocked(ev, NativeChatStreamSource.HISTORY)
-                }
-                isHistoryWindowed = target !is FastPathTargetSelection.PlannerChat &&
-                    history.size >= SERVER_DEFAULT_HISTORY_WINDOW_EVENTS
-                val effectiveSkip = targetMetadata?.skipApprovalsEnabled ?: _state.value.skipApprovalsEnabled
-                val updatedTarget = if (targetMetadata != null) {
-                    _state.value.target?.withSkipApprovalsEnabled(targetMetadata.skipApprovalsEnabled)
-                } else {
-                    _state.value.target
-                }
-                val sessMeta = targetMetadata?.sessionMetadata
-                val planMeta = targetMetadata?.plannerMetadata
-                val curAfter = _state.value
-                _state.value = curAfter.copy(
-                    target = updatedTarget,
-                    skipApprovalsEnabled = effectiveSkip,
-                    sessionMetadata = sessMeta?.mergingGitMetadata(curAfter.sessionMetadata) ?: curAfter.sessionMetadata,
-                    plannerMetadata = planMeta ?: curAfter.plannerMetadata,
-                    conversationMetadata = parsedHistory.conversation ?: curAfter.conversationMetadata,
-                    transcriptAgentSessionId = parsedHistory.agentSessionId ?: curAfter.transcriptAgentSessionId,
-                    transcriptCwd = parsedHistory.cwd ?: curAfter.transcriptCwd,
-                    hasLoadedSessionOrConvMetadata = true,
-                    activeModelId = curAfter.activeModelId ?: planMeta?.lastModelId ?: sessMeta?.model,
-                    activeEffort = curAfter.activeEffort ?: planMeta?.lastEffort,
-                    thinkingEnabled = planMeta?.thinkingEnabled ?: curAfter.thinkingEnabled,
-                    activeModeId = curAfter.activeModeId ?: sessMeta?.agentMode,
-                    rateLimit = curAfter.rateLimit ?: sessMeta?.rateLimit,
-                    isLoadingHistory = false,
-                    highlightedTimelineItemId = null,
-                )
+            if (cached != null) {
+                _state.value = restoreTranscriptSnapshotLocked(baseUiState, cached)
                 val awaitsStreamReplay = target is FastPathTargetSelection.CodingSession && target.isLive
                 applyPendingJumpTargetIfMatchingLocked(
                     profileId = resolvedProfile.id,
                     targetId = target.id,
-                    keepIfUnmatched = awaitsStreamReplay,
+                    keepIfUnmatched = awaitsStreamReplay || jumpWindow != null,
                 )
-                true
+            } else {
+                _state.value = baseUiState
             }
-            if (stillValid && target is FastPathTargetSelection.PlannerChat) {
-                val initialQueued = runCatching {
-                    service.fetchPlannerQueuedPrompts(
+            if (prefillText.isNotEmpty() || matchedLaunchPrompt != null) {
+                promptQueueStore.saveDraft(initialDraft, sessionKey)
+            }
+            resetAutocompleteForChatOpenLocked(profile = resolvedProfile, target = target)
+            val skipHistory = cached != null &&
+                jumpWindow == null &&
+                target is FastPathTargetSelection.CodingSession &&
+                target.isLive &&
+                cached.sessionIsLive &&
+                cached.hasStructuredCursor
+            OpenHistoryPlan(stateGeneration, jumpWindow, cached, skipHistory)
+        }
+
+        if (cachedSnapshot != null) {
+            scope.launch { service.markRead(resolvedProfile, target) }
+            scheduleHeaderMetadataRefresh(
+                profile = resolvedProfile,
+                target = target,
+                generation = capturedGen,
+            )
+            synchronized(lock) {
+                if (!_state.value.isLocked && stateGeneration == capturedGen) {
+                    refreshTranscriptVocabularyIfIdleLocked()
+                    scheduleAutocompleteAttachSyncLocked(
                         profile = resolvedProfile,
-                        chatId = target.chatId,
-                        hostId = target.hostId,
+                        target = target,
+                        generation = capturedGen,
                     )
-                }.getOrNull()
-                if (initialQueued != null) {
+                    recomputeInlineCompletionLocked(scheduleModel = false)
+                }
+            }
+        }
+
+        if (!canSkipFullHistoryFetch) {
+            try {
+                val (parsedHistory, targetMetadata) = coroutineScope {
+                    val metadataDeferred = if (target is FastPathTargetSelection.CodingSession ||
+                        target is FastPathTargetSelection.PlannerChat
+                    ) {
+                        async {
+                            try {
+                                service.fetchFullTargetMetadata(profile = resolvedProfile, target = target)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (err: NativeChatError) {
+                                if (err == NativeChatError.Unauthorized ||
+                                    err == NativeChatError.CrossOriginRedirectRefused
+                                ) {
+                                    throw err
+                                }
+                                null
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                    val fetchedHistory = service.fetchHistoryWithMetadata(
+                        profile = resolvedProfile,
+                        target = target,
+                        historyWindow = historyWindow,
+                    )
+                    val fetchedMetadata = metadataDeferred?.await()
+                    fetchedHistory to fetchedMetadata
+                }
+                val history = parsedHistory.events
+                val stillValid = synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != capturedGen) return
+                    if (cachedSnapshot != null) {
+                        if (target is FastPathTargetSelection.PlannerChat) {
+                            applyRefetchedPlannerHistoryLocked(history)
+                        } else {
+                            applySilentRefetchedHistoryLocked(history)
+                        }
+                    } else {
+                        for (ev in history) {
+                            applyEventLocked(ev, NativeChatStreamSource.HISTORY)
+                        }
+                    }
+                    isHistoryWindowed = target !is FastPathTargetSelection.PlannerChat &&
+                        history.size >= SERVER_DEFAULT_HISTORY_WINDOW_EVENTS
+                    val effectiveSkip = targetMetadata?.skipApprovalsEnabled ?: _state.value.skipApprovalsEnabled
+                    val updatedTarget = if (targetMetadata != null) {
+                        _state.value.target?.withSkipApprovalsEnabled(targetMetadata.skipApprovalsEnabled)
+                    } else {
+                        _state.value.target
+                    }
+                    val sessMeta = targetMetadata?.sessionMetadata
+                    val planMeta = targetMetadata?.plannerMetadata
+                    val curAfter = _state.value
+                    _state.value = curAfter.copy(
+                        target = updatedTarget,
+                        skipApprovalsEnabled = effectiveSkip,
+                        sessionMetadata = sessMeta?.mergingGitMetadata(curAfter.sessionMetadata) ?: curAfter.sessionMetadata,
+                        plannerMetadata = planMeta ?: curAfter.plannerMetadata,
+                        conversationMetadata = parsedHistory.conversation ?: curAfter.conversationMetadata,
+                        transcriptAgentSessionId = parsedHistory.agentSessionId ?: curAfter.transcriptAgentSessionId,
+                        transcriptCwd = parsedHistory.cwd ?: curAfter.transcriptCwd,
+                        hasLoadedSessionOrConvMetadata = true,
+                        activeModelId = curAfter.activeModelId ?: planMeta?.lastModelId ?: sessMeta?.model,
+                        activeEffort = curAfter.activeEffort ?: planMeta?.lastEffort,
+                        thinkingEnabled = planMeta?.thinkingEnabled ?: curAfter.thinkingEnabled,
+                        activeModeId = curAfter.activeModeId ?: sessMeta?.agentMode,
+                        rateLimit = curAfter.rateLimit ?: sessMeta?.rateLimit,
+                        isLoadingHistory = false,
+                        highlightedTimelineItemId = if (cachedSnapshot == null) null else curAfter.highlightedTimelineItemId,
+                    )
+                    val awaitsStreamReplay = target is FastPathTargetSelection.CodingSession && target.isLive
+                    applyPendingJumpTargetIfMatchingLocked(
+                        profileId = resolvedProfile.id,
+                        targetId = target.id,
+                        keepIfUnmatched = awaitsStreamReplay,
+                    )
+                    true
+                }
+                if (stillValid && target is FastPathTargetSelection.PlannerChat) {
+                    val initialQueued = runCatching {
+                        service.fetchPlannerQueuedPrompts(
+                            profile = resolvedProfile,
+                            chatId = target.chatId,
+                            hostId = target.hostId,
+                        )
+                    }.getOrNull()
+                    if (initialQueued != null) {
+                        synchronized(lock) {
+                            if (!_state.value.isLocked && stateGeneration == capturedGen) {
+                                promptQueueStore.applyPlannerQueueSnapshot(initialQueued, sessionKey)
+                                syncPublishedQueueFromStoreLocked()
+                            }
+                        }
+                    }
+                }
+                if (stillValid && cachedSnapshot == null) {
+                    scope.launch { service.markRead(resolvedProfile, target) }
+                    scheduleHeaderMetadataRefresh(
+                        profile = resolvedProfile,
+                        target = target,
+                        generation = capturedGen,
+                    )
                     synchronized(lock) {
                         if (!_state.value.isLocked && stateGeneration == capturedGen) {
-                            promptQueueStore.applyPlannerQueueSnapshot(initialQueued, sessionKey)
-                            syncPublishedQueueFromStoreLocked()
+                            refreshTranscriptVocabularyIfIdleLocked()
+                            scheduleAutocompleteAttachSyncLocked(
+                                profile = resolvedProfile,
+                                target = target,
+                                generation = capturedGen,
+                            )
+                            recomputeInlineCompletionLocked(scheduleModel = false)
                         }
                     }
                 }
-            }
-            if (stillValid) {
-                scope.launch { service.markRead(resolvedProfile, target) }
-                scheduleHeaderMetadataRefresh(
-                    profile = resolvedProfile,
-                    target = target,
-                    generation = capturedGen,
-                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: NativeChatError) {
+                val notifyUnauthorized = synchronized(lock) {
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != capturedGen) return
+                    when (err) {
+                        NativeChatError.Unauthorized -> {
+                            clearLocked(cur.isLocked, requiresWebLogin = true, errorMessage = err.userMessage)
+                            true
+                        }
+                        is NativeChatError.NotFound -> {
+                            transcriptCache.remove(profileId = resolvedProfile.id, targetId = target.id)
+                            val clearedLaunchPrompt = pendingLaunchInitialPrompt?.profileId == resolvedProfile.id &&
+                                pendingLaunchInitialPrompt?.targetId == target.id
+                            if (clearedLaunchPrompt) {
+                                pendingLaunchInitialPrompt = null
+                            }
+                            isStreamClosedForSessionEnd = true
+                            _state.value = cur.copy(
+                                isLoadingHistory = false,
+                                errorMessage = err.userMessage,
+                                hasPendingInitialPrompt = if (clearedLaunchPrompt) false else cur.hasPendingInitialPrompt,
+                            )
+                            return
+                        }
+                        else -> {
+                            _state.value = cur.copy(isLoadingHistory = false, errorMessage = err.userMessage)
+                            false
+                        }
+                    }
+                }
+                if (notifyUnauthorized) {
+                    onUnauthorized?.invoke()
+                    return
+                }
+            } catch (err: Exception) {
                 synchronized(lock) {
-                    if (!_state.value.isLocked && stateGeneration == capturedGen) {
-                        refreshTranscriptVocabularyIfIdleLocked()
-                        scheduleAutocompleteAttachSyncLocked(
-                            profile = resolvedProfile,
-                            target = target,
-                            generation = capturedGen,
-                        )
-                        recomputeInlineCompletionLocked(scheduleModel = false)
-                    }
+                    val cur = _state.value
+                    if (cur.isLocked || stateGeneration != capturedGen) return
+                    _state.value = cur.copy(
+                        isLoadingHistory = false,
+                        errorMessage = err.message ?: "Failed to load history.",
+                    )
                 }
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (err: NativeChatError) {
-            val notifyUnauthorized = synchronized(lock) {
-                val cur = _state.value
-                if (cur.isLocked || stateGeneration != capturedGen) return
-                when (err) {
-                    NativeChatError.Unauthorized -> {
-                        clearLocked(cur.isLocked, requiresWebLogin = true, errorMessage = err.userMessage)
-                        true
-                    }
-                    is NativeChatError.NotFound -> {
-                        val clearedLaunchPrompt = pendingLaunchInitialPrompt?.profileId == resolvedProfile.id &&
-                            pendingLaunchInitialPrompt?.targetId == target.id
-                        if (clearedLaunchPrompt) {
-                            pendingLaunchInitialPrompt = null
-                        }
-                        isStreamClosedForSessionEnd = true
-                        _state.value = cur.copy(
-                            isLoadingHistory = false,
-                            errorMessage = err.userMessage,
-                            hasPendingInitialPrompt = if (clearedLaunchPrompt) false else cur.hasPendingInitialPrompt,
-                        )
-                        return
-                    }
-                    else -> {
-                        _state.value = cur.copy(isLoadingHistory = false, errorMessage = err.userMessage)
-                        false
-                    }
-                }
-            }
-            if (notifyUnauthorized) {
-                onUnauthorized?.invoke()
-                return
-            }
-        } catch (err: Exception) {
-            synchronized(lock) {
-                val cur = _state.value
-                if (cur.isLocked || stateGeneration != capturedGen) return
-                _state.value = cur.copy(
-                    isLoadingHistory = false,
-                    errorMessage = err.message ?: "Failed to load history.",
-                )
             }
         }
 
@@ -6053,6 +6130,150 @@ class NativeChatStore(
         }
     }
 
+    private data class OpenHistoryPlan(
+        val capturedGen: Long,
+        val historyWindow: NativeChatHistoryWindow?,
+        val cachedSnapshot: NativeTranscriptSnapshot?,
+        val canSkipFullHistoryFetch: Boolean,
+    )
+
+    private fun saveActiveTranscriptToCacheIfEligibleLocked() {
+        val cur = _state.value
+        val profile = activeProfile ?: return
+        val currentTarget = cur.target ?: return
+        if (cur.isLocked || cur.timeline.isEmpty()) return
+        when (currentTarget) {
+            is FastPathTargetSelection.PlannerChat,
+            is FastPathTargetSelection.CodingSession,
+            is FastPathTargetSelection.Conversation,
+            -> Unit
+            is FastPathTargetSelection.NotesVault,
+            is FastPathTargetSelection.DocWorkspace,
+            is FastPathTargetSelection.TerminalSession,
+            -> return
+        }
+        transcriptCache.store(
+            NativeTranscriptSnapshot(
+                key = NativeTranscriptCacheKey(profileId = profile.id, targetId = currentTarget.id),
+                originUrlString = profile.urlString,
+                timeline = cur.timeline,
+                seenEventKeys = seenEventKeys.toSet(),
+                lastStructuredSeq = lastStructuredSeq,
+                lastStructuredEpoch = lastStructuredEpoch,
+                hasAttachedStructuredOnce = hasAttachedStructuredOnce,
+                sessionIsLive = cur.sessionIsLive,
+                isStreamClosedForSessionEnd = isStreamClosedForSessionEnd,
+                isHistoryWindowed = isHistoryWindowed,
+                latestTurnSuggestions = cur.latestTurnSuggestions,
+                promptSuggestion = cur.promptSuggestion,
+                touchedFiles = cur.touchedFiles,
+                transcriptAgentSessionId = cur.transcriptAgentSessionId,
+                transcriptCwd = cur.transcriptCwd,
+                latestTurnId = latestTurnId,
+                sessionMetadata = cur.sessionMetadata,
+                plannerMetadata = cur.plannerMetadata,
+                conversationMetadata = cur.conversationMetadata,
+                hasLoadedSessionOrConvMetadata = cur.hasLoadedSessionOrConvMetadata,
+                availableModes = cur.availableModes,
+                activeModeId = cur.activeModeId,
+                availableModels = cur.availableModels,
+                activeModelId = cur.activeModelId,
+                activeEffort = cur.activeEffort,
+                thinkingEnabled = cur.thinkingEnabled,
+                contextUsage = cur.contextUsage,
+                rateLimit = cur.rateLimit,
+                skipApprovalsEnabled = cur.skipApprovalsEnabled,
+                promptImagesByTimelineId = cur.promptImagesByTimelineId,
+                toolImagesByToolId = cur.toolImagesByToolId,
+                compactionDetailsById = cur.compactionDetailsById,
+                commandOutputIds = cur.commandOutputIds,
+                pageDeltasById = cur.pageDeltasById,
+                turnChangedFilesByFooterId = cur.turnChangedFilesByFooterId,
+                toolMutationsByToolId = cur.toolMutationsByToolId,
+                artifactsSupported = cur.artifactsSupported,
+                artifactsTotalCount = cur.artifactsTotalCount,
+                primaryArtifactsCount = cur.primaryArtifactsCount,
+            ),
+        )
+    }
+
+    private fun restoreTranscriptSnapshotLocked(
+        base: NativeChatUiState,
+        snapshot: NativeTranscriptSnapshot,
+    ): NativeChatUiState {
+        seenEventKeys.clear()
+        seenEventKeys.addAll(snapshot.seenEventKeys)
+        lastStructuredSeq = snapshot.safeLastStructuredSeq
+        lastStructuredEpoch = snapshot.lastStructuredEpoch
+        hasAttachedStructuredOnce = snapshot.hasAttachedStructuredOnce
+        isStreamClosedForSessionEnd = snapshot.isStreamClosedForSessionEnd
+        isHistoryWindowed = snapshot.isHistoryWindowed
+        latestTurnId = snapshot.latestTurnId
+        return base.copy(
+            timeline = snapshot.sanitizedTimeline,
+            pendingApprovals = emptyList(),
+            pendingBrowserHelps = emptyList(),
+            isLoadingHistory = false,
+            isStreaming = false,
+            sessionIsLive = snapshot.sessionIsLive,
+            latestTurnSuggestions = snapshot.latestTurnSuggestions,
+            promptSuggestion = snapshot.promptSuggestion,
+            touchedFiles = snapshot.touchedFiles,
+            transcriptAgentSessionId = snapshot.transcriptAgentSessionId,
+            transcriptCwd = snapshot.transcriptCwd,
+            sessionMetadata = snapshot.sessionMetadata,
+            plannerMetadata = snapshot.plannerMetadata,
+            conversationMetadata = snapshot.conversationMetadata,
+            hasLoadedSessionOrConvMetadata = snapshot.hasLoadedSessionOrConvMetadata,
+            availableModes = snapshot.availableModes,
+            activeModeId = snapshot.activeModeId,
+            availableModels = snapshot.availableModels,
+            activeModelId = snapshot.activeModelId,
+            activeEffort = snapshot.activeEffort,
+            thinkingEnabled = snapshot.thinkingEnabled,
+            contextUsage = snapshot.contextUsage,
+            rateLimit = snapshot.rateLimit,
+            skipApprovalsEnabled = snapshot.skipApprovalsEnabled,
+            promptImagesByTimelineId = snapshot.promptImagesByTimelineId,
+            toolImagesByToolId = snapshot.toolImagesByToolId,
+            compactionDetailsById = snapshot.compactionDetailsById,
+            commandOutputIds = snapshot.commandOutputIds,
+            pageDeltasById = snapshot.pageDeltasById,
+            turnChangedFilesByFooterId = snapshot.turnChangedFilesByFooterId,
+            toolMutationsByToolId = snapshot.toolMutationsByToolId,
+            artifactsSupported = snapshot.artifactsSupported,
+            artifactsTotalCount = snapshot.artifactsTotalCount,
+            primaryArtifactsCount = snapshot.primaryArtifactsCount,
+            streamTick = base.streamTick + 1L,
+        )
+    }
+
+    private fun applySilentRefetchedHistoryLocked(history: List<NativeChatEvent>) {
+        seenEventKeys.clear()
+        val cur = _state.value
+        _state.value = cur.copy(
+            timeline = emptyList(),
+            pendingApprovals = emptyList(),
+            pendingBrowserHelps = emptyList(),
+            promptImagesByTimelineId = emptyMap(),
+            toolImagesByToolId = emptyMap(),
+            compactionDetailsById = emptyMap(),
+            commandOutputIds = emptySet(),
+            pageDeltasById = emptyMap(),
+            turnChangedFilesByFooterId = emptyMap(),
+            toolMutationsByToolId = emptyMap(),
+            touchedFiles = emptyList(),
+            latestTurnSuggestions = emptyList(),
+            promptSuggestion = null,
+            isStreaming = false,
+        )
+        for (ev in history) {
+            applyEventLocked(ev, NativeChatStreamSource.HISTORY)
+        }
+        val after = _state.value
+        _state.value = after.copy(streamTick = after.streamTick + 1L)
+    }
+
     private fun applyRefetchedPlannerHistoryLocked(history: List<NativeChatEvent>) {
         if (activePlannerPostStreams == 0) {
             seenEventKeys.clear()
@@ -6122,6 +6343,7 @@ class NativeChatStore(
         requiresWebLogin: Boolean = false,
         errorMessage: String? = null,
         clearPromptQueueStore: Boolean = true,
+        clearTranscriptCache: Boolean? = null,
         deferSessionEditSocketClose: Boolean = false,
     ) {
         stateGeneration += 1
@@ -6130,6 +6352,9 @@ class NativeChatStore(
         resetAutocompleteLocalStateLocked(wipeSharedCache = clearPromptQueueStore)
         if (clearPromptQueueStore) {
             promptQueueStore.clearAll()
+        }
+        if (clearTranscriptCache ?: clearPromptQueueStore) {
+            transcriptCache.removeAll()
         }
         activeProfile = null
         seenEventKeys.clear()

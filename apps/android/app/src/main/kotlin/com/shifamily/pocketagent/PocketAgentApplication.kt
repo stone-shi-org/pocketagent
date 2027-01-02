@@ -54,6 +54,7 @@ import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeOpsClient
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
 import com.shifamily.pocketagent.core.NativePromptAutocompleteSharedCache
+import com.shifamily.pocketagent.core.NativeTranscriptMemoryCache
 import com.shifamily.pocketagent.core.NativeSessionLauncherClient
 import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeSessionLauncherStore
@@ -576,6 +577,7 @@ class PocketAgentApplication : Application() {
             ),
             initialLocked = appLockManager.isLocked,
             scope = appScope,
+            transcriptCache = NativeTranscriptMemoryCache.shared,
         ).also { store ->
             store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
         }
@@ -798,6 +800,7 @@ class PocketAgentApplication : Application() {
                     initialLocked = initialLocked,
                     promptQueueStore = sharedQueueStore,
                     scope = appScope,
+                    transcriptCache = NativeTranscriptMemoryCache.shared,
                 ).also { store ->
                     store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
                 }
@@ -1051,6 +1054,7 @@ class PocketAgentApplication : Application() {
                     ChatImageCache.wipeAll()
                     ChatSandboxedRichRenderer.wipeAll()
                     NativePromptAutocompleteSharedCache.shared.clearAll()
+                    NativeTranscriptMemoryCache.shared.removeAll()
                     appLockManager.clearExpectedExternalActivityLease()
                     val activeProfileIdAfterChange = snapshot.activeProfileId
                     if (activeUrlChanged && activeProfileIdAfterChange != null) {
@@ -1171,6 +1175,9 @@ class PocketAgentApplication : Application() {
         ChatImageCache.wipeAll()
         ChatSandboxedRichRenderer.wipeAll()
         NativePromptAutocompleteSharedCache.shared.clearAll()
+        NativeTranscriptMemoryCache.shared.removeAll()
+        nativeChatStore.handleMemoryWarning()
+        sessionTabStoreRegistry.handleMemoryWarning()
         tabletChatScrollMemory.clearAll()
     }
 
@@ -1260,6 +1267,7 @@ class PocketAgentApplication : Application() {
             ChatImageCache.wipeAll()
             ChatSandboxedRichRenderer.wipeAll()
             NativePromptAutocompleteSharedCache.shared.clearAll()
+            NativeTranscriptMemoryCache.shared.removeAll()
             tabletChatScrollMemory?.clearAll()
             diffViewerStoreRegistry.handleLogout()
             fastPathRouter.handleAuthenticatedChanged(false)
@@ -1347,6 +1355,7 @@ class PocketAgentApplication : Application() {
                     ChatImageCache.wipeAll()
                     ChatSandboxedRichRenderer.wipeAll()
                     NativePromptAutocompleteSharedCache.shared.clearAll()
+                    NativeTranscriptMemoryCache.shared.removeAll()
                     tabletChatScrollMemory?.clearAll()
                     liveUpdateManager?.clearAll()
                     diffViewerStoreRegistry?.setLocked(true)

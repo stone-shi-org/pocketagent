@@ -990,13 +990,19 @@ public struct MacScrollViewPositionTracker: NSViewRepresentable {
     public final class Coordinator {
         var parent: MacScrollViewPositionTracker
         private weak var scrollView: NSScrollView?
+        private weak var observedDocumentView: NSView?
         private var lastTrackedTabID: String?
         private var lastScrollToBottomTrigger: UInt64
         private var hasRestoredCurrentTab = false
         private var isApplyingProgrammaticScroll = false
-        private var suppressUnpinUntil: Date = .distantPast
+        private var settleState = NativeChatBottomSettleState()
+        private var settleWorkItem: DispatchWorkItem?
+        private var isUserLiveScrolling = false
         private var restoreAttempts = 0
         nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var documentFrameObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var willStartLiveScrollObserver: NSObjectProtocol?
+        nonisolated(unsafe) private var didEndLiveScrollObserver: NSObjectProtocol?
 
         init(parent: MacScrollViewPositionTracker) {
             self.parent = parent
@@ -1008,16 +1014,27 @@ public struct MacScrollViewPositionTracker: NSViewRepresentable {
             if let boundsObserver {
                 NotificationCenter.default.removeObserver(boundsObserver)
             }
+            if let documentFrameObserver {
+                NotificationCenter.default.removeObserver(documentFrameObserver)
+            }
+            if let willStartLiveScrollObserver {
+                NotificationCenter.default.removeObserver(willStartLiveScrollObserver)
+            }
+            if let didEndLiveScrollObserver {
+                NotificationCenter.default.removeObserver(didEndLiveScrollObserver)
+            }
         }
 
         func attachIfNeeded(to view: NSView) {
             if lastTrackedTabID != parent.tabID {
                 lastTrackedTabID = parent.tabID
+                cancelSettle(userInterrupted: false)
                 hasRestoredCurrentTab = false
                 restoreAttempts = 0
             }
             guard let found = view.enclosingScrollView else { return }
             if scrollView === found {
+                attachDocumentViewObserverIfNeeded(on: found)
                 restoreIfReady()
                 return
             }
@@ -1033,15 +1050,208 @@ public struct MacScrollViewPositionTracker: NSViewRepresentable {
                     self?.handleBoundsChanged()
                 }
             }
+            willStartLiveScrollObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification,
+                object: found,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isUserLiveScrolling = true
+                    self.cancelSettle(userInterrupted: true)
+                }
+            }
+            didEndLiveScrollObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification,
+                object: found,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isUserLiveScrolling = false
+                }
+            }
+            attachDocumentViewObserverIfNeeded(on: found)
             restoreIfReady()
         }
 
+        private func attachDocumentViewObserverIfNeeded(on scrollView: NSScrollView) {
+            let docView = scrollView.documentView
+            guard observedDocumentView !== docView else { return }
+            if let documentFrameObserver {
+                NotificationCenter.default.removeObserver(documentFrameObserver)
+                self.documentFrameObserver = nil
+            }
+            observedDocumentView = docView
+            guard let docView else { return }
+            docView.postsFrameChangedNotifications = true
+            documentFrameObserver = NotificationCenter.default.addObserver(
+                forName: NSView.frameDidChangeNotification,
+                object: docView,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleDocumentFrameChanged()
+                }
+            }
+        }
+
         func detach() {
+            cancelSettle(userInterrupted: false)
+            isUserLiveScrolling = false
             if let boundsObserver {
                 NotificationCenter.default.removeObserver(boundsObserver)
                 self.boundsObserver = nil
             }
+            if let documentFrameObserver {
+                NotificationCenter.default.removeObserver(documentFrameObserver)
+                self.documentFrameObserver = nil
+            }
+            if let willStartLiveScrollObserver {
+                NotificationCenter.default.removeObserver(willStartLiveScrollObserver)
+                self.willStartLiveScrollObserver = nil
+            }
+            if let didEndLiveScrollObserver {
+                NotificationCenter.default.removeObserver(didEndLiveScrollObserver)
+                self.didEndLiveScrollObserver = nil
+            }
+            observedDocumentView = nil
             scrollView = nil
+        }
+
+        private func cancelSettle(userInterrupted: Bool) {
+            settleWorkItem?.cancel()
+            settleWorkItem = nil
+            settleState.cancel(userInterrupted: userInterrupted)
+        }
+
+        private func scrollMetrics(for scrollView: NSScrollView, docView: NSView) -> (
+            viewportHeight: Double,
+            docHeight: Double,
+            maxOffset: Double,
+            distanceFromTop: Double,
+            distanceFromBottom: Double,
+            bottomOriginY: CGFloat
+        ) {
+            let viewportHeight = Double(scrollView.contentView.bounds.height)
+            let docHeight = Double(docView.frame.height)
+            let maxOffset = max(0, docHeight - viewportHeight)
+            let originY = Double(scrollView.contentView.bounds.origin.y)
+            let distanceFromTop: Double
+            let distanceFromBottom: Double
+            let bottomOriginY: CGFloat
+            if docView.isFlipped {
+                distanceFromTop = max(0, originY)
+                distanceFromBottom = max(0, maxOffset - originY)
+                bottomOriginY = CGFloat(maxOffset)
+            } else {
+                distanceFromTop = max(0, maxOffset - originY)
+                distanceFromBottom = max(0, originY)
+                bottomOriginY = 0
+            }
+            return (viewportHeight, docHeight, maxOffset, distanceFromTop, distanceFromBottom, bottomOriginY)
+        }
+
+        private func applyDirectScroll(
+            to scrollView: NSScrollView,
+            originY: CGFloat,
+            animated: Bool
+        ) {
+            let clipView = scrollView.contentView
+            let targetPoint = NSPoint(x: clipView.bounds.origin.x, y: originY)
+            isApplyingProgrammaticScroll = true
+            if animated {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.2
+                    ctx.allowsImplicitAnimation = true
+                    clipView.animator().setBoundsOrigin(targetPoint)
+                } completionHandler: { [weak self, weak scrollView] in
+                    Task { @MainActor [weak self, weak scrollView] in
+                        if let scrollView {
+                            scrollView.reflectScrolledClipView(scrollView.contentView)
+                        }
+                        self?.isApplyingProgrammaticScroll = false
+                    }
+                }
+            } else {
+                clipView.scroll(to: targetPoint)
+                scrollView.reflectScrolledClipView(clipView)
+                DispatchQueue.main.async { [weak self] in
+                    self?.isApplyingProgrammaticScroll = false
+                }
+            }
+        }
+
+        private func beginBottomSettle(
+            on scrollView: NSScrollView,
+            docView: NSView,
+            reason: NativeChatBottomSettleReason,
+            animateInitialJump: Bool
+        ) {
+            let metrics = scrollMetrics(for: scrollView, docView: docView)
+            let now = ProcessInfo.processInfo.systemUptime
+            settleState.begin(
+                now: now,
+                contentHeight: metrics.docHeight,
+                reason: reason,
+                animateInitialJump: animateInitialJump
+            )
+            applyDirectScroll(
+                to: scrollView,
+                originY: metrics.bottomOriginY,
+                animated: animateInitialJump
+            )
+            parent.onScrollStateChanged(MacTabScrollState(
+                scrollOffsetY: metrics.maxOffset,
+                isPinnedToBottom: true
+            ))
+            let initialDelay = animateInitialJump
+                ? min(NativeChatBottomSettleState.timerPollIntervalSeconds, settleState.windowSeconds)
+                : 0.05
+            scheduleSettleCheck(after: initialDelay)
+        }
+
+        private func scheduleSettleCheck(after delay: TimeInterval) {
+            settleWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.runSettleCheck()
+                }
+            }
+            settleWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, delay), execute: work)
+        }
+
+        private func runSettleCheck() {
+            settleWorkItem = nil
+            guard parent.isContentReady,
+                  let scrollView,
+                  let docView = scrollView.documentView else {
+                cancelSettle(userInterrupted: false)
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            let metrics = scrollMetrics(for: scrollView, docView: docView)
+            let decision = settleState.evaluateTimerCheck(
+                now: now,
+                contentHeight: metrics.docHeight,
+                distanceFromBottom: metrics.distanceFromBottom,
+                isUserInteracting: isUserLiveScrolling
+            )
+            switch decision {
+            case .inactive:
+                break
+            case .wait(let delaySeconds):
+                scheduleSettleCheck(after: delaySeconds)
+            case .reapply(let delaySeconds):
+                applyDirectScroll(to: scrollView, originY: metrics.bottomOriginY, animated: false)
+                parent.onScrollStateChanged(MacTabScrollState(
+                    scrollOffsetY: metrics.maxOffset,
+                    isPinnedToBottom: true
+                ))
+                scheduleSettleCheck(after: delaySeconds)
+            case .expired:
+                handleBoundsChanged()
+            }
         }
 
         func restoreIfReady() {
@@ -1051,13 +1261,27 @@ public struct MacScrollViewPositionTracker: NSViewRepresentable {
                   let scrollView else {
                 return
             }
+            guard let docView = scrollView.documentView else { return }
+            attachDocumentViewObserverIfNeeded(on: scrollView)
+            let now = ProcessInfo.processInfo.systemUptime
+            if settleState.isActive(at: now) {
+                hasRestoredCurrentTab = true
+                return
+            }
             guard let saved = parent.initialScrollState,
                   !saved.isPinnedToBottom,
                   let savedTop = saved.scrollOffsetY else {
                 hasRestoredCurrentTab = true
+                if !isUserLiveScrolling {
+                    beginBottomSettle(
+                        on: scrollView,
+                        docView: docView,
+                        reason: .initialOpen,
+                        animateInitialJump: false
+                    )
+                }
                 return
             }
-            guard let docView = scrollView.documentView else { return }
             let viewportHeight = Double(scrollView.contentView.bounds.height)
             let docHeight = Double(docView.frame.height)
             let maxOffset = max(0, docHeight - viewportHeight)
@@ -1072,61 +1296,70 @@ public struct MacScrollViewPositionTracker: NSViewRepresentable {
             guard maxOffset > 0 else { return }
             let clampedTop = min(max(0, savedTop), maxOffset)
             let targetOriginY = docView.isFlipped ? clampedTop : max(0, maxOffset - clampedTop)
-            isApplyingProgrammaticScroll = true
-            scrollView.contentView.scroll(to: NSPoint(
-                x: scrollView.contentView.bounds.origin.x,
-                y: CGFloat(targetOriginY)
-            ))
-            scrollView.reflectScrolledClipView(scrollView.contentView)
-            DispatchQueue.main.async { [weak self] in
-                self?.isApplyingProgrammaticScroll = false
-            }
+            applyDirectScroll(to: scrollView, originY: CGFloat(targetOriginY), animated: false)
         }
 
         func handleScrollToBottomTriggerIfNeeded() {
             guard parent.scrollToBottomTrigger != lastScrollToBottomTrigger else { return }
             lastScrollToBottomTrigger = parent.scrollToBottomTrigger
-            suppressUnpinUntil = Date().addingTimeInterval(parent.reduceMotion ? 0.12 : 0.38)
             guard let scrollView, let docView = scrollView.documentView else { return }
-            let viewportHeight = Double(scrollView.contentView.bounds.height)
-            let docHeight = Double(docView.frame.height)
-            let maxOffset = max(0, docHeight - viewportHeight)
-            parent.onScrollStateChanged(MacTabScrollState(
-                scrollOffsetY: maxOffset,
-                isPinnedToBottom: true
-            ))
+            attachDocumentViewObserverIfNeeded(on: scrollView)
+            hasRestoredCurrentTab = true
+            beginBottomSettle(
+                on: scrollView,
+                docView: docView,
+                reason: .userJumpToBottom,
+                animateInitialJump: !parent.reduceMotion
+            )
         }
 
-        private func handleBoundsChanged() {
-            guard !isApplyingProgrammaticScroll,
-                  parent.isContentReady,
+        private func handleDocumentFrameChanged() {
+            guard parent.isContentReady,
                   let scrollView,
                   let docView = scrollView.documentView else {
                 return
             }
-            let viewportHeight = Double(scrollView.contentView.bounds.height)
-            let docHeight = Double(docView.frame.height)
-            let maxOffset = max(0, docHeight - viewportHeight)
-            let originY = Double(scrollView.contentView.bounds.origin.y)
-            let distanceFromTop: Double
-            let distanceFromBottom: Double
-            if docView.isFlipped {
-                distanceFromTop = max(0, originY)
-                distanceFromBottom = max(0, maxOffset - originY)
-            } else {
-                distanceFromTop = max(0, maxOffset - originY)
-                distanceFromBottom = max(0, originY)
+            let now = ProcessInfo.processInfo.systemUptime
+            let metrics = scrollMetrics(for: scrollView, docView: docView)
+            guard settleState.shouldReapplyOnContentResize(
+                now: now,
+                newContentHeight: metrics.docHeight,
+                distanceFromBottom: metrics.distanceFromBottom,
+                isUserInteracting: isUserLiveScrolling
+            ) else {
+                return
             }
+            applyDirectScroll(to: scrollView, originY: metrics.bottomOriginY, animated: false)
+            parent.onScrollStateChanged(MacTabScrollState(
+                scrollOffsetY: metrics.maxOffset,
+                isPinnedToBottom: true
+            ))
+            let remaining = max(0.01, settleState.deadline - now)
+            scheduleSettleCheck(after: min(NativeChatBottomSettleState.timerPollIntervalSeconds, remaining))
+        }
+
+        private func handleBoundsChanged() {
+            guard parent.isContentReady,
+                  let scrollView,
+                  let docView = scrollView.documentView else {
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if isUserLiveScrolling {
+                cancelSettle(userInterrupted: true)
+            }
+            guard !isApplyingProgrammaticScroll else { return }
+            let metrics = scrollMetrics(for: scrollView, docView: docView)
             let pinnedToBottom = NativeChatLatestScrollPolicy.isPinnedToBottom(
-                documentHeight: docHeight,
-                viewportHeight: viewportHeight,
-                distanceFromBottom: distanceFromBottom
+                documentHeight: metrics.docHeight,
+                viewportHeight: metrics.viewportHeight,
+                distanceFromBottom: metrics.distanceFromBottom
             )
-            if !pinnedToBottom && Date() < suppressUnpinUntil {
+            if !pinnedToBottom && settleState.shouldSuppressUnpin(at: now, isUserInteracting: isUserLiveScrolling) {
                 return
             }
             parent.onScrollStateChanged(MacTabScrollState(
-                scrollOffsetY: distanceFromTop,
+                scrollOffsetY: metrics.distanceFromTop,
                 isPinnedToBottom: pinnedToBottom
             ))
         }

@@ -43,6 +43,7 @@ public struct RootShellView: View {
         isLocked: false,
         protectsActiveTurnDraftAndQueueFromEviction: UIDevice.current.userInterfaceIdiom == .pad,
         enablesMacNativeChatOptIns: false,
+        transcriptCache: .shared,
         networkOnlineProvider: { NetworkPathObserver.shared.isOnline }
     )
     @StateObject private var studyDeckStore = NativeStudyDeckStore(
@@ -2734,6 +2735,10 @@ public struct RootShellView: View {
                 break
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            sessionTabStore.handleMemoryWarning()
+            NativeTranscriptMemoryCache.shared.removeAll()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NetworkPathObserver.networkDidChangeNotification)) { notification in
             let payload = notification.userInfo?[NetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
             let isOnline = payload?.online ?? NetworkPathObserver.shared.isOnline
@@ -2844,6 +2849,8 @@ public struct RootShellView: View {
         MacChatImageCache.shared.wipeAll()
         MacSandboxedRichRenderer.shared.wipeAll()
         NativePromptAutocompleteSharedCache.shared.clearAll()
+        NativeTranscriptMemoryCache.shared.removeAll()
+        sessionTabStore.handleMemoryWarning()
         ChatPlatformQuickLook.cancelAndDismissAll(reason: reason)
         ChatPlatformFilePanels.wipeAllTemporaryFiles()
         NativePdfInkPresenter.removeAllStagedFiles()

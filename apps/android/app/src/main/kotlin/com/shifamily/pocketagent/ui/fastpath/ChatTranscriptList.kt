@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -64,7 +65,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -104,6 +107,9 @@ import com.shifamily.pocketagent.core.ChatTranscriptToolGroup
 import com.shifamily.pocketagent.core.FastPathTargetSelection
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
+import com.shifamily.pocketagent.core.NativeChatBottomSettleReason
+import com.shifamily.pocketagent.core.NativeChatBottomSettleState
+import com.shifamily.pocketagent.core.NativeChatBottomSettleTimerDecision
 import com.shifamily.pocketagent.core.NativeChatCompactionDetail
 import com.shifamily.pocketagent.core.NativeChatCopyFormatter
 import com.shifamily.pocketagent.core.NativeChatEntryRole
@@ -139,10 +145,23 @@ import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.theme.PocketColors
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.PocketColorPalette
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+private fun LazyListState.computeDistanceFromBottomPx(totalRows: Int): Int {
+    val layoutInfo = this.layoutInfo
+    val visible = layoutInfo.visibleItemsInfo
+    if (totalRows <= 0 || visible.isEmpty()) return 0
+    val lastVisible = visible.last()
+    return if (lastVisible.index < totalRows - 1) {
+        Int.MAX_VALUE / 4
+    } else {
+        max(0, (lastVisible.offset + lastVisible.size + layoutInfo.afterContentPadding) - layoutInfo.viewportEndOffset)
+    }
+}
 
 /** Stable callback holder for [ChatTranscriptList] to keep lambdas compact (DEX VerifyError hygiene). */
 @Immutable
@@ -223,6 +242,7 @@ fun ChatTranscriptList(
     listState: LazyListState,
     callbacks: ChatTranscriptCallbacks,
     modifier: Modifier = Modifier,
+    initialPinnedToBottom: Boolean = true,
 ) {
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -233,9 +253,92 @@ fun ChatTranscriptList(
     var expandedChangedFileTurns by remember(target.id) { mutableStateOf(emptySet<String>()) }
     var stickyHighlightedItemId by remember(target.id) { mutableStateOf<String?>(null) }
     val headerHeightsDp = remember(target.id) { mutableStateMapOf<String, Double>() }
+    var didRunInitialBottomSettle by remember(target.id) { mutableStateOf(false) }
+    var isLatestSettling by remember(target.id) { mutableStateOf(false) }
+    var userDraggingTranscript by remember(target.id) { mutableStateOf(false) }
+    var latestSettleJob by remember(target.id) { mutableStateOf<Job?>(null) }
+    val settleState = remember(target.id) { NativeChatBottomSettleState() }
+    var settleTriggerNonce by remember(target.id) { mutableLongStateOf(0L) }
+    val latestIsLocked by rememberUpdatedState(isLocked)
+
+    fun cancelBottomSettle(userInterrupted: Boolean) {
+        latestSettleJob?.cancel()
+        latestSettleJob = null
+        settleState.cancel(userInterrupted = userInterrupted)
+        isLatestSettling = false
+    }
+
+    fun startBottomSettle(
+        rowCountProvider: () -> Int,
+        reason: NativeChatBottomSettleReason,
+        animateInitialJump: Boolean,
+    ) {
+        val initialRows = rowCountProvider()
+        if (initialRows <= 0 || latestIsLocked) return
+        cancelBottomSettle(userInterrupted = false)
+        isLatestSettling = true
+        val startedJob = scope.launch {
+            val d = density.density.toDouble().coerceAtLeast(1.0)
+            val now0 = android.os.SystemClock.uptimeMillis()
+            val initialHeight = listState.layoutInfo.visibleItemsInfo.sumOf { it.size } / d
+            settleState.begin(
+                nowMs = now0,
+                contentHeight = initialHeight,
+                reason = reason,
+                animateInitialJump = animateInitialJump,
+            )
+            val targetIdx = initialRows - 1
+            if (animateInitialJump) {
+                listState.animateScrollToItem(targetIdx)
+            } else {
+                listState.scrollToItem(targetIdx)
+            }
+            val rowsAfterJump = rowCountProvider()
+            val afterJumpRemainingPx = listState.computeDistanceFromBottomPx(rowsAfterJump)
+            if (afterJumpRemainingPx > 0 && afterJumpRemainingPx < Int.MAX_VALUE / 8 && !userDraggingTranscript) {
+                listState.scrollBy(afterJumpRemainingPx.toFloat())
+            }
+            while (true) {
+                val now = android.os.SystemClock.uptimeMillis()
+                val currentRows = rowCountProvider()
+                val remainingPx = listState.computeDistanceFromBottomPx(currentRows)
+                val remainingDp = remainingPx / d
+                val approxHeight = listState.layoutInfo.visibleItemsInfo.sumOf { it.size } / d
+                when (val decision = settleState.evaluateTimerCheck(
+                    nowMs = now,
+                    contentHeight = approxHeight,
+                    distanceFromBottom = remainingDp,
+                    isUserInteracting = userDraggingTranscript || latestIsLocked,
+                )) {
+                    is NativeChatBottomSettleTimerDecision.Inactive,
+                    is NativeChatBottomSettleTimerDecision.Expired,
+                    -> break
+                    is NativeChatBottomSettleTimerDecision.Wait -> {
+                        delay(decision.delayMs)
+                    }
+                    is NativeChatBottomSettleTimerDecision.Reapply -> {
+                        val lastIdx = currentRows - 1
+                        if (lastIdx >= 0) {
+                            val currentRemainingPx = listState.computeDistanceFromBottomPx(currentRows)
+                            if (currentRemainingPx >= Int.MAX_VALUE / 8) {
+                                listState.scrollToItem(lastIdx)
+                            } else if (currentRemainingPx > 0) {
+                                listState.scrollBy(currentRemainingPx.toFloat())
+                            }
+                        }
+                        delay(decision.delayMs)
+                    }
+                }
+            }
+            isLatestSettling = false
+            latestSettleJob = null
+        }
+        latestSettleJob = startedJob
+    }
 
     LaunchedEffect(isLocked) {
         if (isLocked) {
+            cancelBottomSettle(userInterrupted = false)
             expandedPromptIds = emptySet()
             expandedChangedFileTurns = emptySet()
             stickyHighlightedItemId = null
@@ -252,9 +355,18 @@ fun ChatTranscriptList(
 
     LaunchedEffect(listState.interactionSource) {
         listState.interactionSource.interactions.collect { interaction ->
-            if (interaction is DragInteraction.Start) {
-                stickyHighlightedItemId = null
-                callbacks.onClearJumpHighlight()
+            when (interaction) {
+                is DragInteraction.Start -> {
+                    userDraggingTranscript = true
+                    cancelBottomSettle(userInterrupted = true)
+                    stickyHighlightedItemId = null
+                    callbacks.onClearJumpHighlight()
+                }
+                is DragInteraction.Stop,
+                is DragInteraction.Cancel,
+                -> {
+                    userDraggingTranscript = false
+                }
             }
         }
     }
@@ -276,16 +388,45 @@ fun ChatTranscriptList(
         )
     }
 
+    val latestFlatRowCount by rememberUpdatedState(flatModel.rows.size)
+
+    // Initial open settle-to-bottom on long chats when pinned to bottom and no jump target is active (PA-466).
+    LaunchedEffect(target.id, flatModel.rows.size, uiState.isLoadingHistory, uiState.highlightedTimelineItemId, initialPinnedToBottom, isLocked) {
+        if (isLocked || didRunInitialBottomSettle || uiState.isLoadingHistory || flatModel.rows.isEmpty()) return@LaunchedEffect
+        didRunInitialBottomSettle = true
+        if (initialPinnedToBottom && uiState.highlightedTimelineItemId == null && listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0) {
+            startBottomSettle(
+                rowCountProvider = { latestFlatRowCount },
+                reason = NativeChatBottomSettleReason.INITIAL_OPEN,
+                animateInitialJump = false,
+            )
+        }
+    }
+
     // Auto-scroll smoothly when near bottom and no search/sticky jump highlight is active.
     LaunchedEffect(uiState.streamTick, flatModel.rows.size, uiState.highlightedTimelineItemId) {
-        if (uiState.highlightedTimelineItemId != null || stickyHighlightedItemId != null) return@LaunchedEffect
+        if (uiState.highlightedTimelineItemId != null || stickyHighlightedItemId != null || isLatestSettling) return@LaunchedEffect
         val total = flatModel.rows.size
         if (total > 0) {
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             val nearBottom = lastVisible >= total - 3 || total <= 3
             if (nearBottom) {
                 listState.scrollToItem(total - 1)
+                val remPx = listState.computeDistanceFromBottomPx(total)
+                if (remPx > 0 && remPx < Int.MAX_VALUE / 8) {
+                    listState.scrollBy(remPx.toFloat())
+                }
             }
+        }
+    }
+
+    LaunchedEffect(settleTriggerNonce) {
+        if (settleTriggerNonce > 0L && latestFlatRowCount > 0) {
+            startBottomSettle(
+                rowCountProvider = { latestFlatRowCount },
+                reason = NativeChatBottomSettleReason.USER_JUMP_TO_BOTTOM,
+                animateInitialJump = true,
+            )
         }
     }
 
@@ -362,21 +503,16 @@ fun ChatTranscriptList(
         }
     }
 
-    val showLatestPill by remember(flatModel.rows.size, isLocked, density) {
+    val showLatestPill by remember(flatModel.rows.size, isLocked, density, isLatestSettling) {
         derivedStateOf {
             val total = flatModel.rows.size
-            if (isLocked || total == 0) return@derivedStateOf false
+            if (isLocked || total == 0 || isLatestSettling) return@derivedStateOf false
             val layoutInfo = listState.layoutInfo
             val visible = layoutInfo.visibleItemsInfo
             if (visible.isEmpty()) return@derivedStateOf false
             val d = density.density.toDouble().coerceAtLeast(1.0)
             val viewportHeightDp = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset) / d
-            val lastVisible = visible.last()
-            val distanceFromBottomDp = if (lastVisible.index < total - 1) {
-                999.0
-            } else {
-                max(0, (lastVisible.offset + lastVisible.size) - layoutInfo.viewportEndOffset) / d
-            }
+            val distanceFromBottomDp = listState.computeDistanceFromBottomPx(total) / d
             val isPinned = NativeChatLatestScrollPolicy.isPinnedToBottom(
                 documentHeight = viewportHeightDp + max(distanceFromBottomDp, if (listState.firstVisibleItemIndex > 0) 100.0 else 0.0),
                 viewportHeight = viewportHeightDp,
@@ -576,9 +712,8 @@ fun ChatTranscriptList(
                     .heightIn(min = 48.dp)
                     .clip(RoundedCornerShape(24.dp))
                     .clickable(role = Role.Button) {
-                        val lastIndex = flatModel.rows.lastIndex
-                        if (lastIndex >= 0) {
-                            scope.launch { listState.animateScrollToItem(lastIndex) }
+                        if (flatModel.rows.isNotEmpty()) {
+                            settleTriggerNonce += 1L
                         }
                     }
                     .testTag("fastpath.chat.latestJumpPill"),

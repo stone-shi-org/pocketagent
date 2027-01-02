@@ -708,6 +708,177 @@ object NativeChatLatestScrollPolicy {
     ): Boolean = !isLocked && hasTimelineContent && !isPinnedToBottom
 }
 
+/** Reason a bounded settle-to-bottom window was started on a native chat transcript (`PA-466`). */
+enum class NativeChatBottomSettleReason {
+    USER_JUMP_TO_BOTTOM,
+    INITIAL_OPEN,
+}
+
+/** Decision returned by [NativeChatBottomSettleState.evaluateTimerCheck]. */
+sealed class NativeChatBottomSettleTimerDecision {
+    data object Inactive : NativeChatBottomSettleTimerDecision()
+    data class Wait(val delayMs: Long) : NativeChatBottomSettleTimerDecision()
+    data class Reapply(val delayMs: Long) : NativeChatBottomSettleTimerDecision()
+    data object Expired : NativeChatBottomSettleTimerDecision()
+}
+
+/**
+ * Pure bounded settle-to-bottom state machine mirroring Swift `NativeChatBottomSettleState`
+ * (`PA-466`). Re-applies scroll-to-bottom while variable-height lazy rows, images, or
+ * diagrams expand content height within a short bounded window (~750 ms), and cancels
+ * immediately on user touch/drag so manual scrolling is never fought.
+ */
+class NativeChatBottomSettleState(
+    windowMs: Long = DEFAULT_WINDOW_MS,
+    initialAnimationGuardMs: Long = DEFAULT_INITIAL_ANIMATION_GUARD_MS,
+    maxReapplyCount: Int = DEFAULT_MAX_REAPPLY_COUNT,
+) {
+    val windowMs: Long = windowMs.coerceAtLeast(50L)
+    val initialAnimationGuardMs: Long = initialAnimationGuardMs.coerceAtLeast(0L)
+    val maxReapplyCount: Int = maxReapplyCount.coerceAtLeast(1)
+
+    var reason: NativeChatBottomSettleReason? = null
+        private set
+    var startedAtMs: Long = 0L
+        private set
+    var deadlineMs: Long = 0L
+        private set
+    var initialAnimationEndsAtMs: Long = 0L
+        private set
+    var lastObservedContentHeight: Double = 0.0
+        private set
+    var lastAppliedContentHeight: Double = 0.0
+        private set
+    var reapplyCount: Int = 0
+        private set
+    var wasCancelledByUser: Boolean = false
+        private set
+
+    fun begin(
+        nowMs: Long,
+        contentHeight: Double,
+        reason: NativeChatBottomSettleReason,
+        animateInitialJump: Boolean,
+    ) {
+        val safeHeight = if (contentHeight.isFinite()) max(0.0, contentHeight) else 0.0
+        this.reason = reason
+        this.startedAtMs = nowMs
+        this.deadlineMs = nowMs + windowMs
+        this.initialAnimationEndsAtMs = nowMs + if (animateInitialJump) initialAnimationGuardMs else 0L
+        this.lastObservedContentHeight = safeHeight
+        this.lastAppliedContentHeight = safeHeight
+        this.reapplyCount = 0
+        this.wasCancelledByUser = false
+    }
+
+    fun cancel(userInterrupted: Boolean) {
+        reason = null
+        deadlineMs = 0L
+        initialAnimationEndsAtMs = 0L
+        wasCancelledByUser = userInterrupted
+    }
+
+    fun isActive(nowMs: Long): Boolean = reason != null && nowMs < deadlineMs
+
+    fun shouldSuppressUnpin(nowMs: Long, isUserInteracting: Boolean): Boolean {
+        if (isUserInteracting) {
+            if (reason != null) cancel(userInterrupted = true)
+            return false
+        }
+        if (reason == null) return false
+        if (nowMs >= deadlineMs) {
+            cancel(userInterrupted = false)
+            return false
+        }
+        return true
+    }
+
+    fun shouldReapplyOnContentResize(
+        nowMs: Long,
+        newContentHeight: Double,
+        distanceFromBottom: Double,
+        isUserInteracting: Boolean,
+    ): Boolean {
+        if (isUserInteracting) {
+            if (reason != null) cancel(userInterrupted = true)
+            return false
+        }
+        if (reason == null) return false
+        if (nowMs >= deadlineMs) {
+            cancel(userInterrupted = false)
+            return false
+        }
+        if (!newContentHeight.isFinite() || !distanceFromBottom.isFinite()) return false
+        val safeHeight = max(0.0, newContentHeight)
+        val grew = (safeHeight - lastObservedContentHeight) > CONTENT_GROWTH_EPSILON ||
+            (safeHeight - lastAppliedContentHeight) > CONTENT_GROWTH_EPSILON
+        lastObservedContentHeight = safeHeight
+        if (!grew || distanceFromBottom <= BOTTOM_CONVERGENCE_TOLERANCE) return false
+        if (reapplyCount >= maxReapplyCount) {
+            cancel(userInterrupted = false)
+            return false
+        }
+        lastAppliedContentHeight = safeHeight
+        reapplyCount += 1
+        return true
+    }
+
+    fun evaluateTimerCheck(
+        nowMs: Long,
+        contentHeight: Double,
+        distanceFromBottom: Double,
+        isUserInteracting: Boolean,
+    ): NativeChatBottomSettleTimerDecision {
+        if (isUserInteracting) {
+            if (reason != null) cancel(userInterrupted = true)
+            return NativeChatBottomSettleTimerDecision.Inactive
+        }
+        if (reason == null) return NativeChatBottomSettleTimerDecision.Inactive
+        if (nowMs >= deadlineMs) {
+            cancel(userInterrupted = false)
+            return NativeChatBottomSettleTimerDecision.Expired
+        }
+        val safeHeight = if (contentHeight.isFinite()) max(0.0, contentHeight) else lastObservedContentHeight
+        val safeDistance = if (distanceFromBottom.isFinite()) max(0.0, distanceFromBottom) else 0.0
+        val remaining = max(10L, deadlineMs - nowMs)
+        val nextDelay = minOf(TIMER_POLL_INTERVAL_MS, remaining)
+
+        if (nowMs < initialAnimationEndsAtMs) {
+            val grew = (safeHeight - lastAppliedContentHeight) > CONTENT_GROWTH_EPSILON
+            lastObservedContentHeight = safeHeight
+            if (grew && safeDistance > BOTTOM_CONVERGENCE_TOLERANCE && reapplyCount < maxReapplyCount) {
+                lastAppliedContentHeight = safeHeight
+                reapplyCount += 1
+                return NativeChatBottomSettleTimerDecision.Reapply(nextDelay)
+            }
+            val waitUntil = minOf(max(10L, initialAnimationEndsAtMs - nowMs), nextDelay)
+            return NativeChatBottomSettleTimerDecision.Wait(waitUntil)
+        }
+
+        lastObservedContentHeight = safeHeight
+        if (safeDistance > BOTTOM_CONVERGENCE_TOLERANCE) {
+            if (reapplyCount >= maxReapplyCount) {
+                cancel(userInterrupted = false)
+                return NativeChatBottomSettleTimerDecision.Expired
+            }
+            lastAppliedContentHeight = safeHeight
+            reapplyCount += 1
+            return NativeChatBottomSettleTimerDecision.Reapply(nextDelay)
+        }
+
+        return NativeChatBottomSettleTimerDecision.Wait(nextDelay)
+    }
+
+    companion object {
+        const val DEFAULT_WINDOW_MS: Long = 750L
+        const val DEFAULT_INITIAL_ANIMATION_GUARD_MS: Long = 350L
+        const val BOTTOM_CONVERGENCE_TOLERANCE: Double = 2.0
+        const val CONTENT_GROWTH_EPSILON: Double = 0.5
+        const val TIMER_POLL_INTERVAL_MS: Long = 80L
+        const val DEFAULT_MAX_REAPPLY_COUNT: Int = 24
+    }
+}
+
 // ---- Markdown Transcript Export ----
 
 object NativeChatTranscriptExporter {

@@ -1599,28 +1599,32 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator {
+    final class Coordinator: NSObject {
         var parent: ChatPlatformScrollTracker
         private weak var scrollView: UIScrollView?
         private var offsetObservation: NSKeyValueObservation?
         private var boundsObservation: NSKeyValueObservation?
+        private var contentSizeObservation: NSKeyValueObservation?
+        private var settleWorkItem: DispatchWorkItem?
+        private var settleState = NativeChatBottomSettleState()
         private var lastTrackedTabID: String?
         private var lastScrollToBottomTrigger: UInt64
         private var lastBoundsHeight: CGFloat?
         private var tabBarCompensation: ChatTabBarScrollCompensationState
-        private var lastPinnedToBottom: Bool = true
+        private var lastPinnedToBottom: Bool
         private var hasRestoredCurrentTab = false
         private var isApplyingProgrammaticScroll = false
-        private var suppressUnpinUntil: Date = .distantPast
         private var restoreAttempts = 0
 
         init(parent: ChatPlatformScrollTracker) {
             self.parent = parent
             self.lastTrackedTabID = parent.tabID
             self.lastScrollToBottomTrigger = parent.scrollToBottomTrigger
+            self.lastPinnedToBottom = parent.initialScrollState?.isPinnedToBottom ?? true
             self.tabBarCompensation = ChatTabBarScrollCompensationState(
                 initialTabBarVisible: parent.isTabBarVisible
             )
+            super.init()
         }
 
         func recordTabBarVisibilityIfNeeded() {
@@ -1630,9 +1634,11 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
         func attachIfNeeded(to view: UIView) {
             if lastTrackedTabID != parent.tabID {
                 lastTrackedTabID = parent.tabID
+                cancelSettle(userInterrupted: false)
                 hasRestoredCurrentTab = false
                 restoreAttempts = 0
                 lastBoundsHeight = nil
+                lastPinnedToBottom = parent.initialScrollState?.isPinnedToBottom ?? true
                 tabBarCompensation.reset(tabBarVisible: parent.isTabBarVisible)
             }
             guard let found = Self.findEnclosingScrollView(from: view) else { return }
@@ -1643,6 +1649,7 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             detach()
             scrollView = found
             lastBoundsHeight = found.bounds.size.height
+            found.panGestureRecognizer.addTarget(self, action: #selector(handlePanGestureChanged(_:)))
             offsetObservation = found.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in
                     self?.handleOffsetChanged()
@@ -1653,16 +1660,36 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
                     self?.handleBoundsChanged()
                 }
             }
+            contentSizeObservation = found.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    self?.handleContentSizeChanged()
+                }
+            }
             restoreIfReady()
         }
 
         func detach() {
+            cancelSettle(userInterrupted: false)
+            if let scrollView {
+                scrollView.panGestureRecognizer.removeTarget(self, action: #selector(handlePanGestureChanged(_:)))
+            }
             offsetObservation?.invalidate()
             offsetObservation = nil
             boundsObservation?.invalidate()
             boundsObservation = nil
+            contentSizeObservation?.invalidate()
+            contentSizeObservation = nil
             lastBoundsHeight = nil
             scrollView = nil
+        }
+
+        @objc private func handlePanGestureChanged(_ gesture: UIPanGestureRecognizer) {
+            switch gesture.state {
+            case .began, .changed:
+                cancelSettle(userInterrupted: true)
+            default:
+                break
+            }
         }
 
         private static func findEnclosingScrollView(from view: UIView) -> UIScrollView? {
@@ -1676,6 +1703,138 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             return nil
         }
 
+        private func scrollMetrics(for scrollView: UIScrollView) -> (
+            minY: CGFloat,
+            maxY: CGFloat,
+            viewportHeight: Double,
+            docHeight: Double,
+            maxOffset: Double,
+            offsetFromTop: Double,
+            distanceFromBottom: Double
+        ) {
+            let insets = scrollView.adjustedContentInset
+            let minY = -insets.top
+            let viewportHeightCG = scrollView.bounds.height - insets.top - insets.bottom
+            let maxY = max(minY, scrollView.contentSize.height - viewportHeightCG - insets.top)
+            let viewportHeight = Double(viewportHeightCG)
+            let docHeight = Double(scrollView.contentSize.height)
+            let maxOffset = max(0, docHeight - viewportHeight)
+            let offsetFromTop = max(0, Double(scrollView.contentOffset.y + insets.top))
+            let distanceFromBottom = max(0, maxOffset - offsetFromTop)
+            return (minY, maxY, viewportHeight, docHeight, maxOffset, offsetFromTop, distanceFromBottom)
+        }
+
+        private func isUserInteracting(with scrollView: UIScrollView) -> Bool {
+            scrollView.isDragging || scrollView.isTracking
+        }
+
+        private func cancelSettle(userInterrupted: Bool) {
+            settleWorkItem?.cancel()
+            settleWorkItem = nil
+            settleState.cancel(userInterrupted: userInterrupted)
+        }
+
+        private func applyDirectScroll(
+            to scrollView: UIScrollView,
+            targetY: CGFloat,
+            animated: Bool,
+            clearGuardSynchronously: Bool = false
+        ) {
+            isApplyingProgrammaticScroll = true
+            scrollView.setContentOffset(
+                CGPoint(x: scrollView.contentOffset.x, y: targetY),
+                animated: animated
+            )
+            if clearGuardSynchronously {
+                isApplyingProgrammaticScroll = false
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.isApplyingProgrammaticScroll = false
+                }
+            }
+        }
+
+        private func beginBottomSettle(
+            on scrollView: UIScrollView,
+            reason: NativeChatBottomSettleReason,
+            animateInitialJump: Bool,
+            killMomentumFirst: Bool
+        ) {
+            if killMomentumFirst {
+                applyDirectScroll(
+                    to: scrollView,
+                    targetY: scrollView.contentOffset.y,
+                    animated: false,
+                    clearGuardSynchronously: true
+                )
+            }
+            let metrics = scrollMetrics(for: scrollView)
+            let now = ProcessInfo.processInfo.systemUptime
+            settleState.begin(
+                now: now,
+                contentHeight: metrics.docHeight,
+                reason: reason,
+                animateInitialJump: animateInitialJump
+            )
+            applyDirectScroll(
+                to: scrollView,
+                targetY: metrics.maxY,
+                animated: animateInitialJump
+            )
+            lastPinnedToBottom = true
+            parent.onScrollStateChanged(MacTabScrollState(
+                scrollOffsetY: metrics.maxOffset,
+                isPinnedToBottom: true
+            ))
+            let initialDelay = animateInitialJump
+                ? min(NativeChatBottomSettleState.timerPollIntervalSeconds, settleState.windowSeconds)
+                : 0.05
+            scheduleSettleCheck(after: initialDelay)
+        }
+
+        private func scheduleSettleCheck(after delay: TimeInterval) {
+            settleWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.runSettleCheck()
+                }
+            }
+            settleWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, delay), execute: work)
+        }
+
+        private func runSettleCheck() {
+            settleWorkItem = nil
+            guard parent.isContentReady, let scrollView else {
+                cancelSettle(userInterrupted: false)
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            let metrics = scrollMetrics(for: scrollView)
+            let decision = settleState.evaluateTimerCheck(
+                now: now,
+                contentHeight: metrics.docHeight,
+                distanceFromBottom: metrics.distanceFromBottom,
+                isUserInteracting: isUserInteracting(with: scrollView)
+            )
+            switch decision {
+            case .inactive:
+                break
+            case .wait(let delaySeconds):
+                scheduleSettleCheck(after: delaySeconds)
+            case .reapply(let delaySeconds):
+                applyDirectScroll(to: scrollView, targetY: metrics.maxY, animated: false)
+                lastPinnedToBottom = true
+                parent.onScrollStateChanged(MacTabScrollState(
+                    scrollOffsetY: metrics.maxOffset,
+                    isPinnedToBottom: true
+                ))
+                scheduleSettleCheck(after: delaySeconds)
+            case .expired:
+                handleOffsetChanged()
+            }
+        }
+
         func restoreIfReady() {
             guard !hasRestoredCurrentTab,
                   parent.isContentReady,
@@ -1683,10 +1842,23 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
                   let scrollView else {
                 return
             }
+            let now = ProcessInfo.processInfo.systemUptime
+            if settleState.isActive(at: now) {
+                hasRestoredCurrentTab = true
+                return
+            }
             guard let saved = parent.initialScrollState,
                   !saved.isPinnedToBottom,
                   let savedTop = saved.scrollOffsetY else {
                 hasRestoredCurrentTab = true
+                if !isUserInteracting(with: scrollView) {
+                    beginBottomSettle(
+                        on: scrollView,
+                        reason: .initialOpen,
+                        animateInitialJump: false,
+                        killMomentumFirst: false
+                    )
+                }
                 return
             }
             let insets = scrollView.adjustedContentInset
@@ -1703,54 +1875,72 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             hasRestoredCurrentTab = true
             guard maxOffset > 0 else { return }
             let clampedTop = min(max(0, savedTop), maxOffset)
-            isApplyingProgrammaticScroll = true
-            scrollView.setContentOffset(
-                CGPoint(x: scrollView.contentOffset.x, y: CGFloat(clampedTop) - insets.top),
+            lastPinnedToBottom = false
+            applyDirectScroll(
+                to: scrollView,
+                targetY: CGFloat(clampedTop) - insets.top,
                 animated: false
             )
-            DispatchQueue.main.async { [weak self] in
-                self?.isApplyingProgrammaticScroll = false
-            }
         }
 
         func handleScrollToBottomTriggerIfNeeded() {
             guard parent.scrollToBottomTrigger != lastScrollToBottomTrigger else { return }
             lastScrollToBottomTrigger = parent.scrollToBottomTrigger
-            suppressUnpinUntil = Date().addingTimeInterval(parent.reduceMotion ? 0.12 : 0.38)
             guard let scrollView else { return }
-            let insets = scrollView.adjustedContentInset
-            let viewportHeight = Double(scrollView.bounds.height - insets.top - insets.bottom)
-            let docHeight = Double(scrollView.contentSize.height)
-            let maxOffset = max(0, docHeight - viewportHeight)
+            hasRestoredCurrentTab = true
+            beginBottomSettle(
+                on: scrollView,
+                reason: .userJumpToBottom,
+                animateInitialJump: !parent.reduceMotion,
+                killMomentumFirst: true
+            )
+        }
+
+        private func handleContentSizeChanged() {
+            guard parent.isContentReady, let scrollView else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            let metrics = scrollMetrics(for: scrollView)
+            guard settleState.shouldReapplyOnContentResize(
+                now: now,
+                newContentHeight: metrics.docHeight,
+                distanceFromBottom: metrics.distanceFromBottom,
+                isUserInteracting: isUserInteracting(with: scrollView)
+            ) else {
+                return
+            }
+            applyDirectScroll(to: scrollView, targetY: metrics.maxY, animated: false)
+            lastPinnedToBottom = true
             parent.onScrollStateChanged(MacTabScrollState(
-                scrollOffsetY: maxOffset,
+                scrollOffsetY: metrics.maxOffset,
                 isPinnedToBottom: true
             ))
+            let remaining = max(0.01, settleState.deadline - now)
+            scheduleSettleCheck(after: min(NativeChatBottomSettleState.timerPollIntervalSeconds, remaining))
         }
 
         private func handleOffsetChanged() {
-            guard !isApplyingProgrammaticScroll,
-                  parent.isContentReady,
+            guard parent.isContentReady,
                   let scrollView else {
                 return
             }
-            let insets = scrollView.adjustedContentInset
-            let viewportHeight = Double(scrollView.bounds.height - insets.top - insets.bottom)
-            let docHeight = Double(scrollView.contentSize.height)
-            let maxOffset = max(0, docHeight - viewportHeight)
-            let offsetFromTop = max(0, Double(scrollView.contentOffset.y + insets.top))
-            let distanceFromBottom = max(0, maxOffset - offsetFromTop)
+            let now = ProcessInfo.processInfo.systemUptime
+            let interacting = isUserInteracting(with: scrollView)
+            if interacting {
+                cancelSettle(userInterrupted: true)
+            }
+            guard !isApplyingProgrammaticScroll else { return }
+            let metrics = scrollMetrics(for: scrollView)
             let pinnedToBottom = NativeChatLatestScrollPolicy.isPinnedToBottom(
-                documentHeight: docHeight,
-                viewportHeight: viewportHeight,
-                distanceFromBottom: distanceFromBottom
+                documentHeight: metrics.docHeight,
+                viewportHeight: metrics.viewportHeight,
+                distanceFromBottom: metrics.distanceFromBottom
             )
-            if !pinnedToBottom && Date() < suppressUnpinUntil {
+            if !pinnedToBottom && settleState.shouldSuppressUnpin(at: now, isUserInteracting: interacting) {
                 return
             }
             lastPinnedToBottom = pinnedToBottom
             parent.onScrollStateChanged(MacTabScrollState(
-                scrollOffsetY: offsetFromTop,
+                scrollOffsetY: metrics.offsetFromTop,
                 isPinnedToBottom: pinnedToBottom
             ))
         }
@@ -1790,14 +1980,7 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
                 return
             }
             guard abs(targetY - scrollView.contentOffset.y) >= 0.5 else { return }
-            isApplyingProgrammaticScroll = true
-            scrollView.setContentOffset(
-                CGPoint(x: scrollView.contentOffset.x, y: targetY),
-                animated: false
-            )
-            DispatchQueue.main.async { [weak self] in
-                self?.isApplyingProgrammaticScroll = false
-            }
+            applyDirectScroll(to: scrollView, targetY: targetY, animated: false)
         }
     }
 }
