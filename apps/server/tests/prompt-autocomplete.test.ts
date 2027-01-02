@@ -108,11 +108,16 @@ describe('prompt autocomplete pure helpers (PA-244)', () => {
     expect(isAssistantStyleReply('Of course! Let me check')).toBe(true);
     expect(isAssistantStyleReply('Please provide more details')).toBe(true);
     expect(isAssistantStyleReply('  "Sure! Here is a summary"')).toBe(true);
+    expect(isAssistantStyleReply('Based on the context, here is a')).toBe(true);
+    expect(isAssistantStyleReply('Based on your conversation, I suggest')).toBe(true);
+    expect(isAssistantStyleReply('According to the context:')).toBe(true);
+    expect(isAssistantStyleReply('The next user prompt could be')).toBe(true);
 
-    // Legitimate plain continuations (including lowercase "sure" / "here")
+    // Legitimate plain continuations (including lowercase "sure" / "here" / "based on the diff")
     expect(isAssistantStyleReply('push the changes to the current branch')).toBe(false);
     expect(isAssistantStyleReply('sure all tests pass before committing')).toBe(false);
     expect(isAssistantStyleReply('here is where the proxy drops frames')).toBe(false);
+    expect(isAssistantStyleReply('based on the diff from yesterday')).toBe(false);
     expect(isAssistantStyleReply('filterPromptHistory in PromptBox.test.ts')).toBe(false);
     expect(isAssistantStyleReply('database migration status')).toBe(false);
     expect(isAssistantStyleReply('')).toBe(false);

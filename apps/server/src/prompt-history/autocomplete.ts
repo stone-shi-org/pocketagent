@@ -14,6 +14,7 @@ import type { Db } from '../db/index.js';
 import type { PlannerLlmUsage } from '../planner/llm-client.js';
 import {
   AutocompleteTransport,
+  isAssistantStyleReply,
   type AutocompleteEffectiveStatus,
 } from './autocomplete-transport.js';
 import type { AutocompleteMetricsStore } from './metrics-store.js';
@@ -47,8 +48,9 @@ const CHAT_TAIL_CACHE_MAX_ENTRIES = 64;
 const SESSION_TAIL_CACHE_MAX_ENTRIES = 64;
 
 const CHAT_SYSTEM_PROMPT =
-  "You are an inline prompt autocomplete engine. Continue the user's partial prompt with 3 to 8 words. " +
-  'Output ONLY the continuation text with no quotes, no preamble, and no explanation. Stop at a single line.';
+  "You are an inline prompt autocomplete engine. Output ONLY the 3 to 8 literal words that immediately follow the user's partial prompt. " +
+  'Never respond conversationally, never explain, and never use meta-preambles such as "Based on...", "Here is...", "Sure...", or "I can...". ' +
+  'No quotes. Single line only.';
 
 export interface SplitPromptResult {
   /** Typed text up to and including the last whitespace boundary (or '' if no whitespace yet). */
@@ -506,7 +508,7 @@ export class PromptAutocompleteService {
           });
     const chatUserPrompt = isWarmup
       ? `${contextPrompt}`
-      : `${contextPrompt}\n\nContinue the "Next user prompt:" line directly with 3 to 8 words:`;
+      : `${contextPrompt}\n\nOutput ONLY the 3 to 8 literal words that immediately continue the "Next user prompt:" line (no explanation, no preamble):`;
 
     const gen = await this.transport.generate({
       plainPrompt: contextPrompt,
@@ -565,31 +567,36 @@ export class PromptAutocompleteService {
       (rawText.includes('<<<CONVERSATION') ||
         rawText.includes('<<<END') ||
         (builtRich.nonce.length >= 8 && rawText.includes(builtRich.nonce.slice(0, 8))));
-    const extracted = rawContainsFenceEcho
-      ? ({ completion: '', reason: 'filtered' } as const)
-      : extractCompletionSuffixWithReason({
-          typedText,
-          cutPrompt,
-          partialWord,
-          rawAnswer: rawText,
-        });
-    recordMetric(extracted.reason, {
+    const extracted =
+      rawContainsFenceEcho || isAssistantStyleReply(rawText)
+        ? ({ completion: '', reason: 'filtered' } as const)
+        : extractCompletionSuffixWithReason({
+            typedText,
+            cutPrompt,
+            partialWord,
+            rawAnswer: rawText,
+          });
+    const finalResult =
+      extracted.reason === 'answered' && isAssistantStyleReply(extracted.completion)
+        ? ({ completion: '', reason: 'filtered' } as const)
+        : extracted;
+    recordMetric(finalResult.reason, {
       modelId: resolved.model.id,
       wireMode: gen.wireMode,
       latencyMs: gen.latencyMs,
       usage: gen.usage,
       usageRequests: gen.usageRequests,
-      ...(extracted.reason === 'answered'
+      ...(finalResult.reason === 'answered'
         ? {
-            suggestionChars: extracted.completion.length,
-            suggestionWords: countSuggestionWords(extracted.completion),
+            suggestionChars: finalResult.completion.length,
+            suggestionWords: countSuggestionWords(finalResult.completion),
           }
-        : extracted.reason === 'filtered'
+        : finalResult.reason === 'filtered'
           ? { suggestionText: rawText }
           : {}),
     });
     return {
-      completion: extracted.completion,
+      completion: finalResult.completion,
       latencyMs: gen.latencyMs,
       wireMode: gen.wireMode,
       requestId,

@@ -517,8 +517,9 @@ describe('PA-247 basic byte-identity pinning, autocompleteContextLevel setting, 
         {
           role: 'system',
           content:
-            "You are an inline prompt autocomplete engine. Continue the user's partial prompt with 3 to 8 words. " +
-            'Output ONLY the continuation text with no quotes, no preamble, and no explanation. Stop at a single line.',
+            "You are an inline prompt autocomplete engine. Output ONLY the 3 to 8 literal words that immediately follow the user's partial prompt. " +
+            'Never respond conversationally, never explain, and never use meta-preambles such as "Based on...", "Here is...", "Sure...", or "I can...". ' +
+            'No quotes. Single line only.',
         },
         {
           role: 'user',
@@ -526,7 +527,7 @@ describe('PA-247 basic byte-identity pinning, autocompleteContextLevel setting, 
             'Recent user prompts:\n- Run pnpm test\n- Check build status\n\n' +
             'Last assistant reply:\nAll 42 tests passed with zero warnings.\n\n' +
             'Next user prompt:\ncheck the \n\n' +
-            'Continue the "Next user prompt:" line directly with 3 to 8 words:',
+            'Output ONLY the 3 to 8 literal words that immediately continue the "Next user prompt:" line (no explanation, no preamble):',
         },
       ],
       max_tokens: 8,
