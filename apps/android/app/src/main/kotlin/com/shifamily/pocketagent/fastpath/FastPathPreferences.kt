@@ -6,6 +6,9 @@ import com.shifamily.pocketagent.actions.OkHttpHeadlessTransport
 import com.shifamily.pocketagent.core.FastPathPreferenceStore
 import com.shifamily.pocketagent.core.FastPathRouter
 import com.shifamily.pocketagent.core.HeadlessHttpTransport
+import com.shifamily.pocketagent.core.LastUsedHostJsonCodec
+import com.shifamily.pocketagent.core.LastUsedHostStore
+import com.shifamily.pocketagent.core.LastUsedHostValidator
 import com.shifamily.pocketagent.core.NativeBrowserClient
 import com.shifamily.pocketagent.core.NativeBrowserError
 import com.shifamily.pocketagent.core.NativeBrowserRequestBuilder
@@ -83,6 +86,85 @@ class SharedPreferencesFastPathPreferenceStore internal constructor(
 
     override fun saveNativeTerminalEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(FastPathRouter.PREF_KEY_NATIVE_TERMINAL_ENABLED, enabled).apply()
+    }
+}
+
+/**
+ * Backup-excluded, device-local SharedPreferences store persisting ONLY the opaque
+ * `selectedHostId` keyed by `serverProfile.id` for Hub servers (`PA-465`) inside
+ * `pocketagent_fast_path_prefs.xml` (explicitly excluded from cloud backup & device transfer
+ * in `backup_rules.xml` and `data_extraction_rules.xml`; never AppSearch).
+ *
+ * Cleared immediately for a server on logout, server deletion, and URL/origin changes.
+ */
+class SharedPreferencesLastUsedHostStore internal constructor(
+    private val prefs: SharedPreferences,
+    private val maxEntries: Int = LastUsedHostValidator.MAX_ENTRIES,
+) : LastUsedHostStore {
+    private val lock = Any()
+
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(
+            FastPathRouter.PREFS_FILE_NAME,
+            Context.MODE_PRIVATE,
+        ),
+    )
+
+    override fun loadHostId(serverId: String): String? {
+        val key = LastUsedHostValidator.normalizeServerId(serverId) ?: return null
+        return synchronized(lock) {
+            val map = LastUsedHostJsonCodec.decode(
+                prefs.getString(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1, null),
+                maxEntries = maxEntries,
+            )
+            map[key]
+        }
+    }
+
+    override fun saveHostId(hostId: String, serverId: String) {
+        val key = LastUsedHostValidator.normalizeServerId(serverId) ?: return
+        val cleanHost = LastUsedHostValidator.sanitizeHostId(hostId) ?: return
+        synchronized(lock) {
+            val map = LastUsedHostJsonCodec.decode(
+                prefs.getString(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1, null),
+                maxEntries = maxEntries,
+            )
+            if (map[key] == cleanHost) return
+            map[key] = cleanHost
+            val encoded = LastUsedHostJsonCodec.encode(map, maxEntries = maxEntries, preservingKey = key)
+            val editor = prefs.edit()
+            if (encoded == null) {
+                editor.remove(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1)
+            } else {
+                editor.putString(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1, encoded)
+            }
+            editor.apply()
+        }
+    }
+
+    override fun clearHostId(serverId: String) {
+        val key = LastUsedHostValidator.normalizeServerId(serverId) ?: return
+        synchronized(lock) {
+            val map = LastUsedHostJsonCodec.decode(
+                prefs.getString(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1, null),
+                maxEntries = maxEntries,
+            )
+            if (map.remove(key) == null) return
+            val encoded = LastUsedHostJsonCodec.encode(map, maxEntries = maxEntries)
+            val editor = prefs.edit()
+            if (encoded == null) {
+                editor.remove(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1)
+            } else {
+                editor.putString(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1, encoded)
+            }
+            editor.apply()
+        }
+    }
+
+    override fun clearAll() {
+        synchronized(lock) {
+            prefs.edit().remove(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1).apply()
+        }
     }
 }
 

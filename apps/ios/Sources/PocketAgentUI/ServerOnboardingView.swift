@@ -1313,6 +1313,7 @@ public struct ServerOnboardingView: View {
                     )
                 } else if existing.urlString != saved.urlString {
                     NativeNotesTreePreferences.shared.wipeServer(serverID: existing.id)
+                    UserDefaultsLastUsedHostStore.shared.clearHostID(forServerID: existing.id)
                 }
                 // Same-origin edits (display name, kind, or path-only URL edits) revoke
                 // and discard NOTHING per `ServerLifecycleCleanupPolicy`.

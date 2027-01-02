@@ -3,7 +3,9 @@ package com.shifamily.pocketagent
 import android.content.SharedPreferences
 import com.shifamily.pocketagent.core.DeviceFormFactor
 import com.shifamily.pocketagent.core.FastPathRouter
+import com.shifamily.pocketagent.core.LastUsedHostValidator
 import com.shifamily.pocketagent.fastpath.SharedPreferencesFastPathPreferenceStore
+import com.shifamily.pocketagent.fastpath.SharedPreferencesLastUsedHostStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -116,5 +118,43 @@ class FastPathPreferencesTest {
         )
         assertTrue(restartedPhone.currentState.isFastPathEnabled)
         assertTrue(restartedPhone.currentState.shouldUseNativeTerminal)
+    }
+
+    @Test
+    fun sharedPreferencesLastUsedHostStorePersistsValidatesIsolatesAndClears() {
+        val prefs = FakeSharedPreferences()
+        val store = SharedPreferencesLastUsedHostStore(prefs, maxEntries = 3)
+
+        assertNull(store.loadHostId("hub-a"))
+        store.saveHostId("agent-02", "HUB-A")
+        store.saveHostId("mbp", "hub-b")
+        assertEquals("agent-02", store.loadHostId("hub-a"))
+        assertEquals("mbp", store.loadHostId("HUB-B"))
+
+        // Invalid host IDs are ignored.
+        store.saveHostId("../escape", "hub-c")
+        assertNull(store.loadHostId("hub-c"))
+
+        // Re-instantiating over the same SharedPreferences simulates cold relaunch.
+        val reloaded = SharedPreferencesLastUsedHostStore(prefs, maxEntries = 3)
+        assertEquals("agent-02", reloaded.loadHostId("hub-a"))
+        assertEquals("mbp", reloaded.loadHostId("hub-b"))
+
+        // Clearing one server keeps the other intact; clearing the last removes the preference key.
+        reloaded.clearHostId("hub-a")
+        assertNull(reloaded.loadHostId("hub-a"))
+        assertEquals("mbp", reloaded.loadHostId("hub-b"))
+        reloaded.clearHostId("hub-b")
+        assertFalse(prefs.contains(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1))
+
+        // Corrupt JSON recovers gracefully.
+        prefs.edit().putString(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1, "{corrupt").apply()
+        assertNull(reloaded.loadHostId("hub-a"))
+        reloaded.saveHostId("agent-02", "hub-a")
+        assertEquals("agent-02", reloaded.loadHostId("hub-a"))
+
+        // Clear all removes the key completely.
+        reloaded.clearAll()
+        assertFalse(prefs.contains(LastUsedHostValidator.PREF_KEY_LAST_USED_HUB_HOST_MAP_V1))
     }
 }

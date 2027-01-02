@@ -291,23 +291,24 @@ public struct RootShellView: View {
             )
         )
         let storeRef = store
-        _nativeHomeStore = StateObject(
-            wrappedValue: NativeHomeStore(
-                service: NativeFleetClient(
-                    cookieProvider: ZeroLoadSessionCookieProvider(),
-                    onDetectedServerKind: { [weak storeRef] profileID, kind in
-                        Task { @MainActor in
-                            guard let storeRef else { return }
-                            storeRef.updateProbeMetadata(id: profileID, kind: kind)
-                            SharedContainerCoordinator.shared.syncServers(
-                                profiles: storeRef.profiles,
-                                activeProfileID: storeRef.activeProfileID
-                            )
-                        }
+        let home = NativeHomeStore(
+            service: NativeFleetClient(
+                cookieProvider: ZeroLoadSessionCookieProvider(),
+                onDetectedServerKind: { [weak storeRef] profileID, kind in
+                    Task { @MainActor in
+                        guard let storeRef else { return }
+                        storeRef.updateProbeMetadata(id: profileID, kind: kind)
+                        SharedContainerCoordinator.shared.syncServers(
+                            profiles: storeRef.profiles,
+                            activeProfileID: storeRef.activeProfileID
+                        )
                     }
-                )
-            )
+                }
+            ),
+            lastUsedHostStore: UserDefaultsLastUsedHostStore.shared
         )
+        home.setLocked(appLock.isLocked)
+        _nativeHomeStore = StateObject(wrappedValue: home)
         let initialResolved = ActiveServerContextTransition.resolveEffectiveContext(
             pinnedProfileID: launchRequest?.profileID,
             globalActiveProfileID: store.activeProfileID,
@@ -867,7 +868,7 @@ public struct RootShellView: View {
                                     },
                                     onAuthenticatedChanged: { authenticated in
                                         attentionInboxStore.setAuthenticated(authenticated)
-                                        nativeHomeStore.setAuthenticated(authenticated)
+                                        nativeHomeStore.setAuthenticated(authenticated, serverID: activeProfile.id)
                                         sessionTabStore.setAuthenticated(authenticated)
                                         studyDeckStore.setAuthenticated(authenticated)
                                         fileBrowserStore.setAuthenticated(authenticated)
@@ -3338,10 +3339,11 @@ public struct RootShellView: View {
     ) {
         if remainingEmpty {
             NativeNotesTreePreferences.shared.wipeAll()
+            UserDefaultsLastUsedHostStore.shared.clearAll()
             dismissAllNativeSheets(clearInboxStore: true)
             attentionInboxStore.handleServerDeleted()
             fastPathRouter.handleServerDeleted(remainingEmpty: true)
-            nativeHomeStore.handleServerDeleted()
+            nativeHomeStore.handleServerDeleted(serverID: previousProfileID)
             sessionTabStore.handleServerDeleted()
             studyDeckStore.handleServerDeleted()
             fileBrowserStore.handleServerDeleted()
@@ -3399,6 +3401,7 @@ public struct RootShellView: View {
             if previousProfileID == activeProfile?.id,
                previousServerURL != activeProfile?.urlString {
                 NativeNotesTreePreferences.shared.wipeServer(serverID: previousProfileID)
+                UserDefaultsLastUsedHostStore.shared.clearHostID(forServerID: previousProfileID)
             }
             SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
             commandPaletteStore.handleServerSwitched(from: previousProfileID)

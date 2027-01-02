@@ -1806,7 +1806,8 @@ public struct MacShellWindowView: View {
                         macAppStateRef.syncSharedServerSnapshot()
                     }
                 }
-            )
+            ),
+            lastUsedHostStore: appState.lastUsedHostStore
         )
         home.setLocked(appState.isLocked)
         let netObserver = appState.networkObserver
@@ -4016,7 +4017,7 @@ public struct MacShellWindowView: View {
         if !authenticated {
             pendingTabClosePrompt = nil
         }
-        nativeHomeStore.setAuthenticated(authenticated)
+        nativeHomeStore.setAuthenticated(authenticated, serverID: activeProfile?.id)
         tabStore.setAuthenticated(authenticated)
         missionControlStore.setAuthenticated(authenticated)
         sessionLauncherStore.setAuthenticated(authenticated)
@@ -4689,7 +4690,7 @@ public struct MacShellWindowView: View {
         bridgeController.webWindowTitle = nil
         bridgeController.clearAllSurfaceActions()
         inspectedMissionCardURL = nil
-        nativeHomeStore.setAuthenticated(false)
+        nativeHomeStore.setAuthenticated(false, serverID: profile?.id ?? activeProfile?.id)
         tabStore.setAuthenticated(false)
         missionControlStore.setAuthenticated(false)
         sessionLauncherStore.setAuthenticated(false)

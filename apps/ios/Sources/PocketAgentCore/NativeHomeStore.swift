@@ -17,11 +17,20 @@ public enum NativeHomeAutoRefreshPolicy {
     public static let desktopUsageRefreshEveryNPolls: Int = 6
 }
 
-/// Strictly memory-only observable store driving `NativeHomeView` (PA-361, PA-462).
+/// Observable store driving `NativeHomeView`, `IPadWideShellView`, and `MacNativeHomeView`
+/// (PA-361, PA-462, PA-465).
 ///
 /// Security & privacy invariants:
-/// - **Memory-only**: never writes hosts, sessions, Pocket Agent chats, projects,
-///   approvals, or search queries to disk, `UserDefaults`, App Group, Spotlight, or logs.
+/// - **Memory-only fleet state**: never writes host lists, sessions, Pocket Agent chats,
+///   projects, approvals, or search queries to disk, `UserDefaults`, App Group, Spotlight,
+///   or logs.
+/// - **Device-local last-used Hub host only (PA-465)**: persists only the opaque
+///   `selectedHostID` keyed by `serverProfile.id` in strictly app-private, device-local
+///   storage (`UserDefaultsLastUsedHostStore`, never App Group / iCloud / Spotlight) so cold
+///   launches and App Lock lock → unlock cycles resume the last-used Hub host while still
+///   wiping all live in-memory fleet data while locked. Cleared immediately on logout
+///   (`setAuthenticated(false)`), server delete (`handleServerDeleted()`), and server
+///   URL/origin changes; standalone servers are never persisted.
 /// - **Immediate wipe & poll cancellation**: cleared and all active polling / in-flight
 ///   refresh tasks cancelled immediately on App Lock, logout (`setAuthenticated(false)`),
 ///   server switch, and server delete, with a monotonic `stateGeneration` counter
@@ -104,8 +113,10 @@ public final class NativeHomeStore: ObservableObject {
     }
 
     private let service: NativeFleetService
+    private let lastUsedHostStore: any LastUsedHostStoring
     private let clock: @Sendable () -> Date
     private let sleepProvider: (@Sendable (TimeInterval) async throws -> Void)?
+    private var lastProfileID: UUID?
     private var stateGeneration: UInt64 = 0
     private var activeRefreshToken: UInt64 = 0
     private var mutationVersion: UInt64 = 0
@@ -117,10 +128,12 @@ public final class NativeHomeStore: ObservableObject {
 
     public init(
         service: NativeFleetService,
+        lastUsedHostStore: any LastUsedHostStoring = InMemoryLastUsedHostStore(),
         clock: @escaping @Sendable () -> Date = { Date() },
         sleep: (@Sendable (TimeInterval) async throws -> Void)? = nil
     ) {
         self.service = service
+        self.lastUsedHostStore = lastUsedHostStore
         self.clock = clock
         self.sleepProvider = sleep
     }
@@ -293,8 +306,14 @@ public final class NativeHomeStore: ObservableObject {
         }
     }
 
-    public func setAuthenticated(_ authenticated: Bool) {
+    public func setAuthenticated(_ authenticated: Bool, serverID: UUID? = nil) {
         if !authenticated {
+            if let targetID = serverID ?? lastProfileID {
+                lastUsedHostStore.clearHostID(forServerID: targetID)
+            }
+            if serverID == nil || serverID == lastProfileID {
+                lastProfileID = nil
+            }
             clearAll()
             requiresWebLogin = true
         } else {
@@ -303,11 +322,31 @@ public final class NativeHomeStore: ObservableObject {
     }
 
     public func handleServerSwitched() {
+        lastProfileID = nil
         clearAll()
     }
 
-    public func handleServerDeleted() {
+    public func handleServerDeleted(serverID: UUID? = nil) {
+        if let targetID = serverID ?? lastProfileID {
+            lastUsedHostStore.clearHostID(forServerID: targetID)
+        }
+        if serverID == nil || serverID == lastProfileID {
+            lastProfileID = nil
+        }
         clearAll()
+    }
+
+    /// Removes the persisted last-used Hub host preference for a specific server profile
+    /// without clearing unrelated active in-memory state (e.g. non-active server removal
+    /// or origin edit).
+    public func clearPersistedHost(forServerID serverID: UUID) {
+        lastUsedHostStore.clearHostID(forServerID: serverID)
+    }
+
+    /// Removes all persisted last-used Hub host preferences (e.g. full sign-out or all
+    /// servers deleted).
+    public func clearAllPersistedHosts() {
+        lastUsedHostStore.clearAll()
     }
 
     // MARK: - Refresh & Periodic Polling (PA-462)
@@ -334,12 +373,29 @@ public final class NativeHomeStore: ObservableObject {
             return
         }
         guard let profile else {
+            lastProfileID = nil
             clearAll()
             return
         }
 
-        let targetHost = hostIDOverride ?? selectedHostID
-        let effectiveHost = profile.kind != .standalone ? targetHost : nil
+        let isSameProfile = (lastProfileID == profile.id)
+        if !isSameProfile {
+            // Never leak a previous server profile's in-memory selectedHostID if the
+            // caller switches profiles directly without an intervening handleServerSwitched().
+            if selectedHostID != nil { selectedHostID = nil }
+            lastProfileID = profile.id
+        }
+
+        let effectiveHost: String?
+        if profile.kind == .standalone {
+            effectiveHost = nil
+        } else if let explicit = hostIDOverride {
+            effectiveHost = LastUsedHostValidator.sanitizeHostID(explicit)
+        } else if isSameProfile, let inMemory = selectedHostID {
+            effectiveHost = inMemory
+        } else {
+            effectiveHost = lastUsedHostStore.loadHostID(forServerID: profile.id)
+        }
         let startGeneration = stateGeneration
 
         if let existing = inFlightRefresh,
@@ -418,7 +474,7 @@ public final class NativeHomeStore: ObservableObject {
                     return
                 }
 
-                self.applySnapshot(snapshot, refreshedAt: now ?? self.clock())
+                self.applySnapshot(snapshot, for: profile, refreshedAt: now ?? self.clock())
             } catch is CancellationError {
                 if !silent,
                    self.stateGeneration == startGeneration,
@@ -585,9 +641,14 @@ public final class NativeHomeStore: ObservableObject {
         }
     }
 
-    private func applySnapshot(_ snapshot: NativeFleetSnapshot, refreshedAt: Date) {
+    private func applySnapshot(
+        _ snapshot: NativeFleetSnapshot,
+        for profile: ServerProfile,
+        refreshedAt: Date
+    ) {
+        let resolvedHostID = profile.kind == .standalone ? nil : snapshot.selectedHostID
         if hosts != snapshot.hosts { hosts = snapshot.hosts }
-        if selectedHostID != snapshot.selectedHostID { selectedHostID = snapshot.selectedHostID }
+        if selectedHostID != resolvedHostID { selectedHostID = resolvedHostID }
         if pendingApprovals != snapshot.pendingApprovals { pendingApprovals = snapshot.pendingApprovals }
         if sessions != snapshot.sessions { sessions = snapshot.sessions }
         if shells != snapshot.shells { shells = snapshot.shells }
@@ -600,6 +661,10 @@ public final class NativeHomeStore: ObservableObject {
         if errorMessage != nil { errorMessage = nil }
         if requiresWebLogin { requiresWebLogin = false }
         lastRefreshedAt = refreshedAt
+        if profile.kind != .standalone,
+           let persistedHost = LastUsedHostValidator.sanitizeHostID(resolvedHostID) {
+            lastUsedHostStore.saveHostID(persistedHost, forServerID: profile.id)
+        }
     }
 
     private func waitForInFlight(_ record: InFlightRefresh) async {
@@ -645,8 +710,21 @@ public final class NativeHomeStore: ObservableObject {
 
     public func selectHost(_ hostID: String, profile: ServerProfile?) async {
         guard !isLocked, AppLockPolicy.allowsFastPathPresentation(isLocked: isLocked) else { return }
-        selectedHostID = hostID
-        await refresh(for: profile, hostIDOverride: hostID)
+        if let profile, profile.kind == .standalone {
+            lastProfileID = profile.id
+            if selectedHostID != nil { selectedHostID = nil }
+            await refresh(for: profile, hostIDOverride: nil)
+            return
+        }
+        let sanitized = LastUsedHostValidator.sanitizeHostID(hostID)
+        if let profile {
+            lastProfileID = profile.id
+            if let sanitized {
+                lastUsedHostStore.saveHostID(sanitized, forServerID: profile.id)
+            }
+        }
+        selectedHostID = sanitized
+        await refresh(for: profile, hostIDOverride: sanitized)
     }
 
     // MARK: - Swipe & Context Actions

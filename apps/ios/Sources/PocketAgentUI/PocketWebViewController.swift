@@ -1142,8 +1142,10 @@ public final class PocketWebViewController: UIViewController {
                 OfflineNotesStore.shared.handleLogout(for: activeProfile)
                 if let profile = activeProfile {
                     NativeNotesTreePreferences.shared.wipeServer(serverID: profile.id)
+                    UserDefaultsLastUsedHostStore.shared.clearHostID(forServerID: profile.id)
                 } else {
                     NativeNotesTreePreferences.shared.wipeAll()
+                    UserDefaultsLastUsedHostStore.shared.clearAll()
                 }
             }
 

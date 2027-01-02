@@ -12,6 +12,7 @@ import com.shifamily.pocketagent.core.HttpRequest
 import com.shifamily.pocketagent.core.HttpResponse
 import com.shifamily.pocketagent.core.HttpTransport
 import com.shifamily.pocketagent.core.InMemoryFastPathPreferenceStore
+import com.shifamily.pocketagent.core.InMemoryLastUsedHostStore
 import com.shifamily.pocketagent.core.InMemoryNativeNotesTreePreferenceStore
 import com.shifamily.pocketagent.core.MissionControlCard
 import com.shifamily.pocketagent.core.MissionControlCardKind
@@ -599,6 +600,12 @@ class PocketAgentLogoutWipeTest {
         notesTreePrefs.setExpandedFolderPaths(setOf("secret-dir"), profile.id, null, "v1", isLocked = false)
         notesTreePrefs.setLastOpenedNotePath("secret-dir/secret.md", profile.id, null, "v1", isLocked = false)
         notesTreePrefs.setExpandedFolderPaths(setOf("other-dir"), "srv-other", null, "v1", isLocked = false)
+        val lastUsedHostStore = InMemoryLastUsedHostStore(
+            initialEntries = mapOf(
+                profile.id to "agent-02",
+                "srv-other" to "mbp",
+            ),
+        )
 
         val richGenBeforeLogout = ChatSandboxedRichRenderer.currentWipeGeneration
         val imageGenBeforeLogout = ChatImageCache.currentWipeGeneration
@@ -618,6 +625,7 @@ class PocketAgentLogoutWipeTest {
             nativeHomeStore = NativeHomeStore(
                 service = NativeFleetClient(transport = noopHeadless, cookieHeaderProvider = noCookies),
                 initialLocked = false,
+                lastUsedHostStore = lastUsedHostStore,
             ),
             nativeChatStore = NativeChatStore(
                 service = NativeChatClient(
@@ -685,8 +693,10 @@ class PocketAgentLogoutWipeTest {
         assertEquals("", notesStore.currentState.quickAppendDraft)
         assertEquals(NativeNotesVaultTreeState.EMPTY, notesTreePrefs.load(profile.id, null, "v1", isLocked = false))
         assertEquals(setOf("other-dir"), notesTreePrefs.load("srv-other", null, "v1", isLocked = false).expandedFolderPaths)
+        assertNull(lastUsedHostStore.loadHostId(profile.id))
+        assertEquals("mbp", lastUsedHostStore.loadHostId("srv-other"))
 
-        // Full sign-out (loggedOutServerId == null) wipes all remaining servers' persisted tree prefs.
+        // Full sign-out (loggedOutServerId == null) wipes all remaining servers' persisted tree prefs & Hub hosts.
         val richGenBeforeFullLogout = ChatSandboxedRichRenderer.currentWipeGeneration
         val imageGenBeforeFullLogout = ChatImageCache.currentWipeGeneration
         PocketAgentApplication.wipeAllNativeStoresOnLogout(
@@ -705,6 +715,7 @@ class PocketAgentLogoutWipeTest {
             nativeHomeStore = NativeHomeStore(
                 service = NativeFleetClient(transport = noopHeadless, cookieHeaderProvider = noCookies),
                 initialLocked = false,
+                lastUsedHostStore = lastUsedHostStore,
             ),
             nativeChatStore = NativeChatStore(
                 service = NativeChatClient(
@@ -750,6 +761,7 @@ class PocketAgentLogoutWipeTest {
             onDeviceSummaryManager = null,
         )
         assertEquals(0, notesTreePrefs.persistedVaultCount)
+        assertNull(lastUsedHostStore.loadHostId("srv-other"))
         assertEquals(richGenBeforeFullLogout + 1L, ChatSandboxedRichRenderer.currentWipeGeneration)
         assertEquals(imageGenBeforeFullLogout + 1L, ChatImageCache.currentWipeGeneration)
 

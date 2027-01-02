@@ -172,11 +172,18 @@ data class NativeHomeUiState(
 }
 
 /**
- * Strictly memory-only observable store driving `NativeHomeScreen` (`PA-387`).
+ * Observable store driving `NativeHomeScreen` and `TabletWideShellScreen` (`PA-387`, `PA-462`, `PA-465`).
  *
  * Security & privacy invariants:
- * - **Memory-only**: never writes hosts, sessions, Pocket Agent chats, projects,
- *   approvals, or search queries to disk, SharedPreferences, AppSearch, or logs.
+ * - **Memory-only fleet state**: never writes host lists, sessions, Pocket Agent chats,
+ *   projects, approvals, or search queries to disk, SharedPreferences, AppSearch, or logs.
+ * - **Device-local last-used Hub host only (`PA-465`)**: persists only the opaque
+ *   `selectedHostId` keyed by `serverProfile.id` in strictly app-private, backup-excluded
+ *   storage ([LastUsedHostStore], never cloud backup / device transfer / AppSearch) so cold
+ *   launches and App Lock lock -> unlock cycles resume the last-used Hub host while still
+ *   wiping all live in-memory fleet data while locked. Cleared immediately on logout
+ *   (`setAuthenticated(false)`), server delete (`handleServerDeleted()`), and server
+ *   URL/origin changes; standalone servers are never persisted.
  * - **Immediate wipe**: cleared on App Lock, logout (`setAuthenticated(false)`),
  *   server switch, and server delete, with a monotonic `stateGeneration` counter
  *   discarding any stale in-flight async responses.
@@ -189,6 +196,7 @@ class NativeHomeStore(
     private val service: NativeFleetService,
     initialLocked: Boolean = false,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val lastUsedHostStore: LastUsedHostStore = InMemoryLastUsedHostStore(),
 ) {
     private val lock = Any()
     private val _state = MutableStateFlow(NativeHomeUiState(isLocked = initialLocked))
@@ -203,6 +211,7 @@ class NativeHomeStore(
     val isPollingActive: Boolean
         get() = synchronized(lock) { activePollJob?.isActive == true }
 
+    private var lastProfileId: String? = null
     private var stateGeneration: Long = 0L
     private var activeRefreshToken: Long = 0L
     private var mutationVersion: Long = 0L
@@ -276,9 +285,16 @@ class NativeHomeStore(
         }
     }
 
-    fun setAuthenticated(authenticated: Boolean) {
+    fun setAuthenticated(authenticated: Boolean, serverId: String? = null) {
         val cancelled = synchronized(lock) {
             if (!authenticated) {
+                val targetId = serverId ?: lastProfileId
+                if (targetId != null) {
+                    lastUsedHostStore.clearHostId(targetId)
+                }
+                if (serverId == null || serverId == lastProfileId) {
+                    lastProfileId = null
+                }
                 stateGeneration += 1
                 activeRefreshToken += 1
                 mutationVersion += 1
@@ -298,9 +314,50 @@ class NativeHomeStore(
         }
     }
 
-    fun handleServerSwitched() = clearAll()
+    fun handleServerSwitched() {
+        val cancelled = synchronized(lock) {
+            lastProfileId = null
+            stateGeneration += 1
+            activeRefreshToken += 1
+            mutationVersion += 1
+            val work = cancelActiveWorkLocked()
+            _state.value = NativeHomeUiState(isLocked = _state.value.isLocked)
+            work
+        }
+        finalizeCancelledWork(cancelled)
+    }
 
-    fun handleServerDeleted() = clearAll()
+    fun handleServerDeleted(serverId: String? = null) {
+        val cancelled = synchronized(lock) {
+            val targetId = serverId ?: lastProfileId
+            if (targetId != null) {
+                lastUsedHostStore.clearHostId(targetId)
+            }
+            if (serverId == null || serverId == lastProfileId) {
+                lastProfileId = null
+            }
+            stateGeneration += 1
+            activeRefreshToken += 1
+            mutationVersion += 1
+            val work = cancelActiveWorkLocked()
+            _state.value = NativeHomeUiState(isLocked = _state.value.isLocked)
+            work
+        }
+        finalizeCancelledWork(cancelled)
+    }
+
+    /**
+     * Removes the persisted last-used Hub host preference for a specific server profile without
+     * wiping unrelated active in-memory state (e.g. non-active server removal or origin edit).
+     */
+    fun clearPersistedHost(serverId: String) = synchronized(lock) {
+        lastUsedHostStore.clearHostId(serverId)
+    }
+
+    /** Removes all persisted last-used Hub host preferences (e.g. full sign-out or last server deleted). */
+    fun clearAllPersistedHosts() = synchronized(lock) {
+        lastUsedHostStore.clearAll()
+    }
 
     /**
      * Refreshes the native fleet snapshot.
@@ -316,6 +373,7 @@ class NativeHomeStore(
         silent: Boolean = false,
     ) {
         val resolvedProfile = profile ?: run {
+            synchronized(lock) { lastProfileId = null }
             clearAll()
             return
         }
@@ -327,7 +385,7 @@ class NativeHomeStore(
         var record: InFlightRefresh? = null
 
         synchronized(lock) {
-            val cur = _state.value
+            var cur = _state.value
             if (!AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
                 !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)
             ) {
@@ -339,8 +397,26 @@ class NativeHomeStore(
                 return@synchronized
             }
 
-            val resolvedHost = hostIdOverride ?: cur.selectedHostId
-            val effectiveHost = if (resolvedProfile.kind != ServerKind.STANDALONE) resolvedHost else null
+            val isSameProfile = (lastProfileId == resolvedProfile.id)
+            if (!isSameProfile) {
+                // Never leak a previous server profile's in-memory selectedHostId if a caller
+                // switches profiles directly without an intervening handleServerSwitched().
+                lastProfileId = resolvedProfile.id
+                if (cur.selectedHostId != null) {
+                    cur = cur.copy(selectedHostId = null)
+                    _state.value = cur
+                }
+            }
+
+            val effectiveHost = if (resolvedProfile.kind == ServerKind.STANDALONE) {
+                null
+            } else {
+                when {
+                    hostIdOverride != null -> LastUsedHostValidator.sanitizeHostId(hostIdOverride)
+                    isSameProfile && cur.selectedHostId != null -> cur.selectedHostId
+                    else -> lastUsedHostStore.loadHostId(resolvedProfile.id)
+                }
+            }
             val existing = inFlightRefresh
             if (existing != null && !existing.completion.isCompleted && existing.generation == stateGeneration) {
                 if (silent) {
@@ -416,9 +492,14 @@ class NativeHomeStore(
                                     }
                                     return@synchronized
                                 }
+                                val resolvedHostId = if (resolvedProfile.kind == ServerKind.STANDALONE) {
+                                    null
+                                } else {
+                                    snapshot.selectedHostId
+                                }
                                 _state.value = cur.copy(
                                     hosts = snapshot.hosts,
-                                    selectedHostId = snapshot.selectedHostId,
+                                    selectedHostId = resolvedHostId,
                                     pendingApprovals = snapshot.pendingApprovals,
                                     sessions = snapshot.sessions,
                                     shells = snapshot.shells,
@@ -433,6 +514,12 @@ class NativeHomeStore(
                                     requiresWebLogin = false,
                                     lastRefreshedAtMs = clockMs(),
                                 )
+                                if (resolvedProfile.kind != ServerKind.STANDALONE) {
+                                    val persistedHost = LastUsedHostValidator.sanitizeHostId(resolvedHostId)
+                                    if (persistedHost != null) {
+                                        lastUsedHostStore.saveHostId(persistedHost, resolvedProfile.id)
+                                    }
+                                }
                             }
                         }
                     } catch (ce: CancellationException) {
@@ -717,17 +804,28 @@ class NativeHomeStore(
     }
 
     suspend fun selectHost(hostId: String, profile: ServerProfile?) {
-        val allowed = synchronized(lock) {
+        val (allowed, effectiveHost) = synchronized(lock) {
             val cur = _state.value
             if (cur.isLocked || !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)) {
-                false
+                false to null
+            } else if (profile?.kind == ServerKind.STANDALONE) {
+                lastProfileId = profile.id
+                _state.value = cur.copy(selectedHostId = null)
+                true to null
             } else {
-                _state.value = cur.copy(selectedHostId = hostId)
-                true
+                val sanitized = LastUsedHostValidator.sanitizeHostId(hostId)
+                if (profile != null) {
+                    lastProfileId = profile.id
+                    if (sanitized != null) {
+                        lastUsedHostStore.saveHostId(sanitized, profile.id)
+                    }
+                }
+                _state.value = cur.copy(selectedHostId = sanitized)
+                true to sanitized
             }
         }
         if (allowed) {
-            refresh(profile = profile, hostIdOverride = hostId)
+            refresh(profile = profile, hostIdOverride = effectiveHost)
         }
     }
 

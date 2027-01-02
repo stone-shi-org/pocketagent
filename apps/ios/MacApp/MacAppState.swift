@@ -233,6 +233,9 @@ public final class MacAppState: ObservableObject {
     /// Persisted per-vault Native Notes tree expansion, last-opened note, and sidebar
     /// visibility store (strictly app-private `UserDefaults`, PA-455).
     public let notesTreePreferences: NativeNotesTreePreferences = .shared
+    /// Persisted per-device last-used Hub host ID keyed by server profile ID
+    /// (strictly app-private `UserDefaults`, PA-465).
+    public let lastUsedHostStore: UserDefaultsLastUsedHostStore = .shared
 
     @Published public private(set) var summarySnapshot: WidgetSummarySnapshot?
     @Published public private(set) var hubHosts: [MacMenuBarHostRow] = []
@@ -918,6 +921,7 @@ public final class MacAppState: ObservableObject {
             hubHosts = []
             attentionInboxStore.setAuthenticated(false)
             notesTreePreferences.wipeServer(serverID: profile.id)
+            lastUsedHostStore.clearHostID(forServerID: profile.id)
         }
         refreshCaptureCounts()
     }
@@ -1040,8 +1044,10 @@ public final class MacAppState: ObservableObject {
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             if let profile {
                 notesTreePreferences.wipeServer(serverID: profile.id)
+                lastUsedHostStore.clearHostID(forServerID: profile.id)
             } else {
                 notesTreePreferences.wipeAll()
+                lastUsedHostStore.clearAll()
             }
         }
         guard let profile else { return }
@@ -1243,6 +1249,7 @@ public final class MacAppState: ObservableObject {
                 spokenCueEventDetector.reset()
                 offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
                 notesTreePreferences.wipeServer(serverID: id)
+                lastUsedHostStore.clearHostID(forServerID: id)
                 commandPaletteState.handleServerSwitched(fromServerID: id.uuidString)
                 attentionInboxStore.handleServerSwitched()
                 diagnosticsHealthTracker.remove(for: id)
@@ -1271,6 +1278,7 @@ public final class MacAppState: ObservableObject {
         } else {
             if previous.urlString != updated.urlString {
                 notesTreePreferences.wipeServer(serverID: id)
+                lastUsedHostStore.clearHostID(forServerID: id)
             }
             syncSharedServerSnapshot()
             reloadWidgets()
@@ -1329,6 +1337,7 @@ public final class MacAppState: ObservableObject {
         spokenCueEventDetector.reset()
         offlineNotesStore.handleServerDeleted(profile)
         notesTreePreferences.wipeServer(serverID: id)
+        lastUsedHostStore.clearHostID(forServerID: id)
         diagnosticsHealthTracker.remove(for: id)
         commandPaletteState.handleServerDeleted(serverID: id.uuidString)
         attentionInboxStore.handleServerDeleted()
@@ -1350,6 +1359,7 @@ public final class MacAppState: ObservableObject {
         }
         if remaining.isEmpty {
             notesTreePreferences.wipeAll()
+            lastUsedHostStore.clearAll()
         }
         if widgetSnapshotStore.load()?.profileID == id || remaining.isEmpty {
             widgetSnapshotStore.clear()
@@ -2423,8 +2433,10 @@ extension MacAppState: ServerProfileCleanupHandling {
         spokenCueEventDetector.reset()
         offlineNotesStore.handleServerDeleted(profile)
         notesTreePreferences.wipeServer(serverID: profile.id)
+        lastUsedHostStore.clearHostID(forServerID: profile.id)
         if remainingProfiles.isEmpty {
             notesTreePreferences.wipeAll()
+            lastUsedHostStore.clearAll()
         }
         diagnosticsHealthTracker.remove(for: profile.id)
         commandPaletteState.handleServerDeleted(serverID: profile.id.uuidString)
@@ -2517,6 +2529,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             spokenCueEventDetector.reset()
             offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
             notesTreePreferences.wipeServer(serverID: previous.id)
+            lastUsedHostStore.clearHostID(forServerID: previous.id)
             commandPaletteState.handleServerSwitched(fromServerID: previous.id.uuidString)
             attentionInboxStore.handleServerSwitched()
             diagnosticsHealthTracker.remove(for: previous.id)

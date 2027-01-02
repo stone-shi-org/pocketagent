@@ -1278,8 +1278,15 @@ A minimal working example is in `/data/x86sim/samples/HelloApp` on homesrv (not 
     `POST [/h/<hostId>]/api/attachments`), a persistent **Full View** toolbar jump (`#/h/<hostId>/s/<id>` or
     `#/planner/<id>`), and **View Diff** / **View Artifacts** wired into PA-362 (`Ask Agent` pre-fills the native
     composer without ever auto-sending). All Core files (`FastPathRouter`, `NativeFleetClient`, `NativeHomeStore`,
-    `NativeChatClient`, `NativeChatStore`) remain Foundation/Combine-only so `PocketAgentCoreMac` stays compatible on
-    macOS 14+.
+    `NativeChatClient`, `NativeChatStore`, `LastUsedHostStore`) remain Foundation/Combine-only so `PocketAgentCoreMac`
+    stays compatible on macOS 14+.
+  - **Per-Device Last-Used Hub Host (`LastUsedHostStore.swift`, PA-465):** `NativeHomeStore` persists **only** the
+    opaque `selectedHostID` keyed by `serverProfile.id` in strictly app-private, device-local `UserDefaults`
+    (`UserDefaultsLastUsedHostStore.shared`, never App Group, never iCloud KVS, never Spotlight) across iPhone, iPad,
+    and macOS. Cold launches and App Lock lock → unlock cycles restore the remembered host while still wiping all live
+    in-memory fleet state while locked; stale or disabled hosts cleanly fall back via `NativeFleetClient` and update
+    the stored host; logout (`setAuthenticated(false)`), server deletion (`handleServerDeleted()`), and server
+    URL/origin edits clear the server's entry while isolating other profiles; standalone servers remain unaffected.
   - **Strict Memory-Only & App Lock Invariants:** Neither home lists nor chat transcripts, tool outputs, drafts, or
     staged attachments are ever written to disk, `UserDefaults`, App Group, iCloud, Spotlight, or logs. Engaging App
     Lock (`AppLockPolicy.allowsFastPathPresentation` / `allowsFastPathNetworkActivity` /

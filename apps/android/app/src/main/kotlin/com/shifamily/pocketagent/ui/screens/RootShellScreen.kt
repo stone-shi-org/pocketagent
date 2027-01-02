@@ -279,6 +279,7 @@ import com.shifamily.pocketagent.download.handleWebDownloadRequest
 import com.shifamily.pocketagent.drop.DropZoneOverlay
 import com.shifamily.pocketagent.drop.NativeDropOverlayState
 import com.shifamily.pocketagent.drop.pocketAgentDropTarget
+import com.shifamily.pocketagent.fastpath.SharedPreferencesLastUsedHostStore
 import com.shifamily.pocketagent.fastpath.SharedPreferencesNativeNotesTreePreferenceStore
 import com.shifamily.pocketagent.haptics.HapticsManager
 import com.shifamily.pocketagent.meeting.MeetingRecorderCoordinator
@@ -439,7 +440,7 @@ fun RootShellScreen(
         )
     },
     fastPathRouter: FastPathRouter = remember { FastPathRouter(initialLocked = appLockManager.isLocked) },
-    nativeHomeStore: NativeHomeStore = remember(sessionCookieMirror, store) {
+    nativeHomeStore: NativeHomeStore = remember(sessionCookieMirror, store, activity) {
         NativeHomeStore(
             service = NativeFleetClient(
                 transport = FastPathNetworkFactory.createStreamingHttpTransport(),
@@ -451,6 +452,7 @@ fun RootShellScreen(
                 },
             ),
             initialLocked = appLockManager.isLocked,
+            lastUsedHostStore = SharedPreferencesLastUsedHostStore(activity.applicationContext),
         )
     },
     nativeChatStore: NativeChatStore = remember(sessionCookieMirror) {
