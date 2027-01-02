@@ -23,6 +23,10 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>PocketAgentGitSha</key>
+	<string>$(POCKETAGENT_GIT_SHA)</string>
+	<key>PocketAgentBuildTime</key>
+	<string>$(POCKETAGENT_BUILD_TIME)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>

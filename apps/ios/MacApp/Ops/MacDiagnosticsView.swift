@@ -125,7 +125,7 @@ public struct MacDiagnosticsView: View {
     }
 
     private var appVersion: String {
-        (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
+        AppMetadata.displayVersion
     }
 
     private var currentSnapshot: DiagnosticsSnapshot {
@@ -244,7 +244,7 @@ public struct MacDiagnosticsView: View {
                             snapshot.connectivity.lastHealthLatencyMs.map { "\($0) ms" } ?? "N/A"
                         )
                         row("Server Version", snapshot.connectivity.serverVersion ?? "Unknown")
-                        row("App Version", snapshot.connectivity.appVersion)
+                        row("App Version", "v\(snapshot.connectivity.appVersion)", monospaced: true)
                         row("Network State", snapshot.connectivity.networkState.rawValue)
                         row("Reconnect Counter", "\(snapshot.connectivity.reconnectCount)")
                     }

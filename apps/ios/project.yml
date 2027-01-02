@@ -16,6 +16,11 @@ configs:
   FreeRelease: release
   PaidRelease: release
 
+configFiles:
+  FreeDev: Resources/BuildMetadata.xcconfig
+  FreeRelease: Resources/BuildMetadata.xcconfig
+  PaidRelease: Resources/BuildMetadata.xcconfig
+
 settings:
   base:
     SWIFT_VERSION: "6.0"

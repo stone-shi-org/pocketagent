@@ -75,9 +75,11 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import android.os.Build
+import com.shifamily.pocketagent.BuildConfig
 import com.shifamily.pocketagent.ai.OnDeviceSummaryUiState
 import com.shifamily.pocketagent.audio.SpokenCueUiState
 import com.shifamily.pocketagent.core.AppLockPolicy
@@ -1865,6 +1867,17 @@ fun ServerSwitcherSheet(
                     }
                 }
             }
+
+            Text(
+                text = "PocketAgent Android v${BuildConfig.DISPLAY_VERSION}",
+                style = MaterialTheme.typography.labelSmall,
+                color = LocalPocketColors.current.TextDim,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp, bottom = 8.dp)
+                    .testTag("switcher.appVersionFooter"),
+            )
         }
     }
 }

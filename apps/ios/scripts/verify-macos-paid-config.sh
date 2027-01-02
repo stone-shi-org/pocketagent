@@ -15,7 +15,10 @@ IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 echo "==> 1. Shell syntax checks (bash -n)"
 for script in \
   "${SCRIPT_DIR}/archive-macos-release.sh" \
+  "${SCRIPT_DIR}/build-ios-ipa.sh" \
   "${SCRIPT_DIR}/build-macos.sh" \
+  "${SCRIPT_DIR}/install-device.sh" \
+  "${SCRIPT_DIR}/resolve-build-metadata.sh" \
   "${SCRIPT_DIR}/test-macos.sh" \
   "${SCRIPT_DIR}/archive-testflight.sh" \
   "${SCRIPT_DIR}/generate.sh" \
@@ -91,7 +94,7 @@ def load_plist(rel_path: str) -> dict:
     assert isinstance(data, dict), f"expected dict root in {rel_path}"
     return data
 
-# 4a. Info.plist vs Info-PaidRelease.plist parity & isolation
+# 4a. Info.plist vs Info-PaidRelease.plist parity & isolation (macOS + iOS, PA-464)
 mac_free_info = load_plist("MacApp/Info.plist")
 mac_paid_info = load_plist("MacApp/Info-PaidRelease.plist")
 
@@ -108,6 +111,56 @@ for key, val in mac_free_info.items():
     assert mac_paid_info.get(key) == val, (
         f"MacApp/Info-PaidRelease.plist diverged from MacApp/Info.plist on key {key!r}"
     )
+
+ios_free_info = load_plist("Resources/Info.plist")
+ios_paid_info = load_plist("Resources/Info-PaidRelease.plist")
+ios_xtool_info = load_plist("Resources/Info-xtool.plist")
+for rel_name, plist_data in (
+    ("Resources/Info.plist", ios_free_info),
+    ("Resources/Info-PaidRelease.plist", ios_paid_info),
+    ("MacApp/Info.plist", mac_free_info),
+    ("MacApp/Info-PaidRelease.plist", mac_paid_info),
+):
+    assert plist_data.get("CFBundleShortVersionString") == "$(MARKETING_VERSION)", (
+        f"{rel_name} must keep CFBundleShortVersionString = $(MARKETING_VERSION)"
+    )
+    assert plist_data.get("CFBundleVersion") == "$(CURRENT_PROJECT_VERSION)", (
+        f"{rel_name} must keep CFBundleVersion = $(CURRENT_PROJECT_VERSION)"
+    )
+    assert plist_data.get("PocketAgentGitSha") == "$(POCKETAGENT_GIT_SHA)", (
+        f"{rel_name} must declare PocketAgentGitSha = $(POCKETAGENT_GIT_SHA)"
+    )
+    assert plist_data.get("PocketAgentBuildTime") == "$(POCKETAGENT_BUILD_TIME)", (
+        f"{rel_name} must declare PocketAgentBuildTime = $(POCKETAGENT_BUILD_TIME)"
+    )
+
+for key, val in ios_free_info.items():
+    assert ios_paid_info.get(key) == val, (
+        f"Resources/Info-PaidRelease.plist diverged from Resources/Info.plist on key {key!r}"
+    )
+
+xtool_literal_keys = {
+    "CFBundleShortVersionString",
+    "CFBundleVersion",
+    "PocketAgentGitSha",
+    "PocketAgentBuildTime",
+}
+assert set(ios_xtool_info.keys()) == set(ios_free_info.keys()), (
+    "Resources/Info-xtool.plist keys diverged from Resources/Info.plist"
+)
+for key, val in ios_free_info.items():
+    if key in xtool_literal_keys:
+        assert isinstance(ios_xtool_info[key], str) and "$(" not in ios_xtool_info[key], (
+            f"Resources/Info-xtool.plist key {key!r} must not contain Xcode $(...) placeholders"
+        )
+    else:
+        assert ios_xtool_info.get(key) == val, (
+            f"Resources/Info-xtool.plist diverged from Resources/Info.plist on key {key!r}"
+        )
+
+build_meta_xcconfig = (ios_dir / "Resources/BuildMetadata.xcconfig").read_text(encoding="utf-8")
+assert "POCKETAGENT_GIT_SHA = dev" in build_meta_xcconfig
+assert "POCKETAGENT_BUILD_TIME =" in build_meta_xcconfig
 
 # 4b. Mac PaidRelease entitlements (PA-427 + PA-429: Sandbox, App Group, Keychain, APNs, iCloud KVS)
 mac_ent = load_plist("MacApp/PocketAgentMac-PaidRelease.entitlements")

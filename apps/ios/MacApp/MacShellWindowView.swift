@@ -86,7 +86,7 @@ private enum MacBridgeScriptLoader {
               let source = try? String(contentsOf: url, encoding: .utf8) else {
             return nil
         }
-        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
+        let version = AppMetadata.shortVersion
         let config = BridgeBootstrapConfig.makeMacOS(
             appVersion: version,
             allowedOrigin: allowedOrigin,
@@ -6497,6 +6497,17 @@ private struct MacServerSwitcherSheet: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
+            }
+
+            Divider()
+
+            HStack {
+                Text("PocketAgent macOS v\(AppMetadata.displayVersion) · Bundle com.shifamily.pocketagent.macos")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("switcher.appVersionFooter")
+                Spacer()
             }
         }
         .padding(18)

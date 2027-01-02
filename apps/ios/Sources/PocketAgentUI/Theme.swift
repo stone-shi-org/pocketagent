@@ -111,11 +111,7 @@ public struct PocketAgentBrandMark: View {
     }
 }
 
-public enum AppMetadata {
-    public static var shortVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
-    }
-}
+public typealias AppMetadata = PocketAgentCore.AppMetadata
 
 /// Shared native SwiftUI glass surface modifier used across PA-348 overlays
 /// (`NativeBottomDockView`, `ApprovalBannerView`, `VoiceHUDView`, `LiveStatusPillView`).

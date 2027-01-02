@@ -377,6 +377,12 @@ private struct MacGeneralPreferencesTab: View {
             }
 
             Section("Companion Info") {
+                LabeledContent("Version") {
+                    Text("v\(AppMetadata.displayVersion)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
                 Text("PocketAgentMac is a standalone native companion app and does not overlap with helpers/macos-desktop (the headless MCP stdio desktop-control helper).")
                     .font(.caption)
                     .foregroundStyle(.secondary)

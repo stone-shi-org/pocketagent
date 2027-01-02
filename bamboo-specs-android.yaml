@@ -62,6 +62,8 @@ Android Test and APK:
         scripts:
           - |-
             set -uo pipefail
+            export POCKETAGENT_GIT_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || echo dev)"
+            export POCKETAGENT_BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
             ./scripts/build-android.sh
             exit $?
     - test-parser:

@@ -83,11 +83,15 @@ if [[ -n "$PKG_FILES" ]]; then
 fi
 
 DERIVED_DIR="${DERIVED_DATA_DIR:-${HOME}/Library/Caches/PocketAgent/macos-derived}"
+REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
+# shellcheck source=resolve-build-metadata.sh
+source "${SCRIPT_DIR}/resolve-build-metadata.sh"
+resolve_pocketagent_build_metadata "${REPO_ROOT}"
 
 echo "==> Generating PocketAgent.xcodeproj via XcodeGen"
 "${SCRIPT_DIR}/generate.sh"
 
-echo "==> Running xcodebuild test -scheme PocketAgentMac (${CONFIG}, ad-hoc signing)"
+echo "==> Running xcodebuild test -scheme PocketAgentMac (${CONFIG}, ad-hoc signing, sha=${POCKETAGENT_GIT_SHA})"
 XCODEBUILD_ARGS=(
   -project "${IOS_DIR}/PocketAgent.xcodeproj"
   -scheme PocketAgentMac
@@ -98,6 +102,8 @@ XCODEBUILD_ARGS=(
   "CODE_SIGN_IDENTITY=-"
   "CODE_SIGNING_REQUIRED=NO"
   "DEVELOPMENT_TEAM="
+  "POCKETAGENT_GIT_SHA=${POCKETAGENT_GIT_SHA}"
+  "POCKETAGENT_BUILD_TIME=${POCKETAGENT_BUILD_TIME}"
 )
 if [[ ${#ONLY_TESTING[@]} -gt 0 ]]; then
   XCODEBUILD_ARGS+=("${ONLY_TESTING[@]}")

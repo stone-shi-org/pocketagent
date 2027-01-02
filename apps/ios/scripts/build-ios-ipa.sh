@@ -12,6 +12,8 @@ set -euo pipefail
 #
 # Optional env vars:
 #   DERIVED_DATA_DIR          build cache dir (defaults to ~/Library/Caches/PocketAgent/ios-ipa-derived)
+#   POCKETAGENT_GIT_SHA       7-char git SHA override (defaults to git rev-parse --short=7 HEAD, fallback "dev")
+#   POCKETAGENT_BUILD_TIME    UTC timestamp override (defaults to "YYYY-MM-DD HH:mm UTC")
 #   bamboo_buildNumber        used automatically for version suffix and CFBundleVersion if unset
 #
 # Usage:
@@ -118,6 +120,10 @@ if [[ -n "$BUILD_NUMBER" && ! "$BUILD_NUMBER" =~ ^[0-9]+$ ]]; then
 fi
 
 REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
+# shellcheck source=resolve-build-metadata.sh
+source "${SCRIPT_DIR}/resolve-build-metadata.sh"
+resolve_pocketagent_build_metadata "${REPO_ROOT}"
+
 PKG_VER=""
 if [[ -f "${REPO_ROOT}/package.json" ]]; then
   PKG_VER="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${REPO_ROOT}/package.json" | head -n 1 || true)"
@@ -127,8 +133,8 @@ PKG_VER="${PKG_VER:-0.1.0}"
 if [[ -z "$IPA_VERSION" ]]; then
   if [[ -n "${bamboo_buildNumber:-}" ]]; then
     IPA_VERSION="${PKG_VER}-${bamboo_buildNumber}"
-  elif GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=8 HEAD 2>/dev/null)"; then
-    IPA_VERSION="${PKG_VER}-${GIT_SHA}"
+  elif [[ "${POCKETAGENT_GIT_SHA}" != "dev" ]]; then
+    IPA_VERSION="${PKG_VER}-${POCKETAGENT_GIT_SHA}"
   else
     IPA_VERSION="${PKG_VER}"
   fi
@@ -156,12 +162,15 @@ ARCHIVE_PATH="${STAGE_DIR}/PocketAgent.xcarchive"
 echo "==> Generating PocketAgent.xcodeproj via XcodeGen"
 "${SCRIPT_DIR}/generate.sh"
 
-EXTRA_BUILD_ARGS=()
+EXTRA_BUILD_ARGS=(
+  "POCKETAGENT_GIT_SHA=${POCKETAGENT_GIT_SHA}"
+  "POCKETAGENT_BUILD_TIME=${POCKETAGENT_BUILD_TIME}"
+)
 if [[ -n "$BUNDLE_ID_OVERRIDE" ]]; then
   EXTRA_BUILD_ARGS+=("PRODUCT_BUNDLE_IDENTIFIER=${BUNDLE_ID_OVERRIDE}")
 fi
 
-echo "==> Archiving ${SCHEME} (${CONFIG}, generic/platform=iOS, unsigned)"
+echo "==> Archiving ${SCHEME} (${CONFIG}, generic/platform=iOS, unsigned, sha=${POCKETAGENT_GIT_SHA}, built=${POCKETAGENT_BUILD_TIME})"
 xcodebuild archive \
   -project "${IOS_DIR}/PocketAgent.xcodeproj" \
   -scheme "${SCHEME}" \
@@ -202,6 +211,8 @@ if [[ -f "${INFO_PLIST}" ]]; then
   if [[ -n "$BUILD_NUMBER" ]]; then
     plutil -replace CFBundleVersion -string "${BUILD_NUMBER}" "${INFO_PLIST}"
   fi
+  plutil -replace PocketAgentGitSha -string "${POCKETAGENT_GIT_SHA}" "${INFO_PLIST}"
+  plutil -replace PocketAgentBuildTime -string "${POCKETAGENT_BUILD_TIME}" "${INFO_PLIST}"
 fi
 
 mkdir -p "${OUT_DIR}"

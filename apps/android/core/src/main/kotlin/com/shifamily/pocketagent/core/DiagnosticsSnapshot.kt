@@ -493,7 +493,7 @@ data class DiagnosticsSnapshot(
 object DiagnosticsSanitizer {
     const val TOKEN_PREFIX_HEX_LENGTH: Int = 8
     const val MAX_SHORT_REASON_LENGTH: Int = 64
-    const val MAX_VERSION_LENGTH: Int = 40
+    const val MAX_VERSION_LENGTH: Int = 64
     const val MAX_PACKAGE_NAME_LENGTH: Int = 80
 
     private val isoFormatter: DateTimeFormatter =
@@ -658,18 +658,31 @@ object DiagnosticsSanitizer {
         return "$hex…"
     }
 
-    /** Validates a short semver/WebView/OS version string (`134.0.6998.135`, `0.1.0-rc.1`). */
+    /**
+     * Validates a short semver/WebView/OS version string (`134.0.6998.135`, `0.1.0-rc.1`)
+     * or a formatted native build version (`0.1.0 (c658852 · 2027-01-01 15:44 UTC)`, `0.1.0 (dev)`).
+     */
     fun sanitizeVersion(raw: String?): String? {
         if (raw == null) return null
         val trimmed = raw.trim()
         if (trimmed.isEmpty() || trimmed.length > MAX_VERSION_LENGTH) return null
-        if (containsSensitivePattern(trimmed)) return null
-        val allowed = trimmed.all { ch ->
-            ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z' ||
-                ch == '.' || ch == '-' || ch == '_' || ch == '+'
+        if (containsSensitivePattern(trimmed) || containsDisallowedPathOrUrl(trimmed)) return null
+        if (isBareVersionToken(trimmed) || isFormattedBuildVersion(trimmed)) {
+            return trimmed
         }
-        return if (allowed) trimmed else null
+        return null
     }
+
+    private val bareVersionTokenRegex = Regex("^[0-9A-Za-z._+-]{1,40}$")
+    private val formattedBuildVersionRegex = Regex(
+        "^[0-9A-Za-z._+-]{1,24} \\([0-9A-Za-z._-]{1,16}(?: · (?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} UTC|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z))?\\)$",
+    )
+
+    private fun isBareVersionToken(value: String): Boolean =
+        bareVersionTokenRegex.matches(value)
+
+    private fun isFormattedBuildVersion(value: String): Boolean =
+        formattedBuildVersionRegex.matches(value)
 
     /** Validates an Android WebView package name (`com.google.android.webview`). */
     fun sanitizePackageName(raw: String?): String? {

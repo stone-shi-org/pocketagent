@@ -155,6 +155,22 @@ if [[ -z "$version_name" && -f "${repo_root}/package.json" ]]; then
 fi
 version_name="${version_name:-0.1.0}"
 
+# PA-464: Resolve 7-char git SHA (fallback "dev") and UTC build timestamp on the host
+# because the Docker build container receives apps/android via tar without `.git`.
+explicit_git_sha="${POCKETAGENT_GIT_SHA:-}"
+explicit_build_time="${POCKETAGENT_BUILD_TIME:-}"
+git_sha="${explicit_git_sha:-${bamboo_repository_revision_number:-}}"
+if [[ -z "$git_sha" ]] && command -v git >/dev/null 2>&1; then
+    git_sha="$(git -C "$repo_root" rev-parse --short=7 HEAD 2>/dev/null || true)"
+fi
+git_sha="$(printf '%s' "$git_sha" | tr -d '[:space:]')"
+if [[ "$git_sha" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+    git_sha="$(printf '%s' "${git_sha:0:7}" | tr '[:upper:]' '[:lower:]')"
+elif [[ -z "$git_sha" ]]; then
+    git_sha="dev"
+fi
+build_time="${explicit_build_time:-$(date -u '+%Y-%m-%d %H:%M UTC')}"
+
 version_code="${explicit_version_code:-${POCKETAGENT_VERSION_CODE:-${bamboo_buildNumber:-1}}}"
 if [[ ! "$version_code" =~ ^[0-9]+$ || "$version_code" -lt 1 ]]; then
     echo "error: versionCode must be a positive integer (got: $version_code)." >&2
@@ -266,10 +282,16 @@ if [[ -n "$POCKETAGENT_FCM_APP_ID" || -n "$POCKETAGENT_FCM_API_KEY" || -n "$POCK
     fcm_fingerprint="$(printf '%s\0%s\0%s\0%s' "$POCKETAGENT_FCM_APP_ID" "$POCKETAGENT_FCM_API_KEY" "$POCKETAGENT_FCM_PROJECT_ID" "$POCKETAGENT_FCM_SENDER_ID" | sha256sum | cut -c1-12)"
 fi
 
-# Deliberately omit implicit bamboo_buildNumber from cache_key so commits that do not touch
-# apps/android/** skip rebuilding across Bamboo runs. Explicit --version-code IS included.
+# Deliberately omit implicit bamboo_buildNumber and implicit git SHA from cache_key so
+# commits that do not touch apps/android/** skip rebuilding across Bamboo runs.
+# Explicit --version-code or explicit POCKETAGENT_GIT_SHA / POCKETAGENT_BUILD_TIME overrides
+# DO bust the cache so stamped builds always reflect requested metadata.
 vc_key="${explicit_version_code:-auto}"
-cache_key="${source_hash:0:24}-${mode}-v${version_name}-c${vc_key}-aab${build_aab}-w${skip_wear}-t${skip_tests}-m${POCKETAGENT_RELEASE_MINIFY}-${signing_fingerprint}-${fcm_fingerprint}"
+meta_override_key="auto"
+if [[ -n "$explicit_git_sha" || -n "$explicit_build_time" ]]; then
+    meta_override_key="$(printf '%s\0%s' "$git_sha" "$build_time" | sha256sum 2>/dev/null | cut -c1-12 || echo override)"
+fi
+cache_key="${source_hash:0:24}-${mode}-v${version_name}-c${vc_key}-aab${build_aab}-w${skip_wear}-t${skip_tests}-m${POCKETAGENT_RELEASE_MINIFY}-${signing_fingerprint}-${fcm_fingerprint}-${meta_override_key}"
 cache_dir="${cache_root}/${cache_key}"
 
 cache_hit=0
@@ -277,7 +299,7 @@ if [[ "$force" -eq 0 && -f "${cache_dir}/SHA256SUMS.txt" ]]; then
     cache_hit=1
 fi
 
-echo "==> android: mode=${mode} version=${version_name} (code ${version_code}) hash=${source_hash:0:12} tests=$([[ "$skip_tests" -eq 1 ]] && echo skip || echo run) cache=$([[ "$cache_hit" -eq 1 ]] && echo HIT || echo miss)"
+echo "==> android: mode=${mode} version=${version_name} (code ${version_code}, sha=${git_sha}, built=${build_time}) hash=${source_hash:0:12} tests=$([[ "$skip_tests" -eq 1 ]] && echo skip || echo run) cache=$([[ "$cache_hit" -eq 1 ]] && echo HIT || echo miss)"
 
 if [[ "$dry_run" -eq 1 ]]; then
     echo "    cache_dir: ${cache_dir}"
@@ -424,6 +446,8 @@ if [[ "$run_in_docker" -eq 1 ]]; then
             printf 'PA_INNER_NO_DAEMON=1\n'
             printf 'POCKETAGENT_VERSION_NAME=%s\n' "$version_name"
             printf 'POCKETAGENT_VERSION_CODE=%s\n' "$version_code"
+            printf 'POCKETAGENT_GIT_SHA=%s\n' "$git_sha"
+            printf 'POCKETAGENT_BUILD_TIME=%s\n' "$build_time"
             printf 'POCKETAGENT_RELEASE_MINIFY=%s\n' "$POCKETAGENT_RELEASE_MINIFY"
             if [[ "$mode" == "release" ]]; then
                 printf 'PA_INNER_CLEANUP_KEYSTORE=1\n'
@@ -510,6 +534,8 @@ else
         export PA_INNER_CLEANUP_KEYSTORE=0
         export POCKETAGENT_VERSION_NAME="$version_name"
         export POCKETAGENT_VERSION_CODE="$version_code"
+        export POCKETAGENT_GIT_SHA="$git_sha"
+        export POCKETAGENT_BUILD_TIME="$build_time"
         export POCKETAGENT_RELEASE_MINIFY
         if [[ "$mode" == "release" ]]; then
             export POCKETAGENT_KEYSTORE_PATH="$resolved_keystore"

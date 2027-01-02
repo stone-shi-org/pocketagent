@@ -749,8 +749,9 @@ public struct ServerSwitcherView: View {
                 } header: {
                     Text("Security")
                 } footer: {
-                    Text("PocketAgent iOS v\(AppMetadata.shortVersion) · Bundle com.shifamily.pocketagent")
+                    Text("PocketAgent iOS v\(AppMetadata.displayVersion) · Bundle com.shifamily.pocketagent")
                         .padding(.top, 4)
+                        .accessibilityIdentifier("switcher.appVersionFooter")
                 }
             }
             .listStyle(.insetGrouped)

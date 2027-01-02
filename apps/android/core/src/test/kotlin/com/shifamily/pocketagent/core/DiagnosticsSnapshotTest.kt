@@ -437,4 +437,33 @@ class DiagnosticsSnapshotTest {
         store.removeAll(serverA)
         assertEquals(2, store.scopedCounts(activeProfileId = serverB).activeTotal)
     }
+
+    @Test
+    fun sanitizeVersionPreservesFormattedBuildVersionAndRejectsProse() {
+        val formatted = "0.1.0 (c658852 · 2027-01-01 15:44 UTC)"
+        assertEquals(formatted, DiagnosticsSanitizer.sanitizeVersion(formatted))
+        assertEquals("0.1.0 (dev)", DiagnosticsSanitizer.sanitizeVersion("0.1.0 (dev)"))
+        assertEquals("1.2.3-rc.1+42", DiagnosticsSanitizer.sanitizeVersion("1.2.3-rc.1+42"))
+
+        // Prose, filesystem paths, and credentials must remain rejected.
+        assertNull(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (User prompt: secret)"))
+        assertNull(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (pah_0123456789abcdef)"))
+        assertNull(DiagnosticsSanitizer.sanitizeVersion("User prompt: hello"))
+        assertNull(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (c658852 · /etc/passwd)"))
+
+        val snapshot = DiagnosticsSnapshot(
+            connectivity = DiagnosticsConnectivitySnapshot(
+                serverOrigin = "https://pa.example.com",
+                serverMode = ServerKind.STANDALONE,
+                serverVersion = "0.1.0+c658852",
+                appVersion = formatted,
+                networkState = DiagnosticsNetworkState.WIFI,
+            ),
+        )
+        assertEquals(formatted, snapshot.connectivity.appVersion)
+        val report = snapshot.formattedSanitizedReport()
+        assertTrue(report.contains("App Version: $formatted"))
+        assertFalse(DiagnosticsSanitizer.containsSensitivePattern(report))
+        assertFalse(DiagnosticsSanitizer.containsDisallowedPathOrUrl(report))
+    }
 }
