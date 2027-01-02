@@ -551,6 +551,7 @@ public final class NativeChatStore: ObservableObject {
         didSet {
             guard !suppressDraftPersistence else { return }
             persistActiveDraftInMemory()
+            handleDraftTextDidChangeForAutocomplete(previousText: oldValue)
         }
     }
     @Published public private(set) var stagedAttachments: [NativeChatComposerAttachment] = []
@@ -582,6 +583,12 @@ public final class NativeChatStore: ObservableObject {
     @Published public private(set) var latestTurnSuggestions: [String] = []
     @Published public private(set) var promptSuggestion: String?
     @Published public private(set) var sentPromptHistory: [String] = []
+    /// Cross-device synced prompt history entries (newest-first, PA-460).
+    @Published public private(set) var promptHistoryEntries: [NativePromptHistoryEntry] = []
+    /// Active inline ghost-text completion resolved across all 5 layers (PA-460).
+    @Published public private(set) var inlineCompletion: NativeInlineCompletion?
+    /// Host autocomplete settings (`autocompleteModelId`, `autocompleteContextLevel`, `autocompleteLogText`).
+    @Published public private(set) var autocompleteSettings: NativePlannerAutocompleteSettings = .disabled
     /// Already-uploaded attachment IDs retained strictly in memory when the first prompt
     /// after resuming a finished chat fails, so retrying does not lose them (PA-439).
     @Published public private(set) var pendingUploadedAttachmentIDs: [String] = []
@@ -765,6 +772,36 @@ public final class NativeChatStore: ObservableObject {
     /// `open(target:profile:)` and cleared in `disconnectStreamsForDisappear` / `clearLocalState`).
     private var isViewAttached: Bool = false
 
+    // MARK: - Autocomplete Engine State (PA-460, Strictly In-Memory)
+    private let autocompleteCache: NativePromptAutocompleteSharedCache
+    private let dictionaryCache: NativeWordDictionaryCache
+    private let modelCompletionController = NativeModelCompletionController()
+    private var autocompleteImpressionTracker: NativeAutocompleteImpressionTracker?
+    private var autocompleteMetricsCollector: NativeAutocompleteMetricsCollector?
+    private var autocompleteSyncTask: Task<Void, Never>?
+    private var autocompleteDictionaryTask: Task<Void, Never>?
+    private var autocompleteDevice: NativeAutocompleteDevice = .desktop
+    private var autocompleteWordCompletionEnabled: Bool = NativeWordCompletionPreference.isEnabled()
+    private var autocompleteModelDebounceMs: Int64 = NativeModelCompletionController.defaultDebounceMs
+    private var autocompleteNgramTable: NativeNgramTable = .empty
+    private var autocompleteProjectVocabulary: NativePromptVocabularyResponse = .empty
+    private var autocompleteTranscriptVocabulary: NativeExtractedTranscriptVocabulary = .empty
+    private var autocompleteCompletionVocabulary: NativeCompletionVocabulary = .empty
+    private var autocompleteWordDictionary: NativeWordDictionary?
+    private var autocompletePendingModelCompletion: NativePendingModelCompletion?
+    private var autocompleteCaret: NativeInlineCompletionCaret?
+    private var autocompleteIsComposing: Bool = false
+    private var autocompleteComposerDisabled: Bool = false
+    private var autocompleteSlashPickerOpen: Bool = false
+    private var autocompleteMentionPickerOpen: Bool = false
+    private var autocompleteHistoryPickerOpen: Bool = false
+    private var autocompleteIsVoiceRecording: Bool = false
+    private var autocompleteIsTranscribing: Bool = false
+    private var autocompleteDismissedForText: String?
+    private var autocompleteSuggestionDismissed: Bool = false
+    private var autocompleteSuppressDismissResetOnce: Bool = false
+    private var autocompleteVocabularyDirtyWhileStreaming: Bool = false
+
     private var effectiveNetworkOnline: Bool {
         networkOnlineProvider?() ?? isNetworkOnline
     }
@@ -773,12 +810,16 @@ public final class NativeChatStore: ObservableObject {
         service: NativeChatService,
         promptQueueStore: NativePromptQueueStore = NativePromptQueueStore(),
         reconnectBackoff: NativeChatReconnectBackoffPolicy = .default,
-        networkOnlineProvider: (@MainActor () -> Bool)? = nil
+        networkOnlineProvider: (@MainActor () -> Bool)? = nil,
+        autocompleteCache: NativePromptAutocompleteSharedCache = .shared,
+        dictionaryCache: NativeWordDictionaryCache = .shared
     ) {
         self.service = service
         self.promptQueueStore = promptQueueStore
         self.reconnectBackoff = reconnectBackoff
         self.networkOnlineProvider = networkOnlineProvider
+        self.autocompleteCache = autocompleteCache
+        self.dictionaryCache = dictionaryCache
         if let networkOnlineProvider {
             self.isNetworkOnline = networkOnlineProvider()
         }
@@ -1514,6 +1555,7 @@ public final class NativeChatStore: ObservableObject {
         inFlightLaunchOpenTask = nil
         inFlightLaunchOpenTarget = nil
         teardownActiveStreams(deferSessionEditSocketClose: deferSessionEditSocketClose)
+        resetAutocompleteLocalState(wipeSharedCache: clearPromptQueueStore)
         if clearPromptQueueStore {
             promptQueueStore.clearAll()
         }
@@ -1622,6 +1664,8 @@ public final class NativeChatStore: ObservableObject {
             // Do not call `promptQueueStore.clearAll()` a second time here: `setLocked(true)`
             // already wiped the queue store with `.appLock` so any in-flight server rewrite
             // can finish best-effort server-side restore without retaining local state.
+            autocompleteImpressionTracker?.clearWithoutReporting()
+            autocompleteCache.clearAll()
             clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: true)
         }
     }
@@ -1646,6 +1690,8 @@ public final class NativeChatStore: ObservableObject {
     public func setAuthenticated(_ authenticated: Bool) {
         promptQueueStore.setAuthenticated(authenticated)
         if !authenticated {
+            autocompleteImpressionTracker?.clearWithoutReporting()
+            autocompleteCache.clearAll()
             clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
             requiresWebLogin = true
         } else {
@@ -1655,11 +1701,15 @@ public final class NativeChatStore: ObservableObject {
 
     public func handleServerSwitched() {
         promptQueueStore.handleServerSwitched()
+        autocompleteImpressionTracker?.clearWithoutReporting()
+        autocompleteCache.clearAll()
         clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
     }
 
     public func handleServerDeleted() {
         promptQueueStore.handleServerDeleted()
+        autocompleteImpressionTracker?.clearWithoutReporting()
+        autocompleteCache.clearAll()
         clearLocalState(clearPromptQueueStore: false, deferSessionEditSocketClose: false)
     }
 
@@ -1671,7 +1721,14 @@ public final class NativeChatStore: ObservableObject {
         if !isLocked {
             persistActiveDraftInMemory()
             persistActiveStagedAttachmentsInMemory()
+            autocompleteImpressionTracker?.reset()
+            flushAutocompleteMetrics()
+        } else {
+            autocompleteImpressionTracker?.clearWithoutReporting()
         }
+        modelCompletionController.cancel(includeWarmup: true)
+        autocompleteSyncTask?.cancel()
+        autocompleteSyncTask = nil
         isViewAttached = false
         highlightedTimelineItemID = nil
         activeConnectionID &+= 1
@@ -1695,6 +1752,11 @@ public final class NativeChatStore: ObservableObject {
     /// foreground re-establishes potentially OS-suspended half-open streams.
     public func handleSceneDidEnterBackground() {
         didEnterBackground = true
+        modelCompletionController.cancel(includeWarmup: true)
+        if !isLocked {
+            autocompleteImpressionTracker?.snapshotIfShown()
+            flushAutocompleteMetrics()
+        }
     }
 
     /// Triggered when the hosting scene returns to `.active` (foreground).
@@ -1830,7 +1892,9 @@ public final class NativeChatStore: ObservableObject {
             : []
         if switchingChat {
             sentPromptHistory = []
+            promptHistoryEntries = []
         }
+        resetAutocompleteForChatOpen(profile: profile, target: newTarget)
         lastSubmittedCodingPromptText = nil
         timeline = []
         promptHasImageIDs.removeAll()
@@ -1921,6 +1985,9 @@ public final class NativeChatStore: ObservableObject {
                 }
             }
             scheduleHeaderMetadataRefresh(profile: profile, target: newTarget, generation: capturedGen)
+            refreshTranscriptVocabularyIfIdle()
+            scheduleAutocompleteAttachSync(profile: profile, target: newTarget, generation: capturedGen)
+            recomputeInlineCompletion(scheduleModel: false)
         } catch let err as NativeChatError where err == .unauthorized {
             guard !isLocked, stateGeneration == capturedGen else { return }
             clearAll()
@@ -2221,15 +2288,20 @@ public final class NativeChatStore: ObservableObject {
         promptQueueStore.saveUploadedAttachmentIDs(merged, for: key)
     }
 
-    private func recordSentPromptHistory(_ text: String) {
+    private func recordSentPromptHistory(_ text: String, isHumanSend: Bool = true) {
         guard !isLocked else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if isHumanSend {
+            autocompleteImpressionTracker?.recordSend(sentText: trimmed)
+        }
         sentPromptHistory.removeAll { $0 == trimmed }
         sentPromptHistory.insert(trimmed, at: 0)
-        if sentPromptHistory.count > 50 {
-            sentPromptHistory.removeLast(sentPromptHistory.count - 50)
+        if sentPromptHistory.count > NativePromptHistoryScope.maxEntries {
+            sentPromptHistory.removeLast(sentPromptHistory.count - NativePromptHistoryScope.maxEntries)
         }
+        guard isHumanSend else { return }
+        recordHumanPromptInAutocompleteHistory(trimmed)
     }
 
     public func setLocalCommandNotice(_ message: String) {
@@ -2383,7 +2455,7 @@ public final class NativeChatStore: ObservableObject {
                     resumeFlightGuard.finish()
                     return
                 }
-                recordSentPromptHistory(rawText)
+                recordSentPromptHistory(rawText, isHumanSend: launchPrompt == nil)
                 clearPendingLaunchPromptIfMatching(launchPrompt)
                 clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
 
@@ -2464,7 +2536,7 @@ public final class NativeChatStore: ObservableObject {
                         attachmentIDs: uploadedIDs
                     )
                     guard !isLocked, stateGeneration == capturedGen else { return }
-                    recordSentPromptHistory(rawText)
+                    recordSentPromptHistory(rawText, isHumanSend: launchPrompt == nil)
                     clearPendingLaunchPromptIfMatching(launchPrompt)
                     clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                     if let sessionKey {
@@ -2515,7 +2587,7 @@ public final class NativeChatStore: ObservableObject {
                             guard let self, !self.isLocked, self.stateGeneration == capturedGen else { break }
                             if !receivedAny {
                                 receivedAny = true
-                                self.recordSentPromptHistory(rawText)
+                                self.recordSentPromptHistory(rawText, isHumanSend: launchPrompt == nil)
                                 self.clearPendingLaunchPromptIfMatching(launchPrompt)
                                 self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                                 self.isSending = false
@@ -2545,7 +2617,7 @@ public final class NativeChatStore: ObservableObject {
                     guard !self.isLocked, self.stateGeneration == capturedGen else { return }
                     if !didConfirmDelivery {
                         didConfirmDelivery = true
-                        self.recordSentPromptHistory(rawText)
+                        self.recordSentPromptHistory(rawText, isHumanSend: launchPrompt == nil)
                         self.clearPendingLaunchPromptIfMatching(launchPrompt)
                         self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                     }
@@ -2569,7 +2641,7 @@ public final class NativeChatStore: ObservableObject {
                         attachmentIDs: uploadedIDs
                     ) {
                         guard !self.isLocked, self.stateGeneration == capturedGen else { return }
-                        self.recordSentPromptHistory(rawText)
+                        self.recordSentPromptHistory(rawText, isHumanSend: launchPrompt == nil)
                         self.clearPendingLaunchPromptIfMatching(launchPrompt)
                         self.clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                         if let sessionKey = self.activeSessionKey {
@@ -2631,7 +2703,7 @@ public final class NativeChatStore: ObservableObject {
                let sessionKey {
                 do {
                     _ = try promptQueueStore.enqueueSessionLocalFollowUp(text, for: sessionKey)
-                    recordSentPromptHistory(rawText)
+                    recordSentPromptHistory(rawText, isHumanSend: launchPrompt == nil)
                     clearPendingLaunchPromptIfMatching(launchPrompt)
                     clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                     syncPublishedQueueFromStore()
@@ -2645,7 +2717,7 @@ public final class NativeChatStore: ObservableObject {
                 lastSubmittedCodingPromptText = text
                 try await socket.sendPrompt(text: text, attachmentIDs: uploadedIDs)
                 guard !isLocked, stateGeneration == capturedGen else { return }
-                recordSentPromptHistory(rawText)
+                recordSentPromptHistory(rawText, isHumanSend: launchPrompt == nil)
                 clearPendingLaunchPromptIfMatching(launchPrompt)
                 clearComposerAfterSuccessfulSend(sessionKey: sessionKey, sentText: rawText, didApplyNoteContext: didApplyNoteContext)
                 isStreaming = true
@@ -4708,6 +4780,8 @@ public final class NativeChatStore: ObservableObject {
                         generation: stateGeneration
                     )
                 }
+                refreshTranscriptVocabularyIfIdle()
+                recomputeInlineCompletion(scheduleModel: false)
             }
             streamTick &+= 1
 
@@ -4721,6 +4795,8 @@ public final class NativeChatStore: ObservableObject {
             let trimmed = suggestion.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 promptSuggestion = trimmed
+                autocompleteSuggestionDismissed = false
+                recomputeInlineCompletion(scheduleModel: false)
                 streamTick &+= 1
             }
 
@@ -4794,6 +4870,12 @@ public final class NativeChatStore: ObservableObject {
             // REPLACE semantics, not a merge (`packages/protocol/src/agent-events.ts`).
             liveSlashCommands = commands
             commandsLive = true
+            if isStreaming {
+                autocompleteVocabularyDirtyWhileStreaming = true
+            } else {
+                rebuildCompletionVocabulary()
+                recomputeInlineCompletion(scheduleModel: false)
+            }
 
         case .modelsAvailable(let models):
             availableModels = models
@@ -5503,5 +5585,788 @@ public final class NativeChatStore: ObservableObject {
         default:
             return false
         }
+    }
+
+    // MARK: - Inline Autocomplete & Cross-Device Prompt History (PA-460)
+
+    /// Configures device form factor (`desktop` / `tablet` / `phone`), English word-completion
+    /// preference, and optional model debounce override (for deterministic tests).
+    public func configureAutocomplete(
+        device: NativeAutocompleteDevice,
+        wordCompletionEnabled: Bool? = nil,
+        modelDebounceMs: Int64? = nil
+    ) {
+        autocompleteDevice = device
+        if let wordCompletionEnabled {
+            autocompleteWordCompletionEnabled = wordCompletionEnabled
+            if !wordCompletionEnabled {
+                autocompleteWordDictionary = nil
+            } else {
+                rebuildWordDictionaryIfBaseLoaded()
+            }
+        }
+        if let modelDebounceMs {
+            autocompleteModelDebounceMs = max(0, modelDebounceMs)
+        }
+        recomputeInlineCompletion(scheduleModel: false)
+    }
+
+    public func setWordCompletionEnabled(_ enabled: Bool) {
+        guard autocompleteWordCompletionEnabled != enabled else { return }
+        autocompleteWordCompletionEnabled = enabled
+        if enabled {
+            rebuildWordDictionaryIfBaseLoaded()
+            maybeTriggerLazyWordDictionaryLoad(for: draftText)
+        } else {
+            autocompleteWordDictionary = nil
+        }
+        recomputeInlineCompletion(scheduleModel: false)
+    }
+
+    /// Updates caret position, IME composition status, and picker/voice gates from the
+    /// native composer input view. Purely synchronous and zero-network on local hits.
+    public func updateAutocompleteComposerContext(
+        caret: NativeInlineCompletionCaret? = nil,
+        isComposing: Bool = false,
+        disabled: Bool = false,
+        slashPickerOpen: Bool = false,
+        mentionPickerOpen: Bool = false,
+        historyPickerOpen: Bool = false,
+        isVoiceRecording: Bool = false,
+        isTranscribing: Bool = false
+    ) {
+        let changed = autocompleteCaret != caret
+            || autocompleteIsComposing != isComposing
+            || autocompleteComposerDisabled != disabled
+            || autocompleteSlashPickerOpen != slashPickerOpen
+            || autocompleteMentionPickerOpen != mentionPickerOpen
+            || autocompleteHistoryPickerOpen != historyPickerOpen
+            || autocompleteIsVoiceRecording != isVoiceRecording
+            || autocompleteIsTranscribing != isTranscribing
+        guard changed else { return }
+
+        autocompleteCaret = caret
+        autocompleteIsComposing = isComposing
+        autocompleteComposerDisabled = disabled
+        autocompleteSlashPickerOpen = slashPickerOpen
+        autocompleteMentionPickerOpen = mentionPickerOpen
+        autocompleteHistoryPickerOpen = historyPickerOpen
+        autocompleteIsVoiceRecording = isVoiceRecording
+        autocompleteIsTranscribing = isTranscribing
+
+        if isComposing || disabled || slashPickerOpen || mentionPickerOpen || historyPickerOpen || isVoiceRecording || isTranscribing {
+            modelCompletionController.cancel()
+        }
+        recomputeInlineCompletion(scheduleModel: false)
+    }
+
+    /// Triggers a single-flight `warmup: true` call on composer focus when an autocomplete
+    /// model is configured on this host (respecting 30s cooldown & App Lock).
+    public func handleComposerFocusGained(profile: ServerProfile?) {
+        let effectiveProfile = profile ?? activeProfile
+        guard !isLocked,
+              AppLockPolicy.allowsPromptAutocompleteNetworkActivity(isLocked: isLocked),
+              autocompleteSettings.isModelAutocompleteEnabled,
+              !autocompleteComposerDisabled,
+              let effectiveProfile,
+              let currentTarget = target else {
+            return
+        }
+        let scopeTarget = resolvedAutocompleteScopeTarget(for: currentTarget)
+        let tail = NativeConversationTailExtractor.extract(
+            timeline: timeline,
+            cwd: resolvedAutocompleteCwd(for: currentTarget)
+        )
+        let hostID = currentTarget.hostID
+        let serviceRef = service
+        let profileID = effectiveProfile.id
+        let cacheRef = autocompleteCache
+        modelCompletionController.triggerWarmup(
+            enabled: autocompleteSettings.isModelAutocompleteEnabled,
+            disabled: autocompleteComposerDisabled,
+            isLocked: isLocked,
+            target: scopeTarget,
+            lastAssistantReply: tail.lastAssistantReply,
+            recentUserPrompts: tail.recentUserPrompts,
+            touchedFiles: tail.touchedFiles,
+            contextLevel: autocompleteSettings.autocompleteContextLevel,
+            onContextLevel: { [weak self] authoritative in
+                cacheRef.updateContextLevel(authoritative, profileID: profileID, hostID: hostID)
+                guard let self, !self.isLocked else { return }
+                if self.autocompleteSettings.autocompleteContextLevel != authoritative {
+                    self.autocompleteSettings = NativePlannerAutocompleteSettings(
+                        autocompleteModelID: self.autocompleteSettings.autocompleteModelID,
+                        autocompleteContextLevel: authoritative,
+                        autocompleteLogText: self.autocompleteSettings.autocompleteLogText
+                    )
+                }
+            },
+            completePrompt: { req in
+                try await serviceRef.completePrompt(profile: effectiveProfile, hostID: hostID, request: req)
+            }
+        )
+    }
+
+    /// Accepts the entire active inline completion (`Tab`, empty-box `→`, or touch accept pill).
+    @discardableResult
+    public func acceptInlineCompletionFull() -> Bool {
+        guard !isLocked, let completion = inlineCompletion, !completion.remainder.isEmpty else {
+            return false
+        }
+        return applyAcceptedCompletionChunk(completion.remainder, completion: completion, partial: false)
+    }
+
+    /// Accepts the next word chunk of the active inline completion (`Ctrl+→` / `Option+→`).
+    @discardableResult
+    public func acceptInlineCompletionNextWord() -> Bool {
+        guard !isLocked, let completion = inlineCompletion, !completion.remainder.isEmpty else {
+            return false
+        }
+        let chunk = NativeInlineCompletionResolver.extractNextWord(from: completion.remainder)
+        guard !chunk.isEmpty else { return false }
+        let isPartial = chunk != completion.remainder
+        return applyAcceptedCompletionChunk(chunk, completion: completion, partial: isPartial)
+    }
+
+    /// Dismisses the active inline completion until the draft text changes (`Esc`).
+    @discardableResult
+    public func dismissInlineCompletion() -> Bool {
+        guard !isLocked, let completion = inlineCompletion else { return false }
+        autocompleteImpressionTracker?.recordDismiss(
+            completion: completion,
+            text: draftText,
+            device: autocompleteDevice,
+            contextLevel: completion.source == .model
+                ? (completion.contextLevel ?? autocompleteSettings.autocompleteContextLevel)
+                : .basic
+        )
+        modelCompletionController.cancel()
+        autocompletePendingModelCompletion = nil
+        autocompleteDismissedForText = draftText
+        if completion.source == .suggestion {
+            autocompleteSuggestionDismissed = true
+        }
+        inlineCompletion = nil
+        return true
+    }
+
+    /// Deletes a single entry from synced prompt history (optimistic local removal + best-effort
+    /// `DELETE [/h/<hostId>]/api/prompt-history/:id`).
+    public func deletePromptHistoryEntry(
+        _ entry: NativePromptHistoryEntry,
+        profile: ServerProfile?
+    ) {
+        guard !isLocked,
+              AppLockPolicy.allowsPromptAutocompleteNetworkActivity(isLocked: isLocked),
+              let effectiveProfile = profile ?? activeProfile,
+              let currentTarget = target else {
+            return
+        }
+        let scopeTarget = resolvedAutocompleteScopeTarget(for: currentTarget)
+        if let scopeTarget {
+            let updated = autocompleteCache.removeEntry(
+                entry,
+                profileID: effectiveProfile.id,
+                hostID: currentTarget.hostID,
+                scopeCacheKey: scopeTarget.cacheKey
+            )
+            applyPromptHistoryEntries(updated)
+        } else {
+            let updated = promptHistoryEntries.filter { item in
+                if let a = entry.serverID, let b = item.serverID { return a != b }
+                return item.text != entry.text
+            }
+            applyPromptHistoryEntries(updated)
+        }
+
+        if let serverID = entry.serverID {
+            let hostID = currentTarget.hostID
+            let serviceRef = service
+            Task {
+                try? await serviceRef.deletePromptHistoryEntry(
+                    profile: effectiveProfile,
+                    hostID: hostID,
+                    entryID: serverID
+                )
+            }
+        }
+    }
+
+    /// Flushes any buffered autocomplete telemetry asynchronously. No-op when empty or locked.
+    public func flushAutocompleteMetrics() {
+        guard !isLocked,
+              AppLockPolicy.allowsPromptAutocompleteNetworkActivity(isLocked: isLocked),
+              let collector = autocompleteMetricsCollector else {
+            return
+        }
+        autocompleteImpressionTracker?.snapshotIfShown()
+        Task {
+            _ = await collector.flush()
+        }
+    }
+
+    // MARK: - Private Autocomplete Pipeline Helpers
+
+    private func applyAcceptedCompletionChunk(
+        _ chunk: String,
+        completion: NativeInlineCompletion,
+        partial: Bool
+    ) -> Bool {
+        let currentText = draftText
+        autocompleteImpressionTracker?.recordAccept(
+            completion: completion,
+            text: currentText,
+            acceptedChunk: chunk,
+            partial: partial,
+            device: autocompleteDevice,
+            contextLevel: completion.source == .model
+                ? (completion.contextLevel ?? autocompleteSettings.autocompleteContextLevel)
+                : .basic
+        )
+        if completion.source == .suggestion && !partial {
+            autocompleteSuggestionDismissed = true
+            autocompleteSuppressDismissResetOnce = true
+        }
+        let nextText = currentText + chunk
+        autocompleteCaret = NativeInlineCompletionCaret.collapsedAtEnd(of: nextText)
+        if !partial {
+            autocompletePendingModelCompletion = nil
+        }
+        autocompleteDismissedForText = nil
+        draftText = nextText
+        return true
+    }
+
+    private func resolvedAutocompleteCwd(for target: FastPathTargetSelection) -> String? {
+        let candidates: [String?] = [
+            transcriptCwd,
+            sessionMetadata?.cwd,
+            conversationMetadata?.cwd,
+            {
+                switch target {
+                case .codingSession(_, _, _, _, let cwd, _, _),
+                     .conversation(_, _, _, _, let cwd),
+                     .terminalSession(_, _, _, _, let cwd, _, _, _):
+                    return cwd
+                default:
+                    return nil
+                }
+            }(),
+        ]
+        return candidates
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+    }
+
+    private func resolvedAutocompleteScopeTarget(
+        for target: FastPathTargetSelection
+    ) -> NativePromptHistoryScopeTarget? {
+        NativePromptHistoryScope.resolveTarget(
+            for: target,
+            resolvedCwd: resolvedAutocompleteCwd(for: target)
+        )
+    }
+
+    private func resetAutocompleteLocalState(wipeSharedCache: Bool) {
+        autocompleteSyncTask?.cancel()
+        autocompleteSyncTask = nil
+        autocompleteDictionaryTask?.cancel()
+        autocompleteDictionaryTask = nil
+        modelCompletionController.resetSession()
+        if wipeSharedCache {
+            autocompleteImpressionTracker?.clearWithoutReporting()
+            autocompleteCache.clearAll()
+        } else {
+            autocompleteImpressionTracker?.clearWithoutReporting()
+        }
+        autocompleteImpressionTracker = nil
+        autocompleteMetricsCollector = nil
+        promptHistoryEntries = []
+        inlineCompletion = nil
+        autocompleteSettings = .disabled
+        autocompleteNgramTable = .empty
+        autocompleteProjectVocabulary = .empty
+        autocompleteTranscriptVocabulary = .empty
+        autocompleteCompletionVocabulary = .empty
+        autocompleteWordDictionary = nil
+        autocompletePendingModelCompletion = nil
+        autocompleteCaret = nil
+        autocompleteIsComposing = false
+        autocompleteComposerDisabled = false
+        autocompleteSlashPickerOpen = false
+        autocompleteMentionPickerOpen = false
+        autocompleteHistoryPickerOpen = false
+        autocompleteIsVoiceRecording = false
+        autocompleteIsTranscribing = false
+        autocompleteDismissedForText = nil
+        autocompleteSuggestionDismissed = false
+        autocompleteSuppressDismissResetOnce = false
+        autocompleteVocabularyDirtyWhileStreaming = false
+    }
+
+    private func resetAutocompleteForChatOpen(
+        profile: ServerProfile,
+        target: FastPathTargetSelection
+    ) {
+        autocompleteSyncTask?.cancel()
+        autocompleteSyncTask = nil
+        modelCompletionController.resetSession()
+        modelCompletionController.setLatestText(draftText)
+        autocompletePendingModelCompletion = nil
+        autocompleteDismissedForText = nil
+        autocompleteSuggestionDismissed = false
+        autocompleteSuppressDismissResetOnce = false
+        autocompleteCaret = NativeInlineCompletionCaret.collapsedAtEnd(of: draftText)
+        autocompleteTranscriptVocabulary = .empty
+        autocompleteVocabularyDirtyWhileStreaming = false
+
+        // Set up per-host metrics collector & per-composer impression tracker.
+        let hostID = target.hostID
+        let serviceRef = service
+        let collector = autocompleteCache.metricsCollector(
+            profileID: profile.id,
+            hostID: hostID,
+            isLockedProvider: { [weak self] in self?.isLocked ?? true },
+            sender: { events in
+                try await serviceRef.postAutocompleteMetrics(
+                    profile: profile,
+                    hostID: hostID,
+                    events: events
+                )
+            }
+        )
+        autocompleteMetricsCollector = collector
+        autocompleteImpressionTracker = NativeAutocompleteImpressionTracker(
+            surface: "prompt",
+            getIncludeText: { [weak self] in
+                self?.autocompleteSettings.autocompleteLogText ?? false
+            },
+            enqueueEvent: { [weak collector] event in
+                collector?.enqueue(event)
+            }
+        )
+
+        // Seed immediately from RAM cache so typing works on frame 0 with zero wait.
+        if let cachedSettings = autocompleteCache.settings(profileID: profile.id, hostID: hostID) {
+            autocompleteSettings = cachedSettings
+        } else {
+            autocompleteSettings = .disabled
+        }
+
+        if let scopeTarget = resolvedAutocompleteScopeTarget(for: target) {
+            if let cachedHistory = autocompleteCache.history(
+                profileID: profile.id,
+                hostID: hostID,
+                scopeCacheKey: scopeTarget.cacheKey
+            ) {
+                applyPromptHistoryEntries(cachedHistory)
+            } else {
+                applyPromptHistoryEntries([])
+            }
+            autocompleteProjectVocabulary = autocompleteCache.vocabulary(
+                profileID: profile.id,
+                hostID: hostID,
+                scopeCacheKey: scopeTarget.cacheKey
+            ) ?? .empty
+        } else {
+            applyPromptHistoryEntries([])
+            autocompleteProjectVocabulary = .empty
+        }
+
+        rebuildCompletionVocabulary()
+    }
+
+    private func scheduleAutocompleteAttachSync(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        generation: UInt64
+    ) {
+        guard !isLocked,
+              AppLockPolicy.allowsPromptAutocompleteNetworkActivity(isLocked: isLocked) else {
+            return
+        }
+        autocompleteSyncTask?.cancel()
+        let scopeTarget = resolvedAutocompleteScopeTarget(for: target)
+        let hostID = target.hostID
+        let resolvedCwd = resolvedAutocompleteCwd(for: target)
+        let needsProjectVocab: Bool = {
+            switch target {
+            case .codingSession, .conversation: return true
+            default: return false
+            }
+        }()
+        let vocabSessionID: String? = {
+            if case .codingSession(let sid, _, _, _, _, let isLive, _) = target, isLive {
+                return sid
+            }
+            return nil
+        }()
+        let serviceRef = service
+        let profileID = profile.id
+
+        autocompleteSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+
+            // 1. Fetch synced scope prompt history (`GET /api/prompt-history`).
+            if let scopeTarget, !scopeTarget.isEmpty {
+                if let entries = try? await serviceRef.fetchPromptHistory(
+                    profile: profile,
+                    hostID: hostID,
+                    target: scopeTarget
+                ) {
+                    guard !Task.isCancelled, !self.isLocked, self.stateGeneration == generation else { return }
+                    self.autocompleteCache.setHistory(
+                        entries,
+                        profileID: profileID,
+                        hostID: hostID,
+                        scopeCacheKey: scopeTarget.cacheKey
+                    )
+                    self.applyPromptHistoryEntries(entries)
+                }
+            }
+
+            // 2. Fetch project vocabulary (`GET /api/prompt-history/vocabulary`) once per scope.
+            if needsProjectVocab, let scopeTarget {
+                if self.autocompleteCache.vocabulary(
+                    profileID: profileID,
+                    hostID: hostID,
+                    scopeCacheKey: scopeTarget.cacheKey
+                ) == nil {
+                    if let vocab = try? await serviceRef.fetchPromptVocabulary(
+                        profile: profile,
+                        hostID: hostID,
+                        sessionID: vocabSessionID,
+                        projectPath: resolvedCwd
+                    ) {
+                        guard !Task.isCancelled, !self.isLocked, self.stateGeneration == generation else { return }
+                        self.autocompleteCache.setVocabulary(
+                            vocab,
+                            profileID: profileID,
+                            hostID: hostID,
+                            scopeCacheKey: scopeTarget.cacheKey
+                        )
+                        self.autocompleteProjectVocabulary = vocab
+                        if !self.isStreaming {
+                            self.rebuildCompletionVocabulary()
+                        } else {
+                            self.autocompleteVocabularyDirtyWhileStreaming = true
+                        }
+                    }
+                }
+            }
+
+            // 3. Fetch host autocomplete settings (`GET /api/planner/settings`) once per host.
+            if self.autocompleteCache.settings(profileID: profileID, hostID: hostID) == nil {
+                if let fetched = try? await serviceRef.fetchAutocompleteSettings(
+                    profile: profile,
+                    hostID: hostID
+                ) {
+                    guard !Task.isCancelled, !self.isLocked, self.stateGeneration == generation else { return }
+                    self.autocompleteCache.setSettings(fetched, profileID: profileID, hostID: hostID)
+                    self.autocompleteSettings = fetched
+                }
+            }
+
+            guard !Task.isCancelled, !self.isLocked, self.stateGeneration == generation else { return }
+            self.recomputeInlineCompletion(scheduleModel: false)
+        }
+    }
+
+    private func recordHumanPromptInAutocompleteHistory(_ trimmed: String) {
+        guard !isLocked,
+              let profile = activeProfile,
+              let currentTarget = target,
+              let scopeTarget = resolvedAutocompleteScopeTarget(for: currentTarget) else {
+            return
+        }
+        let hostID = currentTarget.hostID
+        let updated = autocompleteCache.optimisticRecord(
+            text: trimmed,
+            profileID: profile.id,
+            hostID: hostID,
+            scopeCacheKey: scopeTarget.cacheKey
+        )
+        applyPromptHistoryEntries(updated)
+
+        guard AppLockPolicy.allowsPromptAutocompleteNetworkActivity(isLocked: isLocked) else {
+            return
+        }
+        let serviceRef = service
+        let profileID = profile.id
+        let scopeCacheKey = scopeTarget.cacheKey
+        let capturedGen = stateGeneration
+        Task { @MainActor [weak self] in
+            guard let confirmed = try? await serviceRef.recordPromptHistory(
+                profile: profile,
+                hostID: hostID,
+                target: scopeTarget,
+                text: trimmed
+            ) else {
+                return
+            }
+            guard let self, !self.isLocked else { return }
+            let reconciled = self.autocompleteCache.reconcileConfirmedEntry(
+                confirmed,
+                profileID: profileID,
+                hostID: hostID,
+                scopeCacheKey: scopeCacheKey
+            )
+            if self.stateGeneration == capturedGen {
+                self.applyPromptHistoryEntries(reconciled)
+            }
+        }
+    }
+
+    private func applyPromptHistoryEntries(_ entries: [NativePromptHistoryEntry]) {
+        promptHistoryEntries = entries
+        sentPromptHistory = entries.map(\.text)
+        autocompleteNgramTable = NativeNgramPredictor.buildTable(from: entries)
+        rebuildWordDictionaryIfBaseLoaded()
+        if !isStreaming {
+            rebuildCompletionVocabulary()
+        } else {
+            autocompleteVocabularyDirtyWhileStreaming = true
+        }
+    }
+
+    private func refreshTranscriptVocabularyIfIdle() {
+        // Performance invariant (PA-460): freeze transcript vocabulary while streaming
+        // so per-token updates never stall typing.
+        guard !isStreaming else {
+            autocompleteVocabularyDirtyWhileStreaming = true
+            return
+        }
+        autocompleteVocabularyDirtyWhileStreaming = false
+        let cwd = target.flatMap { resolvedAutocompleteCwd(for: $0) }
+        autocompleteTranscriptVocabulary = NativeVocabularyBuilder.extractTranscriptVocabulary(
+            timeline: timeline,
+            touchedFiles: touchedFiles,
+            cwd: cwd
+        )
+        rebuildCompletionVocabulary()
+    }
+
+    private func rebuildCompletionVocabulary() {
+        var jiraKeys = autocompleteTranscriptVocabulary.jiraKeys
+        if let title = target?.displayTitle, !title.isEmpty {
+            jiraKeys.append(contentsOf: NativeVocabularyBuilder.extractJiraKeys(from: title))
+        }
+        for entry in promptHistoryEntries.prefix(50) {
+            jiraKeys.append(contentsOf: NativeVocabularyBuilder.extractJiraKeys(from: entry.text))
+        }
+
+        var branches = autocompleteProjectVocabulary.branches
+        branches.append(contentsOf: autocompleteTranscriptVocabulary.branches)
+
+        var projectFiles = autocompleteProjectVocabulary.files
+        if !mentionableWorkspaceFiles.isEmpty {
+            projectFiles.append(contentsOf: mentionableWorkspaceFiles)
+        }
+
+        let commands = effectiveSlashCommandsResolution.commands
+        autocompleteCompletionVocabulary = NativeVocabularyBuilder.build(
+            NativeVocabularySources(
+                projectFiles: projectFiles,
+                sessionFiles: autocompleteTranscriptVocabulary.files,
+                symbols: autocompleteTranscriptVocabulary.symbols,
+                branches: branches,
+                jiraKeys: jiraKeys,
+                commands: commands
+            )
+        )
+    }
+
+    private func rebuildWordDictionaryIfBaseLoaded() {
+        guard autocompleteWordCompletionEnabled,
+              let base = dictionaryCache.cachedBaseDictionary() else {
+            return
+        }
+        let personalCounts = NativeWordDictionaryEngine.countPersonalWords(
+            in: promptHistoryEntries.map(\.text)
+        )
+        autocompleteWordDictionary = NativeWordDictionaryEngine.buildDictionary(
+            base: base,
+            personalCounts: personalCounts
+        )
+    }
+
+    private func maybeTriggerLazyWordDictionaryLoad(for text: String) {
+        guard autocompleteWordCompletionEnabled,
+              autocompleteWordDictionary == nil,
+              autocompleteDictionaryTask == nil else {
+            return
+        }
+        // Lazy-load on first 3+ letter plain English word so startup & non-English typing
+        // pay zero dictionary compilation cost.
+        let token = NativeWordDictionaryEngine.extractToken(from: text)
+        guard !token.isEmpty else { return }
+
+        if dictionaryCache.cachedBaseDictionary() != nil {
+            rebuildWordDictionaryIfBaseLoaded()
+            return
+        }
+
+        let capturedGen = stateGeneration
+        let cacheRef = dictionaryCache
+        autocompleteDictionaryTask = Task { @MainActor [weak self] in
+            let loaded = await cacheRef.loadBundledBaseDictionary()
+            guard let self else { return }
+            self.autocompleteDictionaryTask = nil
+            guard loaded != nil, !self.isLocked, self.stateGeneration == capturedGen else { return }
+            self.rebuildWordDictionaryIfBaseLoaded()
+            self.recomputeInlineCompletion(scheduleModel: false)
+        }
+    }
+
+    private func handleDraftTextDidChangeForAutocomplete(previousText: String) {
+        let newText = draftText
+        guard newText != previousText else { return }
+
+        // Immediately cancel any pending/in-flight model continuation on every keystroke.
+        modelCompletionController.cancel()
+        modelCompletionController.setLatestText(newText)
+
+        if autocompleteSuppressDismissResetOnce {
+            autocompleteSuppressDismissResetOnce = false
+        } else {
+            autocompleteSuggestionDismissed = false
+        }
+        autocompleteDismissedForText = nil
+
+        // If caret was at end of previous text (or unset), advance it to end of newText.
+        if autocompleteCaret == nil || autocompleteCaret?.isCollapsedAtEnd(of: previousText) == true {
+            autocompleteCaret = NativeInlineCompletionCaret.collapsedAtEnd(of: newText)
+        }
+
+        // Discard pending model completion if it no longer continues `newText`.
+        if let pending = autocompletePendingModelCompletion,
+           NativeInlineCompletionResolver.resolveStillContinuingModelSuffix(
+               currentText: newText,
+               candidate: pending
+           ) == nil {
+            autocompletePendingModelCompletion = nil
+        }
+
+        maybeTriggerLazyWordDictionaryLoad(for: newText)
+        recomputeInlineCompletion(scheduleModel: true)
+    }
+
+    private func recomputeInlineCompletion(scheduleModel: Bool) {
+        guard !isLocked else {
+            if inlineCompletion != nil { inlineCompletion = nil }
+            return
+        }
+
+        let currentText = draftText
+        let effectiveCaret = autocompleteCaret ?? NativeInlineCompletionCaret.collapsedAtEnd(of: currentText)
+        let isDismissed = autocompleteDismissedForText == currentText
+
+        let options = NativeInlineCompletionOptions(
+            busy: isStreaming,
+            disabled: autocompleteComposerDisabled || isResumingSession,
+            isLocked: isLocked,
+            isComposing: autocompleteIsComposing,
+            pickerOpen: autocompleteSlashPickerOpen,
+            mentionOpen: autocompleteMentionPickerOpen,
+            historyPickerOpen: autocompleteHistoryPickerOpen,
+            isVoiceRecording: autocompleteIsVoiceRecording,
+            isTranscribing: autocompleteIsTranscribing,
+            dismissed: isDismissed,
+            suggestionDismissed: autocompleteSuggestionDismissed,
+            ngramTable: autocompleteNgramTable,
+            vocabulary: autocompleteCompletionVocabulary,
+            wordDictionary: autocompleteWordCompletionEnabled ? autocompleteWordDictionary : nil,
+            modelCompletion: autocompletePendingModelCompletion
+        )
+
+        let resolved = NativeInlineCompletionResolver.resolve(
+            text: currentText,
+            caret: effectiveCaret,
+            history: promptHistoryEntries,
+            agentSuggestion: promptSuggestion,
+            options: options
+        )
+
+        if inlineCompletion != resolved {
+            inlineCompletion = resolved
+        }
+
+        autocompleteImpressionTracker?.observe(
+            text: currentText,
+            completion: resolved,
+            device: autocompleteDevice,
+            contextLevel: resolved?.source == .model
+                ? (resolved?.contextLevel ?? autocompleteSettings.autocompleteContextLevel)
+                : .basic
+        )
+
+        guard scheduleModel else { return }
+
+        // Priority 4 (PA-244): Only request model continuation when local layers returned nil,
+        // `autocompleteModelId` is configured, caret is at end, and gates allow it.
+        guard resolved == nil,
+              autocompleteSettings.isModelAutocompleteEnabled,
+              AppLockPolicy.allowsPromptAutocompleteNetworkActivity(isLocked: isLocked),
+              !autocompleteComposerDisabled,
+              !isResumingSession,
+              !autocompleteIsComposing,
+              !autocompleteSlashPickerOpen,
+              !autocompleteMentionPickerOpen,
+              !autocompleteHistoryPickerOpen,
+              !autocompleteIsVoiceRecording,
+              !autocompleteIsTranscribing,
+              !isDismissed,
+              effectiveCaret.isCollapsedAtEnd(of: currentText),
+              !currentText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let lastScalar = currentText.unicodeScalars.last,
+              lastScalar.value != 10 && lastScalar.value != 13,
+              let profile = activeProfile,
+              let currentTarget = target else {
+            return
+        }
+
+        let scopeTarget = resolvedAutocompleteScopeTarget(for: currentTarget)
+        let tail = NativeConversationTailExtractor.extract(
+            timeline: timeline,
+            cwd: resolvedAutocompleteCwd(for: currentTarget)
+        )
+        let recentPrompts = Array(promptHistoryEntries.prefix(5).reversed().map(\.text))
+        let hostID = currentTarget.hostID
+        let serviceRef = service
+        let profileID = profile.id
+        let cacheRef = autocompleteCache
+        let capturedGen = stateGeneration
+
+        modelCompletionController.scheduleCompletion(
+            text: currentText,
+            debounceMs: autocompleteModelDebounceMs,
+            isLockedProvider: { [weak self] in self?.isLocked ?? true },
+            target: scopeTarget,
+            recentPrompts: recentPrompts,
+            lastAssistantReply: tail.lastAssistantReply,
+            recentUserPrompts: tail.recentUserPrompts,
+            touchedFiles: tail.touchedFiles,
+            device: autocompleteDevice,
+            contextLevel: autocompleteSettings.autocompleteContextLevel,
+            onContextLevel: { [weak self] authoritative in
+                cacheRef.updateContextLevel(authoritative, profileID: profileID, hostID: hostID)
+                guard let self, !self.isLocked, self.stateGeneration == capturedGen else { return }
+                if self.autocompleteSettings.autocompleteContextLevel != authoritative {
+                    self.autocompleteSettings = NativePlannerAutocompleteSettings(
+                        autocompleteModelID: self.autocompleteSettings.autocompleteModelID,
+                        autocompleteContextLevel: authoritative,
+                        autocompleteLogText: self.autocompleteSettings.autocompleteLogText
+                    )
+                }
+            },
+            completePrompt: { req in
+                try await serviceRef.completePrompt(profile: profile, hostID: hostID, request: req)
+            },
+            onResult: { [weak self] candidate in
+                guard let self, !self.isLocked, self.stateGeneration == capturedGen else { return }
+                self.autocompletePendingModelCompletion = candidate
+                self.recomputeInlineCompletion(scheduleModel: false)
+            }
+        )
     }
 }

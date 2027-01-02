@@ -1772,6 +1772,177 @@ public enum NativeChatRequestBuilder {
         )
     }
 
+    // MARK: - Prompt History & Inline Autocomplete Requests (PA-460)
+
+    private static func appendQueryParam(_ name: String, value: String?, to items: inout [String]) {
+        guard let value, !value.isEmpty,
+              let encoded = value.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)?
+                .replacingOccurrences(of: "&", with: "%26")
+                .replacingOccurrences(of: "+", with: "%2B")
+                .replacingOccurrences(of: "=", with: "%3D") else {
+            return
+        }
+        items.append("\(name)=\(encoded)")
+    }
+
+    /// `GET [/h/<hostId>]/api/prompt-history?...` (PA-242 / PA-460).
+    public static func promptHistoryListRequest(
+        baseURLString: String,
+        hostID: String?,
+        target: NativePromptHistoryScopeTarget,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard !target.isEmpty else { return nil }
+        var queryItems: [String] = []
+        if let scope = target.scope, !scope.isEmpty {
+            appendQueryParam("scope", value: scope, to: &queryItems)
+        } else {
+            appendQueryParam("sessionId", value: target.sessionID, to: &queryItems)
+            appendQueryParam("chatId", value: target.chatID, to: &queryItems)
+            appendQueryParam("projectPath", value: target.projectPath, to: &queryItems)
+        }
+        guard !queryItems.isEmpty else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/prompt-history?\(queryItems.joined(separator: "&"))",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    /// `POST [/h/<hostId>]/api/prompt-history` (PA-242 / PA-460).
+    public static func recordPromptHistoryRequest(
+        baseURLString: String,
+        hostID: String?,
+        target: NativePromptHistoryScopeTarget,
+        text: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !target.isEmpty else { return nil }
+        struct Body: Encodable {
+            let scope: String?
+            let sessionId: String?
+            let chatId: String?
+            let projectPath: String?
+            let text: String
+        }
+        let body = Body(
+            scope: target.scope,
+            sessionId: target.scope == nil ? target.sessionID : nil,
+            chatId: target.scope == nil ? target.chatID : nil,
+            projectPath: target.scope == nil ? target.projectPath : nil,
+            text: trimmed
+        )
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/prompt-history",
+            body: body,
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    /// `DELETE [/h/<hostId>]/api/prompt-history/:id` (PA-242 / PA-460).
+    public static func deletePromptHistoryRequest(
+        baseURLString: String,
+        hostID: String?,
+        entryID: Int64,
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard entryID > 0 else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeDelete(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/prompt-history/\(entryID)",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    /// `GET [/h/<hostId>]/api/prompt-history/vocabulary?...` (PA-243 / PA-460).
+    public static func promptVocabularyRequest(
+        baseURLString: String,
+        hostID: String?,
+        sessionID: String?,
+        projectPath: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        var queryItems: [String] = []
+        if let sessionID, !sessionID.isEmpty {
+            appendQueryParam("sessionId", value: sessionID, to: &queryItems)
+        } else if let projectPath, !projectPath.isEmpty {
+            appendQueryParam("projectPath", value: projectPath, to: &queryItems)
+        } else {
+            return nil
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/prompt-history/vocabulary?\(queryItems.joined(separator: "&"))",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    /// `GET [/h/<hostId>]/api/planner/settings` (PA-244 / PA-247 / PA-460).
+    public static func plannerSettingsRequest(
+        baseURLString: String,
+        hostID: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/planner/settings",
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    /// `POST [/h/<hostId>]/api/complete` (PA-244 / PA-247 / PA-460).
+    public static func completePromptRequest(
+        baseURLString: String,
+        hostID: String?,
+        payload: NativePromptCompletionRequest,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/complete",
+            body: payload,
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
+    /// `POST [/h/<hostId>]/api/autocomplete/metrics` (PA-246 / PA-460).
+    public static func autocompleteMetricsRequest(
+        baseURLString: String,
+        hostID: String?,
+        events: [NativeAutocompleteMetricEventInput],
+        cookieHeader: String
+    ) -> URLRequest? {
+        guard !events.isEmpty else { return nil }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/autocomplete/metrics",
+            body: NativeAutocompleteMetricsBatchPayload(events: events),
+            accept: "application/json",
+            cookieHeader: cookieHeader,
+            timeout: 15
+        )
+    }
+
     private static func makeDelete(
         baseURLString: String,
         path: String,
@@ -2157,6 +2328,49 @@ public protocol NativeChatService: Sendable {
         cwd: String?,
         docWorkspaceID: String?
     ) async throws -> [String]
+
+    func fetchPromptHistory(
+        profile: ServerProfile,
+        hostID: String?,
+        target: NativePromptHistoryScopeTarget
+    ) async throws -> [NativePromptHistoryEntry]
+
+    func recordPromptHistory(
+        profile: ServerProfile,
+        hostID: String?,
+        target: NativePromptHistoryScopeTarget,
+        text: String
+    ) async throws -> NativePromptHistoryEntry?
+
+    func deletePromptHistoryEntry(
+        profile: ServerProfile,
+        hostID: String?,
+        entryID: Int64
+    ) async throws
+
+    func fetchPromptVocabulary(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionID: String?,
+        projectPath: String?
+    ) async throws -> NativePromptVocabularyResponse
+
+    func fetchAutocompleteSettings(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> NativePlannerAutocompleteSettings
+
+    func completePrompt(
+        profile: ServerProfile,
+        hostID: String?,
+        request: NativePromptCompletionRequest
+    ) async throws -> NativePromptCompletionResponse
+
+    func postAutocompleteMetrics(
+        profile: ServerProfile,
+        hostID: String?,
+        events: [NativeAutocompleteMetricEventInput]
+    ) async throws
 }
 
 public extension NativeChatService {
@@ -2368,6 +2582,59 @@ public extension NativeChatService {
     ) async throws -> [String] {
         []
     }
+
+    func fetchPromptHistory(
+        profile: ServerProfile,
+        hostID: String?,
+        target: NativePromptHistoryScopeTarget
+    ) async throws -> [NativePromptHistoryEntry] {
+        []
+    }
+
+    func recordPromptHistory(
+        profile: ServerProfile,
+        hostID: String?,
+        target: NativePromptHistoryScopeTarget,
+        text: String
+    ) async throws -> NativePromptHistoryEntry? {
+        nil
+    }
+
+    func deletePromptHistoryEntry(
+        profile: ServerProfile,
+        hostID: String?,
+        entryID: Int64
+    ) async throws {}
+
+    func fetchPromptVocabulary(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionID: String?,
+        projectPath: String?
+    ) async throws -> NativePromptVocabularyResponse {
+        .empty
+    }
+
+    func fetchAutocompleteSettings(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> NativePlannerAutocompleteSettings {
+        .disabled
+    }
+
+    func completePrompt(
+        profile: ServerProfile,
+        hostID: String?,
+        request: NativePromptCompletionRequest
+    ) async throws -> NativePromptCompletionResponse {
+        .empty
+    }
+
+    func postAutocompleteMetrics(
+        profile: ServerProfile,
+        hostID: String?,
+        events: [NativeAutocompleteMetricEventInput]
+    ) async throws {}
     func fetchPlannerQueuedPrompts(
         profile: ServerProfile,
         chatID: String,
@@ -3540,6 +3807,143 @@ public final class NativeChatClient: NativeChatService, @unchecked Sendable {
         case .terminalSession, .notesVault, .docWorkspace:
             return []
         }
+    }
+
+    // MARK: - Prompt History & Inline Autocomplete Client Methods (PA-460)
+
+    public func fetchPromptHistory(
+        profile: ServerProfile,
+        hostID: String?,
+        target: NativePromptHistoryScopeTarget
+    ) async throws -> [NativePromptHistoryEntry] {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.promptHistoryListRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            target: target,
+            cookieHeader: cookieHeader
+        ) else {
+            return []
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let entries = raw["entries"] as? [[String: Any]] else {
+            return []
+        }
+        return entries.compactMap(NativePromptHistoryEntry.parse(dictionary:))
+    }
+
+    public func recordPromptHistory(
+        profile: ServerProfile,
+        hostID: String?,
+        target: NativePromptHistoryScopeTarget,
+        text: String
+    ) async throws -> NativePromptHistoryEntry? {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.recordPromptHistoryRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            target: target,
+            text: text,
+            cookieHeader: cookieHeader
+        ) else {
+            return nil
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        guard let raw = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any],
+              let entryDict = raw["entry"] as? [String: Any] else {
+            return nil
+        }
+        return NativePromptHistoryEntry.parse(dictionary: entryDict)
+    }
+
+    public func deletePromptHistoryEntry(
+        profile: ServerProfile,
+        hostID: String?,
+        entryID: Int64
+    ) async throws {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.deletePromptHistoryRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            entryID: entryID,
+            cookieHeader: cookieHeader
+        ) else {
+            return
+        }
+        _ = try await performData(req, originGuard: originGuard)
+    }
+
+    public func fetchPromptVocabulary(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionID: String?,
+        projectPath: String?
+    ) async throws -> NativePromptVocabularyResponse {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.promptVocabularyRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            sessionID: sessionID,
+            projectPath: projectPath,
+            cookieHeader: cookieHeader
+        ) else {
+            return .empty
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        return NativePromptVocabularyResponse.parse(data: data)
+    }
+
+    public func fetchAutocompleteSettings(
+        profile: ServerProfile,
+        hostID: String?
+    ) async throws -> NativePlannerAutocompleteSettings {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.plannerSettingsRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            cookieHeader: cookieHeader
+        ) else {
+            return .disabled
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        return NativePlannerAutocompleteSettings.parse(data: data)
+    }
+
+    public func completePrompt(
+        profile: ServerProfile,
+        hostID: String?,
+        request: NativePromptCompletionRequest
+    ) async throws -> NativePromptCompletionResponse {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.completePromptRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            payload: request,
+            cookieHeader: cookieHeader
+        ) else {
+            return .empty
+        }
+        let (data, _) = try await performData(req, originGuard: originGuard)
+        return NativePromptCompletionResponse.parse(data: data)
+    }
+
+    public func postAutocompleteMetrics(
+        profile: ServerProfile,
+        hostID: String?,
+        events: [NativeAutocompleteMetricEventInput]
+    ) async throws {
+        guard !events.isEmpty else { return }
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeChatRequestBuilder.autocompleteMetricsRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            events: events,
+            cookieHeader: cookieHeader
+        ) else {
+            return
+        }
+        _ = try await performData(req, originGuard: originGuard)
     }
 
     private func nonEmptyTrimmed(_ value: String?) -> String? {

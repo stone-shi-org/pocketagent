@@ -377,193 +377,536 @@ enum ChatPlatformQuickLookImpl {
     static func cancelAndDismissAll(reason: QuickLookCancelReason?) {}
 }
 
-// MARK: - macOS Composer Text Input & Keyboard Monitor
+// MARK: - macOS Composer Text Input & Keyboard Monitor (PA-460 Inline Ghost Autocomplete)
 
 struct ChatPlatformComposerTextInput: View {
     let placeholder: String
     @Binding var text: String
+    let inlineCompletion: NativeInlineCompletion?
     let isDisabled: Bool
     let isLocked: Bool
     var isFocused: FocusState<Bool>.Binding
     let isSlashPickerOpen: Bool
     let isMentionPickerOpen: Bool
+    let isHistoryPickerOpen: Bool
+    let isInHistoryRecall: Bool
     let onSubmit: @MainActor () -> Void
     let onSlashKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onMentionKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onHistoryKey: @MainActor (ChatComposerKeyAction.History) -> Bool
+    let onCompletionKey: @MainActor (NativeInlineCompletionKeyAction) -> Bool
+    let onSelectionAndCompositionChanged: @MainActor (NativeInlineCompletionCaret, Bool) -> Void
+
+    @State private var measuredHeight: CGFloat = 24
+
+    private static let minInputHeight: CGFloat = 24
+    private static let maxInputHeight: CGFloat = 148
 
     var body: some View {
-        TextField(
-            placeholder,
-            text: $text,
-            axis: .vertical
-        )
-        .textFieldStyle(.plain)
-        .lineLimit(1...6)
-        .font(.body)
-        .focused(isFocused)
-        .disabled(isDisabled)
-        .onSubmit {
-            onSubmit()
+        ZStack(alignment: .topLeading) {
+            if text.isEmpty && inlineCompletion == nil {
+                Text(placeholder)
+                    .font(.body)
+                    .foregroundStyle(ChatPlatformColors.tertiaryLabel)
+                    .padding(.vertical, 2)
+                    .padding(.horizontal, 2)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+
+            MacComposerNSTextViewWrapper(
+                placeholder: placeholder,
+                text: $text,
+                inlineCompletion: inlineCompletion,
+                measuredHeight: $measuredHeight,
+                isDisabled: isDisabled,
+                isLocked: isLocked,
+                isSlashPickerOpen: isSlashPickerOpen,
+                isMentionPickerOpen: isMentionPickerOpen,
+                isHistoryPickerOpen: isHistoryPickerOpen,
+                isInHistoryRecall: isInHistoryRecall,
+                minHeight: Self.minInputHeight,
+                maxHeight: Self.maxInputHeight,
+                onFocusChanged: { focused in
+                    if isFocused.wrappedValue != focused {
+                        isFocused.wrappedValue = focused
+                    }
+                },
+                onSubmit: onSubmit,
+                onSlashKey: onSlashKey,
+                onMentionKey: onMentionKey,
+                onHistoryKey: onHistoryKey,
+                onCompletionKey: onCompletionKey,
+                onSelectionAndCompositionChanged: onSelectionAndCompositionChanged
+            )
+            .frame(height: max(Self.minInputHeight, min(Self.maxInputHeight, measuredHeight)))
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("macNativeChat.composerInput")
     }
 }
 
-/// Zero-layout `NSViewRepresentable` that intercepts key-down events strictly while its
-/// hosting window is key, no sheet is attached, App Lock is inactive, and no CJK IME
-/// composition (`hasMarkedText()`) is in progress.
-///
-/// Swift 6 concurrency safety: `NSEvent` is non-`Sendable`, so only a `Bool` (`consumed`)
-/// ever crosses out of `MainActor.assumeIsolated`.
-struct ChatPlatformComposerKeyMonitor: NSViewRepresentable {
+/// AppKit `NSScrollView` + `NSTextView` with a synchronized transparent mirror `NSTextView`
+/// for pixel-aligned inline ghost-text autocomplete on macOS (PA-460).
+/// Keeps `textStorage`, undo stack, and CJK / dead-key IME (`hasMarkedText()`) untouched.
+private struct MacComposerNSTextViewWrapper: NSViewRepresentable {
+    let placeholder: String
+    @Binding var text: String
+    let inlineCompletion: NativeInlineCompletion?
+    @Binding var measuredHeight: CGFloat
+    let isDisabled: Bool
     let isLocked: Bool
-    let isComposerFocused: Bool
     let isSlashPickerOpen: Bool
     let isMentionPickerOpen: Bool
+    let isHistoryPickerOpen: Bool
+    let isInHistoryRecall: Bool
+    let minHeight: CGFloat
+    let maxHeight: CGFloat
+    let onFocusChanged: @MainActor (Bool) -> Void
+    let onSubmit: @MainActor () -> Void
     let onSlashKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onMentionKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onHistoryKey: @MainActor (ChatComposerKeyAction.History) -> Bool
+    let onCompletionKey: @MainActor (NativeInlineCompletionKeyAction) -> Bool
+    let onSelectionAndCompositionChanged: @MainActor (NativeInlineCompletionCaret, Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
-    func makeNSView(context: Context) -> ObserverNSView {
-        let view = ObserverNSView()
-        let coordinator = context.coordinator
-        view.onWindowChanged = { [weak coordinator] window in
-            coordinator?.attach(to: window)
+    func makeNSView(context: Context) -> ComposerContainerNSView {
+        let container = ComposerContainerNSView()
+        let tv = container.textView
+        let mirror = container.ghostMirrorTextView
+
+        let bodyFont = NSFont.preferredFont(forTextStyle: .body)
+        for view in [mirror, tv] {
+            view.drawsBackground = false
+            view.backgroundColor = .clear
+            view.font = bodyFont
+            view.textContainerInset = NSSize(width: 0, height: 2)
+            view.textContainer?.lineFragmentPadding = 2
+            view.textContainer?.containerSize = NSSize(width: 240, height: CGFloat.greatestFiniteMagnitude)
+            view.textContainer?.widthTracksTextView = true
+            view.minSize = NSSize(width: 0, height: minHeight)
+            view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            view.isHorizontallyResizable = false
+            view.isVerticallyResizable = true
+            view.autoresizingMask = [.width]
+            view.isRichText = false
         }
-        return view
+
+        mirror.isEditable = false
+        mirror.isSelectable = false
+        mirror.setAccessibilityElement(false)
+
+        tv.textColor = .labelColor
+        tv.insertionPointColor = .labelColor
+        tv.allowsUndo = true
+        tv.isAutomaticQuoteSubstitutionEnabled = false
+        tv.isAutomaticDashSubstitutionEnabled = false
+        tv.isAutomaticTextReplacementEnabled = false
+        tv.isAutomaticSpellingCorrectionEnabled = false
+        tv.setAccessibilityLabel(placeholder.isEmpty ? "Message" : placeholder)
+        tv.setAccessibilityIdentifier("macNativeChat.composerTextView")
+        tv.delegate = context.coordinator
+        tv.coordinator = context.coordinator
+        tv.string = text
+        tv.isEditable = !isDisabled && !isLocked
+        tv.isSelectable = !isDisabled && !isLocked
+
+        container.coordinator = context.coordinator
+        context.coordinator.attachScrollObserver(to: container)
+        context.coordinator.syncGhostMirror(for: container, text: text, completion: inlineCompletion)
+        return container
     }
 
-    func updateNSView(_ nsView: ObserverNSView, context: Context) {
+    func updateNSView(_ nsView: ComposerContainerNSView, context: Context) {
         context.coordinator.parent = self
-        if let window = nsView.window {
-            context.coordinator.attach(to: window)
+        nsView.coordinator = context.coordinator
+        let tv = nsView.textView
+        tv.coordinator = context.coordinator
+
+        let desiredLabel = placeholder.isEmpty ? "Message" : placeholder
+        if tv.accessibilityLabel() != desiredLabel {
+            tv.setAccessibilityLabel(desiredLabel)
         }
+        let canEdit = !isDisabled && !isLocked
+        if tv.isEditable != canEdit {
+            tv.isEditable = canEdit
+            tv.isSelectable = canEdit
+        }
+        if !canEdit, let win = tv.window, win.firstResponder === tv {
+            win.makeFirstResponder(nil)
+        }
+        // Never overwrite text while CJK / dead-key IME has active marked text.
+        if !tv.hasMarkedText() && tv.string != text {
+            tv.string = text
+            let endPos = (text as NSString).length
+            tv.setSelectedRange(NSRange(location: endPos, length: 0))
+            let coordinator = context.coordinator
+            Task { @MainActor [weak tv, weak coordinator] in
+                guard let tv else { return }
+                coordinator?.reportSelectionAndComposition(for: tv)
+            }
+        }
+        context.coordinator.syncGhostMirror(for: nsView, text: text, completion: inlineCompletion)
+        context.coordinator.recalculateHeightIfNeeded(for: nsView)
     }
 
-    static func dismantleNSView(_ nsView: ObserverNSView, coordinator: Coordinator) {
-        nsView.onWindowChanged = nil
-        coordinator.detach()
+    static func dismantleNSView(_ nsView: ComposerContainerNSView, coordinator: Coordinator) {
+        coordinator.detachScrollObserver()
     }
 
     @MainActor
-    final class ObserverNSView: NSView {
-        var onWindowChanged: (@MainActor (NSWindow?) -> Void)?
+    final class ComposerContainerNSView: NSView {
+        let mirrorScrollView = NSScrollView()
+        let ghostMirrorTextView = NSTextView()
+        let scrollView = NSScrollView()
+        let textView = ComposerNSTextView()
+        weak var coordinator: Coordinator?
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            onWindowChanged?(window)
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+
+            for sv in [mirrorScrollView, scrollView] {
+                sv.drawsBackground = false
+                sv.backgroundColor = .clear
+                sv.borderType = .noBorder
+                sv.hasHorizontalScroller = false
+                sv.hasVerticalScroller = false
+                sv.autohidesScrollers = true
+            }
+
+            mirrorScrollView.documentView = ghostMirrorTextView
+            scrollView.documentView = textView
+
+            addSubview(mirrorScrollView)
+            addSubview(scrollView)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func layout() {
+            super.layout()
+            mirrorScrollView.frame = bounds
+            scrollView.frame = bounds
+            let width = max(1, bounds.width)
+            ghostMirrorTextView.frame.size.width = width
+            textView.frame.size.width = width
+            ghostMirrorTextView.textContainer?.containerSize = NSSize(
+                width: width,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+            textView.textContainer?.containerSize = NSSize(
+                width: width,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+            syncMirrorScrollOrigin()
+            coordinator?.recalculateHeightIfNeeded(for: self)
+        }
+
+        func syncMirrorScrollOrigin() {
+            let origin = scrollView.contentView.bounds.origin
+            if mirrorScrollView.contentView.bounds.origin != origin {
+                mirrorScrollView.contentView.scroll(to: origin)
+                mirrorScrollView.reflectScrolledClipView(mirrorScrollView.contentView)
+            }
         }
     }
 
     @MainActor
-    final class Coordinator {
-        var parent: ChatPlatformComposerKeyMonitor
-        private weak var attachedWindow: NSWindow?
-        nonisolated(unsafe) private var keyMonitor: Any?
+    final class ComposerNSTextView: NSTextView {
+        weak var coordinator: Coordinator?
 
-        init(parent: ChatPlatformComposerKeyMonitor) {
+        override func becomeFirstResponder() -> Bool {
+            let result = super.becomeFirstResponder()
+            if result {
+                coordinator?.handleFocusChanged(true, textView: self)
+            }
+            return result
+        }
+
+        override func resignFirstResponder() -> Bool {
+            let result = super.resignFirstResponder()
+            if result {
+                coordinator?.handleFocusChanged(false, textView: self)
+            }
+            return result
+        }
+
+        override func keyDown(with event: NSEvent) {
+            guard let coordinator,
+                  !hasMarkedText(),
+                  !coordinator.parent.isLocked,
+                  !coordinator.parent.isDisabled else {
+                super.keyDown(with: event)
+                return
+            }
+
+            let keyCode = event.keyCode
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+
+            // 1. Slash / Mention picker keyboard navigation.
+            if mods.isEmpty && coordinator.parent.isSlashPickerOpen {
+                switch keyCode {
+                case 126: // Up
+                    if coordinator.parent.onSlashKey(.moveUp) { return }
+                case 125: // Down
+                    if coordinator.parent.onSlashKey(.moveDown) { return }
+                case 36, 76, 48: // Return, Keypad Enter, Tab
+                    if coordinator.parent.onSlashKey(.confirm) { return }
+                case 53: // Escape
+                    if coordinator.parent.onSlashKey(.dismiss) { return }
+                default:
+                    break
+                }
+            }
+
+            if mods.isEmpty && coordinator.parent.isMentionPickerOpen {
+                switch keyCode {
+                case 126:
+                    if coordinator.parent.onMentionKey(.moveUp) { return }
+                case 125:
+                    if coordinator.parent.onMentionKey(.moveDown) { return }
+                case 36, 76, 48:
+                    if coordinator.parent.onMentionKey(.confirm) { return }
+                case 53:
+                    if coordinator.parent.onMentionKey(.dismiss) { return }
+                default:
+                    break
+                }
+            }
+
+            // 2. Return sends; Shift+Return inserts newline.
+            if keyCode == 36 || keyCode == 76 {
+                if mods.isEmpty {
+                    coordinator.parent.onSubmit()
+                    return
+                }
+                if mods == [.shift] {
+                    super.keyDown(with: event)
+                    return
+                }
+            }
+
+            // 3. Inline ghost-text completion bindings (`Tab`, `Ctrl+→`, `Option+→`, empty-box `→`, `Esc`).
+            if let completion = coordinator.parent.inlineCompletion,
+               !coordinator.parent.isSlashPickerOpen,
+               !coordinator.parent.isMentionPickerOpen,
+               !coordinator.parent.isHistoryPickerOpen {
+                let mappedKey: NativeInlineCompletionKey
+                switch keyCode {
+                case 48: mappedKey = .tab
+                case 124: mappedKey = .arrowRight
+                case 53: mappedKey = .escape
+                default: mappedKey = .other
+                }
+                if mappedKey != .other {
+                    let keyEvent = NativeInlineCompletionKeyEvent(
+                        key: mappedKey,
+                        shift: mods.contains(.shift),
+                        control: mods.contains(.control),
+                        option: mods.contains(.option),
+                        command: mods.contains(.command)
+                    )
+                    if let action = NativeInlineCompletionResolver.resolveKeyAction(
+                        event: keyEvent,
+                        text: self.string,
+                        completion: completion,
+                        pickerOpen: coordinator.parent.isSlashPickerOpen,
+                        mentionOpen: coordinator.parent.isMentionPickerOpen,
+                        historyPickerOpen: coordinator.parent.isHistoryPickerOpen,
+                        inHistoryRecall: coordinator.parent.isInHistoryRecall
+                    ), coordinator.parent.onCompletionKey(action) {
+                        return
+                    }
+                }
+            }
+
+            // 4. Single-line prompt history recall (`↑`/`↓`).
+            if mods.isEmpty && (keyCode == 126 || keyCode == 125) && !self.string.contains("\n") {
+                if coordinator.parent.onHistoryKey(keyCode == 126 ? .previous : .next) {
+                    return
+                }
+            }
+
+            super.keyDown(with: event)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: MacComposerNSTextViewWrapper
+        private var lastReportedHeight: CGFloat = 0
+        private var lastMirrorKey: String = ""
+        nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
+
+        init(parent: MacComposerNSTextViewWrapper) {
             self.parent = parent
         }
 
         deinit {
-            if let monitor = keyMonitor {
-                NSEvent.removeMonitor(monitor)
+            if let boundsObserver {
+                NotificationCenter.default.removeObserver(boundsObserver)
             }
         }
 
-        func attach(to window: NSWindow?) {
-            guard attachedWindow !== window else { return }
-            detach()
-            guard let window else { return }
-            attachedWindow = window
-            keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                let consumed = MainActor.assumeIsolated { () -> Bool in
-                    self?.handleKeyDown(
-                        keyCode: event.keyCode,
-                        modifiers: event.modifierFlags
-                    ) ?? false
+        func attachScrollObserver(to container: ComposerContainerNSView) {
+            detachScrollObserver()
+            container.scrollView.contentView.postsBoundsChangedNotifications = true
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: container.scrollView.contentView,
+                queue: .main
+            ) { [weak container] _ in
+                Task { @MainActor [weak container] in
+                    container?.syncMirrorScrollOrigin()
                 }
-                return consumed ? nil : event
             }
         }
 
-        func detach() {
-            if let monitor = keyMonitor {
-                NSEvent.removeMonitor(monitor)
-                keyMonitor = nil
+        func detachScrollObserver() {
+            if let boundsObserver {
+                NotificationCenter.default.removeObserver(boundsObserver)
+                self.boundsObserver = nil
             }
-            attachedWindow = nil
         }
 
-        private func handleKeyDown(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
-            guard parent.isComposerFocused,
-                  !parent.isLocked,
-                  let win = attachedWindow,
-                  win.isKeyWindow,
-                  win.attachedSheet == nil else {
-                return false
+        func handleFocusChanged(_ focused: Bool, textView: NSTextView) {
+            parent.onFocusChanged(focused)
+            if focused {
+                reportSelectionAndComposition(for: textView)
             }
-
-            // Act strictly while the composer's own text input holds focus and is not
-            // composing CJK / dead-key IME marked text (never hijack sidebar search or
-            // approval question text fields).
-            guard let textView = win.firstResponder as? NSTextView else {
-                return false
-            }
-            if textView.hasMarkedText() {
-                return false
-            }
-
-            let relevantMods = modifiers.intersection([.command, .control, .option, .shift])
-            if !relevantMods.isEmpty {
-                return false
-            }
-
-            if parent.isSlashPickerOpen {
-                switch keyCode {
-                case 126: // Up arrow
-                    return parent.onSlashKey(.moveUp)
-                case 125: // Down arrow
-                    return parent.onSlashKey(.moveDown)
-                case 36, 76, 48: // Return, Keypad Enter, Tab
-                    return parent.onSlashKey(.confirm)
-                case 53: // Escape
-                    return parent.onSlashKey(.dismiss)
-                default:
-                    return false
-                }
-            }
-
-            if parent.isMentionPickerOpen {
-                switch keyCode {
-                case 126: // Up arrow
-                    return parent.onMentionKey(.moveUp)
-                case 125: // Down arrow
-                    return parent.onMentionKey(.moveDown)
-                case 36, 76, 48: // Return, Keypad Enter, Tab
-                    return parent.onMentionKey(.confirm)
-                case 53: // Escape
-                    return parent.onMentionKey(.dismiss)
-                default:
-                    return false
-                }
-            }
-
-            // Prompt history (Up/Down) strictly when text is single-line or empty.
-            if keyCode == 126 || keyCode == 125 {
-                let currentText = textView.string
-                if currentText.contains("\n") {
-                    return false
-                }
-                return parent.onHistoryKey(keyCode == 126 ? .previous : .next)
-            }
-            return false
         }
+
+        func textDidChange(_ notification: Notification) {
+            guard let tv = notification.object as? NSTextView else { return }
+            let updated = tv.string
+            if parent.text != updated {
+                parent.text = updated
+            }
+            reportSelectionAndComposition(for: tv)
+            if let container = tv.enclosingScrollView?.superview as? ComposerContainerNSView {
+                recalculateHeightIfNeeded(for: container)
+            }
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let tv = notification.object as? NSTextView else { return }
+            reportSelectionAndComposition(for: tv)
+        }
+
+        func reportSelectionAndComposition(for textView: NSTextView) {
+            let range = textView.selectedRange()
+            let caret = NativeInlineCompletionCaret(
+                selectionStart: range.location,
+                selectionEnd: range.location + range.length
+            )
+            parent.onSelectionAndCompositionChanged(caret, textView.hasMarkedText())
+        }
+
+        func syncGhostMirror(
+            for container: ComposerContainerNSView,
+            text: String,
+            completion: NativeInlineCompletion?
+        ) {
+            let mirror = container.ghostMirrorTextView
+            let tv = container.textView
+            let displayRemainder = (!tv.hasMarkedText() && !parent.isLocked && !parent.isDisabled)
+                ? (completion?.displayRemainder ?? "")
+                : ""
+
+            let mirrorKey = "\(text)\u{0}\(displayRemainder)"
+            if mirrorKey == lastMirrorKey {
+                container.syncMirrorScrollOrigin()
+                return
+            }
+            lastMirrorKey = mirrorKey
+
+            if displayRemainder.isEmpty {
+                mirror.textStorage?.setAttributedString(NSAttributedString(string: ""))
+                container.mirrorScrollView.isHidden = true
+                return
+            }
+
+            let font = tv.font ?? NSFont.preferredFont(forTextStyle: .body)
+            let attributed = NSMutableAttributedString()
+            if !text.isEmpty {
+                attributed.append(NSAttributedString(
+                    string: text,
+                    attributes: [
+                        .font: font,
+                        .foregroundColor: NSColor.clear,
+                    ]
+                ))
+            }
+            attributed.append(NSAttributedString(
+                string: displayRemainder,
+                attributes: [
+                    .font: font,
+                    .foregroundColor: NSColor.placeholderTextColor,
+                ]
+            ))
+            mirror.textStorage?.setAttributedString(attributed)
+            container.mirrorScrollView.isHidden = false
+            container.syncMirrorScrollOrigin()
+        }
+
+        func recalculateHeightIfNeeded(for container: ComposerContainerNSView) {
+            let width = container.bounds.width
+            guard width > 10 else { return }
+            let tvHeight = usedTextHeight(for: container.textView)
+            let mirrorHeight = container.mirrorScrollView.isHidden
+                ? 0
+                : usedTextHeight(for: container.ghostMirrorTextView)
+            let maxFit = max(tvHeight, mirrorHeight)
+            let clamped = max(parent.minHeight, min(parent.maxHeight, ceil(maxFit)))
+            let needsScroll = maxFit > parent.maxHeight + 1
+            if container.scrollView.hasVerticalScroller != needsScroll {
+                container.scrollView.hasVerticalScroller = needsScroll
+            }
+            container.syncMirrorScrollOrigin()
+            if abs(clamped - lastReportedHeight) > 0.5 {
+                lastReportedHeight = clamped
+                Task { @MainActor [weak self] in
+                    self?.parent.measuredHeight = clamped
+                }
+            }
+        }
+
+        private func usedTextHeight(for textView: NSTextView) -> CGFloat {
+            guard let tc = textView.textContainer, let lm = textView.layoutManager else {
+                return parent.minHeight
+            }
+            lm.ensureLayout(for: tc)
+            let rect = lm.usedRect(for: tc)
+            return rect.height + textView.textContainerInset.height * 2
+        }
+    }
+}
+
+/// No-op on macOS because `ChatPlatformComposerTextInput` handles hardware keys directly
+/// on its `ComposerNSTextView` with strict `hasMarkedText()` protection.
+struct ChatPlatformComposerKeyMonitor: View {
+    let isLocked: Bool
+    let isComposerFocused: Bool
+    let isSlashPickerOpen: Bool
+    let isMentionPickerOpen: Bool
+    let isHistoryPickerOpen: Bool
+    let isInHistoryRecall: Bool
+    let inlineCompletion: NativeInlineCompletion?
+    let onSlashKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
+    let onMentionKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
+    let onHistoryKey: @MainActor (ChatComposerKeyAction.History) -> Bool
+    let onCompletionKey: @MainActor (NativeInlineCompletionKeyAction) -> Bool
+
+    var body: some View {
+        Color.clear
     }
 }
 

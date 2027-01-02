@@ -1468,7 +1468,17 @@ final class NativeChatParityTests: XCTestCase {
             isLive: true
         )
 
-        // 1. Sending on Session A records history; opening Session B resets history.
+        let liveOtherRepo = FastPathTargetSelection.codingSession(
+            sessionID: "s-live-c",
+            hostID: nil,
+            title: "Session C",
+            agentDisplayName: "Claude Code",
+            cwd: "/src/other-repo",
+            isLive: true
+        )
+
+        // 1. Sending on Session A records scope history (`code:/src/repo`), shared across
+        //    same-project sessions (PA-460) and cleared when switching to another project scope.
         await store.open(target: live1, profile: profile)
         await waitUntil { store.isConnectedStream }
         store.draftText = "Prompt on session A"
@@ -1476,7 +1486,17 @@ final class NativeChatParityTests: XCTestCase {
         XCTAssertEqual(store.sentPromptHistory, ["Prompt on session A"])
 
         await store.open(target: live2, profile: profile)
-        XCTAssertTrue(store.sentPromptHistory.isEmpty, "Opening another chat must clear sentPromptHistory")
+        XCTAssertEqual(
+            store.sentPromptHistory,
+            ["Prompt on session A"],
+            "Sessions in the same project scope share synced prompt history (PA-460)"
+        )
+
+        await store.open(target: liveOtherRepo, profile: profile)
+        XCTAssertTrue(
+            store.sentPromptHistory.isEmpty,
+            "Opening a chat in a different project scope must clear sentPromptHistory"
+        )
 
         // 2. If the first post-resume prompt fails on the new live socket, uploaded attachment IDs are retained for retry.
         service.socket.sendPromptError = NativeChatError.networkError("Transient socket drop")

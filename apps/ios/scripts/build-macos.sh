@@ -13,6 +13,8 @@ set -euo pipefail
 # Optional env vars:
 #   DEVELOPMENT_TEAM          10-char Apple Team ID (auto-detected if present)
 #   DERIVED_DATA_DIR          build cache dir (defaults to ~/Library/Caches/PocketAgent/macos-derived)
+#   POCKETAGENT_GIT_SHA       7-char git SHA override (defaults to git rev-parse --short=7 HEAD, fallback "dev")
+#   POCKETAGENT_BUILD_TIME    UTC timestamp override (defaults to "YYYY-MM-DD HH:mm UTC")
 #
 # Usage:
 #   ./scripts/build-macos.sh                     # FreeRelease (-O) -> apps/ios/build/macos/PocketAgent.app
@@ -209,11 +211,15 @@ else
 fi
 
 DERIVED_DIR="${DERIVED_DATA_DIR:-${HOME}/Library/Caches/PocketAgent/macos-derived}"
+REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
+# shellcheck source=resolve-build-metadata.sh
+source "${SCRIPT_DIR}/resolve-build-metadata.sh"
+resolve_pocketagent_build_metadata "${REPO_ROOT}"
 
 echo "==> Generating PocketAgent.xcodeproj via XcodeGen"
 "${SCRIPT_DIR}/generate.sh"
 
-echo "==> Building PocketAgentMac (${CONFIG}, signing: ${SIGNING_MODE})"
+echo "==> Building PocketAgentMac (${CONFIG}, signing: ${SIGNING_MODE}, sha=${POCKETAGENT_GIT_SHA}, built=${POCKETAGENT_BUILD_TIME})"
 xcodebuild \
   -project "${IOS_DIR}/PocketAgent.xcodeproj" \
   -scheme PocketAgentMac \
@@ -221,6 +227,8 @@ xcodebuild \
   -destination "platform=macOS" \
   -derivedDataPath "${DERIVED_DIR}" \
   "${SIGNING_ARGS[@]}" \
+  "POCKETAGENT_GIT_SHA=${POCKETAGENT_GIT_SHA}" \
+  "POCKETAGENT_BUILD_TIME=${POCKETAGENT_BUILD_TIME}" \
   build
 
 BUILT_APP="${DERIVED_DIR}/Build/Products/${CONFIG}/PocketAgent.app"
@@ -238,7 +246,6 @@ echo "==> Built runnable macOS companion app:"
 echo "    ${DEST_APP}"
 
 if [[ "$BUILD_DMG" == "1" ]]; then
-  REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
   if [[ -z "$DMG_VERSION" ]]; then
     PKG_VER=""
     if [[ -f "${REPO_ROOT}/package.json" ]]; then
@@ -247,8 +254,8 @@ if [[ "$BUILD_DMG" == "1" ]]; then
     PKG_VER="${PKG_VER:-0.1.0}"
     if [[ -n "${bamboo_buildNumber:-}" ]]; then
       DMG_VERSION="${PKG_VER}-${bamboo_buildNumber}"
-    elif GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=8 HEAD 2>/dev/null)"; then
-      DMG_VERSION="${PKG_VER}-${GIT_SHA}"
+    elif [[ "${POCKETAGENT_GIT_SHA}" != "dev" ]]; then
+      DMG_VERSION="${PKG_VER}-${POCKETAGENT_GIT_SHA}"
     else
       DMG_VERSION="${PKG_VER}"
     fi

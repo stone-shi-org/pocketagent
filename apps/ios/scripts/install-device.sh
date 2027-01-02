@@ -11,6 +11,8 @@ set -euo pipefail
 # Optional env vars:
 #   DEVELOPMENT_TEAM          10-char Team ID (auto-detected if 1 Apple Development cert exists)
 #   PRODUCT_BUNDLE_IDENTIFIER override bundle ID (FreeDev / FreeRelease only)
+#   POCKETAGENT_GIT_SHA       7-char git SHA override (defaults to git rev-parse --short=7 HEAD, fallback "dev")
+#   POCKETAGENT_BUILD_TIME    UTC timestamp override (defaults to "YYYY-MM-DD HH:mm UTC")
 #   DERIVED_DATA_DIR          build cache dir (defaults to ~/Library/Caches/PocketAgent/device-derived)
 #
 # Usage:
@@ -295,7 +297,12 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
 DERIVED_DIR="${DERIVED_DATA_DIR:-${HOME}/Library/Caches/PocketAgent/device-derived}"
+
+# shellcheck source=resolve-build-metadata.sh
+source "${SCRIPT_DIR}/resolve-build-metadata.sh"
+resolve_pocketagent_build_metadata "${REPO_ROOT}"
 
 case "$CONFIG" in
   FreeRelease) SCHEME="PocketAgentFreeRelease" ;;
@@ -332,6 +339,8 @@ BUILD_ARGS=(
   -derivedDataPath "${DERIVED_DIR}"
   -allowProvisioningUpdates
   "DEVELOPMENT_TEAM=${TEAM_ID}"
+  "POCKETAGENT_GIT_SHA=${POCKETAGENT_GIT_SHA}"
+  "POCKETAGENT_BUILD_TIME=${POCKETAGENT_BUILD_TIME}"
 )
 
 BUNDLE_ID="com.shifamily.pocketagent"
@@ -340,7 +349,7 @@ if [[ -n "$BUNDLE_ID_OVERRIDE" ]]; then
   BUILD_ARGS+=("PRODUCT_BUNDLE_IDENTIFIER=${BUNDLE_ID}")
 fi
 
-echo "==> Building ${SCHEME} (${CONFIG}, team=${TEAM_ID}, bundle=${BUNDLE_ID}, dest=${DESTINATION})"
+echo "==> Building ${SCHEME} (${CONFIG}, team=${TEAM_ID}, bundle=${BUNDLE_ID}, dest=${DESTINATION}, sha=${POCKETAGENT_GIT_SHA}, built=${POCKETAGENT_BUILD_TIME})"
 xcodebuild "${BUILD_ARGS[@]}" build
 
 APP_PATH="${DERIVED_DIR}/Build/Products/${CONFIG}-iphoneos/PocketAgent.app"

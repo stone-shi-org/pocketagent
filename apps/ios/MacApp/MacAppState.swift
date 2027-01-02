@@ -233,6 +233,9 @@ public final class MacAppState: ObservableObject {
     /// Persisted per-vault Native Notes tree expansion, last-opened note, and sidebar
     /// visibility store (strictly app-private `UserDefaults`, PA-455).
     public let notesTreePreferences: NativeNotesTreePreferences = .shared
+    /// Persisted per-device last-used Hub host ID keyed by server profile ID
+    /// (strictly app-private `UserDefaults`, PA-465).
+    public let lastUsedHostStore: UserDefaultsLastUsedHostStore = .shared
 
     @Published public private(set) var summarySnapshot: WidgetSummarySnapshot?
     @Published public private(set) var hubHosts: [MacMenuBarHostRow] = []
@@ -246,6 +249,11 @@ public final class MacAppState: ObservableObject {
     /// Non-secret preference: when true, macOS Option (⌥) sends ESC-prefixed Meta
     /// sequences in the native CoreText PTY terminal instead of composed accents (PA-420).
     @Published public private(set) var terminalOptionAsMeta: Bool
+    /// Tracks whether the macOS application is currently foreground active (PA-462).
+    @Published public private(set) var isAppActive: Bool
+    /// Monotonic counter incremented when `refreshAll()` completes online while unlocked,
+    /// allowing active native sidebar stores to stay aligned with menu-bar polling (PA-462).
+    @Published public private(set) var fleetSyncTick: UInt64 = 0
     /// Tracks current Touch ID / password App Lock state (`true` = locked, fail-closed).
     @Published public private(set) var isLocked: Bool
     /// Monotonic counter incremented on every App Lock, logout, server switch,
@@ -404,6 +412,7 @@ public final class MacAppState: ObservableObject {
         let termPrefs = MacTerminalPreferencesStore()
         self.terminalPreferencesStore = termPrefs
         self.terminalOptionAsMeta = termPrefs.loadOptionAsMeta()
+        self.isAppActive = NSApp?.isActive ?? true
         self.isLocked = lockManager.isLocked
         self.commandPaletteState = CommandPaletteIndexState(isLocked: lockManager.isLocked)
         self.transport = httpTransport
@@ -546,6 +555,7 @@ public final class MacAppState: ObservableObject {
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 guard let self else { return }
+                self.isAppActive = true
                 self.consumePendingWidgetLaunchIfAny()
                 self.refreshCaptureCounts()
                 if !self.isLocked {
@@ -562,6 +572,12 @@ public final class MacAppState: ObservableObject {
                         }
                     }
                 }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+            .sink { [weak self] _ in
+                self?.isAppActive = false
             }
             .store(in: &cancellables)
 
@@ -689,6 +705,7 @@ public final class MacAppState: ObservableObject {
             redactAllWindowTitles()
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .locked)
             onDidLockDismissPanels?()
         } else {
@@ -859,6 +876,7 @@ public final class MacAppState: ObservableObject {
                 return
             }
             hubHosts = fetchedHosts
+            fleetSyncTick &+= 1
             floatingMonitor.applySummary(
                 snapshot: outcome.snapshot,
                 livePendingApprovals: attentionInboxStore.approvals.count,
@@ -890,6 +908,7 @@ public final class MacAppState: ObservableObject {
             stagedMovedTabPayloads.removeAll()
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             spokenCues.setAuthenticated(false)
             spokenCueEventDetector.reset()
@@ -902,6 +921,7 @@ public final class MacAppState: ObservableObject {
             hubHosts = []
             attentionInboxStore.setAuthenticated(false)
             notesTreePreferences.wipeServer(serverID: profile.id)
+            lastUsedHostStore.clearHostID(forServerID: profile.id)
         }
         refreshCaptureCounts()
     }
@@ -1020,11 +1040,14 @@ public final class MacAppState: ObservableObject {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             if let profile {
                 notesTreePreferences.wipeServer(serverID: profile.id)
+                lastUsedHostStore.clearHostID(forServerID: profile.id)
             } else {
                 notesTreePreferences.wipeAll()
+                lastUsedHostStore.clearAll()
             }
         }
         guard let profile else { return }
@@ -1111,6 +1134,7 @@ public final class MacAppState: ObservableObject {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             isAuthenticated = true
             spokenCues.handleServerSwitched()
@@ -1180,6 +1204,7 @@ public final class MacAppState: ObservableObject {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             let remaining = serverStore.profiles
             if plan.revokeMTLSIdentity {
@@ -1224,6 +1249,7 @@ public final class MacAppState: ObservableObject {
                 spokenCueEventDetector.reset()
                 offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
                 notesTreePreferences.wipeServer(serverID: id)
+                lastUsedHostStore.clearHostID(forServerID: id)
                 commandPaletteState.handleServerSwitched(fromServerID: id.uuidString)
                 attentionInboxStore.handleServerSwitched()
                 diagnosticsHealthTracker.remove(for: id)
@@ -1252,6 +1278,7 @@ public final class MacAppState: ObservableObject {
         } else {
             if previous.urlString != updated.urlString {
                 notesTreePreferences.wipeServer(serverID: id)
+                lastUsedHostStore.clearHostID(forServerID: id)
             }
             syncSharedServerSnapshot()
             reloadWidgets()
@@ -1275,6 +1302,7 @@ public final class MacAppState: ObservableObject {
         keyWindowToolbarMenuCapabilities = .empty
         MacChatImageCache.shared.wipeAll()
         MacSandboxedRichRenderer.shared.wipeAll()
+        NativePromptAutocompleteSharedCache.shared.clearAll()
         MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         let fallbackCookie = oldOrigin.flatMap { keychain.load(for: $0)?.cookieHeader }
         remotePushManager.unregister(from: profile, fallbackCookieHeader: fallbackCookie)
@@ -1309,6 +1337,7 @@ public final class MacAppState: ObservableObject {
         spokenCueEventDetector.reset()
         offlineNotesStore.handleServerDeleted(profile)
         notesTreePreferences.wipeServer(serverID: id)
+        lastUsedHostStore.clearHostID(forServerID: id)
         diagnosticsHealthTracker.remove(for: id)
         commandPaletteState.handleServerDeleted(serverID: id.uuidString)
         attentionInboxStore.handleServerDeleted()
@@ -1330,6 +1359,7 @@ public final class MacAppState: ObservableObject {
         }
         if remaining.isEmpty {
             notesTreePreferences.wipeAll()
+            lastUsedHostStore.clearAll()
         }
         if widgetSnapshotStore.load()?.profileID == id || remaining.isEmpty {
             widgetSnapshotStore.clear()
@@ -1982,6 +2012,7 @@ public final class MacAppState: ObservableObject {
             handoffManager.invalidate()
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
         }
         recomputeKeyWindowCapabilities()
@@ -2402,8 +2433,10 @@ extension MacAppState: ServerProfileCleanupHandling {
         spokenCueEventDetector.reset()
         offlineNotesStore.handleServerDeleted(profile)
         notesTreePreferences.wipeServer(serverID: profile.id)
+        lastUsedHostStore.clearHostID(forServerID: profile.id)
         if remainingProfiles.isEmpty {
             notesTreePreferences.wipeAll()
+            lastUsedHostStore.clearAll()
         }
         diagnosticsHealthTracker.remove(for: profile.id)
         commandPaletteState.handleServerDeleted(serverID: profile.id.uuidString)
@@ -2424,6 +2457,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerDeleted(remainingEmpty: remainingProfiles.isEmpty)
             hubHosts = []
@@ -2495,6 +2529,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             spokenCueEventDetector.reset()
             offlineNotesStore.handleServerOriginChanged(previous: previous, updated: updated)
             notesTreePreferences.wipeServer(serverID: previous.id)
+            lastUsedHostStore.clearHostID(forServerID: previous.id)
             commandPaletteState.handleServerSwitched(fromServerID: previous.id.uuidString)
             attentionInboxStore.handleServerSwitched()
             diagnosticsHealthTracker.remove(for: previous.id)
@@ -2516,6 +2551,7 @@ extension MacAppState: ServerProfileCleanupHandling {
             keyWindowToolbarMenuCapabilities = .empty
             MacChatImageCache.shared.wipeAll()
             MacSandboxedRichRenderer.shared.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             MacQuickLookPresenter.shared.cancelAndDismissAll(reason: .dismissed)
             fastPathRouter.handleServerSwitched()
             hubHosts = []

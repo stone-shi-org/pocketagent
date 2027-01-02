@@ -117,6 +117,7 @@ class Phase5DDiagnosticsAndDeskMonitorInstrumentedTest {
         composeRule.onNodeWithTag("diagnostics.screen").assertIsDisplayed()
         composeRule.onNodeWithTag("diagnostics.serverOrigin").assertTextContains("https://hub.example.com:8788")
         composeRule.onNodeWithTag("diagnostics.serverMode").assertTextContains("PocketAgent Hub")
+        composeRule.onNodeWithTag("diagnostics.appVersion").assertTextContains(BuildConfig.DISPLAY_VERSION, substring = true)
         composeRule.onNodeWithTag("diagnostics.networkState").assertIsDisplayed()
         composeRule.onNodeWithTag("diagnostics.reconnectCount").assertIsDisplayed()
 
@@ -143,6 +144,7 @@ class Phase5DDiagnosticsAndDeskMonitorInstrumentedTest {
         assertNotNull("Expected clipboard to contain redacted diagnostics report", copied)
         assertTrue(copied!!.contains("PocketAgent Diagnostics (Redacted)"))
         assertTrue(copied.contains("Server Origin: https://hub.example.com:8788"))
+        assertTrue(copied.contains("App Version: ${BuildConfig.DISPLAY_VERSION}"))
         assertTrue(copied.contains("Android Version: API ${Build.VERSION.SDK_INT}"))
         assertTrue(copied.contains("Chromium WebView:"))
         assertFalse(DiagnosticsSanitizer.containsSensitivePattern(copied))

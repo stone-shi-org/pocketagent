@@ -291,23 +291,24 @@ public struct RootShellView: View {
             )
         )
         let storeRef = store
-        _nativeHomeStore = StateObject(
-            wrappedValue: NativeHomeStore(
-                service: NativeFleetClient(
-                    cookieProvider: ZeroLoadSessionCookieProvider(),
-                    onDetectedServerKind: { [weak storeRef] profileID, kind in
-                        Task { @MainActor in
-                            guard let storeRef else { return }
-                            storeRef.updateProbeMetadata(id: profileID, kind: kind)
-                            SharedContainerCoordinator.shared.syncServers(
-                                profiles: storeRef.profiles,
-                                activeProfileID: storeRef.activeProfileID
-                            )
-                        }
+        let home = NativeHomeStore(
+            service: NativeFleetClient(
+                cookieProvider: ZeroLoadSessionCookieProvider(),
+                onDetectedServerKind: { [weak storeRef] profileID, kind in
+                    Task { @MainActor in
+                        guard let storeRef else { return }
+                        storeRef.updateProbeMetadata(id: profileID, kind: kind)
+                        SharedContainerCoordinator.shared.syncServers(
+                            profiles: storeRef.profiles,
+                            activeProfileID: storeRef.activeProfileID
+                        )
                     }
-                )
-            )
+                }
+            ),
+            lastUsedHostStore: UserDefaultsLastUsedHostStore.shared
         )
+        home.setLocked(appLock.isLocked)
+        _nativeHomeStore = StateObject(wrappedValue: home)
         let initialResolved = ActiveServerContextTransition.resolveEffectiveContext(
             pinnedProfileID: launchRequest?.profileID,
             globalActiveProfileID: store.activeProfileID,
@@ -867,7 +868,7 @@ public struct RootShellView: View {
                                     },
                                     onAuthenticatedChanged: { authenticated in
                                         attentionInboxStore.setAuthenticated(authenticated)
-                                        nativeHomeStore.setAuthenticated(authenticated)
+                                        nativeHomeStore.setAuthenticated(authenticated, serverID: activeProfile.id)
                                         sessionTabStore.setAuthenticated(authenticated)
                                         studyDeckStore.setAuthenticated(authenticated)
                                         fileBrowserStore.setAuthenticated(authenticated)
@@ -2672,6 +2673,7 @@ public struct RootShellView: View {
                 flushCookiesToken &+= 1
                 deferredUnlock.clear()
                 toastPresenter.dismiss()
+                nativeHomeStore.stopPolling()
                 sessionTabStore.handleSceneDidEnterBackground()
                 appLock.lockIfEnabled()
                 if appLock.isLocked {
@@ -2689,6 +2691,7 @@ public struct RootShellView: View {
                 }
             case .inactive:
                 flushCookiesToken &+= 1
+                nativeHomeStore.stopPolling()
             case .active:
                 KeepAwakeManager.shared.setLocked(appLock.isLocked)
                 appLock.refreshAvailability()
@@ -2734,6 +2737,9 @@ public struct RootShellView: View {
         .onReceive(NotificationCenter.default.publisher(for: NetworkPathObserver.networkDidChangeNotification)) { notification in
             let payload = notification.userInfo?[NetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
             let isOnline = payload?.online ?? NetworkPathObserver.shared.isOnline
+            if !isOnline {
+                nativeHomeStore.stopPolling()
+            }
             guard !appLock.isLocked, fastPathRouter.shouldShowNativeSurface else {
                 // Record true OS reachability without treating App Lock or WebView
                 // handoff as offline, and strictly perform zero network activity.
@@ -2795,8 +2801,12 @@ public struct RootShellView: View {
             if profile.kind == .unknown {
                 await reconcileUnknownServerKindIfNeeded()
             }
+            guard !appLock.isLocked,
+                  AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked) else {
+                return
+            }
             let currentProfile = store.profile(id: profile.id) ?? profile
-            await nativeHomeStore.refresh(for: currentProfile)
+            await nativeHomeStore.refresh(for: currentProfile, silent: true)
         }
     }
 
@@ -2833,6 +2843,7 @@ public struct RootShellView: View {
     private func wipeSharedChatCaches(reason: QuickLookCancelReason) {
         MacChatImageCache.shared.wipeAll()
         MacSandboxedRichRenderer.shared.wipeAll()
+        NativePromptAutocompleteSharedCache.shared.clearAll()
         ChatPlatformQuickLook.cancelAndDismissAll(reason: reason)
         ChatPlatformFilePanels.wipeAllTemporaryFiles()
         NativePdfInkPresenter.removeAllStagedFiles()
@@ -3328,10 +3339,11 @@ public struct RootShellView: View {
     ) {
         if remainingEmpty {
             NativeNotesTreePreferences.shared.wipeAll()
+            UserDefaultsLastUsedHostStore.shared.clearAll()
             dismissAllNativeSheets(clearInboxStore: true)
             attentionInboxStore.handleServerDeleted()
             fastPathRouter.handleServerDeleted(remainingEmpty: true)
-            nativeHomeStore.handleServerDeleted()
+            nativeHomeStore.handleServerDeleted(serverID: previousProfileID)
             sessionTabStore.handleServerDeleted()
             studyDeckStore.handleServerDeleted()
             fileBrowserStore.handleServerDeleted()
@@ -3389,6 +3401,7 @@ public struct RootShellView: View {
             if previousProfileID == activeProfile?.id,
                previousServerURL != activeProfile?.urlString {
                 NativeNotesTreePreferences.shared.wipeServer(serverID: previousProfileID)
+                UserDefaultsLastUsedHostStore.shared.clearHostID(forServerID: previousProfileID)
             }
             SpotlightIndexManager.shared.handleServerSwitched(from: previousProfileID)
             commandPaletteStore.handleServerSwitched(from: previousProfileID)

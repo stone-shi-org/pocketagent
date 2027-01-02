@@ -1,0 +1,177 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- xtool/x86sim Info.plist (mirrors Resources/Info.plist with literal defaults
+	     because xtool's placeholder check rejects Xcode $(...) build variables). -->
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>PocketAgent</string>
+	<key>CFBundleExecutable</key>
+	<string>PocketAgent</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.shifamily.pocketagent</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>PocketAgent</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>PocketAgentGitSha</key>
+	<string>dev</string>
+	<key>PocketAgentBuildTime</key>
+	<string></string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<true/>
+		<key>UISceneConfigurations</key>
+		<dict/>
+	</dict>
+	<key>UILaunchScreen</key>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBackground</string>
+	</dict>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_pocketagent._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>PocketAgent searches your local network to discover nearby PocketAgent servers and Hubs during setup.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>PocketAgent uses the microphone for voice memos, voice input, live-listen, and note dictation on your configured server.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>PocketAgent uses on-device speech recognition for offline dictation in Quick Capture and voice search in the Command Palette.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>PocketAgent uses the camera to scan desktop QR pairing codes, extract live text, take photos, and scan documents or whiteboards to attach to notes or agent chats on your configured server.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>PocketAgent uses Face ID to unlock access to your saved servers and sessions.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>PocketAgent saves downloaded images to your photo library when you choose Save Image.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>NSUserActivityTypes</key>
+	<array>
+		<string>com.shifamily.pocketagent.view-route</string>
+	</array>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.shifamily.pocketagent.native-capture</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Quick Capture</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>Note or voice memo</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>square.and.pencil</string>
+			<key>UIApplicationShortcutItemUserInfo</key>
+			<dict>
+				<key>url</key>
+				<string>pocketagent://native-capture</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.shifamily.pocketagent.voice-mode</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Voice Mode</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>Full-screen hands-free voice</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>waveform.circle.fill</string>
+			<key>UIApplicationShortcutItemUserInfo</key>
+			<dict>
+				<key>url</key>
+				<string>pocketagent://voice-mode</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.shifamily.pocketagent.inbox</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Attention Inbox</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>Approvals, CI &amp; daily digest</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>tray.full.fill</string>
+			<key>UIApplicationShortcutItemUserInfo</key>
+			<dict>
+				<key>url</key>
+				<string>pocketagent://inbox</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemType</key>
+			<string>com.shifamily.pocketagent.scan-document</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Scan Document</string>
+			<key>UIApplicationShortcutItemSubtitle</key>
+			<string>Scan PDF or whiteboard</string>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>doc.viewfinder.fill</string>
+			<key>UIApplicationShortcutItemUserInfo</key>
+			<dict>
+				<key>url</key>
+				<string>pocketagent://scan-document</string>
+			</dict>
+		</dict>
+	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLName</key>
+			<string>com.shifamily.pocketagent</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>pocketagent</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.shifamily.pocketagent.internal.session-tab-reorder</string>
+			<key>UTTypeDescription</key>
+			<string>PocketAgent Session Tab Reorder</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.item</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

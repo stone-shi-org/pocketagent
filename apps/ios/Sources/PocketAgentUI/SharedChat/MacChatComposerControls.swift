@@ -961,3 +961,326 @@ struct MacTurnSuggestionsRow: View {
         .accessibilityIdentifier("macNativeChat.turnSuggestions")
     }
 }
+
+// MARK: - Inline Autocomplete Touch Accept Pill & Recent Prompts Picker (PA-460)
+
+/// Unobtrusive inline completion bar rendered on touch devices (iOS / iPadOS) so users
+/// without a hardware keyboard can accept the full ghost completion (one tap or right swipe),
+/// accept the next word chunk, or dismiss it without losing text-field focus.
+struct MacComposerInlineCompletionBar: View {
+    let completion: NativeInlineCompletion
+    let currentTextIsEmpty: Bool
+    let onAcceptFull: () -> Void
+    let onAcceptWord: () -> Void
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var isIncreaseContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var hasMultipleWords: Bool {
+        let nextWord = NativeInlineCompletionResolver.extractNextWord(from: completion.remainder)
+        return !nextWord.isEmpty && nextWord != completion.remainder
+    }
+
+    private var acceptButtonTitle: String {
+        let preview = completion.displayRemainder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if currentTextIsEmpty && completion.source == .suggestion {
+            return preview.isEmpty ? "Use suggestion" : "Use: \(preview)"
+        }
+        return preview.isEmpty ? "Accept" : "Use \(preview)"
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button {
+                onAcceptFull()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text(acceptButtonTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 36 : 24)
+                .background(
+                    Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.10),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        Color.accentColor.opacity(isIncreaseContrast ? 0.70 : 0.32),
+                        lineWidth: isIncreaseContrast ? 1.0 : 0.75
+                    )
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                    .onEnded { value in
+                        if value.translation.width > 30 && abs(value.translation.height) < 36 {
+                            onAcceptFull()
+                        }
+                    }
+            )
+            .accessibilityLabel("Accept completion: \(completion.displayRemainder)")
+            .accessibilityIdentifier("macNativeChat.inlineCompletion.acceptFull")
+
+            if hasMultipleWords {
+                Button {
+                    onAcceptWord()
+                } label: {
+                    Text("+ Word")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 36 : 24)
+                        .background(
+                            Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05),
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(
+                                ChatPlatformColors.separator.opacity(isIncreaseContrast ? 0.85 : 0.45),
+                                lineWidth: 0.75
+                            )
+                        )
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Accept next word")
+                .accessibilityIdentifier("macNativeChat.inlineCompletion.acceptWord")
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                onDismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(
+                        minWidth: ChatPlatformCapabilities.isTouchPlatform ? 36 : 22,
+                        minHeight: ChatPlatformCapabilities.isTouchPlatform ? 36 : 22
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss completion")
+            .accessibilityIdentifier("macNativeChat.inlineCompletion.dismiss")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("macNativeChat.inlineCompletionBar")
+    }
+}
+
+/// Compact recent-prompts history trigger in the composer controls bar (PA-460).
+/// Opens a searchable popover (macOS / regular iPad) or adaptive sheet (compact iPhone / iPad)
+/// backed by cross-device `/api/prompt-history` with per-entry delete.
+struct MacComposerRecentPromptsButton: View {
+    let entries: [NativePromptHistoryEntry]
+    let isDisabled: Bool
+    @Binding var isPresented: Bool
+    let onSelectEntry: (NativePromptHistoryEntry) -> Void
+    let onDeleteEntry: (NativePromptHistoryEntry) -> Void
+
+    @Environment(\.chatIsCompactWidth) private var isCompactWidth
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            guard !isDisabled, !entries.isEmpty else { return }
+            isPresented.toggle()
+        } label: {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.body)
+                .foregroundStyle(
+                    isDisabled
+                        ? ChatPlatformColors.tertiaryLabel
+                        : (isHovered ? Color.primary : Color.secondary)
+                )
+                .frame(
+                    width: ChatPlatformCapabilities.minControlSize,
+                    height: ChatPlatformCapabilities.minControlSize
+                )
+                .background(
+                    isHovered ? Color.primary.opacity(0.07) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled || entries.isEmpty)
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .chatPlatformPopoverOrCompactSheet(
+            isPresented: $isPresented,
+            isCompactWidth: isCompactWidth,
+            arrowEdge: .top
+        ) {
+            MacRecentPromptsPopover(
+                entries: entries,
+                isCompactSheet: isCompactWidth,
+                onDismiss: { isPresented = false },
+                onSelectEntry: { entry in
+                    isPresented = false
+                    onSelectEntry(entry)
+                },
+                onDeleteEntry: onDeleteEntry
+            )
+        }
+        .onChange(of: isDisabled) { _, disabled in
+            if disabled { isPresented = false }
+        }
+        .help("Recent prompts")
+        .accessibilityLabel("Recent prompts")
+        .accessibilityIdentifier("macNativeChat.recentPromptsButton")
+    }
+}
+
+private struct MacRecentPromptsPopover: View {
+    let entries: [NativePromptHistoryEntry]
+    let isCompactSheet: Bool
+    let onDismiss: () -> Void
+    let onSelectEntry: (NativePromptHistoryEntry) -> Void
+    let onDeleteEntry: (NativePromptHistoryEntry) -> Void
+
+    @State private var query: String = ""
+
+    private var filteredEntries: [NativePromptHistoryEntry] {
+        NativeFrecencyScorer.filterRecentPrompts(entries, query: query)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("Recent prompts")
+                    .font(isCompactSheet ? .headline : .callout.weight(.semibold))
+                Spacer(minLength: 8)
+                if isCompactSheet {
+                    Button("Done", action: onDismiss)
+                        .font(.body.weight(.semibold))
+                        .chatPlatformTouchTarget()
+                        .accessibilityIdentifier("macNativeChat.recentPrompts.doneButton")
+                }
+            }
+            .padding(.horizontal, isCompactSheet ? 16 : 12)
+            .padding(.top, isCompactSheet ? 14 : 10)
+            .padding(.bottom, 8)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Filter recent prompts…", text: $query)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .accessibilityIdentifier("macNativeChat.recentPrompts.searchField")
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear filter")
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                Color.primary.opacity(0.05),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .padding(.horizontal, isCompactSheet ? 16 : 12)
+            .padding(.bottom, 8)
+
+            Divider()
+
+            if filteredEntries.isEmpty {
+                Text(entries.isEmpty ? "No recent prompts yet" : "No matching prompts")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(20)
+            } else {
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(filteredEntries) { entry in
+                            HStack(alignment: .center, spacing: 6) {
+                                Button {
+                                    onSelectEntry(entry)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(entry.text)
+                                            .font(.callout)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        if entry.useCount > 1 {
+                                            Text("Used \(entry.useCount)×")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 6)
+                                    .padding(.leading, 8)
+                                    .chatPlatformTouchTarget()
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    onDeleteEntry(entry)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .frame(
+                                            minWidth: ChatPlatformCapabilities.isTouchPlatform ? 44 : 26,
+                                            minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : 26
+                                        )
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove from history")
+                                .accessibilityLabel("Remove prompt from history")
+                                .accessibilityIdentifier("macNativeChat.recentPrompts.delete.\(entry.id)")
+                            }
+                            .background(
+                                Color.primary.opacity(0.03),
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                        }
+                    }
+                    .padding(isCompactSheet ? 12 : 8)
+                }
+                .frame(maxHeight: isCompactSheet ? .infinity : 280)
+            }
+        }
+        .frame(
+            minWidth: isCompactSheet ? nil : 320,
+            maxWidth: isCompactSheet ? .infinity : 360,
+            maxHeight: isCompactSheet ? .infinity : 360,
+            alignment: .topLeading
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("macNativeChat.recentPromptsPopover")
+    }
+}

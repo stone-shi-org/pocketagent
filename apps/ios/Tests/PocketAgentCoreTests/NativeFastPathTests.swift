@@ -1931,6 +1931,512 @@ final class NativeFastPathTests: XCTestCase {
         )
         XCTAssertEqual(allowOkOutcome, .resolved(approvalID: "perm-ok", decision: .allow))
     }
+
+    // MARK: - PA-462: Silent Auto-Refresh, In-Flight Coalescing & Foreground Polling
+
+    @MainActor
+    func testNativeHomeStoreSilentRefreshAvoidsLoadingSpinnerAndPreservesDataOnTransientError() async throws {
+        let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
+        let service = ControlledMockFleetService()
+
+        let initialSession = FleetSessionItem(
+            sessionID: "s-1",
+            title: "Initial Session",
+            agent: "claude",
+            agentDisplayName: "Claude",
+            cwd: "/repo",
+            workspaceLabel: "repo",
+            transport: .structured,
+            status: "running",
+            isLive: true,
+            isBusy: false
+        )
+        let updatedSession = FleetSessionItem(
+            sessionID: "s-2",
+            title: "Started On Web",
+            agent: "claude",
+            agentDisplayName: "Claude",
+            cwd: "/repo",
+            workspaceLabel: "repo",
+            transport: .structured,
+            status: "running",
+            isLive: true,
+            isBusy: true
+        )
+
+        service.enqueueResult(.success(NativeFleetSnapshot(sessions: [initialSession])))
+        let store = NativeHomeStore(service: service)
+        await store.refresh(for: profile)
+        XCTAssertTrue(store.hasLoadedOnce)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["s-1"])
+
+        // Silent refresh while gated mid-flight must NEVER toggle isLoading = true.
+        let silentGate = AsyncSignalGate()
+        service.enqueueGatedResult(
+            gate: silentGate,
+            result: .success(NativeFleetSnapshot(sessions: [initialSession, updatedSession]))
+        )
+        let silentTask = Task { @MainActor in
+            await store.refresh(for: profile, silent: true)
+        }
+        await silentGate.waitUntilEntered()
+        XCTAssertFalse(store.isLoading, "Silent refresh must not toggle isLoading")
+        silentGate.release()
+        await silentTask.value
+
+        XCTAssertFalse(store.isLoading)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["s-1", "s-2"])
+
+        // Transient error on silent refresh preserves existing data and does not set errorMessage.
+        service.enqueueResult(.failure(NativeFleetError.networkError("transient timeout")))
+        await store.refresh(for: profile, silent: true)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["s-1", "s-2"])
+
+        // HTTP 401 on silent refresh still enforces immediate wipe + onUnauthorized handoff.
+        var didTriggerUnauthorized = false
+        store.onUnauthorized = { didTriggerUnauthorized = true }
+        service.enqueueResult(.failure(NativeFleetError.unauthorized))
+        await store.refresh(for: profile, silent: true)
+        XCTAssertTrue(didTriggerUnauthorized)
+        XCTAssertTrue(store.requiresWebLogin)
+        XCTAssertTrue(store.sessions.isEmpty)
+    }
+
+    @MainActor
+    func testNativeHomeStoreCoalescesInFlightRefreshesAndSupersedesOnManualOrHostSwitch() async throws {
+        let hubProfile = try Self.makeProfile(url: "https://hub.example.com", kind: .hub)
+        let service = ControlledMockFleetService()
+        let store = NativeHomeStore(service: service)
+
+        let hostA = FleetHostItem(id: "host-a", label: "Host A", enabled: true, isDefault: true, online: true)
+        let hostB = FleetHostItem(id: "host-b", label: "Host B", enabled: true, isDefault: false, online: true)
+        let sessionA = FleetSessionItem(
+            sessionID: "sa-1", title: "Host A Chat", agent: "claude", agentDisplayName: "Claude",
+            cwd: "/a", workspaceLabel: "a", transport: .structured, status: "running", isLive: true, isBusy: false
+        )
+        let sessionB = FleetSessionItem(
+            sessionID: "sb-1", title: "Host B Chat", agent: "claude", agentDisplayName: "Claude",
+            cwd: "/b", workspaceLabel: "b", transport: .structured, status: "running", isLive: true, isBusy: false
+        )
+
+        // 1. Overlapping silent + silent coalesces into a single fetch.
+        let gate1 = AsyncSignalGate()
+        service.enqueueGatedResult(
+            gate: gate1,
+            result: .success(NativeFleetSnapshot(hosts: [hostA, hostB], selectedHostID: "host-a", sessions: [sessionA]))
+        )
+        let s1 = Task { @MainActor in await store.refresh(for: hubProfile, silent: true) }
+        await gate1.waitUntilEntered()
+        let s2 = Task { @MainActor in await store.refresh(for: hubProfile, silent: true) }
+        await Task.yield()
+        XCTAssertEqual(service.fetchCount, 1)
+        gate1.release()
+        await s1.value
+        await s2.value
+        XCTAssertEqual(service.fetchCount, 1)
+        XCTAssertEqual(store.selectedHostID, "host-a")
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["sa-1"])
+
+        // 2. In-flight manual refresh + overlapping silent tick coalesces (no extra fetch, manual preserved).
+        let gate2 = AsyncSignalGate()
+        service.enqueueGatedResult(
+            gate: gate2,
+            result: .success(NativeFleetSnapshot(hosts: [hostA, hostB], selectedHostID: "host-a", sessions: [sessionA]))
+        )
+        let manualTask = Task { @MainActor in await store.refresh(for: hubProfile, silent: false) }
+        await gate2.waitUntilEntered()
+        XCTAssertTrue(store.isLoading)
+        let overlappingSilent = Task { @MainActor in await store.refresh(for: hubProfile, silent: true) }
+        await Task.yield()
+        XCTAssertEqual(service.fetchCount, 2)
+        gate2.release()
+        await manualTask.value
+        await overlappingSilent.value
+        XCTAssertEqual(service.fetchCount, 2)
+        XCTAssertFalse(store.isLoading)
+
+        // 3. In-flight silent refresh on host-a superseded by selectHost("host-b"); late host-a response discarded.
+        let slowHostAGate = AsyncSignalGate()
+        service.enqueueGatedResult(
+            gate: slowHostAGate,
+            result: .success(NativeFleetSnapshot(hosts: [hostA, hostB], selectedHostID: "host-a", sessions: [sessionA]))
+        )
+        service.enqueueResult(
+            .success(NativeFleetSnapshot(hosts: [hostA, hostB], selectedHostID: "host-b", sessions: [sessionB]))
+        )
+        let staleSilent = Task { @MainActor in await store.refresh(for: hubProfile, silent: true) }
+        await slowHostAGate.waitUntilEntered()
+
+        await store.selectHost("host-b", profile: hubProfile)
+        XCTAssertEqual(store.selectedHostID, "host-b")
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["sb-1"])
+
+        // Release stale host-a response after host-b already settled; must NOT clobber host-b.
+        slowHostAGate.release()
+        await staleSilent.value
+        XCTAssertEqual(store.selectedHostID, "host-b")
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["sb-1"])
+        XCTAssertEqual(service.requestedHostIDs.last ?? nil, "host-b")
+
+        // 4. In-flight silent refresh superseded immediately by manual refresh (silent: false).
+        let slowSilentGate = AsyncSignalGate()
+        let freshSession = FleetSessionItem(
+            sessionID: "sb-fresh", title: "Fresh Manual", agent: "claude", agentDisplayName: "Claude",
+            cwd: "/b", workspaceLabel: "b", transport: .structured, status: "running", isLive: true, isBusy: true
+        )
+        service.enqueueGatedResult(
+            gate: slowSilentGate,
+            result: .success(NativeFleetSnapshot(hosts: [hostA, hostB], selectedHostID: "host-b", sessions: [sessionB]))
+        )
+        service.enqueueResult(
+            .success(NativeFleetSnapshot(hosts: [hostA, hostB], selectedHostID: "host-b", sessions: [freshSession]))
+        )
+        let slowSilentTask = Task { @MainActor in await store.refresh(for: hubProfile, silent: true) }
+        await slowSilentGate.waitUntilEntered()
+        XCTAssertFalse(store.isLoading)
+
+        await store.refresh(for: hubProfile, silent: false)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["sb-fresh"])
+
+        slowSilentGate.release()
+        await slowSilentTask.value
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["sb-fresh"])
+    }
+
+    @MainActor
+    func testNativeHomeStoreRefreshIfStaleCooldownAndAppLockSuppression() async throws {
+        let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
+        let clockBox = LockedDateBox(Date(timeIntervalSince1970: 1_000))
+        let service = ControlledMockFleetService()
+        service.defaultSnapshot = NativeFleetSnapshot()
+        let store = NativeHomeStore(service: service, clock: { clockBox.get() })
+
+        await store.refresh(for: profile)
+        XCTAssertEqual(service.fetchCount, 1)
+
+        // Within foreground resume cooldown (1.0 s < 2.5 s) -> suppressed.
+        clockBox.advance(by: 1.0)
+        let tooSoon = await store.refreshIfStale(
+            for: profile,
+            minAge: NativeHomeAutoRefreshPolicy.foregroundResumeCooldownSeconds
+        )
+        XCTAssertFalse(tooSoon)
+        XCTAssertEqual(service.fetchCount, 1)
+
+        // Past foreground resume cooldown (3.0 s >= 2.5 s) -> executes silently.
+        clockBox.advance(by: 2.0)
+        let resumed = await store.refreshIfStale(
+            for: profile,
+            minAge: NativeHomeAutoRefreshPolicy.foregroundResumeCooldownSeconds
+        )
+        XCTAssertTrue(resumed)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertEqual(service.fetchCount, 2)
+
+        // Locked state suppresses refreshIfStale completely.
+        store.setLocked(true)
+        clockBox.advance(by: 60.0)
+        let whileLocked = await store.refreshIfStale(for: profile, minAge: 0)
+        XCTAssertFalse(whileLocked)
+        XCTAssertEqual(service.fetchCount, 2)
+    }
+
+    @MainActor
+    func testNativeHomeStorePollingTicksSilentlyPausesOfflineAndCancelsOnLockLogoutSwitchDelete() async throws {
+        let profile = try Self.makeProfile(url: "https://server.example.com", kind: .standalone)
+        let service = ControlledMockFleetService()
+        let newSession = FleetSessionItem(
+            sessionID: "web-s1", title: "From Web", agent: "claude", agentDisplayName: "Claude",
+            cwd: "/repo", workspaceLabel: "repo", transport: .structured, status: "running", isLive: true, isBusy: true
+        )
+        service.defaultSnapshot = NativeFleetSnapshot(sessions: [newSession])
+
+        var isOnline = true
+        var observedCycles: [Int] = []
+        let sleepGate = ControlledSleepGate()
+        let store = NativeHomeStore(
+            service: service,
+            sleep: { _ in try await sleepGate.sleepOnce() }
+        )
+
+        // 1. Refuses to start while locked.
+        store.setLocked(true)
+        store.startPolling(
+            interval: 10.0,
+            profileProvider: { profile },
+            isOnlineProvider: { isOnline }
+        )
+        XCTAssertFalse(store.isPollingActive)
+        store.setLocked(false)
+
+        // 2. Starts polling when unlocked, skips while offline, ticks silently when online.
+        store.startPolling(
+            interval: 10.0,
+            profileProvider: { profile },
+            isOnlineProvider: { isOnline },
+            onPollCycleCompleted: { cycle in
+                observedCycles.append(cycle)
+            }
+        )
+        XCTAssertTrue(store.isPollingActive)
+
+        // Tick 1 while offline -> skipped (zero fetches).
+        isOnline = false
+        await sleepGate.waitUntilSleeping(count: 1)
+        sleepGate.releaseNext()
+        await sleepGate.waitUntilSleeping(count: 2)
+        XCTAssertEqual(service.fetchCount, 0)
+        XCTAssertTrue(observedCycles.isEmpty)
+
+        // Tick 2 while online -> silent refresh populates session and notifies cycle 1.
+        isOnline = true
+        sleepGate.releaseNext()
+        await sleepGate.waitUntilSleeping(count: 3)
+        XCTAssertEqual(service.fetchCount, 1)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertEqual(store.sessions.map(\.sessionID), ["web-s1"])
+        XCTAssertEqual(observedCycles, [1])
+
+        // 3. App Lock immediately cancels active poll task and wipes data.
+        store.setLocked(true)
+        XCTAssertFalse(store.isPollingActive)
+        XCTAssertTrue(store.sessions.isEmpty)
+        sleepGate.releaseAll()
+        await Task.yield()
+        XCTAssertEqual(service.fetchCount, 1)
+
+        // 4. Logout cancels polling immediately.
+        store.setLocked(false)
+        store.startPolling(interval: 10.0, profileProvider: { profile })
+        XCTAssertTrue(store.isPollingActive)
+        store.setAuthenticated(false)
+        XCTAssertFalse(store.isPollingActive)
+        XCTAssertTrue(store.requiresWebLogin)
+
+        // 5. Server switch and server delete cancel polling immediately.
+        store.setAuthenticated(true)
+        store.startPolling(interval: 10.0, profileProvider: { profile })
+        XCTAssertTrue(store.isPollingActive)
+        store.handleServerSwitched()
+        XCTAssertFalse(store.isPollingActive)
+
+        store.startPolling(interval: 10.0, profileProvider: { profile })
+        XCTAssertTrue(store.isPollingActive)
+        store.handleServerDeleted()
+        XCTAssertFalse(store.isPollingActive)
+    }
+}
+
+// MARK: - PA-462 Auto-Refresh Test Doubles
+
+private final class LockedDateBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ date: Date) {
+        self.current = date
+    }
+
+    func get() -> Date {
+        lock.withLock { current }
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.withLock { current = current.addingTimeInterval(seconds) }
+    }
+}
+
+private final class AsyncSignalGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+    private var released = false
+    private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        let shouldWait: Bool = lock.withLock {
+            entered = true
+            let waiters = enterWaiters
+            enterWaiters.removeAll()
+            for w in waiters { w.resume() }
+            return !released
+        }
+        if !shouldWait { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let alreadyReleased = lock.withLock { () -> Bool in
+                if released { return true }
+                releaseWaiters.append(cont)
+                return false
+            }
+            if alreadyReleased {
+                cont.resume()
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        let already = lock.withLock { entered }
+        if already { return }
+        await withCheckedContinuation { cont in
+            let resumeNow = lock.withLock { () -> Bool in
+                if entered { return true }
+                enterWaiters.append(cont)
+                return false
+            }
+            if resumeNow { cont.resume() }
+        }
+    }
+
+    func release() {
+        let waiters = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            released = true
+            let list = releaseWaiters
+            releaseWaiters.removeAll()
+            return list
+        }
+        for w in waiters { w.resume() }
+    }
+}
+
+private final class ControlledSleepGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sleepCount = 0
+    private var countWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var sleeperWaiters: [(UUID, CheckedContinuation<Void, Error>)] = []
+
+    func sleepOnce() async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+                    sleepCount += 1
+                    sleeperWaiters.append((id, cont))
+                    var matched: [CheckedContinuation<Void, Never>] = []
+                    countWaiters.removeAll { target, waiter in
+                        if sleepCount >= target {
+                            matched.append(waiter)
+                            return true
+                        }
+                        return false
+                    }
+                    return matched
+                }
+                for w in toResume { w.resume() }
+            }
+        } onCancel: {
+            let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+                if let idx = sleeperWaiters.firstIndex(where: { $0.0 == id }) {
+                    return sleeperWaiters.remove(at: idx).1
+                }
+                return nil
+            }
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    func waitUntilSleeping(count: Int) async {
+        let already = lock.withLock { sleepCount >= count }
+        if already { return }
+        await withCheckedContinuation { cont in
+            let resumeNow = lock.withLock { () -> Bool in
+                if sleepCount >= count { return true }
+                countWaiters.append((count, cont))
+                return false
+            }
+            if resumeNow { cont.resume() }
+        }
+    }
+
+    func releaseNext() {
+        let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+            sleeperWaiters.isEmpty ? nil : sleeperWaiters.removeFirst().1
+        }
+        cont?.resume()
+    }
+
+    func releaseAll() {
+        let list = lock.withLock { () -> [(UUID, CheckedContinuation<Void, Error>)] in
+            let items = sleeperWaiters
+            sleeperWaiters.removeAll()
+            return items
+        }
+        for (_, cont) in list { cont.resume() }
+    }
+}
+
+private final class ControlledMockFleetService: NativeFleetService, @unchecked Sendable {
+    private enum ScriptedStep {
+        case immediate(Result<NativeFleetSnapshot, Error>)
+        case gated(AsyncSignalGate, Result<NativeFleetSnapshot, Error>)
+    }
+
+    private let lock = NSLock()
+    private var steps: [ScriptedStep] = []
+    private var _fetchCount = 0
+    private var _requestedHostIDs: [String?] = []
+    var defaultSnapshot = NativeFleetSnapshot()
+
+    var fetchCount: Int {
+        lock.withLock { _fetchCount }
+    }
+
+    var requestedHostIDs: [String?] {
+        lock.withLock { _requestedHostIDs }
+    }
+
+    func enqueueResult(_ result: Result<NativeFleetSnapshot, Error>) {
+        lock.withLock { steps.append(.immediate(result)) }
+    }
+
+    func enqueueGatedResult(gate: AsyncSignalGate, result: Result<NativeFleetSnapshot, Error>) {
+        lock.withLock { steps.append(.gated(gate, result)) }
+    }
+
+    func fetchHomeSnapshot(profile: ServerProfile, selectedHostID: String?) async throws -> NativeFleetSnapshot {
+        let step: ScriptedStep? = lock.withLock {
+            _fetchCount += 1
+            _requestedHostIDs.append(selectedHostID)
+            return steps.isEmpty ? nil : steps.removeFirst()
+        }
+        switch step {
+        case .immediate(let result):
+            return try result.get()
+        case .gated(let gate, let result):
+            await gate.enterAndWait()
+            return try result.get()
+        case nil:
+            return defaultSnapshot
+        }
+    }
+
+    func setPinned(
+        profile: ServerProfile,
+        hostID: String?,
+        kind: NativeFleetPinKind,
+        id: String,
+        pinned: Bool,
+        sessionID: String?,
+        conversationID: String?
+    ) async throws -> Bool { pinned }
+
+    func stopSession(profile: ServerProfile, hostID: String?, sessionID: String) async throws {}
+
+    func resolvePendingApproval(
+        profile: ServerProfile,
+        item: FleetPendingApprovalItem,
+        allow: Bool
+    ) async -> AttentionApprovalActionOutcome {
+        .resolved(approvalID: item.approvalID ?? "ap", decision: allow ? .allow : .deny)
+    }
 }
 
 // MARK: - Reconnect Test Doubles

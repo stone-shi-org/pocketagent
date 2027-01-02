@@ -1,0 +1,7 @@
+// Build-time git commit SHA and UTC build timestamp defaults (PA-464).
+// `scripts/generate.sh` writes live values into the gitignored local override
+// file below, and build scripts also pass `POCKETAGENT_GIT_SHA` /
+// `POCKETAGENT_BUILD_TIME` directly on `xcodebuild` command lines.
+POCKETAGENT_GIT_SHA = dev
+POCKETAGENT_BUILD_TIME =
+#include? "../build/BuildMetadata.local.xcconfig"

@@ -1,4 +1,7 @@
 import groovy.json.JsonSlurper
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
 plugins {
   alias(libs.plugins.android.application)
@@ -14,6 +17,40 @@ android {
     ?: (findProperty("pocketagent.versionCode") as? String)?.trim()?.toIntOrNull()
   val envVersionName = providers.environmentVariable("POCKETAGENT_VERSION_NAME").orNull?.trim()?.takeIf { it.isNotEmpty() }
     ?: (findProperty("pocketagent.versionName") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+  val resolvedVersionName = envVersionName ?: "0.1.0"
+
+  // PA-464: Compute 7-char git SHA (fallback "dev") and UTC build timestamp at Gradle
+  // configure/build time (configuration-cache-safe via providers.exec / env overrides).
+  val rawGitSha: String = providers.environmentVariable("POCKETAGENT_GIT_SHA").orNull?.trim()?.takeIf { it.isNotEmpty() }
+    ?: providers.gradleProperty("pocketagent.gitSha").orNull?.trim()?.takeIf { it.isNotEmpty() }
+    ?: providers.environmentVariable("bamboo_repository_revision_number").orNull?.trim()?.takeIf { it.isNotEmpty() }
+    ?: try {
+      val gitExec = providers.exec {
+        workingDir = rootProject.projectDir
+        commandLine("git", "rev-parse", "--short=7", "HEAD")
+        isIgnoreExitValue = true
+      }
+      if (gitExec.result.get().exitValue == 0) {
+        gitExec.standardOutput.asText.get().trim().ifEmpty { "dev" }
+      } else {
+        "dev"
+      }
+    } catch (_: Exception) {
+      "dev"
+    }
+  val resolvedGitSha: String = when {
+    Regex("^[0-9a-fA-F]{7,40}$").matches(rawGitSha) -> rawGitSha.take(7).lowercase()
+    rawGitSha.isNotEmpty() -> rawGitSha
+    else -> "dev"
+  }
+  val resolvedBuildTime: String = providers.environmentVariable("POCKETAGENT_BUILD_TIME").orNull?.trim()?.takeIf { it.isNotEmpty() }
+    ?: providers.gradleProperty("pocketagent.buildTime").orNull?.trim()?.takeIf { it.isNotEmpty() }
+    ?: DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'").withZone(ZoneOffset.UTC).format(Instant.now())
+  val resolvedDisplayVersion: String = if (resolvedBuildTime.isNotEmpty()) {
+    "$resolvedVersionName ($resolvedGitSha · $resolvedBuildTime)"
+  } else {
+    "$resolvedVersionName ($resolvedGitSha)"
+  }
 
   // PA-371: Optional build-time Firebase client config (NEVER committed).
   // Free/debug builds compile with empty strings and disable Firebase auto-init,
@@ -66,9 +103,12 @@ android {
     minSdk = 31
     targetSdk = 37
     versionCode = envVersionCode ?: 1
-    versionName = envVersionName ?: "0.1.0"
+    versionName = resolvedVersionName
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
+    buildConfigField("String", "GIT_SHA", escapeBuildConfig(resolvedGitSha))
+    buildConfigField("String", "BUILD_TIME", escapeBuildConfig(resolvedBuildTime))
+    buildConfigField("String", "DISPLAY_VERSION", escapeBuildConfig(resolvedDisplayVersion))
     buildConfigField("String", "FCM_APP_ID", escapeBuildConfig(fcmAppId))
     buildConfigField("String", "FCM_API_KEY", escapeBuildConfig(fcmApiKey))
     buildConfigField("String", "FCM_PROJECT_ID", escapeBuildConfig(fcmProjectId))

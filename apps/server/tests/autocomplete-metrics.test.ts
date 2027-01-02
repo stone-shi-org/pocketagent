@@ -2284,4 +2284,48 @@ describe('autocomplete metrics routes, store, retention, privacy, auth & server 
       ).statusCode,
     ).toBe(400);
   });
+
+  it('PA-460: accepts tablet device metrics alongside desktop and phone', async () => {
+    const t = await boot();
+    const now = Date.now();
+    const postRes = await t.app.inject({
+      method: 'POST',
+      url: '/api/autocomplete/metrics',
+      headers: { cookie: t.cookie },
+      payload: {
+        events: [
+          {
+            ts: now,
+            surface: 'prompt',
+            source: 'history',
+            device: 'tablet',
+            outcome: 'accepted_full',
+            suggestionChars: 14,
+            suggestionWords: 2,
+            typedPrefixChars: 4,
+            visibleMs: 420,
+            acceptAfterMs: 420,
+            acceptedChars: 14,
+            typedThroughChars: 0,
+          },
+        ],
+      },
+    });
+    expect(postRes.statusCode).toBe(200);
+    expect(postRes.json()).toEqual({ recorded: 1 });
+
+    const eventsRes = await t.app.inject({
+      method: 'GET',
+      url: '/api/autocomplete/events?surface=prompt',
+      headers: { cookie: t.cookie },
+    });
+    expect(eventsRes.statusCode).toBe(200);
+    const lines = eventsRes.body
+      .trim()
+      .split('\n')
+      .map((l) => AutocompleteEventLogEntry.parse(JSON.parse(l)));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.device).toBe('tablet');
+    expect(lines[0]?.outcome).toBe('accepted_full');
+  });
 });

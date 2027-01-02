@@ -22,6 +22,7 @@ import com.shifamily.pocketagent.core.FastPathRouter
 import com.shifamily.pocketagent.core.KeepAwakeState
 import com.shifamily.pocketagent.core.LastRouteStore
 import com.shifamily.pocketagent.core.NativeAnnotationsClient
+import com.shifamily.pocketagent.core.LastUsedHostStore
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
 import com.shifamily.pocketagent.core.NativeBrowserClient
 import com.shifamily.pocketagent.core.NativeBrowserStore
@@ -52,6 +53,7 @@ import com.shifamily.pocketagent.core.NativeNotesClient
 import com.shifamily.pocketagent.core.NativeNotesTreePreferences
 import com.shifamily.pocketagent.core.NativeOpsClient
 import com.shifamily.pocketagent.core.NativeOpsConsoleStore
+import com.shifamily.pocketagent.core.NativePromptAutocompleteSharedCache
 import com.shifamily.pocketagent.core.NativeSessionLauncherClient
 import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeSessionLauncherStore
@@ -81,6 +83,7 @@ import com.shifamily.pocketagent.diagnostics.DiagnosticsHealthTracker
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.fastpath.FastPathNetworkFactory
 import com.shifamily.pocketagent.fastpath.SharedPreferencesFastPathPreferenceStore
+import com.shifamily.pocketagent.fastpath.SharedPreferencesLastUsedHostStore
 import com.shifamily.pocketagent.fastpath.SharedPreferencesNativeNotesTreePreferenceStore
 import com.shifamily.pocketagent.fastpath.SharedPreferencesWorkspaceSplitPreferenceStore
 import com.shifamily.pocketagent.haptics.HapticsManager
@@ -219,6 +222,9 @@ class PocketAgentApplication : Application() {
         private set
 
     lateinit var fastPathRouter: FastPathRouter
+        private set
+
+    lateinit var lastUsedHostStore: LastUsedHostStore
         private set
 
     lateinit var nativeHomeStore: NativeHomeStore
@@ -548,6 +554,7 @@ class PocketAgentApplication : Application() {
         val fastPathCookieProvider: (com.shifamily.pocketagent.core.Origin) -> String? = { origin ->
             sessionCookieMirror.resolveCookieHeaderFor(origin, allowCookieManagerFallback = true)
         }
+        lastUsedHostStore = SharedPreferencesLastUsedHostStore(this)
         nativeHomeStore = NativeHomeStore(
             service = NativeFleetClient(
                 transport = fastPathTransport,
@@ -557,6 +564,7 @@ class PocketAgentApplication : Application() {
                 },
             ),
             initialLocked = appLockManager.isLocked,
+            lastUsedHostStore = lastUsedHostStore,
         ).also { store ->
             store.onUnauthorized = { fastPathRouter.handleUnauthorizedHandoff() }
         }
@@ -1033,7 +1041,8 @@ class PocketAgentApplication : Application() {
                 val currentProfileIds = snapshot.profiles.map { it.id }.toSet()
                 val currentActiveUrl = snapshot.profiles.firstOrNull { it.id == snapshot.activeProfileId }?.urlString
                 val switched = snapshot.activeProfileId != previousActiveId
-                val deleted = previousProfileIds.any { it !in currentProfileIds }
+                val deletedIds = previousProfileIds.filter { it !in currentProfileIds }
+                val deleted = deletedIds.isNotEmpty()
                 val activeUrlChanged = !switched &&
                     snapshot.activeProfileId != null &&
                     previousActiveUrl != null &&
@@ -1041,7 +1050,12 @@ class PocketAgentApplication : Application() {
                 if (switched || deleted || activeUrlChanged) {
                     ChatImageCache.wipeAll()
                     ChatSandboxedRichRenderer.wipeAll()
+                    NativePromptAutocompleteSharedCache.shared.clearAll()
                     appLockManager.clearExpectedExternalActivityLease()
+                    val activeProfileIdAfterChange = snapshot.activeProfileId
+                    if (activeUrlChanged && activeProfileIdAfterChange != null) {
+                        lastUsedHostStore.clearHostId(activeProfileIdAfterChange)
+                    }
                     if (switched || activeUrlChanged) {
                         entityCoordinator.onServerSwitched()
                         diffViewerStoreRegistry.handleServerSwitched()
@@ -1080,9 +1094,17 @@ class PocketAgentApplication : Application() {
                         onDeviceSummaryManager.clearAll()
                     }
                     if (deleted) {
+                        for (deletedId in deletedIds) {
+                            lastUsedHostStore.clearHostId(deletedId)
+                        }
+                        if (snapshot.profiles.isEmpty()) {
+                            lastUsedHostStore.clearAll()
+                        }
                         diffViewerStoreRegistry.handleServerDeleted()
                         fastPathRouter.handleServerDeleted(remainingEmpty = snapshot.profiles.isEmpty())
-                        nativeHomeStore.handleServerDeleted()
+                        nativeHomeStore.handleServerDeleted(
+                            serverId = deletedIds.firstOrNull { it == previousActiveId } ?: deletedIds.first(),
+                        )
                         nativeChatStore.handleServerDeleted()
                         nativeTerminalStore.handleServerDeleted()
                         nativeBrowserStore.handleServerDeleted()
@@ -1148,6 +1170,7 @@ class PocketAgentApplication : Application() {
         super.onTrimMemory(level)
         ChatImageCache.wipeAll()
         ChatSandboxedRichRenderer.wipeAll()
+        NativePromptAutocompleteSharedCache.shared.clearAll()
         tabletChatScrollMemory.clearAll()
     }
 
@@ -1236,10 +1259,14 @@ class PocketAgentApplication : Application() {
             attentionInboxStore.setAuthenticated(false)
             ChatImageCache.wipeAll()
             ChatSandboxedRichRenderer.wipeAll()
+            NativePromptAutocompleteSharedCache.shared.clearAll()
             tabletChatScrollMemory?.clearAll()
             diffViewerStoreRegistry.handleLogout()
             fastPathRouter.handleAuthenticatedChanged(false)
-            nativeHomeStore.setAuthenticated(false)
+            nativeHomeStore.setAuthenticated(false, serverId = loggedOutServerId)
+            if (loggedOutServerId.isNullOrBlank()) {
+                nativeHomeStore.clearAllPersistedHosts()
+            }
             nativeChatStore.setAuthenticated(false)
             nativeTerminalStore.setAuthenticated(false)
             nativeBrowserStore.setAuthenticated(false)
@@ -1319,6 +1346,7 @@ class PocketAgentApplication : Application() {
                 if (effectivelyLocked) {
                     ChatImageCache.wipeAll()
                     ChatSandboxedRichRenderer.wipeAll()
+                    NativePromptAutocompleteSharedCache.shared.clearAll()
                     tabletChatScrollMemory?.clearAll()
                     liveUpdateManager?.clearAll()
                     diffViewerStoreRegistry?.setLocked(true)

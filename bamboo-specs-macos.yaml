@@ -50,6 +50,8 @@ macOS Test and DMG:
             #!/usr/bin/env bash
             set -euo pipefail
             export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+            export POCKETAGENT_GIT_SHA="$(git rev-parse --short=7 HEAD 2>/dev/null || echo dev)"
+            export POCKETAGENT_BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
             cd apps/ios
             rm -rf build/macos
             caffeinate -di ./scripts/build-macos.sh --ad-hoc --test --dmg

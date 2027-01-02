@@ -86,7 +86,7 @@ private enum MacBridgeScriptLoader {
               let source = try? String(contentsOf: url, encoding: .utf8) else {
             return nil
         }
-        let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "0.1.0"
+        let version = AppMetadata.shortVersion
         let config = BridgeBootstrapConfig.makeMacOS(
             appVersion: version,
             allowedOrigin: allowedOrigin,
@@ -1806,7 +1806,8 @@ public struct MacShellWindowView: View {
                         macAppStateRef.syncSharedServerSnapshot()
                     }
                 }
-            )
+            ),
+            lastUsedHostStore: appState.lastUsedHostStore
         )
         home.setLocked(appState.isLocked)
         let netObserver = appState.networkObserver
@@ -3497,6 +3498,7 @@ public struct MacShellWindowView: View {
                 handleWindowNetworkDidChange()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                nativeHomeStore.stopPolling()
                 tabStore.handleSceneDidEnterBackground()
                 if appState.isLocked {
                     browserSheetPresentation = nil
@@ -3819,11 +3821,14 @@ public struct MacShellWindowView: View {
         if online, !appState.isLocked, browserSheetPresentation != nil {
             nativeBrowserStore.handleNetworkPathRecovered()
         }
+        if !online {
+            nativeHomeStore.stopPolling()
+        }
         if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
             tabStore.handleNetworkPathChanged(isOnline: online, profile: profile)
             if online {
                 Task { @MainActor in
-                    await nativeHomeStore.refresh(for: profile)
+                    await nativeHomeStore.refresh(for: profile, silent: true)
                     if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
                         await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
                     }
@@ -4012,7 +4017,7 @@ public struct MacShellWindowView: View {
         if !authenticated {
             pendingTabClosePrompt = nil
         }
-        nativeHomeStore.setAuthenticated(authenticated)
+        nativeHomeStore.setAuthenticated(authenticated, serverID: activeProfile?.id)
         tabStore.setAuthenticated(authenticated)
         missionControlStore.setAuthenticated(authenticated)
         sessionLauncherStore.setAuthenticated(authenticated)
@@ -4685,7 +4690,7 @@ public struct MacShellWindowView: View {
         bridgeController.webWindowTitle = nil
         bridgeController.clearAllSurfaceActions()
         inspectedMissionCardURL = nil
-        nativeHomeStore.setAuthenticated(false)
+        nativeHomeStore.setAuthenticated(false, serverID: profile?.id ?? activeProfile?.id)
         tabStore.setAuthenticated(false)
         missionControlStore.setAuthenticated(false)
         sessionLauncherStore.setAuthenticated(false)
@@ -6493,6 +6498,17 @@ private struct MacServerSwitcherSheet: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
+            }
+
+            Divider()
+
+            HStack {
+                Text("PocketAgent macOS v\(AppMetadata.displayVersion) · Bundle com.shifamily.pocketagent.macos")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("switcher.appVersionFooter")
+                Spacer()
             }
         }
         .padding(18)

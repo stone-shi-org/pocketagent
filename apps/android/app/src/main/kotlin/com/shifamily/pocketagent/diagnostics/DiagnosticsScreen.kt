@@ -284,7 +284,7 @@ fun DiagnosticsScreen(
             lastHealthCheckedAtEpochMs = healthRecord?.checkedAtEpochMs,
             lastHealthStatus = effectiveHealthStatus,
             serverVersion = effectiveServerVersion,
-            appVersion = BuildConfig.VERSION_NAME,
+            appVersion = BuildConfig.DISPLAY_VERSION,
             networkState = DiagnosticsNetworkState.from(
                 isOnline = connectivityUi.isOnline,
                 interfaceType = connectivityUi.interfaceType,
@@ -542,10 +542,17 @@ fun DiagnosticsScreen(
                         }
                         HorizontalDivider(color = PocketColors.Border)
                         DiagnosticsMetricRow(
-                            label = "Server vs App Version",
-                            value = "${snapshot.connectivity.serverVersion?.let { "v$it" } ?: "Unknown"} · App v${snapshot.connectivity.appVersion}",
+                            label = "Server Version",
+                            value = snapshot.connectivity.serverVersion?.let { "v$it" } ?: "Unknown",
                             monospaced = true,
-                            testTag = "diagnostics.versions",
+                            testTag = "diagnostics.serverVersion",
+                        )
+                        HorizontalDivider(color = PocketColors.Border)
+                        DiagnosticsMetricRow(
+                            label = "App Version",
+                            value = "v${snapshot.connectivity.appVersion}",
+                            monospaced = true,
+                            testTag = "diagnostics.appVersion",
                         )
                         HorizontalDivider(color = PocketColors.Border)
                         Row(

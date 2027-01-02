@@ -96,6 +96,7 @@ data class CollapsedFolderStatus(
     val needsYou: Boolean,
     val isRunning: Boolean,
     val isUnread: Boolean,
+    val hasLiveIdle: Boolean = false,
 )
 
 /**
@@ -221,8 +222,60 @@ object TabletSidebarModel {
     }
 
     /**
+     * Rolls up the highest-priority 4-state status dot across [project] and its nested
+     * worktrees (`approval > running > unread > idle > none`).
+     */
+    fun collapsedFolderDotState(
+        project: FleetProjectItem,
+        sessions: List<FleetSessionItem>,
+    ): NativeChatStatusDotState {
+        val claimedIds = HashSet<String>()
+        var highest = NativeChatStatusDotState.NONE
+
+        fun inspect(node: FleetProjectItem) {
+            for (ref in node.chats) {
+                val match = sessions.firstOrNull { session ->
+                    if (session.id in claimedIds || session.hostId != ref.hostId) return@firstOrNull false
+                    (ref.sessionId != null && session.sessionId == ref.sessionId) ||
+                        (ref.conversationId != null && session.conversationId == ref.conversationId)
+                }
+                val state = if (match != null) {
+                    claimedIds.add(match.id)
+                    NativeChatStatusDotState.forSession(match)
+                } else {
+                    NativeChatStatusDotState.forProjectChat(ref)
+                }
+                highest = NativeChatStatusDotState.higherPriority(highest, state)
+                if (highest == NativeChatStatusDotState.APPROVAL) return
+            }
+            for (session in sessions) {
+                if (session.id in claimedIds) continue
+                if ((session.isLive || session.effectiveAwaitingApproval) &&
+                    session.hostId == node.hostId &&
+                    session.cwd.isNotEmpty() &&
+                    session.cwd == node.cwd
+                ) {
+                    claimedIds.add(session.id)
+                    highest = NativeChatStatusDotState.higherPriority(
+                        highest,
+                        NativeChatStatusDotState.forSession(session),
+                    )
+                    if (highest == NativeChatStatusDotState.APPROVAL) return
+                }
+            }
+            for (wt in node.worktrees) {
+                inspect(wt)
+                if (highest == NativeChatStatusDotState.APPROVAL) return
+            }
+        }
+
+        inspect(project)
+        return highest
+    }
+
+    /**
      * Summarizes whether any chat in [project] or its nested worktrees needs approval,
-     * is running, or is unread so collapsed folders can show at most one trailing dot.
+     * is running, is unread, or is live-idle so collapsed folders can show one trailing dot.
      */
     fun collapsedFolderStatus(
         project: FleetProjectItem,
@@ -232,6 +285,7 @@ object TabletSidebarModel {
         var needsYou = false
         var isRunning = false
         var isUnread = false
+        var hasLiveIdle = false
 
         fun inspect(node: FleetProjectItem) {
             for (ref in node.chats) {
@@ -240,15 +294,18 @@ object TabletSidebarModel {
                     (ref.sessionId != null && session.sessionId == ref.sessionId) ||
                         (ref.conversationId != null && session.conversationId == ref.conversationId)
                 }
-                if (match != null) {
+                val state = if (match != null) {
                     claimedIds.add(match.id)
-                    if (match.effectiveAwaitingApproval) needsYou = true
-                    if (match.isLive && match.isBusy) isRunning = true
-                    if (match.unread) isUnread = true
+                    NativeChatStatusDotState.forSession(match)
                 } else {
-                    if (ref.awaitingApproval) needsYou = true
-                    if (ref.isBusy) isRunning = true
-                    if (ref.unread) isUnread = true
+                    NativeChatStatusDotState.forProjectChat(ref)
+                }
+                when (state) {
+                    NativeChatStatusDotState.APPROVAL -> needsYou = true
+                    NativeChatStatusDotState.RUNNING -> isRunning = true
+                    NativeChatStatusDotState.UNREAD -> isUnread = true
+                    NativeChatStatusDotState.IDLE -> hasLiveIdle = true
+                    NativeChatStatusDotState.NONE -> Unit
                 }
             }
             for (session in sessions) {
@@ -259,9 +316,13 @@ object TabletSidebarModel {
                     session.cwd == node.cwd
                 ) {
                     claimedIds.add(session.id)
-                    if (session.effectiveAwaitingApproval) needsYou = true
-                    if (session.isLive && session.isBusy) isRunning = true
-                    if (session.unread) isUnread = true
+                    when (NativeChatStatusDotState.forSession(session)) {
+                        NativeChatStatusDotState.APPROVAL -> needsYou = true
+                        NativeChatStatusDotState.RUNNING -> isRunning = true
+                        NativeChatStatusDotState.UNREAD -> isUnread = true
+                        NativeChatStatusDotState.IDLE -> hasLiveIdle = true
+                        NativeChatStatusDotState.NONE -> Unit
+                    }
                 }
             }
             for (wt in node.worktrees) {
@@ -274,6 +335,7 @@ object TabletSidebarModel {
             needsYou = needsYou,
             isRunning = isRunning,
             isUnread = isUnread,
+            hasLiveIdle = hasLiveIdle,
         )
     }
 
@@ -338,114 +400,19 @@ object TabletSidebarModel {
     }
 }
 
-// ---- Quiet Trailing Dot Priority (Orange strictly beats Blue; Idle shows None) ----
+// ---- Unified 4-State Trailing Dot Priority (PA-463 / PA-165) ----
 
-enum class TabletSidebarDotTone(val wireValue: String) {
-    ORANGE("orange"),
-    BLUE("blue"),
-}
-
-enum class TabletSidebarActiveDotReason(val wireValue: String) {
-    RUNNING("running"),
-    UNREAD("unread"),
-    RUNNING_AND_UNREAD("runningAndUnread"),
-}
+typealias TabletSidebarDotTone = NativeChatStatusDotTone
 
 /**
- * At most ONE trailing indicator dot per sidebar row:
- * 1. [NeedsYou] (orange): awaiting approval or human help.
- * 2. [Active] (blue): running or unread.
- * 3. [None]: idle (no dot even if live and idle).
+ * At most ONE trailing indicator dot per sidebar row, unified with Web's 4-state scheme (PA-463):
+ * 1. `APPROVAL` (orange, pulsing 0.9s): awaiting approval or human help.
+ * 2. `RUNNING` (blue, pulsing 1.2s): running / busy / waiting on subagents or wake timer.
+ * 3. `UNREAD` (green, pulsing 1.6s): unread reply.
+ * 4. `IDLE` (yellow `#D9A300`, steady): live coding session / shell that is idle & read.
+ * 5. `NONE`: finished / offline / read non-busy Pocket Agent chat.
  */
-sealed class TabletSidebarTrailingDot {
-    data object None : TabletSidebarTrailingDot()
-    data class Active(val reason: TabletSidebarActiveDotReason) : TabletSidebarTrailingDot()
-    data object NeedsYou : TabletSidebarTrailingDot()
-
-    val tone: TabletSidebarDotTone?
-        get() = when (this) {
-            None -> null
-            is Active -> TabletSidebarDotTone.BLUE
-            NeedsYou -> TabletSidebarDotTone.ORANGE
-        }
-
-    val isVisible: Boolean
-        get() = this != None
-
-    val accessibilityLabel: String?
-        get() = when (this) {
-            None -> null
-            NeedsYou -> "Needs your approval"
-            is Active -> when (reason) {
-                TabletSidebarActiveDotReason.RUNNING -> "Running"
-                TabletSidebarActiveDotReason.UNREAD -> "Unread"
-                TabletSidebarActiveDotReason.RUNNING_AND_UNREAD -> "Running, unread"
-            }
-        }
-
-    companion object {
-        fun resolve(
-            needsYou: Boolean,
-            isRunning: Boolean,
-            isUnread: Boolean,
-        ): TabletSidebarTrailingDot = when {
-            needsYou -> NeedsYou
-            isRunning && isUnread -> Active(TabletSidebarActiveDotReason.RUNNING_AND_UNREAD)
-            isRunning -> Active(TabletSidebarActiveDotReason.RUNNING)
-            isUnread -> Active(TabletSidebarActiveDotReason.UNREAD)
-            else -> None
-        }
-
-        fun forSession(session: FleetSessionItem): TabletSidebarTrailingDot = resolve(
-            needsYou = session.effectiveAwaitingApproval,
-            isRunning = session.isLive && session.isBusy,
-            isUnread = session.unread,
-        )
-
-        fun forProjectChat(ref: FleetProjectChatRef): TabletSidebarTrailingDot = resolve(
-            needsYou = ref.awaitingApproval,
-            isRunning = ref.isBusy,
-            isUnread = ref.unread,
-        )
-
-        fun forPlannerChat(
-            chat: FleetPlannerChatItem,
-            hasPendingApprovalOverride: Boolean = false,
-        ): TabletSidebarTrailingDot = resolve(
-            needsYou = chat.awaitingApproval || hasPendingApprovalOverride,
-            isRunning = chat.isBusy,
-            isUnread = chat.unread,
-        )
-
-        fun forCollapsedProject(
-            project: FleetProjectItem,
-            sessions: List<FleetSessionItem>,
-            isExpanded: Boolean,
-            awaitingApproval: Boolean,
-        ): TabletSidebarTrailingDot {
-            if (isExpanded) return None
-            val subtree = TabletSidebarModel.collapsedFolderStatus(project, sessions)
-            return resolve(
-                needsYou = awaitingApproval || subtree.needsYou,
-                isRunning = subtree.isRunning,
-                isUnread = subtree.isUnread,
-            )
-        }
-
-        fun forCollapsedScheduledFolder(
-            partition: FleetPlannerChatPartition,
-            isExpanded: Boolean,
-            pendingApprovalChatIds: Set<String> = emptySet(),
-        ): TabletSidebarTrailingDot {
-            if (isExpanded) return None
-            val needsYou = partition.scheduledApprovalCount > 0 ||
-                partition.scheduled.any { it.chatId in pendingApprovalChatIds }
-            val isRunning = partition.scheduledBusyCount > 0
-            val isUnread = partition.scheduled.any { it.unread }
-            return resolve(needsYou = needsYou, isRunning = isRunning, isUnread = isUnread)
-        }
-    }
-}
+typealias TabletSidebarTrailingDot = NativeChatStatusDotState
 
 // ---- Top Navigation Summary & Conditional Attention-Only Tool Rows ----
 
@@ -492,7 +459,7 @@ data class TabletSidebarTopSummary(
         val EMPTY = TabletSidebarTopSummary(
             inboxCount = 0,
             inboxNeedsYou = false,
-            inboxDot = TabletSidebarTrailingDot.None,
+            inboxDot = TabletSidebarTrailingDot.NONE,
             inboxAccessibilityLabel = "Inbox",
             inboxTooltip = "Attention Inbox",
             activityRunningCount = 0,
@@ -559,7 +526,7 @@ data class TabletSidebarTopSummary(
 
             val inboxCount = effectiveApprovals + effectiveBrowserHelps + safeFailedCi + safeDueReviews + safeDigest
             val inboxNeedsYou = effectiveApprovals > 0 || effectiveBrowserHelps > 0 || safeFailedCi > 0
-            val inboxDot = if (inboxNeedsYou) TabletSidebarTrailingDot.NeedsYou else TabletSidebarTrailingDot.None
+            val inboxDot = if (inboxNeedsYou) TabletSidebarTrailingDot.APPROVAL else TabletSidebarTrailingDot.NONE
 
             val inboxParts = mutableListOf<String>()
             if (effectiveApprovals > 0) {
@@ -588,7 +555,8 @@ data class TabletSidebarTopSummary(
                 "Inbox"
             }
 
-            val localRunning = sessions.count { it.isLive && it.isBusy } + plannerChats.count { it.isBusy }
+            val localRunning = sessions.count { it.isLive && it.isBusy } +
+                plannerChats.count { it.isBusy || it.isWaitingOnBackgroundWork }
             val hubRunning = if (isHub) hosts.sumOf { it.safeRunningCount } else 0
             val activityRunning = maxOf(localRunning, hubRunning)
             val activityTooltip = if (activityRunning > 0) {
@@ -611,7 +579,7 @@ data class TabletSidebarTopSummary(
                         kind = TabletSidebarAttentionToolKind.OPS_CONSOLE,
                         title = "Ops Console",
                         count = safeFailedCi,
-                        dot = TabletSidebarTrailingDot.NeedsYou,
+                        dot = TabletSidebarTrailingDot.APPROVAL,
                         tooltip = "Ops Console — $safeFailedCi $noun",
                         accessibilityLabel = "Ops Console, $safeFailedCi $noun",
                     ),
@@ -625,7 +593,7 @@ data class TabletSidebarTopSummary(
                         kind = TabletSidebarAttentionToolKind.SHARED_BROWSERS,
                         title = "Shared Browsers",
                         count = effectiveBrowserHelps,
-                        dot = TabletSidebarTrailingDot.NeedsYou,
+                        dot = TabletSidebarTrailingDot.APPROVAL,
                         tooltip = "Shared Browsers — $effectiveBrowserHelps $noun",
                         accessibilityLabel = "Shared Browsers, $effectiveBrowserHelps $noun",
                     ),
@@ -639,7 +607,7 @@ data class TabletSidebarTopSummary(
                         kind = TabletSidebarAttentionToolKind.FLASHCARDS,
                         title = "Flashcards",
                         count = safeDueReviews,
-                        dot = TabletSidebarTrailingDot.None,
+                        dot = TabletSidebarTrailingDot.NONE,
                         tooltip = "Flashcard Study — $safeDueReviews $noun",
                         accessibilityLabel = "Flashcards, $safeDueReviews $noun",
                     ),
@@ -657,7 +625,7 @@ data class TabletSidebarTopSummary(
                             kind = TabletSidebarAttentionToolKind.OFFLINE_READER,
                             title = "Offline Reader",
                             count = safeConflicts,
-                            dot = TabletSidebarTrailingDot.NeedsYou,
+                            dot = TabletSidebarTrailingDot.APPROVAL,
                             tooltip = "Offline Reader — $safeConflicts $noun",
                             accessibilityLabel = "Offline Reader, $safeConflicts $noun",
                         ),
@@ -671,7 +639,7 @@ data class TabletSidebarTopSummary(
                             kind = TabletSidebarAttentionToolKind.OFFLINE_READER,
                             title = "Offline Reader",
                             count = safePendingSync,
-                            dot = TabletSidebarTrailingDot.Active(TabletSidebarActiveDotReason.UNREAD),
+                            dot = TabletSidebarTrailingDot.RUNNING,
                             tooltip = "Offline Reader — $safePendingSync $noun",
                             accessibilityLabel = "Offline Reader, $safePendingSync $noun",
                         ),
@@ -686,7 +654,7 @@ data class TabletSidebarTopSummary(
                             title = "Offline Reader",
                             count = safeOfflineNotes,
                             detailLabel = "Offline",
-                            dot = TabletSidebarTrailingDot.None,
+                            dot = TabletSidebarTrailingDot.NONE,
                             tooltip = "Offline Reader — Offline, $safeOfflineNotes $noun available",
                             accessibilityLabel = "Offline Reader, offline, $safeOfflineNotes $noun",
                         ),
@@ -749,11 +717,7 @@ object TabletSidebarRowFormatter {
         if (session.isTerminal) details.add(if (session.isLive) "Live Terminal" else "Terminal")
         val rel = FleetSessionRowFormatter.compactRelativeTime(session.updatedAtMs, nowMs, timeZone)
         if (rel.isNotEmpty()) details.add(rel)
-        when {
-            session.effectiveAwaitingApproval -> details.add("Needs approval")
-            session.isLive && session.isBusy -> details.add("Running")
-            session.unread -> details.add("Unread")
-        }
+        NativeChatStatusDotState.forSession(session).accessibilityLabel?.let { details.add(it) }
         if (session.skipPermissionsEnabled) details.add("Auto-approve")
         if (details.isNotEmpty()) lines.add(details.joinToString(" · "))
         return lines.joinToString("\n")
@@ -770,11 +734,7 @@ object TabletSidebarRowFormatter {
         trimmed(ref.agentDisplayName)?.let { details.add(it) }
         val rel = FleetSessionRowFormatter.compactRelativeTime(ref.updatedAtMs, nowMs, timeZone)
         if (rel.isNotEmpty()) details.add(rel)
-        when {
-            ref.awaitingApproval -> details.add("Needs approval")
-            ref.isBusy -> details.add("Running")
-            ref.unread -> details.add("Unread")
-        }
+        NativeChatStatusDotState.forProjectChat(ref).accessibilityLabel?.let { details.add(it) }
         if (details.isNotEmpty()) lines.add(details.joinToString(" · "))
         return lines.joinToString("\n")
     }
@@ -790,11 +750,7 @@ object TabletSidebarRowFormatter {
         trimmed(chat.lastModelId)?.let { details.add(it) }
         val rel = FleetSessionRowFormatter.compactRelativeTime(chat.lastActivityAtMs, nowMs, timeZone)
         if (rel.isNotEmpty()) details.add(rel)
-        when {
-            chat.awaitingApproval -> details.add("Needs approval")
-            chat.isBusy -> details.add("Running")
-            chat.unread -> details.add("Unread")
-        }
+        NativeChatStatusDotState.forPlannerChat(chat).accessibilityLabel?.let { details.add(it) }
         if (chat.skipToolApprovalsEnabled) details.add("Auto-approve")
         if (details.isNotEmpty()) lines.add(details.joinToString(" · "))
         return lines.joinToString("\n")

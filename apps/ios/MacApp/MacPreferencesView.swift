@@ -62,6 +62,7 @@ private struct MacGeneralPreferencesTab: View {
     @ObservedObject private var audioCoordinator: MacAudioCoordinator
     @State private var cacheNotice: String?
     @State private var showDiagnostics = false
+    @State private var wordCompletionEnabled = NativeWordCompletionPreference.isEnabled()
 
     init(appState: MacAppState) {
         self.appState = appState
@@ -212,6 +213,24 @@ private struct MacGeneralPreferencesTab: View {
                 .foregroundStyle(.secondary)
             }
 
+            Section("Prompt Autocomplete") {
+                Toggle(
+                    "English Word Completion",
+                    isOn: Binding(
+                        get: { wordCompletionEnabled },
+                        set: { newValue in
+                            wordCompletionEnabled = newValue
+                            NativeWordCompletionPreference.setEnabled(newValue)
+                        }
+                    )
+                )
+                .disabled(appState.isLocked)
+                .accessibilityIdentifier("preferences.wordCompletionToggle")
+                Text("Finishes plain English words locally from the bundled dictionary when no prompt history, project vocabulary, or n-gram match applies.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Voice & Headphones") {
                 Toggle(
                     "Announce Status on Headphones",
@@ -358,6 +377,12 @@ private struct MacGeneralPreferencesTab: View {
             }
 
             Section("Companion Info") {
+                LabeledContent("Version") {
+                    Text("v\(AppMetadata.displayVersion)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
                 Text("PocketAgentMac is a standalone native companion app and does not overlap with helpers/macos-desktop (the headless MCP stdio desktop-control helper).")
                     .font(.caption)
                     .foregroundStyle(.secondary)

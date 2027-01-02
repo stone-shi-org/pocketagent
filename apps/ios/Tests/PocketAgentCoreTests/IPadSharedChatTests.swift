@@ -1,6 +1,8 @@
 #if canImport(UIKit)
 import CoreGraphics
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 @testable import PocketAgentCore
 @testable import PocketAgentUI
@@ -310,6 +312,260 @@ final class IPadSharedChatTests: XCTestCase {
             isAllowed: { false }
         )
         XCTAssertNil(lockedBatch, "Drops must be refused fail-closed while App Lock is active")
+    }
+
+    // MARK: - Composer Vertical Wrapping & Width Containment (PA-461)
+
+    func testComposerTextViewAcceptsProposedWidthAndWrapsVerticallyWithoutHorizontalGrowth() {
+        let minH = ChatPlatformComposerTextInput.minInputHeight
+        let maxH = ChatPlatformComposerTextInput.maxInputHeight
+        let container = ChatHardwareKeyboardTextView.ComposerContainerUIView()
+        ChatHardwareKeyboardTextView.configureContainer(
+            container,
+            placeholder: "Message Claude…",
+            text: "",
+            isEditable: true
+        )
+
+        // Verify UIKit horizontal compression/hugging and textContainer wrapping properties.
+        XCTAssertEqual(container.contentCompressionResistancePriority(for: .horizontal), .defaultLow)
+        XCTAssertEqual(container.contentHuggingPriority(for: .horizontal), .defaultLow)
+        XCTAssertTrue(container.clipsToBounds)
+        for tv in [container.textView, container.ghostMirrorTextView] {
+            XCTAssertEqual(tv.contentCompressionResistancePriority(for: .horizontal), .defaultLow)
+            XCTAssertEqual(tv.contentHuggingPriority(for: .horizontal), .defaultLow)
+            XCTAssertTrue(tv.textContainer.widthTracksTextView)
+            XCTAssertEqual(tv.textContainer.lineBreakMode, .byWordWrapping)
+            XCTAssertFalse(tv.isScrollEnabled)
+        }
+
+        // Empty composer starts at single-line height (34 pt) and exact proposed width.
+        let iPhoneWidth: CGFloat = 358
+        let iPadWidth: CGFloat = 684
+        let emptySize = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: ProposedViewSize(width: iPhoneWidth, height: nil),
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertEqual(emptySize.width, iPhoneWidth)
+        XCTAssertEqual(emptySize.height, minH)
+
+        // Long single paragraph (260+ chars, zero manual newlines) wraps vertically without
+        // expanding width past either iPhone or iPad container width.
+        let paragraph = "This is a long single paragraph without any manual line breaks that must wrap cleanly across multiple vertical lines inside the native iOS and iPadOS chat composer instead of growing horizontally off the edges of the screen while typing in PocketAgent on iPhone and iPad."
+        XCTAssertGreaterThan(paragraph.count, 250)
+        container.textView.text = paragraph
+
+        let phoneParagraphSize = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: ProposedViewSize(width: iPhoneWidth, height: nil),
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertEqual(phoneParagraphSize.width, iPhoneWidth, "Composer must never grow wider than proposed iPhone width")
+        XCTAssertGreaterThan(phoneParagraphSize.height, minH, "260-char paragraph must wrap vertically across multiple lines")
+        XCTAssertLessThanOrEqual(phoneParagraphSize.height, maxH)
+
+        let padParagraphSize = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: ProposedViewSize(width: iPadWidth, height: nil),
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertEqual(padParagraphSize.width, iPadWidth, "Composer must never grow wider than proposed iPad width")
+        XCTAssertGreaterThan(padParagraphSize.height, minH)
+        XCTAssertLessThan(padParagraphSize.height, phoneParagraphSize.height, "Wider iPad container should need fewer wrapped lines than iPhone")
+
+        // Very long paragraph clamps at maxInputHeight (148 pt) and enables internal vertical scrolling.
+        var draft = Array(repeating: paragraph, count: 4).joined(separator: " ")
+        let rep = ChatHardwareKeyboardTextView(
+            placeholder: "Message Claude…",
+            text: Binding(get: { draft }, set: { draft = $0 }),
+            inlineCompletion: nil,
+            isDisabled: false,
+            isLocked: false,
+            isSlashPickerOpen: false,
+            isMentionPickerOpen: false,
+            isHistoryPickerOpen: false,
+            isInHistoryRecall: false,
+            minHeight: minH,
+            maxHeight: maxH,
+            onFocusChanged: { _ in },
+            onSubmit: {},
+            onSlashKey: { _ in false },
+            onMentionKey: { _ in false },
+            onHistoryKey: { _ in false },
+            onCompletionKey: { _ in false },
+            onSelectionAndCompositionChanged: { _, _ in }
+        )
+        let coordinator = rep.makeCoordinator()
+        container.coordinator = coordinator
+        container.textView.text = draft
+        container.frame = CGRect(x: 0, y: 0, width: iPhoneWidth, height: maxH)
+        container.layoutIfNeeded()
+
+        let cappedSize = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: ProposedViewSize(width: iPhoneWidth, height: nil),
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertEqual(cappedSize.width, iPhoneWidth)
+        XCTAssertEqual(cappedSize.height, maxH, "Tall content must clamp at maxInputHeight (148 pt)")
+        coordinator.updateScrollState(for: container)
+        XCTAssertTrue(container.textView.isScrollEnabled, "Internal vertical scroll must enable above 148 pt")
+        XCTAssertTrue(container.ghostMirrorTextView.isScrollEnabled)
+
+        // Simulate scrolled position, then clear text (as after sending) and confirm shrink + offset reset.
+        container.textView.contentOffset = CGPoint(x: 0, y: 72)
+        container.ghostMirrorTextView.contentOffset = CGPoint(x: 0, y: 72)
+        draft = ""
+        container.textView.text = ""
+        coordinator.updateScrollState(for: container)
+        XCTAssertFalse(container.textView.isScrollEnabled, "Scroll must disable when cleared back to single line")
+        XCTAssertFalse(container.ghostMirrorTextView.isScrollEnabled)
+        XCTAssertEqual(container.textView.contentOffset, .zero, "Cleared composer must reset vertical scroll offset")
+        XCTAssertEqual(container.ghostMirrorTextView.contentOffset, .zero)
+
+        let shrunkSize = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: ProposedViewSize(width: iPhoneWidth, height: nil),
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertEqual(shrunkSize.width, iPhoneWidth)
+        XCTAssertEqual(shrunkSize.height, minH, "Deleting/sending must shrink composer back to 34 pt")
+    }
+
+    func testComposerTextViewHandlesUnspacedLongWordAndEdgeProposedWidths() {
+        let minH = ChatPlatformComposerTextInput.minInputHeight
+        let maxH = ChatPlatformComposerTextInput.maxInputHeight
+        let container = ChatHardwareKeyboardTextView.ComposerContainerUIView()
+        ChatHardwareKeyboardTextView.configureContainer(
+            container,
+            placeholder: "Message…",
+            text: String(repeating: "w", count: 260),
+            isEditable: true
+        )
+
+        let iPhoneWidth: CGFloat = 358
+        let wrapped = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: ProposedViewSize(width: iPhoneWidth, height: nil),
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertEqual(wrapped.width, iPhoneWidth, "Unspaced long token must wrap within proposed width")
+        XCTAssertGreaterThan(wrapped.height, minH)
+        XCTAssertLessThanOrEqual(wrapped.height, maxH)
+
+        // Zero-width probe reports zero width so SwiftUI never treats text width as a hard minimum.
+        let zeroSize = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: ProposedViewSize(width: 0, height: nil),
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertEqual(zeroSize.width, 0)
+        XCTAssertEqual(zeroSize.height, minH)
+
+        // Unspecified and infinite proposals stay finite and bounded (never 2000+ pt unwrapped text width).
+        let unspecifiedSize = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: .unspecified,
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertTrue(unspecifiedSize.width.isFinite)
+        XCTAssertLessThanOrEqual(unspecifiedSize.width, 300)
+        XCTAssertGreaterThanOrEqual(unspecifiedSize.height, minH)
+        XCTAssertLessThanOrEqual(unspecifiedSize.height, maxH)
+
+        let infiniteSize = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: ProposedViewSize(width: .infinity, height: nil),
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertTrue(infiniteSize.width.isFinite)
+        XCTAssertLessThanOrEqual(infiniteSize.width, 300)
+        XCTAssertGreaterThanOrEqual(infiniteSize.height, minH)
+        XCTAssertLessThanOrEqual(infiniteSize.height, maxH)
+    }
+
+    func testComposerTextViewGhostMirrorWrapsWithinProposedWidth() {
+        let minH = ChatPlatformComposerTextInput.minInputHeight
+        let maxH = ChatPlatformComposerTextInput.maxInputHeight
+        let container = ChatHardwareKeyboardTextView.ComposerContainerUIView()
+        ChatHardwareKeyboardTextView.configureContainer(
+            container,
+            placeholder: "Message…",
+            text: "Explain ",
+            isEditable: true
+        )
+        let font = container.textView.font ?? UIFont.preferredFont(forTextStyle: .body)
+        let ghostText = "Explain how the iOS composer text view keeps inline ghost autocomplete strictly wrapped inside the viewport width even when the completion spans multiple lines across a narrow iPhone display."
+        container.ghostMirrorTextView.attributedText = NSAttributedString(
+            string: ghostText,
+            attributes: [.font: font, .foregroundColor: UIColor.placeholderText]
+        )
+        container.ghostMirrorTextView.isHidden = false
+
+        let iPhoneWidth: CGFloat = 358
+        let size = ChatHardwareKeyboardTextView.resolveFittingSize(
+            proposal: ProposedViewSize(width: iPhoneWidth, height: nil),
+            uiView: container,
+            minHeight: minH,
+            maxHeight: maxH
+        )
+        XCTAssertEqual(size.width, iPhoneWidth)
+        XCTAssertGreaterThan(size.height, minH, "Multi-line ghost completion should expand height vertically")
+        XCTAssertLessThanOrEqual(size.height, maxH)
+    }
+
+    func testComposerTextInputHostedInSwiftUINeverExceedsContainerWidth() {
+        struct HostWrapper: View {
+            @State var text: String
+            @FocusState var isFocused: Bool
+
+            var body: some View {
+                ChatPlatformComposerTextInput(
+                    placeholder: "Message Claude…",
+                    text: $text,
+                    inlineCompletion: nil,
+                    isDisabled: false,
+                    isLocked: false,
+                    isFocused: $isFocused,
+                    isSlashPickerOpen: false,
+                    isMentionPickerOpen: false,
+                    isHistoryPickerOpen: false,
+                    isInHistoryRecall: false,
+                    onSubmit: {},
+                    onSlashKey: { _ in false },
+                    onMentionKey: { _ in false },
+                    onHistoryKey: { _ in false },
+                    onCompletionKey: { _ in false },
+                    onSelectionAndCompositionChanged: { _, _ in }
+                )
+            }
+        }
+
+        let longDraft = String(
+            repeating: "Typing a continuous paragraph without manual line breaks on iPhone. ",
+            count: 6
+        )
+        let iPhoneWidth: CGFloat = 358
+        let host = UIHostingController(rootView: HostWrapper(text: longDraft))
+        let fitted = host.sizeThatFits(in: CGSize(width: iPhoneWidth, height: UIView.layoutFittingExpandedSize.height))
+        XCTAssertLessThanOrEqual(fitted.width, iPhoneWidth + 0.5, "Hosted SwiftUI composer must not expand past container width")
+        XCTAssertGreaterThan(fitted.height, ChatPlatformComposerTextInput.minInputHeight)
+        XCTAssertLessThanOrEqual(fitted.height, ChatPlatformComposerTextInput.maxInputHeight + 0.5)
+
+        let emptyHost = UIHostingController(rootView: HostWrapper(text: ""))
+        let emptyFitted = emptyHost.sizeThatFits(in: CGSize(width: iPhoneWidth, height: UIView.layoutFittingExpandedSize.height))
+        XCTAssertLessThanOrEqual(emptyFitted.width, iPhoneWidth + 0.5)
+        XCTAssertEqual(emptyFitted.height, ChatPlatformComposerTextInput.minInputHeight, accuracy: 1.0)
     }
 }
 #endif

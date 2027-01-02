@@ -159,7 +159,7 @@ public struct DiagnosticsView: View {
             lastHealthCheckedAt: healthRecord?.checkedAt,
             lastHealthStatus: effectiveHealthStatus,
             serverVersion: effectiveServerVersion,
-            appVersion: AppMetadata.shortVersion,
+            appVersion: AppMetadata.displayVersion,
             networkState: DiagnosticsNetworkState.from(
                 isOnline: networkObserver.isOnline,
                 interfaceType: networkObserver.currentInterfaceType
@@ -343,10 +343,16 @@ public struct DiagnosticsView: View {
             .accessibilityIdentifier("diagnostics.healthLatency")
 
             metricRow(
-                label: "Server vs App Version",
-                value: "\(conn.serverVersion.map { "v\($0)" } ?? "Unknown") · App v\(conn.appVersion)",
+                label: "Server Version",
+                value: conn.serverVersion.map { "v\($0)" } ?? "Unknown",
                 monospaced: true,
-                identifier: "diagnostics.versions"
+                identifier: "diagnostics.serverVersion"
+            )
+            metricRow(
+                label: "App Version",
+                value: "v\(conn.appVersion)",
+                monospaced: true,
+                identifier: "diagnostics.appVersion"
             )
 
             HStack {

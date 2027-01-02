@@ -934,7 +934,7 @@ public enum MacSessionTabStatusResolver {
         case .codingSession(let sessionID, let hostID, _, _, _, _, _):
             let matched = sessions.first { $0.sessionID == sessionID && $0.hostID == hostID }
                 ?? shells.first { $0.sessionID == sessionID && $0.hostID == hostID }
-            let fleetDot = matched.map(MacSidebarTrailingDot.forSession) ?? .none
+            let fleetDot = matched.map { MacSidebarTrailingDot.forSession($0) } ?? .none
             let hasPendingApproval = pendingApprovals.contains {
                 $0.agentKind == .coding && $0.sessionID == sessionID && $0.hostID == hostID
             } || inboxApprovals.contains {
@@ -945,7 +945,7 @@ public enum MacSessionTabStatusResolver {
         case .terminalSession(let sessionID, let hostID, _, _, _, _, _, _):
             let matched = shells.first { $0.sessionID == sessionID && $0.hostID == hostID }
                 ?? sessions.first { $0.sessionID == sessionID && $0.hostID == hostID }
-            let fleetDot = matched.map(MacSidebarTrailingDot.forSession) ?? .none
+            let fleetDot = matched.map { MacSidebarTrailingDot.forSession($0) } ?? .none
             let hasPendingApproval = pendingApprovals.contains {
                 $0.agentKind == .coding && $0.sessionID == sessionID && $0.hostID == hostID
             } || inboxApprovals.contains {
@@ -1065,28 +1065,13 @@ public enum MacSessionTabStatusResolver {
         needsYouOverride: Bool,
         live: MacTabConnectedLiveStatus?
     ) -> MacSidebarTrailingDot {
-        let fleetNeedsYou = (fleetDot == .needsYou)
-        let fleetRunning: Bool
-        let fleetUnread: Bool
-        switch fleetDot {
-        case .active(.running):
-            fleetRunning = true
-            fleetUnread = false
-        case .active(.unread):
-            fleetRunning = false
-            fleetUnread = true
-        case .active(.runningAndUnread):
-            fleetRunning = true
-            fleetUnread = true
-        case .none, .needsYou:
-            fleetRunning = false
-            fleetUnread = false
-        }
-        return MacSidebarTrailingDot.resolve(
-            needsYou: fleetNeedsYou || needsYouOverride || (live?.needsYou ?? false),
-            isRunning: fleetRunning || (live?.isRunning ?? false),
-            isUnread: fleetUnread || (live?.isUnread ?? false)
+        let overrideDot: NativeChatStatusDotState = needsYouOverride ? .approval : .none
+        let liveDot = NativeChatStatusDotState.resolve(
+            needsYou: live?.needsYou ?? false,
+            isRunning: live?.isRunning ?? false,
+            isUnread: live?.isUnread ?? false
         )
+        return max(fleetDot, max(overrideDot, liveDot))
     }
 
     private static func findProjectChatRef(

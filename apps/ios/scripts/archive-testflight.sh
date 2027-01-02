@@ -13,6 +13,8 @@ set -euo pipefail
 # Optional env vars:
 #   MARKETING_VERSION         e.g. 1.0.0 (defaults to project.yml's 0.1.0)
 #   CURRENT_PROJECT_VERSION   integer build number (defaults to UTC YYYYMMDDHHMM)
+#   POCKETAGENT_GIT_SHA       7-char git SHA override (defaults to git rev-parse --short=7 HEAD, fallback "dev")
+#   POCKETAGENT_BUILD_TIME    UTC timestamp override (defaults to "YYYY-MM-DD HH:mm UTC")
 #   APNS_RELAY_URL            optional public https:// stateless APNs relay URL
 #   ARCHIVE_DIR               output directory (defaults to apps/ios/build)
 #   ASC_API_KEY_PATH          path to AuthKey_<ID>.p8 (for headless --upload)
@@ -84,6 +86,11 @@ fi
 mkdir -p "$OUT_DIR"
 rm -rf "$ARCHIVE_PATH" "$EXPORT_PATH"
 
+REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
+# shellcheck source=resolve-build-metadata.sh
+source "${SCRIPT_DIR}/resolve-build-metadata.sh"
+resolve_pocketagent_build_metadata "${REPO_ROOT}"
+
 echo "==> Generating PocketAgent.xcodeproj via XcodeGen"
 "${SCRIPT_DIR}/generate.sh"
 
@@ -107,12 +114,14 @@ fi
 EXTRA_SETTINGS=(
   "DEVELOPMENT_TEAM=${TEAM_ID}"
   "CURRENT_PROJECT_VERSION=${BUILD_NUMBER}"
+  "POCKETAGENT_GIT_SHA=${POCKETAGENT_GIT_SHA}"
+  "POCKETAGENT_BUILD_TIME=${POCKETAGENT_BUILD_TIME}"
 )
 if [[ -n "${MARKETING_VERSION:-}" ]]; then
   EXTRA_SETTINGS+=("MARKETING_VERSION=${MARKETING_VERSION}")
 fi
 
-echo "==> Archiving PocketAgentPaid (PaidRelease, build ${BUILD_NUMBER})"
+echo "==> Archiving PocketAgentPaid (PaidRelease, build ${BUILD_NUMBER}, sha=${POCKETAGENT_GIT_SHA}, built=${POCKETAGENT_BUILD_TIME})"
 xcodebuild archive \
   -project "${IOS_DIR}/PocketAgent.xcodeproj" \
   -scheme PocketAgentPaid \

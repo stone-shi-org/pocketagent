@@ -420,7 +420,7 @@ public struct DiagnosticsSnapshot: Equatable, Sendable {
 public enum DiagnosticsSanitizer {
     public static let apnsPrefixHexLength = 8
     public static let maxShortReasonLength = 64
-    public static let maxVersionLength = 32
+    public static let maxVersionLength = 64
 
     private static let forbiddenSubstringsLower: [String] = [
         "authorization:",
@@ -519,7 +519,8 @@ public enum DiagnosticsSanitizer {
         return "\(prefix)…"
     }
 
-    /// Validates a short semver-like version string (`0.1.0`, `1.2.3-rc.1+42`).
+    /// Validates a short semver-like version string (`0.1.0`, `1.2.3-rc.1+42`) or a
+    /// formatted native build version (`0.1.0 (c658852 · 2027-01-01 15:44 UTC)`, `0.1.0 (dev)`).
     public static func sanitizeVersion(_ raw: String?) -> String? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -528,13 +529,91 @@ public enum DiagnosticsSanitizer {
               !containsSensitivePattern(trimmed) else {
             return nil
         }
-        let allowed = trimmed.unicodeScalars.allSatisfy { s in
+        if isBareVersionToken(trimmed) {
+            return trimmed
+        }
+        if isFormattedBuildVersion(trimmed) {
+            return trimmed
+        }
+        return nil
+    }
+
+    private static func isBareVersionToken(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 40 else { return false }
+        return value.unicodeScalars.allSatisfy { s in
             (s.value >= 0x30 && s.value <= 0x39) // 0-9
                 || (s.value >= 0x41 && s.value <= 0x5a) // A-Z
                 || (s.value >= 0x61 && s.value <= 0x7a) // a-z
                 || s == "." || s == "-" || s == "_" || s == "+"
         }
-        return allowed ? trimmed : nil
+    }
+
+    /// Accepts `<semver> (<sha>)` and `<semver> (<sha> · <YYYY-MM-DD HH:mm UTC>)`
+    /// without allowing arbitrary free-form prose, paths, or credential pairs.
+    private static func isFormattedBuildVersion(_ value: String) -> Bool {
+        guard value.hasSuffix(")"),
+              let openIdx = value.firstIndex(of: "("),
+              openIdx > value.startIndex else {
+            return false
+        }
+        let prefix = value[..<openIdx]
+        guard prefix.hasSuffix(" ") else { return false }
+        let baseVersion = String(prefix.dropLast())
+        guard isBareVersionToken(baseVersion) else { return false }
+
+        let innerStart = value.index(after: openIdx)
+        let innerEnd = value.index(before: value.endIndex)
+        guard innerStart < innerEnd else { return false }
+        let inner = String(value[innerStart..<innerEnd])
+
+        let parts = inner.components(separatedBy: " · ")
+        guard parts.count == 1 || parts.count == 2 else { return false }
+
+        let sha = parts[0]
+        guard !sha.isEmpty, sha.count <= 16,
+              sha.unicodeScalars.allSatisfy({ s in
+                  (s.value >= 0x30 && s.value <= 0x39)
+                      || (s.value >= 0x41 && s.value <= 0x5a)
+                      || (s.value >= 0x61 && s.value <= 0x7a)
+                      || s == "-" || s == "_" || s == "."
+              }) else {
+            return false
+        }
+
+        if parts.count == 2 {
+            let stamp = parts[1]
+            guard isUtcBuildTimestamp(stamp) else { return false }
+        }
+        return true
+    }
+
+    /// Matches `YYYY-MM-DD HH:mm UTC` or `YYYY-MM-DDTHH:mm:ssZ`.
+    private static func isUtcBuildTimestamp(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard bytes.count == 20 else { return false }
+        // `YYYY-MM-DD HH:mm UTC` (20 ASCII bytes)
+        let spacedDigits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+        if spacedDigits.allSatisfy({ bytes[$0] >= 0x30 && bytes[$0] <= 0x39 })
+            && bytes[4] == 0x2d // '-'
+            && bytes[7] == 0x2d // '-'
+            && bytes[10] == 0x20 // ' '
+            && bytes[13] == 0x3a // ':'
+            && bytes[16] == 0x20 // ' '
+            && bytes[17] == 0x55 // 'U'
+            && bytes[18] == 0x54 // 'T'
+            && bytes[19] == 0x43 // 'C'
+        {
+            return true
+        }
+        // `YYYY-MM-DDTHH:mm:ssZ` (20 ASCII bytes)
+        let isoDigits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+        return isoDigits.allSatisfy({ bytes[$0] >= 0x30 && bytes[$0] <= 0x39 })
+            && bytes[4] == 0x2d // '-'
+            && bytes[7] == 0x2d // '-'
+            && bytes[10] == 0x54 // 'T'
+            && bytes[13] == 0x3a // ':'
+            && bytes[16] == 0x3a // ':'
+            && bytes[19] == 0x5a // 'Z'
     }
 
     /// Sanitizes a short diagnostic status/error label, replacing any sensitive

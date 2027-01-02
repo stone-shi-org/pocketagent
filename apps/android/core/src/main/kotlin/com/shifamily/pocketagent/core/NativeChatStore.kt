@@ -497,6 +497,12 @@ data class NativeChatUiState(
     val latestTurnSuggestions: List<String> = emptyList(),
     val promptSuggestion: String? = null,
     val sentPromptHistory: List<String> = emptyList(),
+    /** Cross-device synced prompt history entries (newest-first, PA-460). */
+    val promptHistoryEntries: List<NativePromptHistoryEntry> = emptyList(),
+    /** Active inline ghost-text completion resolved across all 5 layers (PA-460). */
+    val inlineCompletion: NativeInlineCompletion? = null,
+    /** Host autocomplete settings (`autocompleteModelId`, `autocompleteContextLevel`, `autocompleteLogText`). */
+    val autocompleteSettings: NativePlannerAutocompleteSettings = NativePlannerAutocompleteSettings.DISABLED,
     val pendingUploadedAttachmentIds: List<String> = emptyList(),
     val mentionableWorkspaceFiles: List<String> = emptyList(),
     val isLoadingMentionFiles: Boolean = false,
@@ -859,6 +865,8 @@ class NativeChatStore(
     private val reconnectBackoff: NativeChatReconnectBackoffPolicy = NativeChatReconnectBackoffPolicy.DEFAULT,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
     private val jumpHighlightDurationMs: Long = DEFAULT_JUMP_HIGHLIGHT_DURATION_MS,
+    private val autocompleteCache: NativePromptAutocompleteSharedCache = NativePromptAutocompleteSharedCache.shared,
+    private val dictionaryCache: NativeWordDictionaryCache = NativeWordDictionaryCache.shared,
 ) {
     private val lock = Any()
     private val _state = MutableStateFlow(NativeChatUiState(isLocked = initialLocked))
@@ -941,6 +949,35 @@ class NativeChatStore(
      */
     private var isViewAttached: Boolean = false
 
+    // ---- Autocomplete Engine State (PA-460, Strictly In-Memory) ----
+    private val modelCompletionController = NativeModelCompletionController(scope = scope)
+    private var autocompleteImpressionTracker: NativeAutocompleteImpressionTracker? = null
+    private var autocompleteMetricsCollector: NativeAutocompleteMetricsCollector? = null
+    private var autocompleteSyncJob: Job? = null
+    private var autocompleteDictionaryJob: Job? = null
+    private var autocompleteDevice: NativeAutocompleteDevice = NativeAutocompleteDevice.PHONE
+    private var autocompleteWordCompletionEnabled: Boolean = true
+    private var autocompleteModelDebounceMs: Long = NativeModelCompletionController.DEFAULT_DEBOUNCE_MS
+    private var autocompleteNgramTable: NativeNgramTable = NativeNgramTable.EMPTY
+    private var autocompleteProjectVocabulary: NativePromptVocabularyResponse = NativePromptVocabularyResponse.EMPTY
+    private var autocompleteTranscriptVocabulary: NativeExtractedTranscriptVocabulary =
+        NativeExtractedTranscriptVocabulary.EMPTY
+    private var autocompleteCompletionVocabulary: NativeCompletionVocabulary = NativeCompletionVocabulary.EMPTY
+    private var autocompleteWordDictionary: NativeWordDictionary? = null
+    private var autocompletePendingModelCompletion: NativePendingModelCompletion? = null
+    private var autocompleteCaret: NativeInlineCompletionCaret? = null
+    private var autocompleteIsComposing: Boolean = false
+    private var autocompleteComposerDisabled: Boolean = false
+    private var autocompleteSlashPickerOpen: Boolean = false
+    private var autocompleteMentionPickerOpen: Boolean = false
+    private var autocompleteHistoryPickerOpen: Boolean = false
+    private var autocompleteIsVoiceRecording: Boolean = false
+    private var autocompleteIsTranscribing: Boolean = false
+    private var autocompleteDismissedForText: String? = null
+    private var autocompleteSuggestionDismissed: Boolean = false
+    private var autocompleteSuppressDismissResetOnce: Boolean = false
+    private var autocompleteVocabularyDirtyWhileStreaming: Boolean = false
+
     val activeSessionKey: NativePromptSessionKey?
         get() = synchronized(lock) { activeSessionKeyLocked() }
 
@@ -1007,8 +1044,12 @@ class NativeChatStore(
     fun updateDraftText(text: String) = synchronized(lock) {
         val cur = _state.value
         if (cur.isLocked) return@synchronized
+        val prevText = cur.draftText
         _state.value = cur.copy(draftText = text)
         persistActiveDraftInMemoryLocked()
+        if (text != prevText) {
+            handleDraftTextDidChangeForAutocompleteLocked(previousText = prevText, newText = text)
+        }
     }
 
     fun dismissRecoveredDraftBanner() = synchronized(lock) {
@@ -1016,8 +1057,12 @@ class NativeChatStore(
     }
 
     fun discardCurrentDraft() = synchronized(lock) {
+        val prev = _state.value.draftText
         activeSessionKeyLocked()?.let { promptQueueStore.clearDraft(it) }
         _state.value = _state.value.copy(draftText = "", draftRecoveredBanner = false)
+        if (prev.isNotEmpty()) {
+            handleDraftTextDidChangeForAutocompleteLocked(previousText = prev, newText = "")
+        }
     }
 
     /** Appends dictated / OCR / Ask Agent prompt text into the composer without EVER auto-sending. */
@@ -1278,6 +1323,8 @@ class NativeChatStore(
             // Do NOT call `promptQueueStore.clearAll()` a second time here: `setLocked(true)`
             // already wiped with `APP_LOCK` reason so an in-flight server rewrite can finish
             // best-effort server-side restore without retaining any local state.
+            autocompleteImpressionTracker?.clearWithoutReporting()
+            autocompleteCache.clearAll()
             clearLocked(
                 locked = true,
                 clearPromptQueueStore = false,
@@ -1291,6 +1338,8 @@ class NativeChatStore(
     fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
         promptQueueStore.setAuthenticated(authenticated)
         if (!authenticated) {
+            autocompleteImpressionTracker?.clearWithoutReporting()
+            autocompleteCache.clearAll()
             clearLocked(
                 locked = _state.value.isLocked,
                 requiresWebLogin = true,
@@ -1304,6 +1353,8 @@ class NativeChatStore(
 
     fun handleServerSwitched() = synchronized(lock) {
         promptQueueStore.handleServerSwitched()
+        autocompleteImpressionTracker?.clearWithoutReporting()
+        autocompleteCache.clearAll()
         clearLocked(
             locked = _state.value.isLocked,
             clearPromptQueueStore = false,
@@ -1313,6 +1364,8 @@ class NativeChatStore(
 
     fun handleServerDeleted() = synchronized(lock) {
         promptQueueStore.handleServerDeleted()
+        autocompleteImpressionTracker?.clearWithoutReporting()
+        autocompleteCache.clearAll()
         clearLocked(
             locked = _state.value.isLocked,
             clearPromptQueueStore = false,
@@ -1331,6 +1384,10 @@ class NativeChatStore(
             persistActiveDraftInMemoryLocked()
             persistActiveStagedAttachmentsInMemoryLocked()
             persistActiveUploadedAttachmentIdsInMemoryLocked()
+            autocompleteImpressionTracker?.reset()
+            flushAutocompleteMetricsLocked()
+        } else {
+            autocompleteImpressionTracker?.clearWithoutReporting()
         }
         val preservedPrefill = pendingAskAgentPrefill?.takeIf { it.targetId != targetId }
         val preservedJump = pendingJumpTarget?.takeIf { !_state.value.isLocked && it.targetId != targetId }
@@ -1876,6 +1933,7 @@ class NativeChatStore(
             if (prefillText.isNotEmpty() || matchedLaunchPrompt != null) {
                 promptQueueStore.saveDraft(initialDraft, sessionKey)
             }
+            resetAutocompleteForChatOpenLocked(profile = resolvedProfile, target = target)
             stateGeneration to jumpWindow
         }
 
@@ -1978,6 +2036,17 @@ class NativeChatStore(
                     target = target,
                     generation = capturedGen,
                 )
+                synchronized(lock) {
+                    if (!_state.value.isLocked && stateGeneration == capturedGen) {
+                        refreshTranscriptVocabularyIfIdleLocked()
+                        scheduleAutocompleteAttachSyncLocked(
+                            profile = resolvedProfile,
+                            target = target,
+                            generation = capturedGen,
+                        )
+                        recomputeInlineCompletionLocked(scheduleModel = false)
+                    }
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -2166,19 +2235,25 @@ class NativeChatStore(
         }
     }
 
-    private fun recordSentPromptHistoryLocked(text: String) {
+    private fun recordSentPromptHistoryLocked(text: String, isHumanSend: Boolean = true) {
         val cur = _state.value
         if (cur.isLocked) return
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
+        if (isHumanSend) {
+            autocompleteImpressionTracker?.recordSend(sentText = trimmed)
+        }
         val updated = buildList {
             add(trimmed)
             for (existing in cur.sentPromptHistory) {
                 if (existing != trimmed) add(existing)
-                if (size >= 50) break
+                if (size >= NativePromptHistoryScope.MAX_ENTRIES) break
             }
         }
         _state.value = cur.copy(sentPromptHistory = updated)
+        if (isHumanSend) {
+            recordHumanPromptInAutocompleteHistoryLocked(trimmed)
+        }
     }
 
     // ---- Send Message / Prompt (Including In-Place Resume & Single-Flight Guard) ----
@@ -2366,7 +2441,7 @@ class NativeChatStore(
                         resumeFlightGuard.finish()
                         return
                     }
-                    recordSentPromptHistoryLocked(text)
+                    recordSentPromptHistoryLocked(text, isHumanSend = launchPrompt == null)
                     val key = activeSessionKeyLocked()
                     key?.let {
                         promptQueueStore.clearDraft(it)
@@ -2505,7 +2580,7 @@ class NativeChatStore(
                                 promptQueueStore.clearUploadedAttachmentIds(key)
                                 promptQueueStore.applyPlannerQueueSnapshot(snapshot, key)
                             }
-                            recordSentPromptHistoryLocked(text)
+                            recordSentPromptHistoryLocked(text, isHumanSend = launchPrompt == null)
                             _state.value = _state.value.copy(
                                 draftText = "",
                                 draftRecoveredBanner = false,
@@ -2576,7 +2651,7 @@ class NativeChatStore(
                                     if (!clearedComposer) {
                                         clearedComposer = true
                                         notifyNoteCtx = hadNoteContext
-                                        recordSentPromptHistoryLocked(text)
+                                        recordSentPromptHistoryLocked(text, isHumanSend = launchPrompt == null)
                                         activeSessionKeyLocked()?.let {
                                             promptQueueStore.clearDraft(it)
                                             promptQueueStore.clearStagedAttachments(it)
@@ -2756,7 +2831,7 @@ class NativeChatStore(
                         synchronized(lock) {
                             val cur = _state.value
                             if (!cur.isLocked && stateGeneration == capturedGen) {
-                                recordSentPromptHistoryLocked(text)
+                                recordSentPromptHistoryLocked(text, isHumanSend = launchPrompt == null)
                                 promptQueueStore.clearDraft(sessionKey)
                                 promptQueueStore.clearStagedAttachments(sessionKey)
                                 promptQueueStore.clearUploadedAttachmentIds(sessionKey)
@@ -2780,7 +2855,7 @@ class NativeChatStore(
                     synchronized(lock) {
                         val cur = _state.value
                         if (!cur.isLocked && stateGeneration == capturedGen) {
-                            recordSentPromptHistoryLocked(text)
+                            recordSentPromptHistoryLocked(text, isHumanSend = launchPrompt == null)
                             sessionKey?.let {
                                 promptQueueStore.clearDraft(it)
                                 promptQueueStore.clearStagedAttachments(it)
@@ -4020,8 +4095,22 @@ class NativeChatStore(
             touchedFiles = touchedFiles,
             streamTick = cur.streamTick + 1L,
         )
-        if (event is NativeChatEvent.TurnComplete && !isReplayOrHistory && !event.isError) {
-            flushNextLocalFollowUpIfReadyLocked()
+        if (event is NativeChatEvent.TurnComplete && !isReplayOrHistory) {
+            if (!event.isError) {
+                flushNextLocalFollowUpIfReadyLocked()
+            }
+            refreshTranscriptVocabularyIfIdleLocked()
+            recomputeInlineCompletionLocked(scheduleModel = false)
+        } else if (event is NativeChatEvent.PromptSuggestion) {
+            autocompleteSuggestionDismissed = false
+            recomputeInlineCompletionLocked(scheduleModel = false)
+        } else if (event is NativeChatEvent.CommandsAvailable) {
+            if (_state.value.isStreaming) {
+                autocompleteVocabularyDirtyWhileStreaming = true
+            } else {
+                rebuildCompletionVocabularyLocked()
+                recomputeInlineCompletionLocked(scheduleModel = false)
+            }
         }
         return hapticToEmit
     }
@@ -6038,6 +6127,7 @@ class NativeChatStore(
         stateGeneration += 1
         activeConnectionId += 1
         teardownStreamsLocked(deferSessionEditSocketClose = deferSessionEditSocketClose)
+        resetAutocompleteLocalStateLocked(wipeSharedCache = clearPromptQueueStore)
         if (clearPromptQueueStore) {
             promptQueueStore.clearAll()
         }
@@ -6067,6 +6157,708 @@ class NativeChatStore(
             isLocked = locked,
             requiresWebLogin = requiresWebLogin,
             errorMessage = errorMessage,
+        )
+    }
+
+    // ---- Inline Autocomplete & Cross-Device Prompt History (PA-460) ----
+
+    fun configureAutocomplete(
+        device: NativeAutocompleteDevice,
+        wordCompletionEnabled: Boolean? = null,
+        modelDebounceMs: Long? = null,
+    ) = synchronized(lock) {
+        autocompleteDevice = device
+        if (wordCompletionEnabled != null) {
+            autocompleteWordCompletionEnabled = wordCompletionEnabled
+            if (!wordCompletionEnabled) {
+                autocompleteWordDictionary = null
+            } else {
+                rebuildWordDictionaryIfBaseLoadedLocked()
+            }
+        }
+        if (modelDebounceMs != null) {
+            autocompleteModelDebounceMs = maxOf(0L, modelDebounceMs)
+        }
+        recomputeInlineCompletionLocked(scheduleModel = false)
+    }
+
+    fun setWordCompletionEnabled(enabled: Boolean) = synchronized(lock) {
+        if (autocompleteWordCompletionEnabled == enabled) return@synchronized
+        autocompleteWordCompletionEnabled = enabled
+        if (enabled) {
+            rebuildWordDictionaryIfBaseLoadedLocked()
+            maybeTriggerLazyWordDictionaryLoadLocked(_state.value.draftText)
+        } else {
+            autocompleteWordDictionary = null
+        }
+        recomputeInlineCompletionLocked(scheduleModel = false)
+    }
+
+    fun updateAutocompleteComposerContext(
+        caret: NativeInlineCompletionCaret? = null,
+        isComposing: Boolean = false,
+        disabled: Boolean = false,
+        slashPickerOpen: Boolean = false,
+        mentionPickerOpen: Boolean = false,
+        historyPickerOpen: Boolean = false,
+        isVoiceRecording: Boolean = false,
+        isTranscribing: Boolean = false,
+    ) = synchronized(lock) {
+        val changed = autocompleteCaret != caret ||
+            autocompleteIsComposing != isComposing ||
+            autocompleteComposerDisabled != disabled ||
+            autocompleteSlashPickerOpen != slashPickerOpen ||
+            autocompleteMentionPickerOpen != mentionPickerOpen ||
+            autocompleteHistoryPickerOpen != historyPickerOpen ||
+            autocompleteIsVoiceRecording != isVoiceRecording ||
+            autocompleteIsTranscribing != isTranscribing
+        if (!changed) return@synchronized
+
+        autocompleteCaret = caret
+        autocompleteIsComposing = isComposing
+        autocompleteComposerDisabled = disabled
+        autocompleteSlashPickerOpen = slashPickerOpen
+        autocompleteMentionPickerOpen = mentionPickerOpen
+        autocompleteHistoryPickerOpen = historyPickerOpen
+        autocompleteIsVoiceRecording = isVoiceRecording
+        autocompleteIsTranscribing = isTranscribing
+
+        if (isComposing || disabled || slashPickerOpen || mentionPickerOpen || historyPickerOpen || isVoiceRecording || isTranscribing) {
+            modelCompletionController.cancel()
+        }
+        recomputeInlineCompletionLocked(scheduleModel = false)
+    }
+
+    fun handleComposerFocusGained(profile: ServerProfile?) = synchronized(lock) {
+        val cur = _state.value
+        val effectiveProfile = profile ?: activeProfile ?: return@synchronized
+        val currentTarget = cur.target ?: return@synchronized
+        if (cur.isLocked ||
+            !AppLockPolicy.allowsPromptAutocompleteNetworkActivity(cur.isLocked) ||
+            !cur.autocompleteSettings.isModelAutocompleteEnabled ||
+            autocompleteComposerDisabled
+        ) {
+            return@synchronized
+        }
+        val scopeTarget = resolvedAutocompleteScopeTargetLocked(currentTarget)
+        val tail = NativeConversationTailExtractor.extract(
+            timeline = cur.timeline,
+            cwd = resolvedAutocompleteCwdLocked(currentTarget),
+        )
+        val hostId = currentTarget.hostId
+        val profileId = effectiveProfile.id
+        val capturedGen = stateGeneration
+        modelCompletionController.triggerWarmup(
+            enabled = cur.autocompleteSettings.isModelAutocompleteEnabled,
+            disabled = autocompleteComposerDisabled,
+            isLocked = cur.isLocked,
+            target = scopeTarget,
+            lastAssistantReply = tail.lastAssistantReply,
+            recentUserPrompts = tail.recentUserPrompts,
+            touchedFiles = tail.touchedFiles,
+            contextLevel = cur.autocompleteSettings.autocompleteContextLevel,
+            onContextLevel = { authoritative ->
+                autocompleteCache.updateContextLevel(authoritative, profileId, hostId)
+                synchronized(lock) {
+                    val stateNow = _state.value
+                    if (!stateNow.isLocked && stateGeneration == capturedGen &&
+                        stateNow.autocompleteSettings.autocompleteContextLevel != authoritative
+                    ) {
+                        _state.value = stateNow.copy(
+                            autocompleteSettings = stateNow.autocompleteSettings.copy(
+                                autocompleteContextLevel = authoritative,
+                            ),
+                        )
+                    }
+                }
+            },
+            completePrompt = { req ->
+                service.completePrompt(profile = effectiveProfile, hostId = hostId, request = req)
+            },
+        )
+    }
+
+    fun acceptInlineCompletionFull(): Boolean = synchronized(lock) {
+        val cur = _state.value
+        val completion = cur.inlineCompletion ?: return@synchronized false
+        if (cur.isLocked || completion.remainder.isEmpty()) return@synchronized false
+        applyAcceptedCompletionChunkLocked(completion.remainder, completion, partial = false)
+    }
+
+    fun acceptInlineCompletionNextWord(): Boolean = synchronized(lock) {
+        val cur = _state.value
+        val completion = cur.inlineCompletion ?: return@synchronized false
+        if (cur.isLocked || completion.remainder.isEmpty()) return@synchronized false
+        val chunk = NativeInlineCompletionResolver.extractNextWord(completion.remainder)
+        if (chunk.isEmpty()) return@synchronized false
+        val partial = chunk != completion.remainder
+        applyAcceptedCompletionChunkLocked(chunk, completion, partial = partial)
+    }
+
+    fun dismissInlineCompletion(): Boolean = synchronized(lock) {
+        val cur = _state.value
+        val completion = cur.inlineCompletion ?: return@synchronized false
+        if (cur.isLocked) return@synchronized false
+        autocompleteImpressionTracker?.recordDismiss(
+            completion = completion,
+            text = cur.draftText,
+            device = autocompleteDevice,
+            contextLevel = if (completion.source == NativeAutocompleteSource.MODEL) {
+                completion.contextLevel ?: cur.autocompleteSettings.autocompleteContextLevel
+            } else {
+                NativeAutocompleteContextLevel.BASIC
+            },
+        )
+        modelCompletionController.cancel()
+        autocompletePendingModelCompletion = null
+        autocompleteDismissedForText = cur.draftText
+        if (completion.source == NativeAutocompleteSource.SUGGESTION) {
+            autocompleteSuggestionDismissed = true
+        }
+        _state.value = cur.copy(inlineCompletion = null)
+        true
+    }
+
+    fun deletePromptHistoryEntry(
+        entry: NativePromptHistoryEntry,
+        profile: ServerProfile?,
+    ) {
+        val deleteParams = synchronized(lock) {
+            val cur = _state.value
+            val effectiveProfile = profile ?: activeProfile ?: return
+            val currentTarget = cur.target ?: return
+            if (cur.isLocked || !AppLockPolicy.allowsPromptAutocompleteNetworkActivity(cur.isLocked)) return
+
+            val scopeTarget = resolvedAutocompleteScopeTargetLocked(currentTarget)
+            val updated = if (scopeTarget != null) {
+                autocompleteCache.removeEntry(entry, effectiveProfile.id, currentTarget.hostId, scopeTarget.cacheKey)
+            } else {
+                cur.promptHistoryEntries.filterNot { item ->
+                    if (entry.serverId != null && item.serverId != null) {
+                        item.serverId == entry.serverId
+                    } else {
+                        item.text == entry.text
+                    }
+                }
+            }
+            applyPromptHistoryEntriesLocked(updated)
+            recomputeInlineCompletionLocked(scheduleModel = false)
+            entry.serverId?.let { id -> Triple(effectiveProfile, currentTarget.hostId, id) }
+        } ?: return
+
+        scope.launch {
+            runCatching {
+                service.deletePromptHistoryEntry(
+                    profile = deleteParams.first,
+                    hostId = deleteParams.second,
+                    entryId = deleteParams.third,
+                )
+            }
+        }
+    }
+
+    fun flushAutocompleteMetrics() = synchronized(lock) {
+        flushAutocompleteMetricsLocked()
+    }
+
+    private fun flushAutocompleteMetricsLocked() {
+        val cur = _state.value
+        if (cur.isLocked || !AppLockPolicy.allowsPromptAutocompleteNetworkActivity(cur.isLocked)) return
+        val collector = autocompleteMetricsCollector ?: return
+        autocompleteImpressionTracker?.snapshotIfShown()
+        scope.launch {
+            collector.flush()
+        }
+    }
+
+    private fun applyAcceptedCompletionChunkLocked(
+        chunk: String,
+        completion: NativeInlineCompletion,
+        partial: Boolean,
+    ): Boolean {
+        val cur = _state.value
+        val currentText = cur.draftText
+        autocompleteImpressionTracker?.recordAccept(
+            completion = completion,
+            text = currentText,
+            acceptedChunk = chunk,
+            partial = partial,
+            device = autocompleteDevice,
+            contextLevel = if (completion.source == NativeAutocompleteSource.MODEL) {
+                completion.contextLevel ?: cur.autocompleteSettings.autocompleteContextLevel
+            } else {
+                NativeAutocompleteContextLevel.BASIC
+            },
+        )
+        if (completion.source == NativeAutocompleteSource.SUGGESTION && !partial) {
+            autocompleteSuggestionDismissed = true
+            autocompleteSuppressDismissResetOnce = true
+        }
+        val nextText = currentText + chunk
+        autocompleteCaret = NativeInlineCompletionCaret.collapsedAtEnd(nextText)
+        if (!partial) {
+            autocompletePendingModelCompletion = null
+        }
+        autocompleteDismissedForText = null
+        _state.value = cur.copy(draftText = nextText)
+        persistActiveDraftInMemoryLocked()
+        handleDraftTextDidChangeForAutocompleteLocked(previousText = currentText, newText = nextText)
+        return true
+    }
+
+    private fun resolvedAutocompleteCwdLocked(target: FastPathTargetSelection): String? {
+        val cur = _state.value
+        val targetCwd = when (target) {
+            is FastPathTargetSelection.CodingSession -> target.cwd
+            is FastPathTargetSelection.Conversation -> target.cwd
+            is FastPathTargetSelection.TerminalSession -> target.cwd
+            else -> null
+        }
+        return listOf(cur.transcriptCwd, cur.sessionMetadata?.cwd, cur.conversationMetadata?.cwd, targetCwd)
+            .mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .firstOrNull()
+    }
+
+    private fun resolvedAutocompleteScopeTargetLocked(target: FastPathTargetSelection): NativePromptHistoryScopeTarget? =
+        NativePromptHistoryScope.resolveTarget(target = target, resolvedCwd = resolvedAutocompleteCwdLocked(target))
+
+    private fun resetAutocompleteLocalStateLocked(wipeSharedCache: Boolean) {
+        autocompleteSyncJob?.cancel()
+        autocompleteSyncJob = null
+        autocompleteDictionaryJob?.cancel()
+        autocompleteDictionaryJob = null
+        modelCompletionController.resetSession()
+        autocompleteImpressionTracker?.clearWithoutReporting()
+        if (wipeSharedCache) {
+            autocompleteCache.clearAll()
+        }
+        autocompleteImpressionTracker = null
+        autocompleteMetricsCollector = null
+        autocompleteNgramTable = NativeNgramTable.EMPTY
+        autocompleteProjectVocabulary = NativePromptVocabularyResponse.EMPTY
+        autocompleteTranscriptVocabulary = NativeExtractedTranscriptVocabulary.EMPTY
+        autocompleteCompletionVocabulary = NativeCompletionVocabulary.EMPTY
+        autocompleteWordDictionary = null
+        autocompletePendingModelCompletion = null
+        autocompleteCaret = null
+        autocompleteIsComposing = false
+        autocompleteComposerDisabled = false
+        autocompleteSlashPickerOpen = false
+        autocompleteMentionPickerOpen = false
+        autocompleteHistoryPickerOpen = false
+        autocompleteIsVoiceRecording = false
+        autocompleteIsTranscribing = false
+        autocompleteDismissedForText = null
+        autocompleteSuggestionDismissed = false
+        autocompleteSuppressDismissResetOnce = false
+        autocompleteVocabularyDirtyWhileStreaming = false
+    }
+
+    private fun resetAutocompleteForChatOpenLocked(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+    ) {
+        autocompleteSyncJob?.cancel()
+        autocompleteSyncJob = null
+        modelCompletionController.resetSession()
+        modelCompletionController.setLatestText(_state.value.draftText)
+        autocompletePendingModelCompletion = null
+        autocompleteDismissedForText = null
+        autocompleteSuggestionDismissed = false
+        autocompleteSuppressDismissResetOnce = false
+        autocompleteCaret = NativeInlineCompletionCaret.collapsedAtEnd(_state.value.draftText)
+        autocompleteTranscriptVocabulary = NativeExtractedTranscriptVocabulary.EMPTY
+        autocompleteVocabularyDirtyWhileStreaming = false
+
+        val hostId = target.hostId
+        val collector = autocompleteCache.metricsCollector(
+            profileId = profile.id,
+            hostId = hostId,
+            scope = scope,
+            isLockedProvider = { _state.value.isLocked },
+            sender = { events ->
+                service.postAutocompleteMetrics(profile = profile, hostId = hostId, events = events)
+            },
+        )
+        autocompleteMetricsCollector = collector
+        autocompleteImpressionTracker = NativeAutocompleteImpressionTracker(
+            surface = "prompt",
+            getIncludeText = { _state.value.autocompleteSettings.autocompleteLogText },
+            enqueueEvent = { event -> collector.enqueue(event) },
+        )
+
+        val cachedSettings = autocompleteCache.settings(profile.id, hostId)
+            ?: NativePlannerAutocompleteSettings.DISABLED
+        _state.value = _state.value.copy(autocompleteSettings = cachedSettings)
+
+        val scopeTarget = resolvedAutocompleteScopeTargetLocked(target)
+        if (scopeTarget != null) {
+            val cachedHistory = autocompleteCache.history(profile.id, hostId, scopeTarget.cacheKey).orEmpty()
+            applyPromptHistoryEntriesLocked(cachedHistory)
+            autocompleteProjectVocabulary = autocompleteCache.vocabulary(profile.id, hostId, scopeTarget.cacheKey)
+                ?: NativePromptVocabularyResponse.EMPTY
+        } else {
+            applyPromptHistoryEntriesLocked(emptyList())
+            autocompleteProjectVocabulary = NativePromptVocabularyResponse.EMPTY
+        }
+        rebuildCompletionVocabularyLocked()
+    }
+
+    private fun scheduleAutocompleteAttachSyncLocked(
+        profile: ServerProfile,
+        target: FastPathTargetSelection,
+        generation: Long,
+    ) {
+        if (_state.value.isLocked || !AppLockPolicy.allowsPromptAutocompleteNetworkActivity(_state.value.isLocked)) {
+            return
+        }
+        autocompleteSyncJob?.cancel()
+        val scopeTarget = resolvedAutocompleteScopeTargetLocked(target)
+        val hostId = target.hostId
+        val resolvedCwd = resolvedAutocompleteCwdLocked(target)
+        val needsVocab = target is FastPathTargetSelection.CodingSession ||
+            target is FastPathTargetSelection.Conversation
+        val vocabSessionId = (target as? FastPathTargetSelection.CodingSession)
+            ?.takeIf { it.isLive }?.sessionId
+
+        autocompleteSyncJob = scope.launch {
+            if (scopeTarget != null && !scopeTarget.isEmpty) {
+                val fetched = runCatching {
+                    service.fetchPromptHistory(profile = profile, hostId = hostId, target = scopeTarget)
+                }.getOrNull()
+                if (fetched != null) {
+                    synchronized(lock) {
+                        if (_state.value.isLocked || stateGeneration != generation) return@launch
+                        autocompleteCache.setHistory(fetched, profile.id, hostId, scopeTarget.cacheKey)
+                        applyPromptHistoryEntriesLocked(fetched)
+                    }
+                }
+            }
+
+            if (needsVocab && scopeTarget != null &&
+                autocompleteCache.vocabulary(profile.id, hostId, scopeTarget.cacheKey) == null
+            ) {
+                val vocab = runCatching {
+                    service.fetchPromptVocabulary(
+                        profile = profile,
+                        hostId = hostId,
+                        sessionId = vocabSessionId,
+                        projectPath = resolvedCwd,
+                    )
+                }.getOrNull()
+                if (vocab != null) {
+                    synchronized(lock) {
+                        if (_state.value.isLocked || stateGeneration != generation) return@launch
+                        autocompleteCache.setVocabulary(vocab, profile.id, hostId, scopeTarget.cacheKey)
+                        autocompleteProjectVocabulary = vocab
+                        if (!_state.value.isStreaming) {
+                            rebuildCompletionVocabularyLocked()
+                        } else {
+                            autocompleteVocabularyDirtyWhileStreaming = true
+                        }
+                    }
+                }
+            }
+
+            if (autocompleteCache.settings(profile.id, hostId) == null) {
+                val settings = runCatching {
+                    service.fetchAutocompleteSettings(profile = profile, hostId = hostId)
+                }.getOrNull()
+                if (settings != null) {
+                    synchronized(lock) {
+                        if (_state.value.isLocked || stateGeneration != generation) return@launch
+                        autocompleteCache.setSettings(settings, profile.id, hostId)
+                        _state.value = _state.value.copy(autocompleteSettings = settings)
+                    }
+                }
+            }
+
+            synchronized(lock) {
+                if (!_state.value.isLocked && stateGeneration == generation) {
+                    recomputeInlineCompletionLocked(scheduleModel = false)
+                }
+            }
+        }
+    }
+
+    private fun recordHumanPromptInAutocompleteHistoryLocked(trimmed: String) {
+        val cur = _state.value
+        val profile = activeProfile ?: return
+        val currentTarget = cur.target ?: return
+        val scopeTarget = resolvedAutocompleteScopeTargetLocked(currentTarget) ?: return
+        val hostId = currentTarget.hostId
+        val updated = autocompleteCache.optimisticRecord(trimmed, profile.id, hostId, scopeTarget.cacheKey)
+        applyPromptHistoryEntriesLocked(updated)
+
+        if (!AppLockPolicy.allowsPromptAutocompleteNetworkActivity(cur.isLocked)) return
+        val capturedGen = stateGeneration
+        val scopeCacheKey = scopeTarget.cacheKey
+        scope.launch {
+            val confirmed = runCatching {
+                service.recordPromptHistory(
+                    profile = profile,
+                    hostId = hostId,
+                    target = scopeTarget,
+                    text = trimmed,
+                )
+            }.getOrNull() ?: return@launch
+            synchronized(lock) {
+                if (_state.value.isLocked) return@launch
+                val reconciled = autocompleteCache.reconcileConfirmedEntry(
+                    confirmed = confirmed,
+                    profileId = profile.id,
+                    hostId = hostId,
+                    scopeCacheKey = scopeCacheKey,
+                )
+                if (stateGeneration == capturedGen) {
+                    applyPromptHistoryEntriesLocked(reconciled)
+                }
+            }
+        }
+    }
+
+    private fun applyPromptHistoryEntriesLocked(entries: List<NativePromptHistoryEntry>) {
+        _state.value = _state.value.copy(
+            promptHistoryEntries = entries,
+            sentPromptHistory = entries.map { it.text },
+        )
+        autocompleteNgramTable = NativeNgramPredictor.buildTable(entries)
+        rebuildWordDictionaryIfBaseLoadedLocked()
+        if (!_state.value.isStreaming) {
+            rebuildCompletionVocabularyLocked()
+        } else {
+            autocompleteVocabularyDirtyWhileStreaming = true
+        }
+    }
+
+    private fun refreshTranscriptVocabularyIfIdleLocked() {
+        val cur = _state.value
+        if (cur.isStreaming) {
+            autocompleteVocabularyDirtyWhileStreaming = true
+            return
+        }
+        autocompleteVocabularyDirtyWhileStreaming = false
+        val cwd = cur.target?.let { resolvedAutocompleteCwdLocked(it) }
+        autocompleteTranscriptVocabulary = NativeVocabularyBuilder.extractTranscriptVocabulary(
+            timeline = cur.timeline,
+            touchedFiles = cur.touchedFiles,
+            cwd = cwd,
+        )
+        rebuildCompletionVocabularyLocked()
+    }
+
+    private fun rebuildCompletionVocabularyLocked() {
+        val cur = _state.value
+        val jiraKeys = mutableListOf<String>()
+        jiraKeys.addAll(autocompleteTranscriptVocabulary.jiraKeys)
+        cur.target?.displayTitle?.takeIf { it.isNotEmpty() }?.let {
+            jiraKeys.addAll(NativeVocabularyBuilder.extractJiraKeys(it))
+        }
+        for (entry in cur.promptHistoryEntries.take(50)) {
+            jiraKeys.addAll(NativeVocabularyBuilder.extractJiraKeys(entry.text))
+        }
+
+        val branches = autocompleteProjectVocabulary.branches + autocompleteTranscriptVocabulary.branches
+        val projectFiles = autocompleteProjectVocabulary.files + cur.mentionableWorkspaceFiles
+        val commands = cur.effectiveSlashCommandsResolution.commands
+
+        autocompleteCompletionVocabulary = NativeVocabularyBuilder.build(
+            NativeVocabularySources(
+                projectFiles = projectFiles,
+                sessionFiles = autocompleteTranscriptVocabulary.files,
+                symbols = autocompleteTranscriptVocabulary.symbols,
+                branches = branches,
+                jiraKeys = jiraKeys,
+                commands = commands,
+            ),
+        )
+    }
+
+    private fun rebuildWordDictionaryIfBaseLoadedLocked() {
+        if (!autocompleteWordCompletionEnabled) return
+        val base = dictionaryCache.cachedBaseDictionary() ?: return
+        val personalCounts = NativeWordDictionaryEngine.countPersonalWords(
+            _state.value.promptHistoryEntries.map { it.text },
+        )
+        autocompleteWordDictionary = NativeWordDictionaryEngine.buildDictionary(base, personalCounts)
+    }
+
+    private fun maybeTriggerLazyWordDictionaryLoadLocked(text: String) {
+        if (!autocompleteWordCompletionEnabled ||
+            autocompleteWordDictionary != null ||
+            autocompleteDictionaryJob?.isActive == true
+        ) {
+            return
+        }
+        val token = NativeWordDictionaryEngine.extractToken(text)
+        if (token.isEmpty()) return
+        if (dictionaryCache.cachedBaseDictionary() != null) {
+            rebuildWordDictionaryIfBaseLoadedLocked()
+            return
+        }
+        val capturedGen = stateGeneration
+        autocompleteDictionaryJob = scope.launch {
+            val loaded = dictionaryCache.loadBundledBaseDictionary()
+            synchronized(lock) {
+                autocompleteDictionaryJob = null
+                if (loaded != null && !_state.value.isLocked && stateGeneration == capturedGen) {
+                    rebuildWordDictionaryIfBaseLoadedLocked()
+                    recomputeInlineCompletionLocked(scheduleModel = false)
+                }
+            }
+        }
+    }
+
+    private fun handleDraftTextDidChangeForAutocompleteLocked(previousText: String, newText: String) {
+        modelCompletionController.cancel()
+        modelCompletionController.setLatestText(newText)
+
+        if (autocompleteSuppressDismissResetOnce) {
+            autocompleteSuppressDismissResetOnce = false
+        } else {
+            autocompleteSuggestionDismissed = false
+        }
+        autocompleteDismissedForText = null
+
+        if (autocompleteCaret == null || autocompleteCaret?.isCollapsedAtEnd(previousText) == true) {
+            autocompleteCaret = NativeInlineCompletionCaret.collapsedAtEnd(newText)
+        }
+
+        autocompletePendingModelCompletion?.let { pending ->
+            if (NativeInlineCompletionResolver.resolveStillContinuingModelSuffix(newText, pending) == null) {
+                autocompletePendingModelCompletion = null
+            }
+        }
+
+        maybeTriggerLazyWordDictionaryLoadLocked(newText)
+        recomputeInlineCompletionLocked(scheduleModel = true)
+    }
+
+    private fun recomputeInlineCompletionLocked(scheduleModel: Boolean) {
+        val cur = _state.value
+        if (cur.isLocked) {
+            if (cur.inlineCompletion != null) {
+                _state.value = cur.copy(inlineCompletion = null)
+            }
+            return
+        }
+
+        val currentText = cur.draftText
+        val effectiveCaret = autocompleteCaret ?: NativeInlineCompletionCaret.collapsedAtEnd(currentText)
+        val isDismissed = autocompleteDismissedForText == currentText
+
+        val options = NativeInlineCompletionOptions(
+            busy = cur.isStreaming,
+            disabled = autocompleteComposerDisabled || cur.isResumingSession,
+            isLocked = cur.isLocked,
+            isComposing = autocompleteIsComposing,
+            pickerOpen = autocompleteSlashPickerOpen,
+            mentionOpen = autocompleteMentionPickerOpen,
+            historyPickerOpen = autocompleteHistoryPickerOpen,
+            isVoiceRecording = autocompleteIsVoiceRecording,
+            isTranscribing = autocompleteIsTranscribing,
+            dismissed = isDismissed,
+            suggestionDismissed = autocompleteSuggestionDismissed,
+            ngramTable = autocompleteNgramTable,
+            vocabulary = autocompleteCompletionVocabulary,
+            wordDictionary = if (autocompleteWordCompletionEnabled) autocompleteWordDictionary else null,
+            modelCompletion = autocompletePendingModelCompletion,
+        )
+
+        val resolved = NativeInlineCompletionResolver.resolve(
+            text = currentText,
+            caret = effectiveCaret,
+            history = cur.promptHistoryEntries,
+            agentSuggestion = cur.promptSuggestion,
+            options = options,
+        )
+
+        if (cur.inlineCompletion != resolved) {
+            _state.value = cur.copy(inlineCompletion = resolved)
+        }
+
+        autocompleteImpressionTracker?.observe(
+            text = currentText,
+            completion = resolved,
+            device = autocompleteDevice,
+            contextLevel = if (resolved?.source == NativeAutocompleteSource.MODEL) {
+                resolved.contextLevel ?: cur.autocompleteSettings.autocompleteContextLevel
+            } else {
+                NativeAutocompleteContextLevel.BASIC
+            },
+        )
+
+        if (!scheduleModel) return
+
+        val profile = activeProfile ?: return
+        val currentTarget = cur.target ?: return
+        if (resolved != null ||
+            !cur.autocompleteSettings.isModelAutocompleteEnabled ||
+            !AppLockPolicy.allowsPromptAutocompleteNetworkActivity(cur.isLocked) ||
+            autocompleteComposerDisabled ||
+            cur.isResumingSession ||
+            autocompleteIsComposing ||
+            autocompleteSlashPickerOpen ||
+            autocompleteMentionPickerOpen ||
+            autocompleteHistoryPickerOpen ||
+            autocompleteIsVoiceRecording ||
+            autocompleteIsTranscribing ||
+            isDismissed ||
+            !effectiveCaret.isCollapsedAtEnd(currentText) ||
+            currentText.trim().isEmpty()
+        ) {
+            return
+        }
+        val lastCode = currentText[currentText.length - 1].code
+        if (lastCode == 10 || lastCode == 13) return
+
+        val scopeTarget = resolvedAutocompleteScopeTargetLocked(currentTarget)
+        val tail = NativeConversationTailExtractor.extract(
+            timeline = cur.timeline,
+            cwd = resolvedAutocompleteCwdLocked(currentTarget),
+        )
+        val recentPrompts = cur.promptHistoryEntries.take(5).reversed().map { it.text }
+        val hostId = currentTarget.hostId
+        val profileId = profile.id
+        val capturedGen = stateGeneration
+
+        modelCompletionController.scheduleCompletion(
+            text = currentText,
+            debounceMs = autocompleteModelDebounceMs,
+            isLockedProvider = { _state.value.isLocked },
+            target = scopeTarget,
+            recentPrompts = recentPrompts,
+            lastAssistantReply = tail.lastAssistantReply,
+            recentUserPrompts = tail.recentUserPrompts,
+            touchedFiles = tail.touchedFiles,
+            device = autocompleteDevice,
+            contextLevel = cur.autocompleteSettings.autocompleteContextLevel,
+            onContextLevel = { authoritative ->
+                autocompleteCache.updateContextLevel(authoritative, profileId, hostId)
+                synchronized(lock) {
+                    val stateNow = _state.value
+                    if (!stateNow.isLocked && stateGeneration == capturedGen &&
+                        stateNow.autocompleteSettings.autocompleteContextLevel != authoritative
+                    ) {
+                        _state.value = stateNow.copy(
+                            autocompleteSettings = stateNow.autocompleteSettings.copy(
+                                autocompleteContextLevel = authoritative,
+                            ),
+                        )
+                    }
+                }
+            },
+            completePrompt = { req ->
+                service.completePrompt(profile = profile, hostId = hostId, request = req)
+            },
+            onResult = { candidate ->
+                synchronized(lock) {
+                    if (!_state.value.isLocked && stateGeneration == capturedGen) {
+                        autocompletePendingModelCompletion = candidate
+                        recomputeInlineCompletionLocked(scheduleModel = false)
+                    }
+                }
+            },
         )
     }
 

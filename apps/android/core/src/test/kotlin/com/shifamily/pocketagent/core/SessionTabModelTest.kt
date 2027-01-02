@@ -249,7 +249,33 @@ class SessionTabModelTest {
             connectedLiveStatus = TabConnectedLiveStatus(needsYou = true),
             isLocked = true,
         )
-        assertEquals(TabletSidebarTrailingDot.None, lockedDot)
+        assertEquals(TabletSidebarTrailingDot.NONE, lockedDot)
+
+        // Live & idle session tab surfaces steady yellow IDLE
+        val idleSession = busySession.copy(isBusy = false, unread = false, awaitingApproval = false)
+        val idleDot = SessionTabStatusResolver.resolveDot(
+            tab = tab1,
+            sessions = listOf(idleSession),
+            shells = emptyList(),
+            plannerChats = emptyList(),
+            projects = emptyList(),
+            isLocked = false,
+        )
+        assertEquals(TabletSidebarTrailingDot.IDLE, idleDot)
+        assertEquals(TabletSidebarDotTone.YELLOW, idleDot.tone)
+
+        // Unread session tab surfaces pulsing green UNREAD
+        val unreadSession = idleSession.copy(unread = true)
+        val unreadDot = SessionTabStatusResolver.resolveDot(
+            tab = tab1,
+            sessions = listOf(unreadSession),
+            shells = emptyList(),
+            plannerChats = emptyList(),
+            projects = emptyList(),
+            isLocked = false,
+        )
+        assertEquals(TabletSidebarTrailingDot.UNREAD, unreadDot)
+        assertEquals(TabletSidebarDotTone.GREEN, unreadDot.tone)
     }
 
     @Test

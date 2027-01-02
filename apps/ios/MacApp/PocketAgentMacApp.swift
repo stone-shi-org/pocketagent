@@ -283,6 +283,25 @@ struct MacMenuCommands: Commands {
     }
 
     var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            Button("About PocketAgent") {
+                var options: [NSApplication.AboutPanelOptionKey: Any] = [
+                    .applicationVersion: AppMetadata.shortVersion,
+                    .version: AppMetadata.aboutVersionDetail,
+                ]
+                if let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty {
+                    options[.credits] = NSAttributedString(
+                        string: "Bundle \(bundleID)",
+                        attributes: [
+                            .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                            .foregroundColor: NSColor.secondaryLabelColor,
+                        ]
+                    )
+                }
+                NSApp.orderFrontStandardAboutPanel(options: options)
+            }
+        }
+
         CommandGroup(replacing: .newItem) {
             Button("New Window") {
                 guard !appState.isLocked else { return }

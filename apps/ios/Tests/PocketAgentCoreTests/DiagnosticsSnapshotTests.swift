@@ -453,4 +453,34 @@ final class DiagnosticsSnapshotTests: XCTestCase {
             XCTAssertFalse(scrubbed.contains("sk-"))
         }
     }
+
+    func testSanitizeVersionPreservesFormattedBuildVersionAndRejectsProse() {
+        let formatted = "0.1.0 (c658852 · 2027-01-01 15:44 UTC)"
+        XCTAssertEqual(DiagnosticsSanitizer.sanitizeVersion(formatted), formatted)
+        XCTAssertEqual(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (dev)"), "0.1.0 (dev)")
+        XCTAssertEqual(DiagnosticsSanitizer.sanitizeVersion("1.2.3-rc.1+42"), "1.2.3-rc.1+42")
+
+        // Prose, paths, and credentials must remain rejected.
+        XCTAssertNil(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (User prompt: secret)"))
+        XCTAssertNil(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (pah_0123456789abcdef)"))
+        XCTAssertNil(DiagnosticsSanitizer.sanitizeVersion("User prompt: hello"))
+        XCTAssertNil(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (c658852 · /etc/passwd)"))
+
+        let snapshot = DiagnosticsSnapshot(
+            connectivity: DiagnosticsConnectivitySnapshot(
+                serverOrigin: "https://pa.example.com",
+                serverMode: .standalone,
+                serverVersion: "0.1.0+c658852",
+                appVersion: formatted,
+                networkState: .wifi
+            ),
+            cache: DiagnosticsCacheSnapshot(),
+            push: DiagnosticsPushSnapshot(),
+            capabilities: DiagnosticsCapabilitiesSnapshot()
+        )
+        XCTAssertEqual(snapshot.connectivity.appVersion, formatted)
+        let report = snapshot.formattedSanitizedReport()
+        XCTAssertTrue(report.contains("App Version: \(formatted)"))
+        XCTAssertFalse(DiagnosticsSanitizer.containsSensitivePattern(report))
+    }
 }

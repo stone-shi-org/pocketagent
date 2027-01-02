@@ -46,6 +46,7 @@ object PocketColors {
     val OnAccent = Color(0xFFFFFFFF)
     val Ok = Color(0xFF1FA855)
     val Warn = Color(0xFFB26A00)
+    val Idle = Color(0xFFD9A300)
     val Danger = Color(0xFFE02D23)
     val Ink = Color(0xFF0B0E13)
     val Console = Color(0xFF0B0E13)
@@ -72,6 +73,7 @@ data class PocketColorPalette(
     val OnAccent: Color,
     val Ok: Color,
     val Warn: Color,
+    val Idle: Color,
     val Danger: Color,
     val Ink: Color,
     val Console: Color,
@@ -98,6 +100,7 @@ val PocketLightColorPalette = PocketColorPalette(
     OnAccent = PocketColors.OnAccent,
     Ok = PocketColors.Ok,
     Warn = PocketColors.Warn,
+    Idle = PocketColors.Idle,
     Danger = PocketColors.Danger,
     Ink = PocketColors.Ink,
     Console = PocketColors.Console,
@@ -124,6 +127,7 @@ val PocketDarkColorPalette = PocketColorPalette(
     OnAccent = Color(0xFFFFFFFF),
     Ok = Color(0xFF34C76A),
     Warn = Color(0xFFFF9F0A),
+    Idle = Color(0xFFF5D033),
     Danger = Color(0xFFFF453A),
     Ink = Color(0xFF1C212B),
     Console = Color(0xFF0B0E13),
@@ -148,6 +152,7 @@ val PocketLightHighContrastPalette = PocketLightColorPalette.copy(
     Accent = Color(0xFF0047CC),
     Ok = Color(0xFF127A3B),
     Warn = Color(0xFF8C5100),
+    Idle = Color(0xFFA67C00),
     Danger = Color(0xFFB71C1C),
 )
 
@@ -164,6 +169,7 @@ val PocketDarkHighContrastPalette = PocketDarkColorPalette.copy(
     Accent = Color(0xFF78B3FF),
     Ok = Color(0xFF52E085),
     Warn = Color(0xFFFFB840),
+    Idle = Color(0xFFFFDE4D),
     Danger = Color(0xFFFF6961),
 )
 

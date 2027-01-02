@@ -129,11 +129,14 @@ import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.HostColorTag
 import com.shifamily.pocketagent.core.HostColorTagResolver
 import com.shifamily.pocketagent.core.NativeAnnotationsStore
+import com.shifamily.pocketagent.core.NativeApprovalAgentKind
+import com.shifamily.pocketagent.core.NativeChatStatusDotState
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeChromeValidator
 import com.shifamily.pocketagent.core.NativeDocWorkspace
 import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.NativeHomeAutoRefreshPolicy
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
@@ -162,6 +165,7 @@ import com.shifamily.pocketagent.core.WebViewHandoffReason
 import com.shifamily.pocketagent.display.KeepAwakeManager
 import com.shifamily.pocketagent.ui.browser.NativeBrowserHelpInlineCard
 import com.shifamily.pocketagent.ui.chrome.HostColorBadgePill
+import com.shifamily.pocketagent.ui.chrome.NativeChatStatusDot
 import com.shifamily.pocketagent.ui.chrome.HostColorTagPickerDialog
 import com.shifamily.pocketagent.ui.docs.NativeDocWorkspacesScreen
 import com.shifamily.pocketagent.ui.notes.NativeNotesBrowserScreen
@@ -305,7 +309,7 @@ fun NativeHomeScreen(
         (!isDualPane || layoutProfile.isTabletopPosture)
 
     // Initial refresh when unlocked for this server profile.
-    LaunchedEffect(profile.id, isLocked) {
+    LaunchedEffect(profile.id, profile.urlString, isLocked) {
         if (!isLocked) {
             homeStore.refresh(profile = profile)
             usageStore?.refresh(
@@ -314,7 +318,40 @@ fun NativeHomeScreen(
                 silent = true,
             )
         } else {
+            homeStore.stopPolling()
             usageStore?.clearAll()
+        }
+    }
+
+    // PA-462: Lifecycle-aware foreground resume, periodic silent polling, and connectivity recovery.
+    val isHomeListVisible = !isShowingMissionControl && (isDualPane || selectedTarget == null)
+    NativeHomeAutoRefreshEffect(
+        homeStore = homeStore,
+        usageStore = usageStore,
+        profile = profile,
+        isLocked = isLocked,
+        isOnline = isOnline,
+        isHomeListVisible = isHomeListVisible,
+        requiresWebLogin = homeState.requiresWebLogin,
+        isDesktopOrFreeform = isDesktopOrFreeform,
+    )
+
+    // Single-column phone detail-chat return: silently refresh if stale > 5 s so status dots
+    // reflect finished turns immediately (PA-462).
+    var previousSelectedTargetId by remember { mutableStateOf(selectedTarget?.id) }
+    LaunchedEffect(selectedTarget?.id, isDualPane, isLocked, isOnline, homeState.requiresWebLogin) {
+        val returnedToHome = !isDualPane && previousSelectedTargetId != null && selectedTarget == null
+        previousSelectedTargetId = selectedTarget?.id
+        if (returnedToHome &&
+            !isLocked &&
+            AppLockPolicy.allowsFastPathNetworkActivity(isLocked = isLocked) &&
+            isOnline &&
+            !homeState.requiresWebLogin
+        ) {
+            homeStore.refreshIfStale(
+                profile = profile,
+                minAgeMs = NativeHomeAutoRefreshPolicy.DETAIL_RETURN_STALE_THRESHOLD_MS,
+            )
         }
     }
 
@@ -1431,6 +1468,14 @@ fun NativeHomeScreen(
                     if (plannerChats.isNotEmpty()) {
                         val plannerPartition = homeState.partitionedPlannerChats
                         val showScheduled = homeState.isSearching || scheduledChatsExpanded
+                        val pendingPlannerApprovalIds = homeState.pendingApprovals
+                            .filter { it.agentKind == NativeApprovalAgentKind.POCKET }
+                            .mapTo(HashSet()) { it.sessionId }
+                        val scheduledDot = NativeChatStatusDotState.forCollapsedScheduledFolder(
+                            partition = plannerPartition,
+                            isExpanded = showScheduled,
+                            pendingApprovalChatIds = pendingPlannerApprovalIds,
+                        )
                         item(key = "header.planner") {
                             HomeSectionHeader(
                                 title = "Pocket Agents",
@@ -1445,6 +1490,7 @@ fun NativeHomeScreen(
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                                 showAutoApproveShield = plannerAutoApproveMode == FleetAutoApproveDisclosure.PER_ROW &&
                                     chat.skipToolApprovalsEnabled,
+                                hasPendingApprovalOverride = chat.chatId in pendingPlannerApprovalIds,
                                 relativeTime = FleetSessionRowFormatter.compactRelativeTime(
                                     fromMs = chat.lastActivityAtMs,
                                     nowMs = nowMs,
@@ -1491,16 +1537,7 @@ fun NativeHomeScreen(
                                             color = PocketColors.Text,
                                             modifier = Modifier.weight(1f),
                                         )
-                                        if (plannerPartition.scheduledApprovalCount > 0 || plannerPartition.scheduledBusyCount > 0) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(7.dp)
-                                                    .clip(CircleShape)
-                                                    .background(
-                                                        if (plannerPartition.scheduledApprovalCount > 0) PocketColors.Warn else PocketColors.Accent,
-                                                    ),
-                                            )
-                                        }
+                                        NativeChatStatusDot(state = scheduledDot, size = 8.dp)
                                         Text(
                                             text = plannerPartition.scheduled.size.toString(),
                                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
@@ -1527,6 +1564,7 @@ fun NativeHomeScreen(
                                             supportsMultiWindow = layoutProfile.supportsMultiWindow,
                                             showAutoApproveShield = plannerAutoApproveMode == FleetAutoApproveDisclosure.PER_ROW &&
                                                 chat.skipToolApprovalsEnabled,
+                                            hasPendingApprovalOverride = chat.chatId in pendingPlannerApprovalIds,
                                             relativeTime = FleetSessionRowFormatter.compactRelativeTime(
                                                 fromMs = chat.lastActivityAtMs,
                                                 nowMs = nowMs,
@@ -1665,12 +1703,14 @@ fun NativeHomeScreen(
 
                     // 7. Projects
                     if (projects.isNotEmpty()) {
+                        val allSessionsForRollup = homeState.sessions + homeState.shells
                         item(key = "header.projects") {
                             HomeSectionHeader(title = "Projects", count = projects.size)
                         }
                         items(projects, key = { "proj:${it.id}" }) { project ->
                             HomeProjectRow(
                                 project = project,
+                                allSessions = allSessionsForRollup,
                                 supportsMultiWindow = layoutProfile.supportsMultiWindow,
                                 isLocked = isLocked,
                                 useNativeTerminal = canUseNativeTerminal,
@@ -2528,30 +2568,19 @@ private fun HomeSessionRow(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 val icon: ImageVector = if (session.isTerminal) Icons.Rounded.Terminal else Icons.Rounded.Code
-                val dotColor = when {
-                    session.effectiveAwaitingApproval -> PocketColors.Warn
-                    session.isBusy -> PocketColors.Accent
-                    session.isLive -> PocketColors.Ok
-                    else -> PocketColors.TextDim
-                }
-                Box(contentAlignment = Alignment.BottomEnd) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = PocketColors.Text,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .background(dotColor, CircleShape),
-                    )
-                }
+                val dotState = NativeChatStatusDotState.forSession(session)
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = PocketColors.Text,
+                    modifier = Modifier.size(20.dp),
+                )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        NativeChatStatusDot(state = dotState, size = 8.dp)
                         if (session.pinned) {
                             Icon(
                                 imageVector = Icons.Rounded.PushPin,
@@ -2716,6 +2745,7 @@ private fun HomePlannerChatRow(
     isSelected: Boolean,
     supportsMultiWindow: Boolean,
     showAutoApproveShield: Boolean = false,
+    hasPendingApprovalOverride: Boolean = false,
     relativeTime: String = "",
     onTap: () -> Unit,
     onTogglePin: () -> Unit,
@@ -2783,10 +2813,14 @@ private fun HomePlannerChatRow(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                val dotState = NativeChatStatusDotState.forPlannerChat(
+                    chat = chat,
+                    hasPendingApprovalOverride = hasPendingApprovalOverride,
+                )
                 Icon(
                     imageVector = Icons.Rounded.AutoAwesome,
                     contentDescription = null,
-                    tint = if (chat.awaitingApproval) PocketColors.Warn else PocketColors.Accent,
+                    tint = PocketColors.Accent,
                     modifier = Modifier.size(20.dp),
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -2794,6 +2828,7 @@ private fun HomePlannerChatRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
+                        NativeChatStatusDot(state = dotState, size = 8.dp)
                         if (chat.pinned) {
                             Icon(
                                 imageVector = Icons.Rounded.PushPin,
@@ -3082,6 +3117,7 @@ private fun HomeDocWorkspaceRow(
 @Composable
 private fun HomeProjectRow(
     project: FleetProjectItem,
+    allSessions: List<FleetSessionItem> = emptyList(),
     supportsMultiWindow: Boolean,
     isLocked: Boolean = false,
     useNativeTerminal: Boolean = false,
@@ -3096,6 +3132,11 @@ private fun HomeProjectRow(
 ) {
     var expanded by remember(project.id) { mutableStateOf(false) }
     var menuExpanded by remember(project.id) { mutableStateOf(false) }
+    val collapsedDot = NativeChatStatusDotState.forCollapsedProject(
+        project = project,
+        sessions = allSessions,
+        isExpanded = expanded,
+    )
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -3155,6 +3196,7 @@ private fun HomeProjectRow(
                         )
                     }
                 }
+                NativeChatStatusDot(state = collapsedDot, size = 8.dp)
                 if (onBrowseFiles != null && project.cwd.isNotBlank()) {
                     IconButton(
                         onClick = onBrowseFiles,
@@ -3265,6 +3307,14 @@ private fun HomeProjectRow(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     project.chats.take(6).forEach { chat ->
+                        val matchedSession = allSessions.firstOrNull { sess ->
+                            sess.hostId == chat.hostId && (
+                                (chat.sessionId != null && sess.sessionId == chat.sessionId) ||
+                                    (chat.conversationId != null && sess.conversationId == chat.conversationId)
+                                )
+                        }
+                        val chatDot = matchedSession?.let(NativeChatStatusDotState::forSession)
+                            ?: NativeChatStatusDotState.forProjectChat(chat)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -3292,14 +3342,7 @@ private fun HomeProjectRow(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(6.dp)
-                                    .background(
-                                        if (chat.isLive) PocketColors.Ok else PocketColors.TextDim,
-                                        CircleShape,
-                                    ),
-                            )
+                            NativeChatStatusDot(state = chatDot, size = 8.dp)
                             Text(
                                 text = chat.title,
                                 style = MaterialTheme.typography.bodySmall,

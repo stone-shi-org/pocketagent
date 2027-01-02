@@ -12,6 +12,7 @@ import UIKit
 /// transitions into native Terminal/Notes or the silently pre-warmed `WKWebView`.
 public struct NativeHomeView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject public var profileStore: ServerStore
     @ObservedObject public var appLock: AppLockManager
@@ -32,6 +33,7 @@ public struct NativeHomeView: View {
     @ObservedObject public var usageStore: NativeUsageStore
     @ObservedObject public var macroStore: TerminalMacroStore
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
+    @ObservedObject private var networkObserver = NetworkPathObserver.shared
 
     public let profile: ServerProfile
     public let launcherService: NativeSessionLauncherService
@@ -193,6 +195,35 @@ public struct NativeHomeView: View {
         )
     }
 
+    private var isHomeListVisible: Bool {
+        !router.isShowingMissionControl
+            && (horizontalSizeClass != .compact || router.selectedTarget == nil)
+    }
+
+    private var isHomePollingEligible: Bool {
+        scenePhase == .active
+            && !appLock.isLocked
+            && AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked)
+            && networkObserver.isOnline
+            && isHomeListVisible
+            && !homeStore.requiresWebLogin
+    }
+
+    private var homePollingTaskID: String {
+        "\(profile.id.uuidString):\(profile.urlString):\(isHomePollingEligible)"
+    }
+
+    private func refreshHomeManually() async {
+        guard !appLock.isLocked else { return }
+        await homeStore.refresh(for: profile)
+        await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+        await docWorkspacesStore.refreshWorkspaces(
+            profile: profile,
+            hostID: profile.kind == .hub ? homeStore.selectedHostID : nil,
+            hostLabel: homeStore.selectedHostLabel
+        )
+    }
+
     public var body: some View {
         Group {
             if router.isShowingMissionControl
@@ -269,20 +300,60 @@ public struct NativeHomeView: View {
             let existing = noteEditorStore.unsavedDraftSummary ?? "your open note"
             Text("Discard unsaved edits in \"\(existing)\"?")
         }
-        .task(id: profile.id) {
+        .task(id: "\(profile.id.uuidString):\(profile.urlString):\(appLock.isLocked)") {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
                 homeStore.clearAll()
                 usageStore.clearAll()
                 docWorkspacesStore.clearAll()
                 return
             }
-            await homeStore.refresh(for: profile)
-            await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
-            await docWorkspacesStore.refreshWorkspaces(
-                profile: profile,
-                hostID: profile.kind == .hub ? homeStore.selectedHostID : nil,
-                hostLabel: homeStore.selectedHostLabel
+            await refreshHomeManually()
+        }
+        .task(id: homePollingTaskID) {
+            guard isHomePollingEligible else {
+                homeStore.stopPolling()
+                return
+            }
+            await homeStore.runPolling(
+                interval: NativeHomeAutoRefreshPolicy.mobilePollIntervalSeconds,
+                profileProvider: { profile },
+                isOnlineProvider: { networkObserver.isOnline },
+                onPollCycleCompleted: { cycle in
+                    guard cycle % NativeHomeAutoRefreshPolicy.mobileUsageRefreshEveryNPolls == 0,
+                          AppLockPolicy.allowsUsageNetworkActivity(isLocked: appLock.isLocked) else {
+                        return
+                    }
+                    await usageStore.refresh(
+                        for: profile,
+                        knownHosts: homeStore.hosts,
+                        silent: true
+                    )
+                }
             )
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                guard !appLock.isLocked,
+                      AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked),
+                      networkObserver.isOnline,
+                      isHomeListVisible,
+                      !homeStore.requiresWebLogin else {
+                    return
+                }
+                Task {
+                    _ = await homeStore.refreshIfStale(
+                        for: profile,
+                        minAge: NativeHomeAutoRefreshPolicy.foregroundResumeCooldownSeconds
+                    )
+                }
+            } else {
+                homeStore.stopPolling()
+            }
+        }
+        .onChange(of: networkObserver.isOnline) { _, online in
+            if !online {
+                homeStore.stopPolling()
+            }
         }
         .onChange(of: profile.kind) { _, newKind in
             guard !appLock.isLocked, newKind == .hub else { return }
@@ -312,6 +383,7 @@ public struct NativeHomeView: View {
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
+                homeStore.stopPolling()
                 sessionPendingStop = nil
                 showingDiscardNoteDraftAlert = false
                 expandedApprovalIDs.removeAll()
@@ -323,8 +395,28 @@ public struct NativeHomeView: View {
                 docWorkspacesStore.clearAll()
             }
         }
-        .onChange(of: router.selectedTarget?.id) { _, _ in
+        .onChange(of: router.selectedTarget?.id) { oldID, newID in
             rateLimitScheduledSuccess = false
+            // Single-column phone detail-chat return: silently refresh if stale > 5 s
+            // so session status dots reflect finished turns immediately (PA-462).
+            if horizontalSizeClass == .compact,
+               oldID != nil,
+               newID == nil,
+               scenePhase == .active,
+               !appLock.isLocked,
+               AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked),
+               networkObserver.isOnline,
+               !homeStore.requiresWebLogin {
+                Task {
+                    _ = await homeStore.refreshIfStale(
+                        for: profile,
+                        minAge: NativeHomeAutoRefreshPolicy.detailReturnStaleThresholdSeconds
+                    )
+                }
+            }
+        }
+        .onDisappear {
+            homeStore.stopPolling()
         }
     }
 
@@ -493,7 +585,7 @@ public struct NativeHomeView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItemGroup(placement: .topBarLeading) {
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                     onOpenServerSwitcher()
@@ -503,18 +595,21 @@ public struct NativeHomeView: View {
                 }
                 .accessibilityLabel("Server Switcher and Settings")
                 .accessibilityIdentifier("nativeHome.switcherButton")
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    Task {
+                        await refreshHomeManually()
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(appLock.isLocked || homeStore.isLoading)
+                .accessibilityLabel("Refresh")
+                .accessibilityIdentifier("nativeHome.refreshButton")
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    onOpenGlobalSearch(homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : homeStore.searchQuery)
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                }
-                .accessibilityLabel("Global Search Transcripts and Notes")
-                .accessibilityIdentifier("nativeHome.globalSearchButton")
-
                 Menu {
                     Button {
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -550,15 +645,6 @@ public struct NativeHomeView: View {
 
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    onOpenOpsConsole(.cron, homeStore.selectedHostID)
-                } label: {
-                    Image(systemName: "clock.badge.checkmark")
-                }
-                .accessibilityLabel("Cron, Webhooks and CI Ops Console")
-                .accessibilityIdentifier("nativeHome.opsConsoleButton")
-
-                Button {
-                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                     onOpenAttentionInbox()
                 } label: {
                     Image(systemName: homeStore.pendingApprovals.isEmpty ? "tray" : "tray.full.fill")
@@ -579,6 +665,24 @@ public struct NativeHomeView: View {
                 }
                 .accessibilityLabel("Open Full Web View")
                 .accessibilityIdentifier("nativeHome.fullWebButton")
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenGlobalSearch(homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : homeStore.searchQuery)
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .accessibilityLabel("Global Search Transcripts and Notes")
+                .accessibilityIdentifier("nativeHome.globalSearchButton")
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenOpsConsole(.cron, homeStore.selectedHostID)
+                } label: {
+                    Image(systemName: "clock.badge.checkmark")
+                }
+                .accessibilityLabel("Cron, Webhooks and CI Ops Console")
+                .accessibilityIdentifier("nativeHome.opsConsoleButton")
             }
         }
         .accessibilityIdentifier("nativeHome.list")
@@ -687,9 +791,7 @@ public struct NativeHomeView: View {
                 router.selectNativeTarget(item.nativeChatTarget)
             } label: {
                 HStack(spacing: 10) {
-                    Circle()
-                        .fill(PocketTheme.warn)
-                        .frame(width: 9, height: 9)
+                    NativeChatStatusDot(state: .approval, size: 9)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
                             .font(.subheadline.weight(.semibold))
@@ -1202,12 +1304,19 @@ public struct NativeHomeView: View {
             displayName: session.agentDisplayName
         )
 
+        let hasPendingApproval = homeStore.pendingApprovals.contains {
+            $0.agentKind == .coding && $0.sessionID == session.sessionID && $0.hostID == session.hostID
+        }
+        let dotState = NativeChatStatusDotState.forSession(
+            session,
+            hasPendingApprovalOverride: hasPendingApproval
+        )
+
         let rowBody = HStack(spacing: 10) {
-            sessionStatusDot(
-                isLive: session.isLive,
-                isBusy: session.isBusy,
-                awaitingApproval: session.awaitingApproval,
-                unread: session.unread
+            NativeChatStatusDot(
+                state: dotState,
+                size: 9,
+                isOnSelectedAccentRow: isSelected
             )
 
             VStack(alignment: .leading, spacing: 3) {
@@ -1348,10 +1457,23 @@ public struct NativeHomeView: View {
         let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
         let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: shell.updatedAtMs, nowMs: nowMs)
 
+        let hasPendingApproval = homeStore.pendingApprovals.contains {
+            $0.agentKind == .coding && $0.sessionID == shell.sessionID && $0.hostID == shell.hostID
+        }
+        let shellDot = NativeChatStatusDotState.forSession(
+            shell,
+            hasPendingApprovalOverride: hasPendingApproval
+        )
+
         let rowContent = HStack(spacing: 10) {
+            NativeChatStatusDot(
+                state: shellDot,
+                size: 9,
+                isOnSelectedAccentRow: isSelected
+            )
             Image(systemName: "terminal.fill")
                 .font(.subheadline)
-                .foregroundStyle(isSelected ? .white : (shell.isLive ? PocketTheme.ok : PocketTheme.textDim))
+                .foregroundStyle(isSelected ? .white : PocketTheme.textDim)
                 .frame(width: 18)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -1493,11 +1615,24 @@ public struct NativeHomeView: View {
         )
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
+        let pendingPlannerApprovalIDs = Set(
+            homeStore.pendingApprovals
+                .filter { $0.agentKind == .pocket }
+                .map(\.sessionID)
+        )
+        let isScheduledExpanded = homeStore.isSearching || isScheduledChatsExpanded
+        let scheduledDot = NativeChatStatusDotState.forCollapsedScheduledFolder(
+            partition,
+            isExpanded: isScheduledExpanded,
+            pendingApprovalChatIDs: pendingPlannerApprovalIDs
+        )
+
         return Section {
             ForEach(partition.regular) { chat in
                 plannerChatRow(
                     chat,
                     showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                    hasPendingApprovalOverride: pendingPlannerApprovalIDs.contains(chat.chatID),
                     nowMs: nowMs
                 )
             }
@@ -1512,6 +1647,7 @@ public struct NativeHomeView: View {
                         plannerChatRow(
                             chat,
                             showAutoApproveShield: autoApproveMode == .perRow && chat.skipToolApprovalsEnabled,
+                            hasPendingApprovalOverride: pendingPlannerApprovalIDs.contains(chat.chatID),
                             nowMs: nowMs
                         )
                     }
@@ -1529,15 +1665,7 @@ public struct NativeHomeView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(PocketTheme.elevated, in: Capsule())
-                        if partition.scheduledApprovalCount > 0 {
-                            Circle()
-                                .fill(PocketTheme.warn)
-                                .frame(width: 7, height: 7)
-                        } else if partition.scheduledBusyCount > 0 {
-                            Circle()
-                                .fill(PocketTheme.accent)
-                                .frame(width: 7, height: 7)
-                        }
+                        NativeChatStatusDot(state: scheduledDot, size: 8)
                         Spacer()
                     }
                 }
@@ -1559,6 +1687,7 @@ public struct NativeHomeView: View {
     private func plannerChatRow(
         _ chat: FleetPlannerChatItem,
         showAutoApproveShield: Bool,
+        hasPendingApprovalOverride: Bool = false,
         nowMs: Int64
     ) -> some View {
         let isSelected = router.selectedTarget == chat.nativeChatTarget
@@ -1566,13 +1695,17 @@ public struct NativeHomeView: View {
         let secondaryColor: Color = isSelected ? .white.opacity(0.82) : PocketTheme.textDim
         let pinColor: Color = isSelected ? .white : PocketTheme.accent
         let relativeTime = FleetSessionRowFormatter.compactRelativeTime(fromMs: chat.lastActivityAtMs, nowMs: nowMs)
+        let dotState = NativeChatStatusDotState.forPlannerChat(
+            chat,
+            hasPendingApprovalOverride: hasPendingApprovalOverride
+        )
 
         NavigationLink(value: chat.nativeChatTarget) {
                     HStack(spacing: 10) {
-                        plannerStatusDot(
-                            isBusy: chat.isBusy,
-                            awaitingApproval: chat.awaitingApproval,
-                            unread: chat.unread
+                        NativeChatStatusDot(
+                            state: dotState,
+                            size: 9,
+                            isOnSelectedAccentRow: isSelected
                         )
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 5) {
@@ -1950,6 +2083,12 @@ public struct NativeHomeView: View {
 
     private func projectRow(_ project: FleetProjectItem) -> some View {
         let isExpanded = expandedProjectIDs.contains(project.id)
+        let allSessions = homeStore.sessions + homeStore.shells
+        let collapsedDot = NativeChatStatusDotState.forCollapsedProject(
+            project,
+            sessions: allSessions,
+            isExpanded: isExpanded
+        )
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Button {
@@ -1992,6 +2131,7 @@ public struct NativeHomeView: View {
                             }
                         }
                         Spacer()
+                        NativeChatStatusDot(state: collapsedDot, size: 8)
                         if !project.chats.isEmpty {
                             Text("\(project.chats.count)")
                                 .font(.caption2.monospacedDigit())
@@ -2093,13 +2233,19 @@ public struct NativeHomeView: View {
     }
 
     private func projectChatSubrow(_ ref: FleetProjectChatRef) -> some View {
-        HStack(spacing: 8) {
-            sessionStatusDot(
-                isLive: ref.isLive,
-                isBusy: ref.isBusy,
-                awaitingApproval: ref.awaitingApproval,
-                unread: ref.unread
-            )
+        let allSessions = homeStore.sessions + homeStore.shells
+        let matchedSession = allSessions.first { session in
+            guard session.hostID == ref.hostID else { return false }
+            if let sid = ref.sessionID, session.sessionID == sid { return true }
+            if let cid = ref.conversationID, session.conversationID == cid { return true }
+            return false
+        }
+        let dotState: NativeChatStatusDotState = matchedSession.map {
+            NativeChatStatusDotState.forSession($0)
+        } ?? .forProjectChat(ref)
+
+        return HStack(spacing: 8) {
+            NativeChatStatusDot(state: dotState, size: 8)
             VStack(alignment: .leading, spacing: 1) {
                 Text(ref.title)
                     .font(.footnote.weight(.medium))
@@ -2851,51 +2997,6 @@ public struct NativeHomeView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 28)
-    }
-
-    // MARK: - Status Dots
-
-    private func sessionStatusDot(
-        isLive: Bool,
-        isBusy: Bool,
-        awaitingApproval: Bool,
-        unread: Bool
-    ) -> some View {
-        let color: Color
-        if !isLive {
-            color = PocketTheme.borderStrong
-        } else if awaitingApproval {
-            color = PocketTheme.warn
-        } else if isBusy {
-            color = PocketTheme.accent
-        } else if unread {
-            color = PocketTheme.ok
-        } else {
-            color = Color(red: 0xD9 / 255.0, green: 0xA3 / 255.0, blue: 0x00 / 255.0)
-        }
-        return Circle()
-            .fill(color)
-            .frame(width: 9, height: 9)
-    }
-
-    private func plannerStatusDot(
-        isBusy: Bool,
-        awaitingApproval: Bool,
-        unread: Bool
-    ) -> some View {
-        let color: Color
-        if awaitingApproval {
-            color = PocketTheme.warn
-        } else if isBusy {
-            color = PocketTheme.accent
-        } else if unread {
-            color = PocketTheme.ok
-        } else {
-            color = PocketTheme.borderStrong
-        }
-        return Circle()
-            .fill(color)
-            .frame(width: 9, height: 9)
     }
 
     private var unsavedNoteDraftBannerSection: some View {

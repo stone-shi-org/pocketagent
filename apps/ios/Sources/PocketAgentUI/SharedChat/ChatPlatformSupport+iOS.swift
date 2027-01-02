@@ -884,36 +884,44 @@ enum ChatPlatformQuickLookImpl {
 // MARK: - iOS/iPadOS Composer Text Input (Hardware vs On-Screen Keyboard + CJK IME Safe)
 
 /// Multi-line composer text input for iPadOS/iOS:
+/// - Renders pixel-aligned inline ghost-text autocomplete (`PA-460`) via a synchronized
+///   non-interactive mirror `UITextView` so IME composition, undo, selection, and auto-grow
+///   stay completely untouched.
 /// - Hardware keyboard: `Return` sends (or confirms slash/mention picker), `Shift-Return`
-///   inserts a newline, `Up`/`Down`/`Tab`/`Escape` navigate slash/mention pickers and
-///   single-line prompt history.
+///   inserts a newline, `Tab` / `Ctrl+→` / `Option+→` / empty-box `→` / `Escape` drive
+///   inline completions, and `Up`/`Down` navigate pickers and synced prompt history.
 /// - On-screen software keyboard: `Return` always inserts a newline (user taps Send).
-/// - CJK / dead-key IME: whenever `markedTextRange != nil`, `Return` and arrow keys
+/// - CJK / dead-key IME: whenever `markedTextRange != nil`, `Return`, `Tab`, and arrow keys
 ///   pass untouched to the input method and NEVER send or hijack composition.
 struct ChatPlatformComposerTextInput: View {
     let placeholder: String
     @Binding var text: String
+    let inlineCompletion: NativeInlineCompletion?
     let isDisabled: Bool
     let isLocked: Bool
     var isFocused: FocusState<Bool>.Binding
     let isSlashPickerOpen: Bool
     let isMentionPickerOpen: Bool
+    let isHistoryPickerOpen: Bool
+    let isInHistoryRecall: Bool
     let onSubmit: @MainActor () -> Void
     let onSlashKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onMentionKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onHistoryKey: @MainActor (ChatComposerKeyAction.History) -> Bool
+    let onCompletionKey: @MainActor (NativeInlineCompletionKeyAction) -> Bool
+    let onSelectionAndCompositionChanged: @MainActor (NativeInlineCompletionCaret, Bool) -> Void
 
-    @State private var measuredHeight: CGFloat = 34
-
-    private static let minInputHeight: CGFloat = 34
-    private static let maxInputHeight: CGFloat = 148
+    static let minInputHeight: CGFloat = 34
+    static let maxInputHeight: CGFloat = 148
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            if text.isEmpty {
+            if text.isEmpty && inlineCompletion == nil {
                 Text(placeholder)
                     .font(.body)
                     .foregroundStyle(Color(uiColor: .placeholderText))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .padding(.vertical, 6)
                     .padding(.horizontal, 2)
                     .allowsHitTesting(false)
@@ -923,11 +931,13 @@ struct ChatPlatformComposerTextInput: View {
             ChatHardwareKeyboardTextView(
                 placeholder: placeholder,
                 text: $text,
-                measuredHeight: $measuredHeight,
+                inlineCompletion: inlineCompletion,
                 isDisabled: isDisabled,
                 isLocked: isLocked,
                 isSlashPickerOpen: isSlashPickerOpen,
                 isMentionPickerOpen: isMentionPickerOpen,
+                isHistoryPickerOpen: isHistoryPickerOpen,
+                isInHistoryRecall: isInHistoryRecall,
                 minHeight: Self.minInputHeight,
                 maxHeight: Self.maxInputHeight,
                 onFocusChanged: { focused in
@@ -938,23 +948,28 @@ struct ChatPlatformComposerTextInput: View {
                 onSubmit: onSubmit,
                 onSlashKey: onSlashKey,
                 onMentionKey: onMentionKey,
-                onHistoryKey: onHistoryKey
+                onHistoryKey: onHistoryKey,
+                onCompletionKey: onCompletionKey,
+                onSelectionAndCompositionChanged: onSelectionAndCompositionChanged
             )
-            .frame(height: max(Self.minInputHeight, min(Self.maxInputHeight, measuredHeight)))
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("macNativeChat.composerInput")
     }
 }
 
-private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
+struct ChatHardwareKeyboardTextView: UIViewRepresentable {
     let placeholder: String
     @Binding var text: String
-    @Binding var measuredHeight: CGFloat
+    let inlineCompletion: NativeInlineCompletion?
     let isDisabled: Bool
     let isLocked: Bool
     let isSlashPickerOpen: Bool
     let isMentionPickerOpen: Bool
+    let isHistoryPickerOpen: Bool
+    let isInHistoryRecall: Bool
     let minHeight: CGFloat
     let maxHeight: CGFloat
     let onFocusChanged: @MainActor (Bool) -> Void
@@ -962,20 +977,50 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
     let onSlashKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onMentionKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onHistoryKey: @MainActor (ChatComposerKeyAction.History) -> Bool
+    let onCompletionKey: @MainActor (NativeInlineCompletionKeyAction) -> Bool
+    let onSelectionAndCompositionChanged: @MainActor (NativeInlineCompletionCaret, Bool) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
-    func makeUIView(context: Context) -> ComposerUITextView {
-        let tv = ComposerUITextView()
-        tv.backgroundColor = .clear
-        tv.font = UIFont.preferredFont(forTextStyle: .body)
-        tv.adjustsFontForContentSizeCategory = true
+    static func configureContainer(
+        _ container: ComposerContainerUIView,
+        placeholder: String,
+        text: String,
+        isEditable: Bool
+    ) {
+        container.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        container.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        container.clipsToBounds = true
+
+        let tv = container.textView
+        let mirror = container.ghostMirrorTextView
+
+        let bodyFont = UIFont.preferredFont(forTextStyle: .body)
+        for view in [mirror, tv] {
+            view.backgroundColor = .clear
+            view.font = bodyFont
+            view.adjustsFontForContentSizeCategory = true
+            view.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
+            view.textContainer.lineFragmentPadding = 2
+            view.textContainer.widthTracksTextView = true
+            view.textContainer.lineBreakMode = .byWordWrapping
+            view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            view.showsHorizontalScrollIndicator = false
+            view.alwaysBounceHorizontal = false
+            view.isScrollEnabled = false
+        }
+
+        mirror.isEditable = false
+        mirror.isSelectable = false
+        mirror.isUserInteractionEnabled = false
+        mirror.isAccessibilityElement = false
+        mirror.accessibilityElementsHidden = true
+        mirror.showsVerticalScrollIndicator = false
+
         tv.textColor = .label
-        tv.textContainerInset = UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 0)
-        tv.textContainer.lineFragmentPadding = 2
-        tv.isScrollEnabled = false
         tv.returnKeyType = .default
         tv.keyboardDismissMode = .interactive
         tv.autocapitalizationType = .sentences
@@ -983,44 +1028,178 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
         tv.accessibilityLabel = placeholder.isEmpty ? "Message" : placeholder
         tv.accessibilityHint = "Type a message to send"
         tv.accessibilityIdentifier = "macNativeChat.composerTextView"
-        tv.delegate = context.coordinator
-        tv.coordinator = context.coordinator
         tv.text = text
-        tv.isEditable = !isDisabled && !isLocked
-        tv.isSelectable = !isDisabled && !isLocked
-        return tv
+        tv.isEditable = isEditable
+        tv.isSelectable = isEditable
     }
 
-    func updateUIView(_ uiView: ComposerUITextView, context: Context) {
+    func makeUIView(context: Context) -> ComposerContainerUIView {
+        let container = ComposerContainerUIView()
+        Self.configureContainer(
+            container,
+            placeholder: placeholder,
+            text: text,
+            isEditable: !isDisabled && !isLocked
+        )
+        let tv = container.textView
+        tv.delegate = context.coordinator
+        tv.coordinator = context.coordinator
+        container.coordinator = context.coordinator
+        context.coordinator.syncGhostMirror(for: container, text: text, completion: inlineCompletion)
+        return container
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        uiView: ComposerContainerUIView,
+        context: Context
+    ) -> CGSize? {
+        Self.resolveFittingSize(
+            proposal: proposal,
+            uiView: uiView,
+            minHeight: minHeight,
+            maxHeight: maxHeight
+        )
+    }
+
+    static func resolveFittingSize(
+        proposal: ProposedViewSize,
+        uiView: ComposerContainerUIView,
+        minHeight: CGFloat,
+        maxHeight: CGFloat
+    ) -> CGSize {
+        let targetWidth: CGFloat
+        if let proposedWidth = proposal.width, proposedWidth.isFinite {
+            guard proposedWidth > 10 else {
+                return CGSize(width: max(0, proposedWidth), height: minHeight)
+            }
+            targetWidth = proposedWidth
+        } else {
+            targetWidth = uiView.bounds.width > 10 ? uiView.bounds.width : 240
+        }
+
+        let metrics = uiView.measureWrappedLayout(
+            forWidth: targetWidth,
+            minHeight: minHeight,
+            maxHeight: maxHeight
+        )
+        return CGSize(width: targetWidth, height: metrics.clampedHeight)
+    }
+
+    func updateUIView(_ uiView: ComposerContainerUIView, context: Context) {
         context.coordinator.parent = self
         uiView.coordinator = context.coordinator
+        let tv = uiView.textView
+        tv.coordinator = context.coordinator
         let desiredLabel = placeholder.isEmpty ? "Message" : placeholder
-        if uiView.accessibilityLabel != desiredLabel {
-            uiView.accessibilityLabel = desiredLabel
+        if tv.accessibilityLabel != desiredLabel {
+            tv.accessibilityLabel = desiredLabel
         }
         let canEdit = !isDisabled && !isLocked
-        if uiView.isEditable != canEdit {
-            uiView.isEditable = canEdit
-            uiView.isSelectable = canEdit
+        if tv.isEditable != canEdit {
+            tv.isEditable = canEdit
+            tv.isSelectable = canEdit
         }
-        if !canEdit && uiView.isFirstResponder {
-            uiView.resignFirstResponder()
+        if !canEdit && tv.isFirstResponder {
+            tv.resignFirstResponder()
         }
+        var didReplaceText = false
         // Never overwrite text while CJK / dead-key IME has active marked text.
-        if uiView.markedTextRange == nil && uiView.text != text {
-            uiView.text = text
+        if tv.markedTextRange == nil && tv.text != text {
+            tv.text = text
+            let endPos = (text as NSString).length
+            tv.selectedRange = NSRange(location: endPos, length: 0)
+            didReplaceText = true
+            let coordinator = context.coordinator
+            Task { @MainActor [weak tv, weak coordinator] in
+                guard let tv else { return }
+                coordinator?.reportSelectionAndComposition(for: tv)
+            }
         }
-        context.coordinator.recalculateHeightIfNeeded(for: uiView)
+        context.coordinator.syncGhostMirror(for: uiView, text: text, completion: inlineCompletion)
+        context.coordinator.updateScrollState(
+            for: uiView,
+            ensureCaretVisibleIfScrolling: didReplaceText
+        )
+    }
+
+    @MainActor
+    final class ComposerContainerUIView: UIView {
+        struct WrappedLayoutMetrics: Equatable {
+            let clampedHeight: CGFloat
+            let needsScroll: Bool
+        }
+
+        let ghostMirrorTextView = UITextView()
+        let textView = ComposerUITextView()
+        weak var coordinator: Coordinator?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            backgroundColor = .clear
+            clipsToBounds = true
+            addSubview(ghostMirrorTextView)
+            addSubview(textView)
+            registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (view: ComposerContainerUIView, _) in
+                view.invalidateIntrinsicContentSize()
+                view.setNeedsLayout()
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override var intrinsicContentSize: CGSize {
+            CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
+        }
+
+        override func sizeThatFits(_ size: CGSize) -> CGSize {
+            let width = (size.width.isFinite && size.width > 10)
+                ? size.width
+                : (bounds.width > 10 ? bounds.width : 240)
+            let minH = coordinator?.parent.minHeight ?? ChatPlatformComposerTextInput.minInputHeight
+            let maxH = coordinator?.parent.maxHeight ?? ChatPlatformComposerTextInput.maxInputHeight
+            let metrics = measureWrappedLayout(forWidth: width, minHeight: minH, maxHeight: maxH)
+            return CGSize(width: width, height: metrics.clampedHeight)
+        }
+
+        func measureWrappedLayout(
+            forWidth width: CGFloat,
+            minHeight: CGFloat,
+            maxHeight: CGFloat
+        ) -> WrappedLayoutMetrics {
+            guard width.isFinite, width > 10 else {
+                return WrappedLayoutMetrics(clampedHeight: minHeight, needsScroll: false)
+            }
+            let constraint = CGSize(width: width, height: .greatestFiniteMagnitude)
+            let tvFit = textView.sizeThatFits(constraint)
+            let ghostFit = ghostMirrorTextView.isHidden
+                ? CGSize.zero
+                : ghostMirrorTextView.sizeThatFits(constraint)
+            let maxFitHeight = max(tvFit.height, ghostFit.height)
+            let clamped = max(minHeight, min(maxHeight, ceil(maxFitHeight)))
+            let needsScroll = maxFitHeight > maxHeight + 1
+            return WrappedLayoutMetrics(clampedHeight: clamped, needsScroll: needsScroll)
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if ghostMirrorTextView.frame != bounds {
+                ghostMirrorTextView.frame = bounds
+            }
+            if textView.frame != bounds {
+                textView.frame = bounds
+            }
+            coordinator?.updateScrollState(for: self)
+            ghostMirrorTextView.contentOffset = textView.contentOffset
+        }
     }
 
     @MainActor
     final class ComposerUITextView: UITextView {
         weak var coordinator: Coordinator?
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            coordinator?.recalculateHeightIfNeeded(for: self)
-        }
 
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
             guard let coordinator,
@@ -1065,6 +1244,41 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
                         coordinator.parent.onSubmit()
                         handled = true
                         continue
+                    }
+                }
+
+                // Inline ghost-text completion bindings (`Tab`, `Ctrl/Option+→`, empty-box `→`, `Esc`).
+                if let completion = coordinator.parent.inlineCompletion,
+                   !coordinator.parent.isSlashPickerOpen,
+                   !coordinator.parent.isMentionPickerOpen,
+                   !coordinator.parent.isHistoryPickerOpen {
+                    let mappedKey: NativeInlineCompletionKey
+                    switch key.keyCode {
+                    case .keyboardTab: mappedKey = .tab
+                    case .keyboardRightArrow: mappedKey = .arrowRight
+                    case .keyboardEscape: mappedKey = .escape
+                    default: mappedKey = .other
+                    }
+                    if mappedKey != .other {
+                        let keyEvent = NativeInlineCompletionKeyEvent(
+                            key: mappedKey,
+                            shift: mods.contains(.shift),
+                            control: mods.contains(.control),
+                            option: mods.contains(.alternate),
+                            command: mods.contains(.command)
+                        )
+                        if let action = NativeInlineCompletionResolver.resolveKeyAction(
+                            event: keyEvent,
+                            text: self.text ?? "",
+                            completion: completion,
+                            pickerOpen: coordinator.parent.isSlashPickerOpen,
+                            mentionOpen: coordinator.parent.isMentionPickerOpen,
+                            historyPickerOpen: coordinator.parent.isHistoryPickerOpen,
+                            inHistoryRecall: coordinator.parent.isInHistoryRecall
+                        ), coordinator.parent.onCompletionKey(action) {
+                            handled = true
+                            continue
+                        }
                     }
                 }
 
@@ -1124,7 +1338,9 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
     @MainActor
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ChatHardwareKeyboardTextView
-        private var lastReportedHeight: CGFloat = 0
+        private var lastMeasuredHeight: CGFloat = 0
+        private var lastMirrorKey: String = ""
+        private var pendingScrollCaretIntoView: Bool = false
 
         init(parent: ChatHardwareKeyboardTextView) {
             self.parent = parent
@@ -1132,6 +1348,7 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
 
         func textViewDidBeginEditing(_ textView: UITextView) {
             parent.onFocusChanged(true)
+            reportSelectionAndComposition(for: textView)
         }
 
         func textViewDidEndEditing(_ textView: UITextView) {
@@ -1143,23 +1360,115 @@ private struct ChatHardwareKeyboardTextView: UIViewRepresentable {
             if parent.text != updated {
                 parent.text = updated
             }
-            recalculateHeightIfNeeded(for: textView)
+            reportSelectionAndComposition(for: textView)
+            if let container = textView.superview as? ComposerContainerUIView {
+                updateScrollState(for: container, ensureCaretVisibleIfScrolling: true)
+            }
         }
 
-        func recalculateHeightIfNeeded(for textView: UITextView) {
-            let width = textView.bounds.width
-            guard width > 10 else { return }
-            let fitting = textView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-            let clamped = max(parent.minHeight, min(parent.maxHeight, ceil(fitting.height)))
-            let needsScroll = fitting.height > parent.maxHeight + 1
-            if textView.isScrollEnabled != needsScroll {
-                textView.isScrollEnabled = needsScroll
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            reportSelectionAndComposition(for: textView)
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            if let container = scrollView.superview as? ComposerContainerUIView {
+                container.ghostMirrorTextView.contentOffset = scrollView.contentOffset
             }
-            if abs(clamped - lastReportedHeight) > 0.5 {
-                lastReportedHeight = clamped
-                DispatchQueue.main.async { [weak self] in
-                    self?.parent.measuredHeight = clamped
+        }
+
+        func reportSelectionAndComposition(for textView: UITextView) {
+            let range = textView.selectedRange
+            let caret = NativeInlineCompletionCaret(
+                selectionStart: range.location,
+                selectionEnd: range.location + range.length
+            )
+            let composing = textView.markedTextRange != nil
+            parent.onSelectionAndCompositionChanged(caret, composing)
+        }
+
+        func syncGhostMirror(
+            for container: ComposerContainerUIView,
+            text: String,
+            completion: NativeInlineCompletion?
+        ) {
+            let mirror = container.ghostMirrorTextView
+            let tv = container.textView
+            let displayRemainder = (tv.markedTextRange == nil && !parent.isLocked && !parent.isDisabled)
+                ? (completion?.displayRemainder ?? "")
+                : ""
+
+            let mirrorKey = "\(text)\u{0}\(displayRemainder)"
+            if mirrorKey == lastMirrorKey {
+                mirror.contentOffset = tv.contentOffset
+                return
+            }
+            lastMirrorKey = mirrorKey
+
+            if displayRemainder.isEmpty {
+                mirror.attributedText = NSAttributedString(string: "")
+                mirror.isHidden = true
+                return
+            }
+
+            let font = tv.font ?? UIFont.preferredFont(forTextStyle: .body)
+            let attributed = NSMutableAttributedString()
+            if !text.isEmpty {
+                attributed.append(NSAttributedString(
+                    string: text,
+                    attributes: [
+                        .font: font,
+                        .foregroundColor: UIColor.clear,
+                    ]
+                ))
+            }
+            attributed.append(NSAttributedString(
+                string: displayRemainder,
+                attributes: [
+                    .font: font,
+                    .foregroundColor: UIColor.placeholderText,
+                ]
+            ))
+            mirror.attributedText = attributed
+            mirror.isHidden = false
+            mirror.contentOffset = tv.contentOffset
+        }
+
+        func updateScrollState(
+            for container: ComposerContainerUIView,
+            ensureCaretVisibleIfScrolling: Bool = false
+        ) {
+            let textView = container.textView
+            let mirror = container.ghostMirrorTextView
+            let width = container.bounds.width
+            guard width > 10 else { return }
+            let metrics = container.measureWrappedLayout(
+                forWidth: width,
+                minHeight: parent.minHeight,
+                maxHeight: parent.maxHeight
+            )
+            if textView.isScrollEnabled != metrics.needsScroll {
+                if !metrics.needsScroll {
+                    textView.setContentOffset(.zero, animated: false)
+                    mirror.setContentOffset(.zero, animated: false)
                 }
+                textView.isScrollEnabled = metrics.needsScroll
+                mirror.isScrollEnabled = metrics.needsScroll
+                if metrics.needsScroll {
+                    pendingScrollCaretIntoView = true
+                }
+            }
+            if metrics.needsScroll && (ensureCaretVisibleIfScrolling || pendingScrollCaretIntoView) {
+                if textView.isFirstResponder {
+                    textView.scrollRangeToVisible(textView.selectedRange)
+                }
+                pendingScrollCaretIntoView = abs(container.bounds.height - metrics.clampedHeight) > 1
+            } else if !metrics.needsScroll {
+                pendingScrollCaretIntoView = false
+            }
+            mirror.contentOffset = textView.contentOffset
+            if abs(metrics.clampedHeight - lastMeasuredHeight) > 0.5 {
+                lastMeasuredHeight = metrics.clampedHeight
+                container.invalidateIntrinsicContentSize()
             }
         }
     }
@@ -1172,9 +1481,13 @@ struct ChatPlatformComposerKeyMonitor: View {
     let isComposerFocused: Bool
     let isSlashPickerOpen: Bool
     let isMentionPickerOpen: Bool
+    let isHistoryPickerOpen: Bool
+    let isInHistoryRecall: Bool
+    let inlineCompletion: NativeInlineCompletion?
     let onSlashKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onMentionKey: @MainActor (ChatComposerKeyAction.Picker) -> Bool
     let onHistoryKey: @MainActor (ChatComposerKeyAction.History) -> Bool
+    let onCompletionKey: @MainActor (NativeInlineCompletionKeyAction) -> Bool
 
     var body: some View {
         Color.clear

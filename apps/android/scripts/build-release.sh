@@ -15,6 +15,8 @@ set -euo pipefail
 # Optional env vars:
 #   POCKETAGENT_VERSION_CODE       Positive integer versionCode (default: 1)
 #   POCKETAGENT_VERSION_NAME       Semver versionName (default: root package.json version or 0.1.0)
+#   POCKETAGENT_GIT_SHA            7-char git SHA override (default: git rev-parse --short=7 HEAD, fallback "dev")
+#   POCKETAGENT_BUILD_TIME         UTC build timestamp override (default: "YYYY-MM-DD HH:mm UTC")
 #   POCKETAGENT_RELEASE_MINIFY     "true" to enable R8 minification (default: false)
 #   POCKETAGENT_RELEASE_OUT_DIR    Output directory (default: apps/android/build/release)
 #   POCKETAGENT_GRADLE_CMD         Gradle command override (auto-detects ./gradlew or android-gradle)
@@ -87,6 +89,21 @@ if [[ ! "${VERSION_CODE}" =~ ^[0-9]+$ || "${VERSION_CODE}" -lt 1 ]]; then
 fi
 export POCKETAGENT_VERSION_CODE="${VERSION_CODE}"
 export POCKETAGENT_VERSION_NAME="${VERSION_NAME}"
+
+# PA-464: Populate 7-char git SHA and UTC build timestamp automatically if unset.
+GIT_SHA="${POCKETAGENT_GIT_SHA:-${bamboo_repository_revision_number:-}}"
+if [[ -z "${GIT_SHA}" ]] && command -v git >/dev/null 2>&1; then
+  GIT_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=7 HEAD 2>/dev/null || true)"
+fi
+GIT_SHA="$(printf '%s' "${GIT_SHA}" | tr -d '[:space:]')"
+if [[ "${GIT_SHA}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
+  GIT_SHA="$(printf '%s' "${GIT_SHA:0:7}" | tr '[:upper:]' '[:lower:]')"
+elif [[ -z "${GIT_SHA}" ]]; then
+  GIT_SHA="dev"
+fi
+BUILD_TIME="${POCKETAGENT_BUILD_TIME:-$(date -u '+%Y-%m-%d %H:%M UTC')}"
+export POCKETAGENT_GIT_SHA="${GIT_SHA}"
+export POCKETAGENT_BUILD_TIME="${BUILD_TIME}"
 
 # Choose Gradle runner: prefer local ./gradlew when JDK + Android SDK exist locally
 # so signing env vars stay strictly local and never cross SSH; fall back to android-gradle.
@@ -175,7 +192,7 @@ if [[ "${UNSIGNED}" -eq 1 ]]; then
   MODE_LABEL="unsigned"
 fi
 
-echo "==> Building PocketAgent Android release (${MODE_LABEL}, v${VERSION_NAME} code ${VERSION_CODE})"
+echo "==> Building PocketAgent Android release (${MODE_LABEL}, v${VERSION_NAME} code ${VERSION_CODE}, sha=${GIT_SHA}, built=${BUILD_TIME})"
 echo "    Runner: ${GRADLE_CMD}"
 echo "    Tasks:  ${GRADLE_TASKS[*]}"
 

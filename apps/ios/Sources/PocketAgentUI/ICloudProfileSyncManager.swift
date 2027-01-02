@@ -24,8 +24,10 @@ public final class ServerProfileLifecycleCleanup: ServerProfileCleanupHandling {
         CommandPaletteStore.shared.handleServerDeleted(profile)
         OfflineNotesStore.shared.handleServerDeleted(profile)
         NativeNotesTreePreferences.shared.wipeServer(serverID: profile.id)
+        UserDefaultsLastUsedHostStore.shared.clearHostID(forServerID: profile.id)
         if remainingProfiles.isEmpty {
             NativeNotesTreePreferences.shared.wipeAll()
+            UserDefaultsLastUsedHostStore.shared.clearAll()
         }
         HandoffManager.shared.handleServerDeleted(profile)
         DiagnosticsHealthTracker.shared.remove(for: profile.id)
@@ -79,6 +81,7 @@ public final class ServerProfileLifecycleCleanup: ServerProfileCleanupHandling {
             CommandPaletteStore.shared.handleServerDeleted(previous)
             OfflineNotesStore.shared.handleServerOriginChanged(previous: previous, updated: updated)
             NativeNotesTreePreferences.shared.wipeServer(serverID: previous.id)
+            UserDefaultsLastUsedHostStore.shared.clearHostID(forServerID: previous.id)
             HandoffManager.shared.handleServerDeleted(previous)
             DiagnosticsHealthTracker.shared.remove(for: previous.id)
             if wasActive {

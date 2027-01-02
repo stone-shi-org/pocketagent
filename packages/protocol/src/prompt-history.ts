@@ -92,7 +92,7 @@ export const PromptVocabularyResponse = z.object({
 });
 export type PromptVocabularyResponse = z.infer<typeof PromptVocabularyResponse>;
 
-export const AutocompleteDevice = z.enum(['desktop', 'phone']);
+export const AutocompleteDevice = z.enum(['desktop', 'tablet', 'phone']);
 export type AutocompleteDevice = z.infer<typeof AutocompleteDevice>;
 
 export const AutocompleteContextLevel = z.enum(['basic', 'rich']);

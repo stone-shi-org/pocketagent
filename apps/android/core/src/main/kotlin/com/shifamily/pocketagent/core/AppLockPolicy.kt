@@ -849,6 +849,20 @@ object AppLockPolicy {
     fun allowsFastPathNetworkActivity(isLocked: Boolean): Boolean = !isLocked
 
     /**
+     * Native prompt-box autocomplete network calls (prompt history sync, vocabulary,
+     * model continuation, focus warmup, and batched metrics, `PA-460`) are strictly
+     * refused whenever App Lock is active.
+     */
+    fun allowsPromptAutocompleteNetworkActivity(isLocked: Boolean): Boolean = !isLocked
+
+    /**
+     * Native recent-prompts picker sheet/dialog presentation (`PA-460`) is strictly
+     * denied while App Lock is active.
+     */
+    fun allowsPromptHistoryPickerPresentation(isLocked: Boolean): Boolean =
+        allows(AppLockGatedEvent.MODAL_PRESENTATION, isLocked = isLocked)
+
+    /**
      * Inline Allow / Deny approval decisions from Fast-Path Home or Chat (`PA-387`) are
      * strictly refused whenever App Lock is active (never auto-approved, zero timers).
      */

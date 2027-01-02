@@ -1969,6 +1969,7 @@ private fun RootShellOnboardingOverlay(
                     uiState.activeFlashcardStudyRequest = null
                     services.offlineNotesCoordinator.handleServerOriginChanged(activeOnboarding.profile, saved)
                     services.nativeNotesTreePreferences.wipeServer(activeOnboarding.profile.id)
+                    services.nativeHomeStore.clearPersistedHost(activeOnboarding.profile.id)
                     services.keepAwakeManager.handleServerDeleted(
                         profileId = activeOnboarding.profile.id,
                         wasActiveProfile = true,
@@ -1999,6 +2000,7 @@ private fun RootShellOnboardingOverlay(
                     services.localNotificationManager.cancelAll()
                 } else if (activeOnboarding.profile.urlString != saved.urlString) {
                     services.nativeNotesTreePreferences.wipeServer(activeOnboarding.profile.id)
+                    services.nativeHomeStore.clearPersistedHost(activeOnboarding.profile.id)
                 }
             }
             uiState.onboardingMode = null
@@ -2026,6 +2028,7 @@ private fun runCleanupForMergeDiff(
         services.commandPaletteStore.handleServerDeleted(removed)
         services.offlineNotesCoordinator.handleServerDeleted(removed)
         services.nativeNotesTreePreferences.wipeServer(removed.id)
+        services.nativeHomeStore.clearPersistedHost(removed.id)
         services.lastRouteStore.clear(removed.id)
         val origin = removed.origin
         if (origin != null && OriginCookieExpiryPlanner.shouldExpireOriginCookies(origin, services.store.profiles)) {
@@ -2055,6 +2058,7 @@ private fun runCleanupForMergeDiff(
         services.commandPaletteStore.handleServerDeleted(previous)
         services.offlineNotesCoordinator.handleServerOriginChanged(previous, updated)
         services.nativeNotesTreePreferences.wipeServer(previous.id)
+        services.nativeHomeStore.clearPersistedHost(previous.id)
         services.lastRouteStore.clear(previous.id)
         val oldOrigin = previous.origin
         if (oldOrigin != null && OriginCookieExpiryPlanner.shouldExpireOriginCookies(oldOrigin, services.store.profiles)) {
@@ -2069,6 +2073,7 @@ private fun runCleanupForMergeDiff(
     }
     if (services.store.profiles.isEmpty()) {
         services.nativeNotesTreePreferences.wipeAll()
+        services.nativeHomeStore.clearAllPersistedHosts()
     }
     if (diff.activeProfileWasRemoved) {
         wipeAllNativeStoresOnServerDeleted(services)
@@ -2353,7 +2358,7 @@ private fun RootShellServerSwitcherOverlay(
             services.commandPaletteStore.handleServerDeleted(target)
             wipeAllNativeStoresOnServerDeleted(services)
             services.fastPathRouter.handleServerDeleted(remainingEmpty = services.store.profiles.size <= 1)
-            services.nativeHomeStore.handleServerDeleted()
+            services.nativeHomeStore.handleServerDeleted(serverId = target.id)
             services.nativeChatStore.handleServerDeleted()
             uiState.activeDiffViewerRequest = null
             services.codeOpsState.clearAll()
@@ -2404,6 +2409,7 @@ private fun RootShellServerSwitcherOverlay(
             }
             if (services.store.profiles.isEmpty()) {
                 services.nativeNotesTreePreferences.wipeAll()
+                services.nativeHomeStore.clearAllPersistedHosts()
                 deps.externalAutomationManager.handleAllServersDeleted()
             }
             if (services.store.activeProfile == null) {

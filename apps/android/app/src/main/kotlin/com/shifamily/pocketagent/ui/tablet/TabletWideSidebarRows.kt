@@ -80,11 +80,11 @@ import com.shifamily.pocketagent.core.FleetVaultItem
 import com.shifamily.pocketagent.core.NativeDocWorkspace
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeSessionLaunchKind
-import com.shifamily.pocketagent.core.TabletSidebarDotTone
 import com.shifamily.pocketagent.core.TabletSidebarRowFormatter
 import com.shifamily.pocketagent.core.TabletSidebarTrailingDot
 import com.shifamily.pocketagent.core.TabletWideLayoutPolicy
 import com.shifamily.pocketagent.core.WebViewHandoffReason
+import com.shifamily.pocketagent.ui.chrome.NativeChatStatusDot
 import com.shifamily.pocketagent.ui.chrome.pocketSecondaryClick
 import com.shifamily.pocketagent.ui.theme.LocalPocketColors
 import com.shifamily.pocketagent.ui.theme.pocketHoverAndFocusRing
@@ -160,19 +160,17 @@ internal fun TabletSidebarRowSurface(
     }
 }
 
-/** At most ONE trailing indicator dot per row: orange (`NeedsYou`) strictly beats blue (`Active`). */
+/**
+ * At most ONE trailing indicator dot per row, unified with Web's 4-state pulsing scheme (`PA-463`):
+ * orange pulsing (`APPROVAL`) > blue pulsing (`RUNNING`) > green pulsing (`UNREAD`) > yellow steady (`IDLE`).
+ * Semantics are merged onto the enclosing row via `dot.accessibilityLabel`.
+ */
 @Composable
 internal fun TabletSidebarTrailingDotView(dot: TabletSidebarTrailingDot) {
-    val colors = LocalPocketColors.current
-    val dotColor = when (dot.tone) {
-        TabletSidebarDotTone.ORANGE -> colors.Warn
-        TabletSidebarDotTone.BLUE -> colors.Accent
-        null -> return
-    }
-    Box(
-        modifier = Modifier
-            .size(8.dp)
-            .background(dotColor, CircleShape),
+    NativeChatStatusDot(
+        state = dot,
+        size = 8.dp,
+        includeSemantics = false,
     )
 }
 

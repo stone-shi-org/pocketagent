@@ -16,6 +16,8 @@ set -euo pipefail
 # Optional build/packaging env vars:
 #   MARKETING_VERSION             SemVer string, e.g. 1.0.0 (defaults to project.yml)
 #   CURRENT_PROJECT_VERSION       Positive integer build number (defaults to UTC YYYYMMDDHHMM)
+#   POCKETAGENT_GIT_SHA           7-char git SHA override (defaults to git rev-parse --short=7 HEAD, fallback "dev")
+#   POCKETAGENT_BUILD_TIME        UTC timestamp override (defaults to "YYYY-MM-DD HH:mm UTC")
 #   APNS_RELAY_URL                Optional public https:// stateless APNs relay URL (no credentials)
 #   OUTPUT_DIR / ARCHIVE_DIR      Output directory (defaults to apps/ios/build/macos-release)
 #   DERIVED_DATA_DIR              Optional Xcode DerivedData path
@@ -281,6 +283,11 @@ trap cleanup EXIT
 mkdir -p "${OUT_DIR}"
 rm -rf "${ARCHIVE_PATH}" "${EXPORT_PATH}" "${EXPORT_OPTIONS_PATH}" "${NOTARY_ZIP_PATH}" "${DMG_STAGING_DIR}"
 
+REPO_ROOT="$(cd "${IOS_DIR}/../.." && pwd)"
+# shellcheck source=resolve-build-metadata.sh
+source "${SCRIPT_DIR}/resolve-build-metadata.sh"
+resolve_pocketagent_build_metadata "${REPO_ROOT}"
+
 echo "==> Generating PocketAgent.xcodeproj via XcodeGen"
 "${SCRIPT_DIR}/generate.sh"
 
@@ -289,6 +296,8 @@ SIGNING_STYLE="automatic"
 EXTRA_SETTINGS=(
   "DEVELOPMENT_TEAM=${TEAM_ID}"
   "CURRENT_PROJECT_VERSION=${BUILD_NUMBER}"
+  "POCKETAGENT_GIT_SHA=${POCKETAGENT_GIT_SHA}"
+  "POCKETAGENT_BUILD_TIME=${POCKETAGENT_BUILD_TIME}"
 )
 if [[ -n "${MARKETING_VERSION:-}" ]]; then
   EXTRA_SETTINGS+=("MARKETING_VERSION=${MARKETING_VERSION}")
@@ -389,6 +398,17 @@ fi
 APP_PREFIX="$(plutil -extract PocketAgentAppIdentifierPrefix raw "${INFO_PLIST}" 2>/dev/null || true)"
 if [[ -z "${APP_PREFIX}" || "${APP_PREFIX}" == *'$('* ]]; then
   echo "error: PocketAgentAppIdentifierPrefix was not expanded in ${INFO_PLIST} (got: '${APP_PREFIX}')." >&2
+  exit 1
+fi
+
+EMBEDDED_GIT_SHA="$(plutil -extract PocketAgentGitSha raw "${INFO_PLIST}" 2>/dev/null || true)"
+if [[ -z "${EMBEDDED_GIT_SHA}" || "${EMBEDDED_GIT_SHA}" == *'$('* ]]; then
+  echo "error: PocketAgentGitSha was not expanded in ${INFO_PLIST} (got: '${EMBEDDED_GIT_SHA}')." >&2
+  exit 1
+fi
+EMBEDDED_BUILD_TIME="$(plutil -extract PocketAgentBuildTime raw "${INFO_PLIST}" 2>/dev/null || true)"
+if [[ "${EMBEDDED_BUILD_TIME}" == *'$('* ]]; then
+  echo "error: PocketAgentBuildTime was not expanded in ${INFO_PLIST} (got: '${EMBEDDED_BUILD_TIME}')." >&2
   exit 1
 fi
 

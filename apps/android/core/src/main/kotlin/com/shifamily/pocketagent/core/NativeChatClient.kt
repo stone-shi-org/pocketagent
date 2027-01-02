@@ -1637,6 +1637,126 @@ object NativeChatRequestBuilder {
         return makeGet(baseUrlString, "$prefix/api/planner/chats/$enc/artifacts", "application/json", cookieHeader)
     }
 
+    // ---- Prompt History & Inline Autocomplete Requests (PA-460) ----
+
+    fun promptHistoryListRequest(
+        baseUrlString: String,
+        hostId: String?,
+        target: NativePromptHistoryScopeTarget,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (target.isEmpty) return null
+        val params = mutableListOf<String>()
+        if (!target.scope.isNullOrEmpty()) {
+            params.add("scope=${AttentionInboxRequestBuilder.encodeQueryValue(target.scope)}")
+        } else {
+            target.sessionId?.takeIf { it.isNotEmpty() }?.let {
+                params.add("sessionId=${AttentionInboxRequestBuilder.encodeQueryValue(it)}")
+            }
+            target.chatId?.takeIf { it.isNotEmpty() }?.let {
+                params.add("chatId=${AttentionInboxRequestBuilder.encodeQueryValue(it)}")
+            }
+            target.projectPath?.takeIf { it.isNotEmpty() }?.let {
+                params.add("projectPath=${AttentionInboxRequestBuilder.encodeQueryValue(it)}")
+            }
+        }
+        if (params.isEmpty()) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/prompt-history?${params.joinToString("&")}", "application/json", cookieHeader)
+    }
+
+    fun recordPromptHistoryRequest(
+        baseUrlString: String,
+        hostId: String?,
+        target: NativePromptHistoryScopeTarget,
+        text: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || target.isEmpty) return null
+        val body = buildJsonObject {
+            if (!target.scope.isNullOrEmpty()) {
+                put("scope", target.scope)
+            } else {
+                target.sessionId?.takeIf { it.isNotEmpty() }?.let { put("sessionId", it) }
+                target.chatId?.takeIf { it.isNotEmpty() }?.let { put("chatId", it) }
+                target.projectPath?.takeIf { it.isNotEmpty() }?.let { put("projectPath", it) }
+            }
+            put("text", trimmed)
+        }
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeJsonPost(baseUrlString, "$prefix/api/prompt-history", Json.encodeToString(body), "application/json", cookieHeader)
+    }
+
+    fun deletePromptHistoryRequest(
+        baseUrlString: String,
+        hostId: String?,
+        entryId: Long,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (entryId <= 0L) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeDelete(baseUrlString, "$prefix/api/prompt-history/$entryId", cookieHeader)
+    }
+
+    fun promptVocabularyRequest(
+        baseUrlString: String,
+        hostId: String?,
+        sessionId: String?,
+        projectPath: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val query = when {
+            !sessionId.isNullOrEmpty() -> "sessionId=${AttentionInboxRequestBuilder.encodeQueryValue(sessionId)}"
+            !projectPath.isNullOrEmpty() -> "projectPath=${AttentionInboxRequestBuilder.encodeQueryValue(projectPath)}"
+            else -> return null
+        }
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/prompt-history/vocabulary?$query", "application/json", cookieHeader)
+    }
+
+    fun plannerSettingsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeGet(baseUrlString, "$prefix/api/planner/settings", "application/json", cookieHeader)
+    }
+
+    fun completePromptRequest(
+        baseUrlString: String,
+        hostId: String?,
+        payload: NativePromptCompletionRequest,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/complete",
+            bodyJson = Json.encodeToString(payload.toJsonObject()),
+            accept = "application/json",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun autocompleteMetricsRequest(
+        baseUrlString: String,
+        hostId: String?,
+        events: List<NativeAutocompleteMetricEventInput>,
+        cookieHeader: String,
+    ): HttpRequest? {
+        if (events.isEmpty()) return null
+        val prefix = FastPathRouteBuilder.hostPrefix(hostId)
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "$prefix/api/autocomplete/metrics",
+            bodyJson = NativeAutocompleteMetricEventInput.encodeBatchJson(events),
+            accept = "application/json",
+            cookieHeader = cookieHeader,
+        )
+    }
+
     private fun makeJsonPatch(
         baseUrlString: String,
         path: String,
@@ -2027,6 +2147,49 @@ interface NativeChatService {
         profile: ServerProfile,
         target: FastPathTargetSelection,
     )
+
+    suspend fun fetchPromptHistory(
+        profile: ServerProfile,
+        hostId: String?,
+        target: NativePromptHistoryScopeTarget,
+    ): List<NativePromptHistoryEntry> = emptyList()
+
+    suspend fun recordPromptHistory(
+        profile: ServerProfile,
+        hostId: String?,
+        target: NativePromptHistoryScopeTarget,
+        text: String,
+    ): NativePromptHistoryEntry? = null
+
+    suspend fun deletePromptHistoryEntry(
+        profile: ServerProfile,
+        hostId: String?,
+        entryId: Long,
+    ) {}
+
+    suspend fun fetchPromptVocabulary(
+        profile: ServerProfile,
+        hostId: String?,
+        sessionId: String?,
+        projectPath: String?,
+    ): NativePromptVocabularyResponse = NativePromptVocabularyResponse.EMPTY
+
+    suspend fun fetchAutocompleteSettings(
+        profile: ServerProfile,
+        hostId: String?,
+    ): NativePlannerAutocompleteSettings = NativePlannerAutocompleteSettings.DISABLED
+
+    suspend fun completePrompt(
+        profile: ServerProfile,
+        hostId: String?,
+        request: NativePromptCompletionRequest,
+    ): NativePromptCompletionResponse = NativePromptCompletionResponse.EMPTY
+
+    suspend fun postAutocompleteMetrics(
+        profile: ServerProfile,
+        hostId: String?,
+        events: List<NativeAutocompleteMetricEventInput>,
+    ) {}
 }
 
 /**
@@ -3079,5 +3242,103 @@ class NativeChatClient(
         HeadlessClientError.NotConfigured, HeadlessClientError.InvalidServerUrl -> NativeChatError.NotConfigured
         is HeadlessClientError.ServerError -> NativeChatError.ServerError(err.statusCode, err.detail)
         else -> NativeChatError.NetworkError(err.userMessage)
+    }
+
+    // ---- Prompt History & Inline Autocomplete Client Methods (PA-460) ----
+
+    override suspend fun fetchPromptHistory(
+        profile: ServerProfile,
+        hostId: String?,
+        target: NativePromptHistoryScopeTarget,
+    ): List<NativePromptHistoryEntry> {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.promptHistoryListRequest(normalized, hostId, target, cookieHeader)
+            ?: return emptyList()
+        val resp = performData(req, originGuard)
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return emptyList()
+        val entries = root["entries"] as? JsonArray ?: return emptyList()
+        return entries.mapNotNull { (it as? JsonObject)?.let(NativePromptHistoryEntry::parse) }
+    }
+
+    override suspend fun recordPromptHistory(
+        profile: ServerProfile,
+        hostId: String?,
+        target: NativePromptHistoryScopeTarget,
+        text: String,
+    ): NativePromptHistoryEntry? {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.recordPromptHistoryRequest(normalized, hostId, target, text, cookieHeader)
+            ?: return null
+        val resp = performData(req, originGuard)
+        val root = try {
+            json.parseToJsonElement(resp.body.toString(Charsets.UTF_8)) as? JsonObject
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        val entryObj = root["entry"] as? JsonObject ?: return null
+        return NativePromptHistoryEntry.parse(entryObj)
+    }
+
+    override suspend fun deletePromptHistoryEntry(
+        profile: ServerProfile,
+        hostId: String?,
+        entryId: Long,
+    ) {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.deletePromptHistoryRequest(normalized, hostId, entryId, cookieHeader)
+            ?: return
+        performData(req, originGuard)
+    }
+
+    override suspend fun fetchPromptVocabulary(
+        profile: ServerProfile,
+        hostId: String?,
+        sessionId: String?,
+        projectPath: String?,
+    ): NativePromptVocabularyResponse {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.promptVocabularyRequest(normalized, hostId, sessionId, projectPath, cookieHeader)
+            ?: return NativePromptVocabularyResponse.EMPTY
+        val resp = performData(req, originGuard)
+        return NativePromptVocabularyResponse.parse(resp.body.toString(Charsets.UTF_8))
+    }
+
+    override suspend fun fetchAutocompleteSettings(
+        profile: ServerProfile,
+        hostId: String?,
+    ): NativePlannerAutocompleteSettings {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.plannerSettingsRequest(normalized, hostId, cookieHeader)
+            ?: return NativePlannerAutocompleteSettings.DISABLED
+        val resp = performData(req, originGuard)
+        return NativePlannerAutocompleteSettings.parse(resp.body.toString(Charsets.UTF_8))
+    }
+
+    override suspend fun completePrompt(
+        profile: ServerProfile,
+        hostId: String?,
+        request: NativePromptCompletionRequest,
+    ): NativePromptCompletionResponse {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.completePromptRequest(normalized, hostId, request, cookieHeader)
+            ?: return NativePromptCompletionResponse.EMPTY
+        val resp = performData(req, originGuard)
+        return NativePromptCompletionResponse.parse(resp.body.toString(Charsets.UTF_8))
+    }
+
+    override suspend fun postAutocompleteMetrics(
+        profile: ServerProfile,
+        hostId: String?,
+        events: List<NativeAutocompleteMetricEventInput>,
+    ) {
+        if (events.isEmpty()) return
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeChatRequestBuilder.autocompleteMetricsRequest(normalized, hostId, events, cookieHeader)
+            ?: return
+        performData(req, originGuard)
     }
 }
