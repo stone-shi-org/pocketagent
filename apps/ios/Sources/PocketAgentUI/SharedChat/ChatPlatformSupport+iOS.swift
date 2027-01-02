@@ -1552,6 +1552,7 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
     var scrollToBottomTrigger: UInt64 = 0
     var reduceMotion: Bool = false
     var isTabBarVisible: Bool = false
+    var onReanchorBottom: (() -> Void)? = nil
     let onScrollStateChanged: (MacTabScrollState) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -1715,11 +1716,13 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             let insets = scrollView.adjustedContentInset
             let minY = -insets.top
             let viewportHeightCG = scrollView.bounds.height - insets.top - insets.bottom
-            let maxY = max(minY, scrollView.contentSize.height - viewportHeightCG - insets.top)
-            let viewportHeight = Double(viewportHeightCG)
-            let docHeight = Double(scrollView.contentSize.height)
+            let rawMaxY = scrollView.contentSize.height - viewportHeightCG - insets.top
+            let maxY = rawMaxY.isFinite ? max(minY, rawMaxY) : minY
+            let viewportHeight = viewportHeightCG.isFinite ? Double(viewportHeightCG) : 0
+            let docHeight = scrollView.contentSize.height.isFinite ? Double(scrollView.contentSize.height) : 0
             let maxOffset = max(0, docHeight - viewportHeight)
-            let offsetFromTop = max(0, Double(scrollView.contentOffset.y + insets.top))
+            let rawOffsetFromTop = Double(scrollView.contentOffset.y + insets.top)
+            let offsetFromTop = rawOffsetFromTop.isFinite ? max(0, rawOffsetFromTop) : 0
             let distanceFromBottom = max(0, maxOffset - offsetFromTop)
             return (minY, maxY, viewportHeight, docHeight, maxOffset, offsetFromTop, distanceFromBottom)
         }
@@ -1760,7 +1763,7 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             animateInitialJump: Bool,
             killMomentumFirst: Bool
         ) {
-            if killMomentumFirst {
+            if killMomentumFirst && scrollView.isDecelerating {
                 applyDirectScroll(
                     to: scrollView,
                     targetY: scrollView.contentOffset.y,
@@ -1776,11 +1779,25 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
                 reason: reason,
                 animateInitialJump: animateInitialJump
             )
-            applyDirectScroll(
-                to: scrollView,
-                targetY: metrics.maxY,
-                animated: animateInitialJump
-            )
+            // On SwiftUI `LazyVStack` transcripts, never call `UIScrollView.setContentOffset(maxY)`
+            // directly: `contentSize.height` is only an estimate for off-screen rows, so jumping to
+            // `maxY` lands on unmaterialized space (blank screen). Re-anchor via `ScrollViewProxy`,
+            // deferred off `updateUIView` / KVO callbacks to avoid re-entrant AttributeGraph mutations.
+            if let onReanchorBottom = parent.onReanchorBottom {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.parent.isContentReady,
+                          let sv = self.scrollView,
+                          !self.isUserInteracting(with: sv) else { return }
+                    onReanchorBottom()
+                }
+            } else {
+                applyDirectScroll(
+                    to: scrollView,
+                    targetY: metrics.maxY,
+                    animated: animateInitialJump
+                )
+            }
             lastPinnedToBottom = true
             parent.onScrollStateChanged(MacTabScrollState(
                 scrollOffsetY: metrics.maxOffset,
@@ -1823,7 +1840,17 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             case .wait(let delaySeconds):
                 scheduleSettleCheck(after: delaySeconds)
             case .reapply(let delaySeconds):
-                applyDirectScroll(to: scrollView, targetY: metrics.maxY, animated: false)
+                if let onReanchorBottom = parent.onReanchorBottom {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self,
+                              self.parent.isContentReady,
+                              let sv = self.scrollView,
+                              !self.isUserInteracting(with: sv) else { return }
+                        onReanchorBottom()
+                    }
+                } else {
+                    applyDirectScroll(to: scrollView, targetY: metrics.maxY, animated: false)
+                }
                 lastPinnedToBottom = true
                 parent.onScrollStateChanged(MacTabScrollState(
                     scrollOffsetY: metrics.maxOffset,
@@ -1908,7 +1935,17 @@ struct ChatPlatformScrollTracker: UIViewRepresentable {
             ) else {
                 return
             }
-            applyDirectScroll(to: scrollView, targetY: metrics.maxY, animated: false)
+            if let onReanchorBottom = parent.onReanchorBottom {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self,
+                          self.parent.isContentReady,
+                          let sv = self.scrollView,
+                          !self.isUserInteracting(with: sv) else { return }
+                    onReanchorBottom()
+                }
+            } else {
+                applyDirectScroll(to: scrollView, targetY: metrics.maxY, animated: false)
+            }
             lastPinnedToBottom = true
             parent.onScrollStateChanged(MacTabScrollState(
                 scrollOffsetY: metrics.maxOffset,

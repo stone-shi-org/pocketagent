@@ -800,6 +800,12 @@ public struct MacNativeChatView: View {
                                 scrollToBottomTrigger: scrollToBottomTrigger,
                                 reduceMotion: reduceMotion,
                                 isTabBarVisible: isTabBarVisible,
+                                onReanchorBottom: {
+                                    guard isTranscriptPinnedToBottom,
+                                          chatStore.highlightedTimelineItemID == nil,
+                                          jumpHighlightedTurnID == nil else { return }
+                                    proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
+                                },
                                 onScrollStateChanged: { next in
                                     isTranscriptPinnedToBottom = next.isPinnedToBottom
                                     onScrollStateChanged?(next)
@@ -2700,15 +2706,16 @@ public struct MacNativeChatView: View {
         Button {
             isTranscriptPinnedToBottom = true
             scrollToBottomTrigger &+= 1
-            // On touch platforms, avoid wrapping `proxy.scrollTo` in a competing SwiftUI
-            // animation: it materializes `macNativeChat.bottomAnchor` while UIKit's
-            // `ChatPlatformScrollTracker` cancels momentum deceleration, drives `UIScrollView`
-            // directly to `maxY`, and runs the bounded content-size settle window (PA-466).
-            if reduceMotion || ChatPlatformCapabilities.isTouchPlatform {
-                proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
-            } else {
-                withAnimation(.easeOut(duration: 0.2)) {
+            // On touch platforms, `ChatPlatformScrollTracker` cancels momentum deceleration
+            // and re-anchors strictly through SwiftUI's `proxy.scrollTo` (`onReanchorBottom`)
+            // so a `LazyVStack` never jumps to an estimated `maxY` with blank rows.
+            if !ChatPlatformCapabilities.isTouchPlatform {
+                if reduceMotion {
                     proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
+                } else {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("macNativeChat.bottomAnchor", anchor: .bottom)
+                    }
                 }
             }
         } label: {

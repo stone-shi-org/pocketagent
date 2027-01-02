@@ -923,6 +923,7 @@ public struct MacScrollViewPositionTracker: NSViewRepresentable {
     public var scrollToBottomTrigger: UInt64 = 0
     public var reduceMotion: Bool = false
     public var isTabBarVisible: Bool = false
+    public var onReanchorBottom: (() -> Void)? = nil
     public let onScrollStateChanged: (MacTabScrollState) -> Void
 
     public init(
@@ -933,6 +934,7 @@ public struct MacScrollViewPositionTracker: NSViewRepresentable {
         scrollToBottomTrigger: UInt64 = 0,
         reduceMotion: Bool = false,
         isTabBarVisible: Bool = false,
+        onReanchorBottom: (() -> Void)? = nil,
         onScrollStateChanged: @escaping (MacTabScrollState) -> Void
     ) {
         self.tabID = tabID
@@ -942,6 +944,7 @@ public struct MacScrollViewPositionTracker: NSViewRepresentable {
         self.scrollToBottomTrigger = scrollToBottomTrigger
         self.reduceMotion = reduceMotion
         self.isTabBarVisible = isTabBarVisible
+        self.onReanchorBottom = onReanchorBottom
         self.onScrollStateChanged = onScrollStateChanged
     }
 
