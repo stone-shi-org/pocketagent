@@ -313,10 +313,12 @@ public struct MacOnDeviceSummarySheet: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
-                            Text(result.summaryText)
-                                .font(.body)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            SharedNoteMarkdownView(
+                                markdown: result.summaryText,
+                                isInteractiveCheckboxesEnabled: false,
+                                isLocked: appState.isLocked
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(14)
                         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10))

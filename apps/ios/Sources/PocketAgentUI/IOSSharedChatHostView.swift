@@ -1216,7 +1216,7 @@ public struct IOSSharedChatHostView: View {
         }
         guard summaryManager.summarize(
             rawText: markdown,
-            kind: .voiceNote,
+            kind: .conversation,
             sourceTitle: target.displayTitle,
             isLocked: appLock.isLocked
         ) else {

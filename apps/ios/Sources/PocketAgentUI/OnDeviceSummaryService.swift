@@ -282,11 +282,12 @@ public struct OnDeviceSummarySheet: View {
 
                             Divider()
 
-                            Text(result.summaryText)
-                                .font(.body)
-                                .foregroundStyle(PocketTheme.text)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            SharedNoteMarkdownView(
+                                markdown: result.summaryText,
+                                isInteractiveCheckboxesEnabled: false,
+                                isLocked: appLock.isLocked
+                            )
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(16)
                         .background(PocketTheme.background, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
