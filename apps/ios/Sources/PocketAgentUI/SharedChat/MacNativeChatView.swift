@@ -47,6 +47,7 @@ public struct MacNativeChatView: View {
     public let isManagedByTabPool: Bool
     public let preservesStagedAttachmentsInMemory: Bool
     public let isTabBarVisible: Bool
+    public let hidesComposerApprovalControl: Bool
     public let shouldKeepStreamOnDisappear: (() -> Bool)?
     public let initialScrollState: MacTabScrollState?
     public let onScrollStateChanged: ((MacTabScrollState) -> Void)?
@@ -55,6 +56,7 @@ public struct MacNativeChatView: View {
     public let onOpenFullWebView: (String) -> Void
     public let onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)?
     public let onRequestStopSession: (() -> Void)?
+    public let onOpenApprovalMode: (() -> Void)?
     public let onOpenInspectorInfo: (() -> Void)?
     public let onOpenChangedFileInInspector: ((NativeTurnChangedFileEntry) -> Void)?
     public let onOpenArtifacts: (() -> Void)?
@@ -144,6 +146,7 @@ public struct MacNativeChatView: View {
         isManagedByTabPool: Bool = false,
         preservesStagedAttachmentsInMemory: Bool = true,
         isTabBarVisible: Bool = false,
+        hidesComposerApprovalControl: Bool = false,
         shouldKeepStreamOnDisappear: (() -> Bool)? = nil,
         initialScrollState: MacTabScrollState? = nil,
         onScrollStateChanged: ((MacTabScrollState) -> Void)? = nil,
@@ -152,6 +155,7 @@ public struct MacNativeChatView: View {
         onOpenFullWebView: @escaping (String) -> Void,
         onOpenBrowser: ((NativeBrowserOpenRequest) -> Void)? = nil,
         onRequestStopSession: (() -> Void)? = nil,
+        onOpenApprovalMode: (() -> Void)? = nil,
         onOpenInspectorInfo: (() -> Void)? = nil,
         onOpenChangedFileInInspector: ((NativeTurnChangedFileEntry) -> Void)? = nil,
         onOpenArtifacts: (() -> Void)? = nil,
@@ -174,6 +178,7 @@ public struct MacNativeChatView: View {
         self.isManagedByTabPool = isManagedByTabPool
         self.preservesStagedAttachmentsInMemory = preservesStagedAttachmentsInMemory
         self.isTabBarVisible = isTabBarVisible
+        self.hidesComposerApprovalControl = hidesComposerApprovalControl
         self.shouldKeepStreamOnDisappear = shouldKeepStreamOnDisappear
         self.initialScrollState = initialScrollState
         self.onScrollStateChanged = onScrollStateChanged
@@ -182,6 +187,7 @@ public struct MacNativeChatView: View {
         self.onOpenFullWebView = onOpenFullWebView
         self.onOpenBrowser = onOpenBrowser
         self.onRequestStopSession = onRequestStopSession
+        self.onOpenApprovalMode = onOpenApprovalMode
         self.onOpenInspectorInfo = onOpenInspectorInfo
         self.onOpenChangedFileInInspector = onOpenChangedFileInInspector
         self.onOpenArtifacts = onOpenArtifacts
@@ -210,8 +216,8 @@ public struct MacNativeChatView: View {
         NativeChatCompactComposerPolicy.resolveLayout(
             isCompactWidth: isCompactWidth,
             availableWidth: composerAvailableWidth > 0 ? composerAvailableWidth : windowWidth,
-            hasApprovalMode: composerApprovalMode != nil,
-            isApprovalWarning: composerApprovalMode?.isWarning == true,
+            hasApprovalMode: !hidesComposerApprovalControl && composerApprovalMode != nil,
+            isApprovalWarning: !hidesComposerApprovalControl && composerApprovalMode?.isWarning == true,
             hasModelPicker: shouldShowModelPicker,
             isAccessibilityDynamicType: dynamicTypeSize.isAccessibilitySize
         )
@@ -2300,7 +2306,7 @@ public struct MacNativeChatView: View {
 
     @ViewBuilder
     private var composerApprovalControl: some View {
-        if let approvalMode = composerApprovalMode {
+        if !hidesComposerApprovalControl, let approvalMode = composerApprovalMode {
             MacComposerApprovalModeButton(
                 presentation: approvalMode,
                 availableModes: chatStore.availableModes,
@@ -2565,12 +2571,14 @@ public struct MacNativeChatView: View {
 
             switch composerLayoutMode {
             case .singleRow:
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .center, spacing: isCompactWidth ? 2 : 8) {
                     composerAttachControl
                     composerRecentPromptsControl
-                    composerApprovalControl
+                    if !hidesComposerApprovalControl {
+                        composerApprovalControl
+                    }
                     composerModelControl
-                    Spacer(minLength: 8)
+                    Spacer(minLength: isCompactWidth ? 2 : 8)
                     composerDictateControl
                     composerSendOrStopControl
                 }
@@ -2963,7 +2971,11 @@ public struct MacNativeChatView: View {
             chatStore.discardCurrentDraft()
             let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if cleanQuery.isEmpty {
-                approvalModePopoverOpenTrigger &+= 1
+                if hidesComposerApprovalControl, let onOpenApprovalMode {
+                    onOpenApprovalMode()
+                } else {
+                    approvalModePopoverOpenTrigger &+= 1
+                }
             } else if let match = chatStore.availableModes.first(where: {
                 $0.id.caseInsensitiveCompare(cleanQuery) == .orderedSame
                     || $0.name.caseInsensitiveCompare(cleanQuery) == .orderedSame
@@ -2974,7 +2986,11 @@ public struct MacNativeChatView: View {
                 }
             } else {
                 chatStore.setLocalCommandNotice("Unknown mode \"\(cleanQuery)\". Choose from the approval mode popover.")
-                approvalModePopoverOpenTrigger &+= 1
+                if hidesComposerApprovalControl, let onOpenApprovalMode {
+                    onOpenApprovalMode()
+                } else {
+                    approvalModePopoverOpenTrigger &+= 1
+                }
             }
             return true
 

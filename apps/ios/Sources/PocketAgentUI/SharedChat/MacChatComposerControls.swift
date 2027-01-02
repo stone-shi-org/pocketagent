@@ -61,7 +61,7 @@ struct MacComposerModelButton: View {
         } label: {
             HStack(spacing: 4) {
                 Text(buttonLabel)
-                    .font(isCompactWidth ? .subheadline : .callout)
+                    .font(isCompactWidth ? .footnote.weight(.medium) : .callout)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 if hasAnyChoices {
@@ -71,9 +71,9 @@ struct MacComposerModelButton: View {
                 }
             }
             .foregroundStyle(isHovered ? .primary : .secondary)
-            .padding(.horizontal, ChatPlatformCapabilities.isTouchPlatform ? (isCompactWidth ? 8 : 10) : 6)
+            .padding(.horizontal, ChatPlatformCapabilities.isTouchPlatform ? (isCompactWidth ? 4 : 10) : 6)
             .padding(.vertical, ChatPlatformCapabilities.isTouchPlatform ? 8 : 3)
-            .frame(minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil)
+            .frame(minWidth: 0, minHeight: ChatPlatformCapabilities.isTouchPlatform ? 44 : nil)
             .background(
                 isHovered ? Color.primary.opacity(0.07) : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)

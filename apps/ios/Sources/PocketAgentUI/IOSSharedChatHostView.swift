@@ -83,6 +83,7 @@ public struct IOSSharedChatHostView: View {
     @State private var showingDocumentScanner = false
     @State private var showingLiveTextScanner = false
     @State private var showingLocalSummarySheet = false
+    @State private var showingHeaderApprovalPopover = false
     @State private var confirmingStopSession = false
     @State private var memoryWipeSequence: UInt64 = 0
     @State private var authLogoutSequence: UInt64 = 0
@@ -294,6 +295,21 @@ public struct IOSSharedChatHostView: View {
         return chatStore.availableModes.first(where: { $0.id == effectiveID })?.name ?? effectiveID
     }
 
+    private var headerApprovalMode: MacComposerApprovalModePresentation? {
+        MacToolbarModel.resolveComposerApprovalMode(
+            isLocked: appLock.isLocked,
+            target: target,
+            sessionMetadata: chatStore.sessionMetadata,
+            effectiveModeID: chatStore.effectiveModeID,
+            currentModeLabel: chatStore.currentModeInfo?.name ?? chatStore.effectiveModeID,
+            plannerMetadata: chatStore.plannerMetadata,
+            attachedDocWorkspace: chatStore.attachedDocWorkspace,
+            sessionIsLive: chatStore.sessionIsLive,
+            connectionState: chatStore.connectionBadgeState,
+            availableModes: chatStore.availableModes
+        )
+    }
+
     private var compactAttentionItems: [MacToolbarAttentionItem] {
         guard showsCompactNavigationChrome, !appLock.isLocked else { return [] }
         return MacToolbarModel.buildAttentionItems(
@@ -452,6 +468,7 @@ public struct IOSSharedChatHostView: View {
                 isManagedByTabPool: isManagedByTabPool,
                 preservesStagedAttachmentsInMemory: isManagedByTabPool,
                 isTabBarVisible: isTabBarVisible,
+                hidesComposerApprovalControl: showsCompactNavigationChrome,
                 shouldKeepStreamOnDisappear: shouldKeepStreamOnDisappear,
                 initialScrollState: initialScrollState ?? scrollMemory.tabScrollState(for: target.id),
                 onScrollStateChanged: { nextScroll in
@@ -465,6 +482,10 @@ public struct IOSSharedChatHostView: View {
                 onOpenFullWebView: onOpenFullWebView,
                 onOpenBrowser: onOpenBrowser,
                 onRequestStopSession: resolvedStopHandler,
+                onOpenApprovalMode: showsCompactNavigationChrome ? {
+                    guard !appLock.isLocked, headerApprovalMode != nil else { return }
+                    showingHeaderApprovalPopover = true
+                } : nil,
                 onOpenInspectorInfo: onOpenInspectorInfo,
                 onOpenChangedFileInInspector: onOpenChangedFileInInspector,
                 onOpenArtifacts: onOpenArtifacts ?? artifactsRequestForTarget.map { req in
@@ -716,7 +737,7 @@ public struct IOSSharedChatHostView: View {
                             .accessibilityIdentifier("iosChat.headerColorBadge")
                     }
                 }
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     if chatStore.isStreaming {
                         Circle()
                             .fill(Color.accentColor)
@@ -739,6 +760,7 @@ public struct IOSSharedChatHostView: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(badge.tag.swiftUIColor())
                             .lineLimit(1)
+                            .truncationMode(.tail)
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel("\(badge.label), \(badge.tag.accessibilityLabel)")
                             .accessibilityIdentifier("iosChat.headerColorBadge")
@@ -749,9 +771,69 @@ public struct IOSSharedChatHostView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
+
+                    if let approvalMode = headerApprovalMode {
+                        Text("·")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+
+                        Button {
+                            guard !appLock.isLocked else { return }
+                            HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                            showingHeaderApprovalPopover = true
+                        } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: approvalMode.systemImage)
+                                    .font(.system(size: 9, weight: approvalMode.isWarning ? .semibold : .regular))
+                                Text(approvalMode.label)
+                                    .font(.caption2.weight(approvalMode.isWarning ? .semibold : .medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(approvalMode.isWarning ? Color(.systemOrange) : .secondary)
+                            .fixedSize(horizontal: approvalMode.isWarning, vertical: false)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .layoutPriority(approvalMode.isWarning ? 2 : 0)
+                        .disabled(appLock.isLocked)
+                        .accessibilityLabel(approvalMode.accessibilityLabel)
+                        .accessibilityValue(approvalMode.accessibilityValue)
+                        .accessibilityHint(approvalMode.accessibilityHint)
+                        .accessibilityIdentifier("macNativeChat.approvalModeButton")
+                        .chatPlatformPopoverOrCompactSheet(
+                            isPresented: Binding(
+                                get: { showingHeaderApprovalPopover && !appLock.isLocked },
+                                set: { showingHeaderApprovalPopover = appLock.isLocked ? false : $0 }
+                            ),
+                            isCompactWidth: horizontalSizeClass == .compact,
+                            arrowEdge: .top
+                        ) {
+                            MacComposerApprovalModePopover(
+                                presentation: approvalMode,
+                                availableModes: chatStore.availableModes,
+                                isCompactSheet: horizontalSizeClass == .compact,
+                                onDismiss: {
+                                    showingHeaderApprovalPopover = false
+                                },
+                                onPickAgentMode: approvalMode.supportsModeSelection ? { modeID in
+                                    showingHeaderApprovalPopover = false
+                                    Task { @MainActor in
+                                        await chatStore.setAgentMode(modeID, profile: profile)
+                                    }
+                                } : nil,
+                                onOpenInspectorInfo: onOpenInspectorInfo.map { openInfo in
+                                    {
+                                        showingHeaderApprovalPopover = false
+                                        openInfo()
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
             }
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: headerApprovalMode == nil ? .combine : .contain)
             .accessibilityIdentifier("iosChat.navigationTitle")
         }
     }
@@ -1182,6 +1264,7 @@ public struct IOSSharedChatHostView: View {
         showingDocumentScanner = false
         showingLiveTextScanner = false
         showingLocalSummarySheet = false
+        showingHeaderApprovalPopover = false
         confirmingStopSession = false
         selectedPhotoItems = []
         ChatPlatformFilePanels.wipeAllTemporaryFiles()

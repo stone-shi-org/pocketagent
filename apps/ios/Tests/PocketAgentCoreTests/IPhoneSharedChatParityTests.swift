@@ -110,6 +110,19 @@ final class IPhoneSharedChatParityTests: XCTestCase {
     }
 
     func testCompactComposerPolicyAdaptsPortraitLandscapeAndLargeDynamicType() {
+        // 402 pt iPhone portrait with approval badge moved to the title bar -> stays single-row (2-line composer).
+        XCTAssertEqual(
+            NativeChatCompactComposerPolicy.resolveLayout(
+                isCompactWidth: true,
+                availableWidth: 358,
+                hasApprovalMode: false,
+                isApprovalWarning: false,
+                hasModelPicker: true,
+                isAccessibilityDynamicType: false
+            ),
+            .singleRow
+        )
+
         // 402 pt iPhone portrait (composer inner ~378 pt) with approval + model -> two-row inline chips.
         XCTAssertEqual(
             NativeChatCompactComposerPolicy.resolveLayout(
