@@ -3172,8 +3172,19 @@ fun RootShellScreen(
                 isOnline = payload.online,
                 profile = latestActiveProfile,
             )
-            if (payload.online && !appLockManager.isLocked) {
+            if (!payload.online) {
+                nativeHomeStore.stopPolling()
+            } else if (!appLockManager.isLocked) {
                 nativeBrowserStore.handleNetworkPathRecovered()
+                if (AppLockPolicy.allowsFastPathNetworkActivity(isLocked = false) &&
+                    fastPathRouter.currentState.shouldShowNativeSurface
+                ) {
+                    latestActiveProfile?.let { prof ->
+                        coroutineScope.launch {
+                            nativeHomeStore.refresh(profile = prof, silent = true)
+                        }
+                    }
+                }
             }
         }
     }

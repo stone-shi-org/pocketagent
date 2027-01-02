@@ -106,6 +106,7 @@ import com.shifamily.pocketagent.core.NativeChatSharedBrowserScope
 import com.shifamily.pocketagent.core.NativeChatStore
 import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.NativeHomeAutoRefreshPolicy
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
@@ -152,6 +153,7 @@ import com.shifamily.pocketagent.meeting.MeetingRecorderUiState
 import com.shifamily.pocketagent.offline.OfflineNotesUiState
 import com.shifamily.pocketagent.ui.docs.NativeDocWorkspacesScreen
 import com.shifamily.pocketagent.ui.fastpath.NativeChatScreen
+import com.shifamily.pocketagent.ui.fastpath.NativeHomeAutoRefreshEffect
 import com.shifamily.pocketagent.ui.fastpath.NativeMissionControlScreen
 import com.shifamily.pocketagent.ui.notes.NativeNotesBrowserScreen
 import com.shifamily.pocketagent.ui.screens.PredictiveBackEdgeIndicator
@@ -613,13 +615,46 @@ fun TabletWideShellScreen(
     }
 
     // Auto-refresh fleet + usage on unlocked profile load.
-    LaunchedEffect(profile.id, isLocked) {
+    LaunchedEffect(profile.id, profile.urlString, isLocked) {
         if (!isLocked) {
             stores.homeStore.refresh(profile = profile)
             stores.usageStore.refresh(
                 profile = profile,
                 knownHosts = stores.homeStore.currentState.hosts,
                 silent = true,
+            )
+        } else {
+            stores.homeStore.stopPolling()
+        }
+    }
+
+    // PA-462: Lifecycle-aware foreground resume, periodic silent polling, and connectivity recovery.
+    val isSidebarOrNativeVisible = !isShowingMissionControl && (isShowingNativeFastPath || sidebarVisibility.isOpen)
+    NativeHomeAutoRefreshEffect(
+        homeStore = stores.homeStore,
+        usageStore = stores.usageStore,
+        profile = profile,
+        isLocked = isLocked,
+        isOnline = isOnline,
+        isHomeListVisible = isSidebarOrNativeVisible,
+        requiresWebLogin = homeState.requiresWebLogin,
+        isDesktopOrFreeform = isDesktopOrFreeform,
+    )
+
+    // Refresh silently if stale (> 5 s) when the portrait/overlay sidebar is opened.
+    var previousSidebarOpen by remember { mutableStateOf(sidebarVisibility.isOpen) }
+    LaunchedEffect(sidebarVisibility.isOpen, isLocked, isOnline, homeState.requiresWebLogin) {
+        val opened = !previousSidebarOpen && sidebarVisibility.isOpen
+        previousSidebarOpen = sidebarVisibility.isOpen
+        if (opened &&
+            !isLocked &&
+            AppLockPolicy.allowsFastPathNetworkActivity(isLocked = isLocked) &&
+            isOnline &&
+            !homeState.requiresWebLogin
+        ) {
+            stores.homeStore.refreshIfStale(
+                profile = profile,
+                minAgeMs = NativeHomeAutoRefreshPolicy.DETAIL_RETURN_STALE_THRESHOLD_MS,
             )
         }
     }

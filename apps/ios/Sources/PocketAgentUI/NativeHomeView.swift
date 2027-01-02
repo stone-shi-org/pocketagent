@@ -12,6 +12,7 @@ import UIKit
 /// transitions into native Terminal/Notes or the silently pre-warmed `WKWebView`.
 public struct NativeHomeView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject public var profileStore: ServerStore
     @ObservedObject public var appLock: AppLockManager
@@ -32,6 +33,7 @@ public struct NativeHomeView: View {
     @ObservedObject public var usageStore: NativeUsageStore
     @ObservedObject public var macroStore: TerminalMacroStore
     @ObservedObject private var offlineNotesStore = OfflineNotesStore.shared
+    @ObservedObject private var networkObserver = NetworkPathObserver.shared
 
     public let profile: ServerProfile
     public let launcherService: NativeSessionLauncherService
@@ -193,6 +195,35 @@ public struct NativeHomeView: View {
         )
     }
 
+    private var isHomeListVisible: Bool {
+        !router.isShowingMissionControl
+            && (horizontalSizeClass != .compact || router.selectedTarget == nil)
+    }
+
+    private var isHomePollingEligible: Bool {
+        scenePhase == .active
+            && !appLock.isLocked
+            && AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked)
+            && networkObserver.isOnline
+            && isHomeListVisible
+            && !homeStore.requiresWebLogin
+    }
+
+    private var homePollingTaskID: String {
+        "\(profile.id.uuidString):\(profile.urlString):\(isHomePollingEligible)"
+    }
+
+    private func refreshHomeManually() async {
+        guard !appLock.isLocked else { return }
+        await homeStore.refresh(for: profile)
+        await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
+        await docWorkspacesStore.refreshWorkspaces(
+            profile: profile,
+            hostID: profile.kind == .hub ? homeStore.selectedHostID : nil,
+            hostLabel: homeStore.selectedHostLabel
+        )
+    }
+
     public var body: some View {
         Group {
             if router.isShowingMissionControl
@@ -269,20 +300,60 @@ public struct NativeHomeView: View {
             let existing = noteEditorStore.unsavedDraftSummary ?? "your open note"
             Text("Discard unsaved edits in \"\(existing)\"?")
         }
-        .task(id: profile.id) {
+        .task(id: "\(profile.id.uuidString):\(profile.urlString):\(appLock.isLocked)") {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
                 homeStore.clearAll()
                 usageStore.clearAll()
                 docWorkspacesStore.clearAll()
                 return
             }
-            await homeStore.refresh(for: profile)
-            await usageStore.refresh(for: profile, knownHosts: homeStore.hosts, silent: true)
-            await docWorkspacesStore.refreshWorkspaces(
-                profile: profile,
-                hostID: profile.kind == .hub ? homeStore.selectedHostID : nil,
-                hostLabel: homeStore.selectedHostLabel
+            await refreshHomeManually()
+        }
+        .task(id: homePollingTaskID) {
+            guard isHomePollingEligible else {
+                homeStore.stopPolling()
+                return
+            }
+            await homeStore.runPolling(
+                interval: NativeHomeAutoRefreshPolicy.mobilePollIntervalSeconds,
+                profileProvider: { profile },
+                isOnlineProvider: { networkObserver.isOnline },
+                onPollCycleCompleted: { cycle in
+                    guard cycle % NativeHomeAutoRefreshPolicy.mobileUsageRefreshEveryNPolls == 0,
+                          AppLockPolicy.allowsUsageNetworkActivity(isLocked: appLock.isLocked) else {
+                        return
+                    }
+                    await usageStore.refresh(
+                        for: profile,
+                        knownHosts: homeStore.hosts,
+                        silent: true
+                    )
+                }
             )
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                guard !appLock.isLocked,
+                      AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked),
+                      networkObserver.isOnline,
+                      isHomeListVisible,
+                      !homeStore.requiresWebLogin else {
+                    return
+                }
+                Task {
+                    _ = await homeStore.refreshIfStale(
+                        for: profile,
+                        minAge: NativeHomeAutoRefreshPolicy.foregroundResumeCooldownSeconds
+                    )
+                }
+            } else {
+                homeStore.stopPolling()
+            }
+        }
+        .onChange(of: networkObserver.isOnline) { _, online in
+            if !online {
+                homeStore.stopPolling()
+            }
         }
         .onChange(of: profile.kind) { _, newKind in
             guard !appLock.isLocked, newKind == .hub else { return }
@@ -312,6 +383,7 @@ public struct NativeHomeView: View {
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
+                homeStore.stopPolling()
                 sessionPendingStop = nil
                 showingDiscardNoteDraftAlert = false
                 expandedApprovalIDs.removeAll()
@@ -323,8 +395,28 @@ public struct NativeHomeView: View {
                 docWorkspacesStore.clearAll()
             }
         }
-        .onChange(of: router.selectedTarget?.id) { _, _ in
+        .onChange(of: router.selectedTarget?.id) { oldID, newID in
             rateLimitScheduledSuccess = false
+            // Single-column phone detail-chat return: silently refresh if stale > 5 s
+            // so session status dots reflect finished turns immediately (PA-462).
+            if horizontalSizeClass == .compact,
+               oldID != nil,
+               newID == nil,
+               scenePhase == .active,
+               !appLock.isLocked,
+               AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked),
+               networkObserver.isOnline,
+               !homeStore.requiresWebLogin {
+                Task {
+                    _ = await homeStore.refreshIfStale(
+                        for: profile,
+                        minAge: NativeHomeAutoRefreshPolicy.detailReturnStaleThresholdSeconds
+                    )
+                }
+            }
+        }
+        .onDisappear {
+            homeStore.stopPolling()
         }
     }
 
@@ -493,7 +585,7 @@ public struct NativeHomeView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarLeading) {
+            ToolbarItemGroup(placement: .topBarLeading) {
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                     onOpenServerSwitcher()
@@ -503,18 +595,21 @@ public struct NativeHomeView: View {
                 }
                 .accessibilityLabel("Server Switcher and Settings")
                 .accessibilityIdentifier("nativeHome.switcherButton")
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    Task {
+                        await refreshHomeManually()
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .disabled(appLock.isLocked || homeStore.isLoading)
+                .accessibilityLabel("Refresh")
+                .accessibilityIdentifier("nativeHome.refreshButton")
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    onOpenGlobalSearch(homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : homeStore.searchQuery)
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                }
-                .accessibilityLabel("Global Search Transcripts and Notes")
-                .accessibilityIdentifier("nativeHome.globalSearchButton")
-
                 Menu {
                     Button {
                         HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
@@ -550,15 +645,6 @@ public struct NativeHomeView: View {
 
                 Button {
                     HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
-                    onOpenOpsConsole(.cron, homeStore.selectedHostID)
-                } label: {
-                    Image(systemName: "clock.badge.checkmark")
-                }
-                .accessibilityLabel("Cron, Webhooks and CI Ops Console")
-                .accessibilityIdentifier("nativeHome.opsConsoleButton")
-
-                Button {
-                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
                     onOpenAttentionInbox()
                 } label: {
                     Image(systemName: homeStore.pendingApprovals.isEmpty ? "tray" : "tray.full.fill")
@@ -579,6 +665,24 @@ public struct NativeHomeView: View {
                 }
                 .accessibilityLabel("Open Full Web View")
                 .accessibilityIdentifier("nativeHome.fullWebButton")
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenGlobalSearch(homeStore.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : homeStore.searchQuery)
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                }
+                .accessibilityLabel("Global Search Transcripts and Notes")
+                .accessibilityIdentifier("nativeHome.globalSearchButton")
+
+                Button {
+                    HapticsManager.shared.trigger(.light, isLocked: appLock.isLocked)
+                    onOpenOpsConsole(.cron, homeStore.selectedHostID)
+                } label: {
+                    Image(systemName: "clock.badge.checkmark")
+                }
+                .accessibilityLabel("Cron, Webhooks and CI Ops Console")
+                .accessibilityIdentifier("nativeHome.opsConsoleButton")
             }
         }
         .accessibilityIdentifier("nativeHome.list")

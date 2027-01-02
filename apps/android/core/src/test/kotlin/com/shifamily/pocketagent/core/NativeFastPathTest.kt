@@ -3,6 +3,7 @@ package com.shifamily.pocketagent.core
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1223,7 +1224,388 @@ class NativeFastPathTest {
         assertNull(store.currentState.errorMessage)
     }
 
+    // ---- 10. PA-462: Silent Auto-Refresh, In-Flight Coalescing & Foreground Polling ----
+
+    @Test
+    fun homeStoreSilentRefreshAvoidsLoadingSpinnerAndPreservesDataOnTransientError() = runTest {
+        val initialSession = FleetSessionItem(
+            sessionId = "s-1",
+            title = "Initial",
+            agent = "claude",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo",
+            workspaceLabel = "repo",
+            transport = FleetSessionTransport.STRUCTURED,
+            status = "running",
+            isLive = true,
+            isBusy = false,
+        )
+        val newWebSession = FleetSessionItem(
+            sessionId = "s-2",
+            title = "Started on Web",
+            agent = "claude",
+            agentDisplayName = "Claude Code",
+            cwd = "/repo",
+            workspaceLabel = "repo",
+            transport = FleetSessionTransport.STRUCTURED,
+            status = "running",
+            isLive = true,
+            isBusy = true,
+        )
+
+        val service = ScriptedFleetService()
+        service.enqueueResult(Result.success(NativeFleetSnapshot(sessions = listOf(initialSession))))
+        val store = NativeHomeStore(service = service)
+
+        store.refresh(standaloneProfile)
+        assertTrue(store.currentState.hasLoadedOnce)
+        assertFalse(store.currentState.isLoading)
+        assertEquals(listOf("s-1"), store.currentState.sessions.map { it.sessionId })
+
+        // Mid-flight silent refresh must NEVER toggle isLoading = true.
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        service.enqueueGatedResult(
+            entered = entered,
+            release = release,
+            result = Result.success(NativeFleetSnapshot(sessions = listOf(initialSession, newWebSession))),
+        )
+        val silentJob = launch { store.refresh(standaloneProfile, silent = true) }
+        entered.await()
+        assertFalse(store.currentState.isLoading)
+        release.complete(Unit)
+        silentJob.join()
+
+        assertFalse(store.currentState.isLoading)
+        assertNull(store.currentState.errorMessage)
+        assertEquals(listOf("s-1", "s-2"), store.currentState.sessions.map { it.sessionId })
+
+        // Transient error during silent refresh preserves existing data and errorMessage.
+        service.enqueueResult(Result.failure(NativeFleetError.NetworkError("timeout")))
+        store.refresh(standaloneProfile, silent = true)
+        assertFalse(store.currentState.isLoading)
+        assertNull(store.currentState.errorMessage)
+        assertEquals(listOf("s-1", "s-2"), store.currentState.sessions.map { it.sessionId })
+
+        // HTTP 401 during silent refresh still wipes memory and notifies unauthorized handoff.
+        var unauthorizedCalled = false
+        store.onUnauthorized = { unauthorizedCalled = true }
+        service.enqueueResult(Result.failure(NativeFleetError.Unauthorized))
+        store.refresh(standaloneProfile, silent = true)
+        assertTrue(unauthorizedCalled)
+        assertTrue(store.currentState.requiresWebLogin)
+        assertTrue(store.currentState.sessions.isEmpty())
+    }
+
+    @Test
+    fun homeStoreCoalescesInFlightRefreshesAndSupersedesOnManualOrHostSwitch() = runTest {
+        val hostA = FleetHostItem(id = "host-a", label = "Host A", enabled = true, isDefault = true, online = true)
+        val hostB = FleetHostItem(id = "host-b", label = "Host B", enabled = true, isDefault = false, online = true)
+        val sessionA = FleetSessionItem(
+            sessionId = "sa-1", title = "Host A", agent = "claude", agentDisplayName = "Claude",
+            cwd = "/a", workspaceLabel = "a", transport = FleetSessionTransport.STRUCTURED,
+            status = "running", isLive = true, isBusy = false,
+        )
+        val sessionB = FleetSessionItem(
+            sessionId = "sb-1", title = "Host B", agent = "claude", agentDisplayName = "Claude",
+            cwd = "/b", workspaceLabel = "b", transport = FleetSessionTransport.STRUCTURED,
+            status = "running", isLive = true, isBusy = false,
+        )
+
+        val service = ScriptedFleetService()
+        val store = NativeHomeStore(service = service)
+
+        // 1. Overlapping silent + silent coalesces into one fetch.
+        val entered1 = CompletableDeferred<Unit>()
+        val release1 = CompletableDeferred<Unit>()
+        service.enqueueGatedResult(
+            entered = entered1,
+            release = release1,
+            result = Result.success(
+                NativeFleetSnapshot(hosts = listOf(hostA, hostB), selectedHostId = "host-a", sessions = listOf(sessionA)),
+            ),
+        )
+        val s1 = launch { store.refresh(hubProfile, silent = true) }
+        entered1.await()
+        val s2 = launch { store.refresh(hubProfile, silent = true) }
+        testScheduler.runCurrent()
+        assertEquals(1, service.fetchCount)
+        release1.complete(Unit)
+        s1.join()
+        s2.join()
+        assertEquals(1, service.fetchCount)
+        assertEquals("host-a", store.currentState.selectedHostId)
+        assertEquals(listOf("sa-1"), store.currentState.sessions.map { it.sessionId })
+
+        // 2. Manual refresh in flight + overlapping silent tick coalesces cleanly.
+        val entered2 = CompletableDeferred<Unit>()
+        val release2 = CompletableDeferred<Unit>()
+        service.enqueueGatedResult(
+            entered = entered2,
+            release = release2,
+            result = Result.success(
+                NativeFleetSnapshot(hosts = listOf(hostA, hostB), selectedHostId = "host-a", sessions = listOf(sessionA)),
+            ),
+        )
+        val manualJob = launch { store.refresh(hubProfile, silent = false) }
+        entered2.await()
+        assertTrue(store.currentState.isLoading)
+        val overlappingSilent = launch { store.refresh(hubProfile, silent = true) }
+        testScheduler.runCurrent()
+        assertEquals(2, service.fetchCount)
+        release2.complete(Unit)
+        manualJob.join()
+        overlappingSilent.join()
+        assertEquals(2, service.fetchCount)
+        assertFalse(store.currentState.isLoading)
+
+        // 3. In-flight silent refresh on host-a superseded by selectHost("host-b"); late host-a ignored.
+        val enteredHostA = CompletableDeferred<Unit>()
+        val releaseHostA = CompletableDeferred<Unit>()
+        service.enqueueGatedResult(
+            entered = enteredHostA,
+            release = releaseHostA,
+            result = Result.success(
+                NativeFleetSnapshot(hosts = listOf(hostA, hostB), selectedHostId = "host-a", sessions = listOf(sessionA)),
+            ),
+        )
+        service.enqueueResult(
+            Result.success(
+                NativeFleetSnapshot(hosts = listOf(hostA, hostB), selectedHostId = "host-b", sessions = listOf(sessionB)),
+            ),
+        )
+        val staleSilent = launch { store.refresh(hubProfile, silent = true) }
+        enteredHostA.await()
+
+        store.selectHost("host-b", hubProfile)
+        assertEquals("host-b", store.currentState.selectedHostId)
+        assertEquals(listOf("sb-1"), store.currentState.sessions.map { it.sessionId })
+
+        // Release stale host-a response after host-b settled; host-b remains intact.
+        releaseHostA.complete(Unit)
+        staleSilent.join()
+        assertEquals("host-b", store.currentState.selectedHostId)
+        assertEquals(listOf("sb-1"), store.currentState.sessions.map { it.sessionId })
+        assertEquals("host-b", service.requestedHostIds.last())
+
+        // 4. In-flight silent refresh superseded immediately by manual refresh (silent = false).
+        val slowSilentEntered = CompletableDeferred<Unit>()
+        val slowSilentRelease = CompletableDeferred<Unit>()
+        val freshSession = sessionB.copy(sessionId = "sb-fresh", title = "Fresh Manual")
+        service.enqueueGatedResult(
+            entered = slowSilentEntered,
+            release = slowSilentRelease,
+            result = Result.success(
+                NativeFleetSnapshot(hosts = listOf(hostA, hostB), selectedHostId = "host-b", sessions = listOf(sessionB)),
+            ),
+        )
+        service.enqueueResult(
+            Result.success(
+                NativeFleetSnapshot(hosts = listOf(hostA, hostB), selectedHostId = "host-b", sessions = listOf(freshSession)),
+            ),
+        )
+        val slowSilentJob = launch { store.refresh(hubProfile, silent = true) }
+        slowSilentEntered.await()
+        assertFalse(store.currentState.isLoading)
+
+        store.refresh(hubProfile, silent = false)
+        assertFalse(store.currentState.isLoading)
+        assertEquals(listOf("sb-fresh"), store.currentState.sessions.map { it.sessionId })
+
+        slowSilentRelease.complete(Unit)
+        slowSilentJob.join()
+        assertEquals(listOf("sb-fresh"), store.currentState.sessions.map { it.sessionId })
+    }
+
+    @Test
+    fun homeStoreRefreshIfStaleRespectsCooldownAndSuppressesWhileLocked() = runTest {
+        var nowMs = 10_000L
+        val service = ScriptedFleetService()
+        val store = NativeHomeStore(service = service, clockMs = { nowMs })
+
+        store.refresh(standaloneProfile)
+        assertEquals(1, service.fetchCount)
+
+        // Within 2.5s cooldown -> skipped.
+        nowMs += 1_000L
+        assertFalse(store.refreshIfStale(standaloneProfile, NativeHomeAutoRefreshPolicy.FOREGROUND_RESUME_COOLDOWN_MS))
+        assertEquals(1, service.fetchCount)
+
+        // Past 2.5s cooldown -> runs silently without toggling isLoading.
+        nowMs += 2_000L
+        assertTrue(store.refreshIfStale(standaloneProfile, NativeHomeAutoRefreshPolicy.FOREGROUND_RESUME_COOLDOWN_MS))
+        assertFalse(store.currentState.isLoading)
+        assertEquals(2, service.fetchCount)
+
+        // Suppressed completely while App Lock is active.
+        store.setLocked(true)
+        nowMs += 60_000L
+        assertFalse(store.refreshIfStale(standaloneProfile, 0L))
+        assertEquals(2, service.fetchCount)
+    }
+
+    @Test
+    fun homeStorePollingTicksSilentlyPausesOfflineAndCancelsOnLockLogoutSwitchDelete() = runTest {
+        val webSession = FleetSessionItem(
+            sessionId = "web-1", title = "Created on Web", agent = "claude", agentDisplayName = "Claude",
+            cwd = "/repo", workspaceLabel = "repo", transport = FleetSessionTransport.STRUCTURED,
+            status = "running", isLive = true, isBusy = true,
+        )
+        val service = ScriptedFleetService(
+            defaultSnapshot = NativeFleetSnapshot(sessions = listOf(webSession)),
+        )
+        var online = true
+        val cycles = mutableListOf<Int>()
+        val store = NativeHomeStore(service = service)
+
+        // 1. Refuses to start while locked.
+        store.setLocked(true)
+        assertNull(
+            store.startPolling(
+                scope = backgroundScope,
+                intervalMs = NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS,
+                profileProvider = { standaloneProfile },
+                isOnlineProvider = { online },
+            ),
+        )
+        assertFalse(store.isPollingActive)
+        store.setLocked(false)
+
+        // 2. Polls silently every 10s, skipping ticks while offline.
+        store.startPolling(
+            scope = backgroundScope,
+            intervalMs = NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS,
+            profileProvider = { standaloneProfile },
+            isOnlineProvider = { online },
+            onPollCycleCompleted = { cycles.add(it) },
+        )
+        assertTrue(store.isPollingActive)
+
+        online = false
+        testScheduler.advanceTimeBy(NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS + 1L)
+        testScheduler.runCurrent()
+        assertEquals(0, service.fetchCount)
+        assertTrue(cycles.isEmpty())
+
+        online = true
+        testScheduler.advanceTimeBy(NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS)
+        testScheduler.runCurrent()
+        assertEquals(1, service.fetchCount)
+        assertFalse(store.currentState.isLoading)
+        assertEquals(listOf("web-1"), store.currentState.sessions.map { it.sessionId })
+        assertEquals(listOf(1), cycles)
+
+        // 3. App Lock immediately cancels polling and wipes memory.
+        store.setLocked(true)
+        assertFalse(store.isPollingActive)
+        assertTrue(store.currentState.sessions.isEmpty())
+        testScheduler.advanceTimeBy(NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS * 3)
+        testScheduler.runCurrent()
+        assertEquals(1, service.fetchCount)
+
+        // 4. Logout cancels polling immediately.
+        store.setLocked(false)
+        store.startPolling(
+            scope = backgroundScope,
+            intervalMs = NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS,
+            profileProvider = { standaloneProfile },
+        )
+        assertTrue(store.isPollingActive)
+        store.setAuthenticated(false)
+        assertFalse(store.isPollingActive)
+        assertTrue(store.currentState.requiresWebLogin)
+
+        // 5. Server switch & server delete cancel polling immediately.
+        store.setAuthenticated(true)
+        store.startPolling(
+            scope = backgroundScope,
+            intervalMs = NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS,
+            profileProvider = { standaloneProfile },
+        )
+        assertTrue(store.isPollingActive)
+        store.handleServerSwitched()
+        assertFalse(store.isPollingActive)
+
+        store.startPolling(
+            scope = backgroundScope,
+            intervalMs = NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS,
+            profileProvider = { standaloneProfile },
+        )
+        assertTrue(store.isPollingActive)
+        store.handleServerDeleted()
+        assertFalse(store.isPollingActive)
+    }
+
     // ---- Test Fakes ----
+
+    private class ScriptedFleetService(
+        private val defaultSnapshot: NativeFleetSnapshot = NativeFleetSnapshot(),
+    ) : NativeFleetService {
+        private sealed class Step {
+            data class Immediate(val result: Result<NativeFleetSnapshot>) : Step()
+            data class Gated(
+                val entered: CompletableDeferred<Unit>,
+                val release: CompletableDeferred<Unit>,
+                val result: Result<NativeFleetSnapshot>,
+            ) : Step()
+        }
+
+        private val lock = Any()
+        private val steps = ArrayDeque<Step>()
+        var fetchCount: Int = 0
+            private set
+        val requestedHostIds = mutableListOf<String?>()
+
+        fun enqueueResult(result: Result<NativeFleetSnapshot>) = synchronized(lock) {
+            steps.addLast(Step.Immediate(result))
+        }
+
+        fun enqueueGatedResult(
+            entered: CompletableDeferred<Unit>,
+            release: CompletableDeferred<Unit>,
+            result: Result<NativeFleetSnapshot>,
+        ) = synchronized(lock) {
+            steps.addLast(Step.Gated(entered, release, result))
+        }
+
+        override suspend fun fetchHomeSnapshot(profile: ServerProfile, selectedHostId: String?): NativeFleetSnapshot {
+            val step = synchronized(lock) {
+                fetchCount += 1
+                requestedHostIds.add(selectedHostId)
+                if (steps.isEmpty()) null else steps.removeFirst()
+            }
+            return when (step) {
+                is Step.Immediate -> step.result.getOrThrow()
+                is Step.Gated -> {
+                    step.entered.complete(Unit)
+                    step.release.await()
+                    step.result.getOrThrow()
+                }
+                null -> defaultSnapshot
+            }
+        }
+
+        override suspend fun setPinned(
+            profile: ServerProfile,
+            hostId: String?,
+            kind: NativeFleetPinKind,
+            id: String,
+            pinned: Boolean,
+            sessionId: String?,
+            conversationId: String?,
+        ): Boolean = pinned
+
+        override suspend fun stopSession(profile: ServerProfile, hostId: String?, sessionId: String) = Unit
+
+        override suspend fun resolvePendingApproval(
+            profile: ServerProfile,
+            item: FleetPendingApprovalItem,
+            allow: Boolean,
+        ): AttentionApprovalActionOutcome = AttentionApprovalActionOutcome.Resolved(
+            approvalId = item.approvalId ?: "ap",
+            decision = if (allow) AttentionApprovalDecision.ALLOW else AttentionApprovalDecision.DENY,
+        )
+    }
 
     private class FakeHeadlessTransport(
         private val handler: (HttpRequest, OriginGuard) -> HttpResponse,

@@ -73,6 +73,8 @@ public struct MacNativeHomeView: View {
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var networkObserver = MacNetworkPathObserver.shared
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var sessionPendingStop: FleetSessionItem?
@@ -83,6 +85,7 @@ public struct MacNativeHomeView: View {
     @State private var isScheduledChatsExpanded = false
     @State private var isDocWorkspacesExpanded = true
     @State private var showingDiscardNoteDraftAlert = false
+    @State private var isWindowMiniaturized = false
 
     private enum SidebarSection: Hashable {
         case pocketAgents, shell, notes, projects
@@ -190,6 +193,22 @@ public struct MacNativeHomeView: View {
 
     private var isIncreaseContrast: Bool {
         colorSchemeContrast == .increased
+    }
+
+    private var isMacHomePollingEligible: Bool {
+        appState.isAppActive
+            && scenePhase == .active
+            && !isWindowMiniaturized
+            && !appState.isLocked
+            && AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appState.isLocked)
+            && appState.isAuthenticated
+            && networkObserver.isOnline
+            && !router.isShowingMissionControl
+            && !homeStore.requiresWebLogin
+    }
+
+    private var macHomePollingTaskID: String {
+        "\(profile.id.uuidString):\(profile.urlString):\(isMacHomePollingEligible)"
     }
 
     private var selectionBinding: Binding<FastPathTargetSelection?> {
@@ -337,7 +356,7 @@ public struct MacNativeHomeView: View {
         } message: {
             Text("The running process will be terminated. Conversation history stays saved.")
         }
-        .task(id: "\(profile.id.uuidString):\(profile.urlString)") {
+        .task(id: "\(profile.id.uuidString):\(profile.urlString):\(appState.isLocked)") {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appState.isLocked) else {
                 homeStore.clearAll()
                 usageStore.clearAll()
@@ -357,6 +376,7 @@ public struct MacNativeHomeView: View {
                 )
             }
         }
+        .modifier(autoRefreshLifecycleModifier)
         .onReceive(NotificationCenter.default.publisher(for: .pocketAgentMacReloadActiveWindow)) { _ in
             guard bridgeController.isKeyWindow, !appState.isLocked else { return }
             refreshSidebar()
@@ -428,14 +448,20 @@ public struct MacNativeHomeView: View {
         }
         .onChange(of: appState.isLocked) { _, locked in
             if locked {
+                homeStore.stopPolling()
                 clearTransientSidebarState()
             }
         }
         .onChange(of: appState.memoryWipeSequence) { _, _ in
+            homeStore.stopPolling()
             clearTransientSidebarState()
         }
         .onChange(of: appState.authLogoutSequence) { _, _ in
+            homeStore.stopPolling()
             clearTransientSidebarState()
+        }
+        .onDisappear {
+            homeStore.stopPolling()
         }
     }
 
@@ -445,6 +471,67 @@ public struct MacNativeHomeView: View {
         showAllChatsProjectIDs.removeAll()
         showsAllProjects = false
         showingDiscardNoteDraftAlert = false
+    }
+
+    private func triggerForegroundSilentRefresh(assumeVisible: Bool = false) {
+        guard !appState.isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appState.isLocked),
+              appState.isAuthenticated,
+              networkObserver.isOnline,
+              assumeVisible || !isWindowMiniaturized,
+              !router.isShowingMissionControl,
+              !homeStore.requiresWebLogin else {
+            return
+        }
+        Task { @MainActor in
+            _ = await homeStore.refreshIfStale(
+                for: profile,
+                minAge: NativeHomeAutoRefreshPolicy.foregroundResumeCooldownSeconds
+            )
+        }
+    }
+
+    private var autoRefreshLifecycleModifier: MacHomeAutoRefreshLifecycleModifier {
+        MacHomeAutoRefreshLifecycleModifier(
+            taskID: macHomePollingTaskID,
+            isEligible: isMacHomePollingEligible,
+            fleetSyncTick: appState.fleetSyncTick,
+            isOnline: networkObserver.isOnline,
+            isAppActive: appState.isAppActive,
+            attachedWindow: { bridgeController.attachedWindow },
+            onRunPolling: {
+                guard isMacHomePollingEligible else {
+                    homeStore.stopPolling()
+                    return
+                }
+                await homeStore.runPolling(
+                    interval: NativeHomeAutoRefreshPolicy.desktopPollIntervalSeconds,
+                    profileProvider: { profile },
+                    isOnlineProvider: { networkObserver.isOnline },
+                    onPollCycleCompleted: { cycle in
+                        guard cycle % NativeHomeAutoRefreshPolicy.desktopUsageRefreshEveryNPolls == 0,
+                              AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) else {
+                            return
+                        }
+                        await usageStore.refresh(
+                            for: profile,
+                            knownHosts: homeStore.hosts,
+                            silent: true
+                        )
+                    }
+                )
+            },
+            onStopPolling: { homeStore.stopPolling() },
+            onForegroundSilentRefresh: { assumeVisible in
+                triggerForegroundSilentRefresh(assumeVisible: assumeVisible)
+            },
+            onMiniaturizedChanged: { miniaturized in
+                isWindowMiniaturized = miniaturized
+                if miniaturized {
+                    homeStore.stopPolling()
+                }
+            }
+        )
     }
 
     private func refreshSidebar() {
@@ -2432,6 +2519,63 @@ private enum MacWebSidebarIconRenderer {
         }
         image.isTemplate = true
         return image
+    }
+}
+
+/// Extracted `ViewModifier` hosting `MacNativeHomeView`'s active-window polling and
+/// foreground/window-activation silent refresh subscriptions so `body` stays fast for
+/// the Swift 6 Release type-checker (PA-462).
+private struct MacHomeAutoRefreshLifecycleModifier: ViewModifier {
+    let taskID: String
+    let isEligible: Bool
+    let fleetSyncTick: UInt64
+    let isOnline: Bool
+    let isAppActive: Bool
+    let attachedWindow: @MainActor () -> NSWindow?
+    let onRunPolling: @MainActor () async -> Void
+    let onStopPolling: @MainActor () -> Void
+    let onForegroundSilentRefresh: @MainActor (Bool) -> Void
+    let onMiniaturizedChanged: @MainActor (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .task(id: taskID) {
+                await onRunPolling()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                onForegroundSilentRefresh(false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                onStopPolling()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win === attachedWindow() else { return }
+                onForegroundSilentRefresh(false)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win === attachedWindow() else { return }
+                onMiniaturizedChanged(true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { note in
+                guard let win = note.object as? NSWindow,
+                      win === attachedWindow() else { return }
+                onMiniaturizedChanged(false)
+                if isAppActive {
+                    onForegroundSilentRefresh(true)
+                }
+            }
+            .onChange(of: fleetSyncTick) { _, _ in
+                if isEligible {
+                    onForegroundSilentRefresh(false)
+                }
+            }
+            .onChange(of: isOnline) { _, online in
+                if !online {
+                    onStopPolling()
+                }
+            }
     }
 }
 #endif

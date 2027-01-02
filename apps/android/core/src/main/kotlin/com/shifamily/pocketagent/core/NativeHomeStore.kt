@@ -1,9 +1,36 @@
 package com.shifamily.pocketagent.core
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+/** Shared cadence and cooldown constants for foreground/active auto-refresh in [NativeHomeStore] (`PA-462`). */
+object NativeHomeAutoRefreshPolicy {
+    /** Active desktop / DeX foreground poll interval (5 s, matching Web `useHostFleet`). */
+    const val DESKTOP_POLL_INTERVAL_MS: Long = 5_000L
+
+    /** Active mobile (Phone / Foldable / Tablet) foreground poll interval (10 s). */
+    const val MOBILE_POLL_INTERVAL_MS: Long = 10_000L
+
+    /** Short cooldown on foreground resume so cold-launch refreshes do not double-fetch. */
+    const val FOREGROUND_RESUME_COOLDOWN_MS: Long = 2_500L
+
+    /** Staleness threshold when returning from a single-column detail chat or opening an overlay sidebar. */
+    const val DETAIL_RETURN_STALE_THRESHOLD_MS: Long = 5_000L
+
+    /** Mobile usage silent refresh cadence (every N home polls = ~30 s on 10 s mobile interval). */
+    const val MOBILE_USAGE_REFRESH_EVERY_N_POLLS: Int = 3
+
+    /** Desktop/DeX usage silent refresh cadence (every N home polls = ~30 s on 5 s desktop interval). */
+    const val DESKTOP_USAGE_REFRESH_EVERY_N_POLLS: Int = 6
+}
 
 /** Strictly memory-only state published by [NativeHomeStore]. */
 data class NativeHomeUiState(
@@ -172,9 +199,17 @@ class NativeHomeStore(
     @Volatile
     var onUnauthorized: (() -> Unit)? = null
 
+    /** True while a periodic foreground poll job owned by this store is active. */
+    val isPollingActive: Boolean
+        get() = synchronized(lock) { activePollJob?.isActive == true }
+
     private var stateGeneration: Long = 0L
     private var activeRefreshToken: Long = 0L
     private var mutationVersion: Long = 0L
+    private var lastRefreshAttemptAtMs: Long? = null
+    private var inFlightRefresh: InFlightRefresh? = null
+    private var pollToken: Long = 0L
+    private var activePollJob: Job? = null
 
     fun updateSearchQuery(query: String) = synchronized(lock) {
         val cur = _state.value
@@ -182,35 +217,84 @@ class NativeHomeStore(
         _state.value = cur.copy(searchQuery = query)
     }
 
-    fun clearAll() = synchronized(lock) {
-        stateGeneration += 1
-        activeRefreshToken += 1
-        mutationVersion += 1
-        _state.value = NativeHomeUiState(isLocked = _state.value.isLocked)
+    fun stopPolling() {
+        val jobToCancel = synchronized(lock) {
+            pollToken += 1
+            val job = activePollJob
+            activePollJob = null
+            job
+        }
+        jobToCancel?.cancel()
     }
 
-    fun setLocked(locked: Boolean) = synchronized(lock) {
-        if (locked) {
-            stateGeneration += 1
-            activeRefreshToken += 1
-            mutationVersion += 1
-            _state.value = NativeHomeUiState(isLocked = true)
-        } else {
-            _state.value = _state.value.copy(isLocked = false)
+    private fun cancelActiveWorkLocked(): Pair<Job?, InFlightRefresh?> {
+        pollToken += 1
+        val poll = activePollJob
+        activePollJob = null
+        val existingRefresh = inFlightRefresh
+        inFlightRefresh = null
+        lastRefreshAttemptAtMs = null
+        return poll to existingRefresh
+    }
+
+    private fun finalizeCancelledWork(cancelled: Pair<Job?, InFlightRefresh?>) {
+        cancelled.first?.cancel()
+        cancelled.second?.let { rec ->
+            rec.fetchJob?.cancel()
+            rec.completion.complete(Unit)
         }
     }
 
-    fun setAuthenticated(authenticated: Boolean) = synchronized(lock) {
-        if (!authenticated) {
+    fun clearAll() {
+        val cancelled = synchronized(lock) {
             stateGeneration += 1
             activeRefreshToken += 1
             mutationVersion += 1
-            _state.value = NativeHomeUiState(
-                isLocked = _state.value.isLocked,
-                requiresWebLogin = true,
-            )
-        } else {
-            _state.value = _state.value.copy(requiresWebLogin = false)
+            val work = cancelActiveWorkLocked()
+            _state.value = NativeHomeUiState(isLocked = _state.value.isLocked)
+            work
+        }
+        finalizeCancelledWork(cancelled)
+    }
+
+    fun setLocked(locked: Boolean) {
+        val cancelled = synchronized(lock) {
+            if (locked) {
+                stateGeneration += 1
+                activeRefreshToken += 1
+                mutationVersion += 1
+                val work = cancelActiveWorkLocked()
+                _state.value = NativeHomeUiState(isLocked = true)
+                work
+            } else {
+                _state.value = _state.value.copy(isLocked = false)
+                null
+            }
+        }
+        if (cancelled != null) {
+            finalizeCancelledWork(cancelled)
+        }
+    }
+
+    fun setAuthenticated(authenticated: Boolean) {
+        val cancelled = synchronized(lock) {
+            if (!authenticated) {
+                stateGeneration += 1
+                activeRefreshToken += 1
+                mutationVersion += 1
+                val work = cancelActiveWorkLocked()
+                _state.value = NativeHomeUiState(
+                    isLocked = _state.value.isLocked,
+                    requiresWebLogin = true,
+                )
+                work
+            } else {
+                _state.value = _state.value.copy(requiresWebLogin = false)
+                null
+            }
+        }
+        if (cancelled != null) {
+            finalizeCancelledWork(cancelled)
         }
     }
 
@@ -218,21 +302,31 @@ class NativeHomeStore(
 
     fun handleServerDeleted() = clearAll()
 
+    /**
+     * Refreshes the native fleet snapshot.
+     *
+     * When [silent] is `true`, never toggles `isLoading = true` and preserves existing list
+     * data and error state cleanly on transient errors (HTTP `401` still wipes & invokes
+     * [onUnauthorized]). Overlapping silent refreshes coalesce with any in-flight refresh for
+     * the same profile; manual refreshes supersede in-flight silent refreshes or host changes.
+     */
     suspend fun refresh(
         profile: ServerProfile?,
         hostIdOverride: String? = null,
+        silent: Boolean = false,
     ) {
         val resolvedProfile = profile ?: run {
-            synchronized(lock) {
-                val cur = _state.value
-                stateGeneration += 1
-                activeRefreshToken += 1
-                mutationVersion += 1
-                _state.value = NativeHomeUiState(isLocked = cur.isLocked)
-            }
+            clearAll()
             return
         }
-        val (startGen, myToken, startMut, targetHost) = synchronized(lock) {
+
+        var coalesceTarget: InFlightRefresh? = null
+        var supersededRefresh: InFlightRefresh? = null
+        var lockedCancel: Pair<Job?, InFlightRefresh?>? = null
+        var ticket: RefreshTicket? = null
+        var record: InFlightRefresh? = null
+
+        synchronized(lock) {
             val cur = _state.value
             if (!AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
                 !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)
@@ -240,90 +334,385 @@ class NativeHomeStore(
                 stateGeneration += 1
                 activeRefreshToken += 1
                 mutationVersion += 1
+                lockedCancel = cancelActiveWorkLocked()
                 _state.value = NativeHomeUiState(isLocked = cur.isLocked)
-                return
+                return@synchronized
             }
+
             val resolvedHost = hostIdOverride ?: cur.selectedHostId
+            val effectiveHost = if (resolvedProfile.kind != ServerKind.STANDALONE) resolvedHost else null
+            val existing = inFlightRefresh
+            if (existing != null && !existing.completion.isCompleted && existing.generation == stateGeneration) {
+                if (silent) {
+                    if (existing.profileId == resolvedProfile.id) {
+                        coalesceTarget = existing
+                        return@synchronized
+                    }
+                } else if (!existing.silent &&
+                    existing.profileId == resolvedProfile.id &&
+                    existing.hostId == effectiveHost
+                ) {
+                    coalesceTarget = existing
+                    return@synchronized
+                }
+                supersededRefresh = existing
+                inFlightRefresh = null
+            }
+
             activeRefreshToken += 1
             val token = activeRefreshToken
-            _state.value = cur.copy(
-                isLoading = true,
-                errorMessage = null,
-                requiresWebLogin = false,
-            )
-            RefreshTicket(stateGeneration, token, mutationVersion, resolvedHost)
-        }
-
-        try {
-            val snapshot = service.fetchHomeSnapshot(
-                profile = resolvedProfile,
-                selectedHostId = if (resolvedProfile.kind != ServerKind.STANDALONE) targetHost else null,
-            )
-            synchronized(lock) {
-                val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen) return
-                if (activeRefreshToken == myToken) {
-                    if (mutationVersion != startMut) {
-                        _state.value = cur.copy(isLoading = false)
-                        return
-                    }
-                    _state.value = cur.copy(
-                        hosts = snapshot.hosts,
-                        selectedHostId = snapshot.selectedHostId,
-                        pendingApprovals = snapshot.pendingApprovals,
-                        sessions = snapshot.sessions,
-                        shells = snapshot.shells,
-                        plannerChats = snapshot.plannerChats,
-                        projects = snapshot.projects,
-                        vaults = snapshot.vaults,
-                        browsers = snapshot.browsers,
-                        partialWarnings = snapshot.partialWarnings,
-                        isLoading = false,
-                        hasLoadedOnce = true,
-                        errorMessage = null,
-                        requiresWebLogin = false,
-                        lastRefreshedAtMs = clockMs(),
-                    )
-                }
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (err: NativeFleetError) {
-            val notifyUnauthorized = synchronized(lock) {
-                val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen || activeRefreshToken != myToken) {
-                    return
-                }
-                if (err == NativeFleetError.Unauthorized) {
-                    stateGeneration += 1
-                    activeRefreshToken += 1
-                    mutationVersion += 1
-                    _state.value = NativeHomeUiState(
-                        isLocked = cur.isLocked,
-                        requiresWebLogin = true,
-                        errorMessage = err.userMessage,
-                    )
-                    true
-                } else {
-                    _state.value = cur.copy(
-                        isLoading = false,
-                        errorMessage = err.userMessage,
-                    )
-                    false
-                }
-            }
-            if (notifyUnauthorized) {
-                onUnauthorized?.invoke()
-            }
-        } catch (err: Exception) {
-            synchronized(lock) {
-                val cur = _state.value
-                if (cur.isLocked || stateGeneration != startGen || activeRefreshToken != myToken) return
+            lastRefreshAttemptAtMs = clockMs()
+            if (!silent) {
                 _state.value = cur.copy(
-                    isLoading = false,
-                    errorMessage = err.message ?: "Failed to refresh fleet.",
+                    isLoading = true,
+                    errorMessage = null,
+                    requiresWebLogin = false,
                 )
             }
+            val newRecord = InFlightRefresh(
+                generation = stateGeneration,
+                token = token,
+                profileId = resolvedProfile.id,
+                hostId = effectiveHost,
+                silent = silent,
+            )
+            inFlightRefresh = newRecord
+            record = newRecord
+            ticket = RefreshTicket(stateGeneration, token, mutationVersion, effectiveHost)
+        }
+
+        lockedCancel?.let {
+            finalizeCancelledWork(it)
+            return
+        }
+        coalesceTarget?.let { existing ->
+            existing.completion.await()
+            return
+        }
+        supersededRefresh?.let { old ->
+            old.fetchJob?.cancel()
+            old.completion.complete(Unit)
+        }
+
+        val myTicket = ticket ?: return
+        val myRecord = record ?: return
+        val (startGen, myToken, startMut, effectiveHost) = myTicket
+
+        try {
+            coroutineScope {
+                val job = launch {
+                    try {
+                        val snapshot = service.fetchHomeSnapshot(
+                            profile = resolvedProfile,
+                            selectedHostId = effectiveHost,
+                        )
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (cur.isLocked || stateGeneration != startGen) return@synchronized
+                            if (activeRefreshToken == myToken) {
+                                if (mutationVersion != startMut) {
+                                    if (!silent && cur.isLoading) {
+                                        _state.value = cur.copy(isLoading = false)
+                                    }
+                                    return@synchronized
+                                }
+                                _state.value = cur.copy(
+                                    hosts = snapshot.hosts,
+                                    selectedHostId = snapshot.selectedHostId,
+                                    pendingApprovals = snapshot.pendingApprovals,
+                                    sessions = snapshot.sessions,
+                                    shells = snapshot.shells,
+                                    plannerChats = snapshot.plannerChats,
+                                    projects = snapshot.projects,
+                                    vaults = snapshot.vaults,
+                                    browsers = snapshot.browsers,
+                                    partialWarnings = snapshot.partialWarnings,
+                                    isLoading = if (silent) cur.isLoading else false,
+                                    hasLoadedOnce = true,
+                                    errorMessage = null,
+                                    requiresWebLogin = false,
+                                    lastRefreshedAtMs = clockMs(),
+                                )
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (!silent && stateGeneration == startGen && activeRefreshToken == myToken && cur.isLoading) {
+                                _state.value = cur.copy(isLoading = false)
+                            }
+                        }
+                        throw ce
+                    } catch (err: NativeFleetError) {
+                        var unauthCancel: Pair<Job?, InFlightRefresh?>? = null
+                        val notifyUnauthorized = synchronized(lock) {
+                            val cur = _state.value
+                            if (cur.isLocked || stateGeneration != startGen || activeRefreshToken != myToken) {
+                                return@synchronized false
+                            }
+                            if (err == NativeFleetError.Unauthorized) {
+                                stateGeneration += 1
+                                activeRefreshToken += 1
+                                mutationVersion += 1
+                                unauthCancel = cancelActiveWorkLocked()
+                                _state.value = NativeHomeUiState(
+                                    isLocked = cur.isLocked,
+                                    requiresWebLogin = true,
+                                    errorMessage = err.userMessage,
+                                )
+                                true
+                            } else {
+                                if (!silent) {
+                                    _state.value = cur.copy(
+                                        isLoading = false,
+                                        errorMessage = err.userMessage,
+                                    )
+                                }
+                                false
+                            }
+                        }
+                        unauthCancel?.let { finalizeCancelledWork(it) }
+                        if (notifyUnauthorized) {
+                            onUnauthorized?.invoke()
+                        }
+                    } catch (err: Exception) {
+                        synchronized(lock) {
+                            val cur = _state.value
+                            if (cur.isLocked || stateGeneration != startGen || activeRefreshToken != myToken) {
+                                return@synchronized
+                            }
+                            if (!silent) {
+                                _state.value = cur.copy(
+                                    isLoading = false,
+                                    errorMessage = err.message ?: "Failed to refresh fleet.",
+                                )
+                            }
+                        }
+                    }
+                }
+                val alreadySuperseded = synchronized(lock) {
+                    myRecord.fetchJob = job
+                    inFlightRefresh !== myRecord
+                }
+                if (alreadySuperseded) {
+                    job.cancel()
+                }
+                job.join()
+            }
+        } finally {
+            synchronized(lock) {
+                if (inFlightRefresh === myRecord) {
+                    inFlightRefresh = null
+                }
+                val cur = _state.value
+                if (!silent && stateGeneration == startGen && activeRefreshToken == myToken && cur.isLoading) {
+                    _state.value = cur.copy(isLoading = false)
+                }
+            }
+            myRecord.completion.complete(Unit)
+        }
+    }
+
+    /**
+     * Triggers a silent refresh only when no refresh is already in flight and the elapsed
+     * time since the last refresh (or attempt) meets [minAgeMs].
+     */
+    suspend fun refreshIfStale(
+        profile: ServerProfile?,
+        minAgeMs: Long,
+    ): Boolean {
+        val resolvedProfile = profile ?: return false
+        val shouldRefresh = synchronized(lock) {
+            val cur = _state.value
+            if (!AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)
+            ) {
+                return@synchronized false
+            }
+            val existing = inFlightRefresh
+            if (existing != null &&
+                !existing.completion.isCompleted &&
+                existing.generation == stateGeneration &&
+                existing.profileId == resolvedProfile.id
+            ) {
+                return@synchronized false
+            }
+            val refMs = cur.lastRefreshedAtMs ?: lastRefreshAttemptAtMs
+            if (refMs != null) {
+                val elapsed = clockMs() - refMs
+                if (elapsed in 0L until minAgeMs) {
+                    return@synchronized false
+                }
+            }
+            true
+        }
+        if (!shouldRefresh) return false
+        refresh(profile = resolvedProfile, silent = true)
+        return true
+    }
+
+    /**
+     * Launches periodic silent polling in [scope]. Immediately refuses while locked, skips
+     * ticks while offline, and cancels automatically on [stopPolling], [clearAll],
+     * `setLocked(true)`, `setAuthenticated(false)`, [handleServerSwitched], or
+     * [handleServerDeleted].
+     */
+    fun startPolling(
+        scope: CoroutineScope,
+        intervalMs: Long = NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS,
+        profileProvider: () -> ServerProfile?,
+        isOnlineProvider: () -> Boolean = { true },
+        onPollCycleCompleted: (suspend (Int) -> Unit)? = null,
+    ): Job? {
+        val clampedIntervalMs = intervalMs.coerceAtLeast(10L)
+        val (prevJob, startGen, myPollToken) = synchronized(lock) {
+            val cur = _state.value
+            val prev = activePollJob
+            activePollJob = null
+            pollToken += 1
+            if (!AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)
+            ) {
+                Triple(prev, -1L, -1L)
+            } else {
+                Triple(prev, stateGeneration, pollToken)
+            }
+        }
+        prevJob?.cancel()
+        if (startGen < 0L) return null
+
+        val job = scope.launch {
+            try {
+                executePollingLoop(
+                    startGen = startGen,
+                    myPollToken = myPollToken,
+                    intervalMs = clampedIntervalMs,
+                    profileProvider = profileProvider,
+                    isOnlineProvider = isOnlineProvider,
+                    onPollCycleCompleted = onPollCycleCompleted,
+                )
+            } finally {
+                synchronized(lock) {
+                    if (pollToken == myPollToken && activePollJob?.isCompleted != false) {
+                        activePollJob = null
+                    }
+                }
+            }
+        }
+        val shouldCancelImmediately = synchronized(lock) {
+            if (pollToken == myPollToken && stateGeneration == startGen && !_state.value.isLocked) {
+                activePollJob = job
+                false
+            } else {
+                true
+            }
+        }
+        if (shouldCancelImmediately) {
+            job.cancel()
+            return null
+        }
+        return job
+    }
+
+    /**
+     * Structured-concurrency polling loop designed for `repeatOnLifecycle(Lifecycle.State.STARTED)`.
+     * Cancels immediately both when the enclosing coroutine cancels AND when [stopPolling] /
+     * [clearAll] / `setLocked(true)` / server switch runs synchronously on the store.
+     */
+    suspend fun runPolling(
+        intervalMs: Long = NativeHomeAutoRefreshPolicy.MOBILE_POLL_INTERVAL_MS,
+        profileProvider: () -> ServerProfile?,
+        isOnlineProvider: () -> Boolean = { true },
+        onPollCycleCompleted: (suspend (Int) -> Unit)? = null,
+    ) {
+        val clampedIntervalMs = intervalMs.coerceAtLeast(10L)
+        val (prevJob, startGen, myPollToken) = synchronized(lock) {
+            val cur = _state.value
+            val prev = activePollJob
+            activePollJob = null
+            pollToken += 1
+            if (!AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) ||
+                !AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked)
+            ) {
+                Triple(prev, -1L, -1L)
+            } else {
+                Triple(prev, stateGeneration, pollToken)
+            }
+        }
+        prevJob?.cancel()
+        if (startGen < 0L) return
+
+        coroutineScope {
+            val job = launch {
+                executePollingLoop(
+                    startGen = startGen,
+                    myPollToken = myPollToken,
+                    intervalMs = clampedIntervalMs,
+                    profileProvider = profileProvider,
+                    isOnlineProvider = isOnlineProvider,
+                    onPollCycleCompleted = onPollCycleCompleted,
+                )
+            }
+            val alreadyCancelled = synchronized(lock) {
+                if (pollToken == myPollToken && stateGeneration == startGen && !_state.value.isLocked) {
+                    activePollJob = job
+                    false
+                } else {
+                    true
+                }
+            }
+            if (alreadyCancelled) {
+                job.cancel()
+            }
+            try {
+                job.join()
+            } finally {
+                synchronized(lock) {
+                    if (activePollJob === job) {
+                        activePollJob = null
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun executePollingLoop(
+        startGen: Long,
+        myPollToken: Long,
+        intervalMs: Long,
+        profileProvider: () -> ServerProfile?,
+        isOnlineProvider: () -> Boolean,
+        onPollCycleCompleted: (suspend (Int) -> Unit)?,
+    ) {
+        var cycle = 0
+        while (true) {
+            delay(intervalMs)
+            val stillValid = synchronized(lock) {
+                val cur = _state.value
+                pollToken == myPollToken &&
+                    stateGeneration == startGen &&
+                    !cur.isLocked &&
+                    AppLockPolicy.allowsFastPathNetworkActivity(isLocked = cur.isLocked) &&
+                    AppLockPolicy.allowsFastPathPresentation(isLocked = cur.isLocked) &&
+                    !cur.requiresWebLogin
+            }
+            if (!stillValid) break
+            val profile = if (isOnlineProvider()) profileProvider() else null
+            if (profile == null) continue
+
+            refresh(profile = profile, silent = true)
+
+            val continueAfterRefresh = synchronized(lock) {
+                val cur = _state.value
+                pollToken == myPollToken &&
+                    stateGeneration == startGen &&
+                    !cur.isLocked &&
+                    !cur.requiresWebLogin
+            }
+            if (!continueAfterRefresh) break
+
+            cycle += 1
+            onPollCycleCompleted?.invoke(cycle)
         }
     }
 
@@ -582,6 +971,16 @@ class NativeHomeStore(
             inFlightActionIds = cur.inFlightActionIds - actionId,
         )
     }
+
+    private class InFlightRefresh(
+        val generation: Long,
+        val token: Long,
+        val profileId: String,
+        val hostId: String?,
+        val silent: Boolean,
+        val completion: CompletableDeferred<Unit> = CompletableDeferred(),
+        @Volatile var fetchJob: Job? = null,
+    )
 
     private data class RefreshTicket(
         val generation: Long,

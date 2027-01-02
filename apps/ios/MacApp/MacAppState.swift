@@ -246,6 +246,11 @@ public final class MacAppState: ObservableObject {
     /// Non-secret preference: when true, macOS Option (⌥) sends ESC-prefixed Meta
     /// sequences in the native CoreText PTY terminal instead of composed accents (PA-420).
     @Published public private(set) var terminalOptionAsMeta: Bool
+    /// Tracks whether the macOS application is currently foreground active (PA-462).
+    @Published public private(set) var isAppActive: Bool
+    /// Monotonic counter incremented when `refreshAll()` completes online while unlocked,
+    /// allowing active native sidebar stores to stay aligned with menu-bar polling (PA-462).
+    @Published public private(set) var fleetSyncTick: UInt64 = 0
     /// Tracks current Touch ID / password App Lock state (`true` = locked, fail-closed).
     @Published public private(set) var isLocked: Bool
     /// Monotonic counter incremented on every App Lock, logout, server switch,
@@ -404,6 +409,7 @@ public final class MacAppState: ObservableObject {
         let termPrefs = MacTerminalPreferencesStore()
         self.terminalPreferencesStore = termPrefs
         self.terminalOptionAsMeta = termPrefs.loadOptionAsMeta()
+        self.isAppActive = NSApp?.isActive ?? true
         self.isLocked = lockManager.isLocked
         self.commandPaletteState = CommandPaletteIndexState(isLocked: lockManager.isLocked)
         self.transport = httpTransport
@@ -546,6 +552,7 @@ public final class MacAppState: ObservableObject {
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 guard let self else { return }
+                self.isAppActive = true
                 self.consumePendingWidgetLaunchIfAny()
                 self.refreshCaptureCounts()
                 if !self.isLocked {
@@ -562,6 +569,12 @@ public final class MacAppState: ObservableObject {
                         }
                     }
                 }
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)
+            .sink { [weak self] _ in
+                self?.isAppActive = false
             }
             .store(in: &cancellables)
 
@@ -860,6 +873,7 @@ public final class MacAppState: ObservableObject {
                 return
             }
             hubHosts = fetchedHosts
+            fleetSyncTick &+= 1
             floatingMonitor.applySummary(
                 snapshot: outcome.snapshot,
                 livePendingApprovals: attentionInboxStore.approvals.count,

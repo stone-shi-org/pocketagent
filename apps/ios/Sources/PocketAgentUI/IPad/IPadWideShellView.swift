@@ -38,6 +38,7 @@ public struct IPadWideShellKeyCommand: Equatable, Sendable {
 ///   wipe every title, sidebar row, and usage figure.
 public struct IPadWideShellView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     @ObservedObject public var profileStore: ServerStore
     @ObservedObject public var appLock: AppLockManager
@@ -59,6 +60,7 @@ public struct IPadWideShellView: View {
     @ObservedObject private var meetingRecorder = LongFormAudioRecorder.shared
     @ObservedObject private var keepAwake = KeepAwakeManager.shared
     @ObservedObject private var summaryManager = OnDeviceSummaryManager.shared
+    @ObservedObject private var networkObserver = NetworkPathObserver.shared
 
     public let profile: ServerProfile
     public let launcherService: NativeSessionLauncherService
@@ -259,6 +261,24 @@ public struct IPadWideShellView: View {
 
     private var isShowingNativeFastPath: Bool {
         !isShowingFullWeb
+    }
+
+    private var isSidebarOrNativeVisible: Bool {
+        isShowingNativeFastPath || sidebarVisibility.isOpen
+    }
+
+    private var isIPadHomePollingEligible: Bool {
+        scenePhase == .active
+            && !appLock.isLocked
+            && AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked)
+            && networkObserver.isOnline
+            && !router.isShowingMissionControl
+            && isSidebarOrNativeVisible
+            && !homeStore.requiresWebLogin
+    }
+
+    private var ipadHomePollingTaskID: String {
+        "\(profile.id.uuidString):\(profile.urlString):\(isIPadHomePollingEligible)"
     }
 
     private var webHandoffReason: WebViewHandoffReason? {
@@ -782,8 +802,21 @@ public struct IPadWideShellView: View {
                 }
                 _ = tabStore.pinPreviewTab(id: activeTab.id)
             }
-            .onChange(of: sidebarVisibility.isOpen) { _, _ in
+            .onChange(of: sidebarVisibility.isOpen) { _, newIsOpen in
                 reportDockedInset(containerSize: containerSize)
+                if newIsOpen,
+                   scenePhase == .active,
+                   !appLock.isLocked,
+                   AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked),
+                   networkObserver.isOnline,
+                   !homeStore.requiresWebLogin {
+                    Task {
+                        _ = await homeStore.refreshIfStale(
+                            for: profile,
+                            minAge: NativeHomeAutoRefreshPolicy.detailReturnStaleThresholdSeconds
+                        )
+                    }
+                }
             }
         }
         .accessibilityElement(children: .contain)
@@ -875,7 +908,7 @@ public struct IPadWideShellView: View {
         } message: { prompt in
             Text("Save or discard unsaved edits in \"\(prompt.unsavedNote.summary)\" before closing this tab?")
         }
-        .task(id: profile.id) {
+        .task(id: "\(profile.id.uuidString):\(profile.urlString):\(appLock.isLocked)") {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appLock.isLocked) else {
                 homeStore.clearAll()
                 usageStore.clearAll()
@@ -890,6 +923,61 @@ public struct IPadWideShellView: View {
                 hostLabel: homeStore.selectedHostLabel
             )
             await attentionInboxStore.refresh(for: profile, activeHostID: homeStore.selectedHostID)
+        }
+        .task(id: ipadHomePollingTaskID) {
+            guard isIPadHomePollingEligible else {
+                homeStore.stopPolling()
+                return
+            }
+            await homeStore.runPolling(
+                interval: NativeHomeAutoRefreshPolicy.mobilePollIntervalSeconds,
+                profileProvider: { profile },
+                isOnlineProvider: { networkObserver.isOnline },
+                onPollCycleCompleted: { cycle in
+                    guard cycle % NativeHomeAutoRefreshPolicy.mobileUsageRefreshEveryNPolls == 0,
+                          AppLockPolicy.allowsUsageNetworkActivity(isLocked: appLock.isLocked) else {
+                        return
+                    }
+                    await usageStore.refresh(
+                        for: profile,
+                        knownHosts: homeStore.hosts,
+                        silent: true
+                    )
+                }
+            )
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                guard !appLock.isLocked,
+                      AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked),
+                      networkObserver.isOnline,
+                      isSidebarOrNativeVisible,
+                      !homeStore.requiresWebLogin else {
+                    return
+                }
+                Task {
+                    _ = await homeStore.refreshIfStale(
+                        for: profile,
+                        minAge: NativeHomeAutoRefreshPolicy.foregroundResumeCooldownSeconds
+                    )
+                }
+            } else {
+                homeStore.stopPolling()
+            }
+        }
+        .onChange(of: networkObserver.isOnline) { oldOnline, online in
+            if !online {
+                homeStore.stopPolling()
+            } else if !oldOnline,
+                      scenePhase == .active,
+                      !appLock.isLocked,
+                      AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked),
+                      isSidebarOrNativeVisible,
+                      !homeStore.requiresWebLogin {
+                Task {
+                    await homeStore.refresh(for: profile, silent: true)
+                }
+            }
         }
         .onChange(of: profile.kind) { _, newKind in
             guard !appLock.isLocked, newKind == .hub else { return }
@@ -920,6 +1008,7 @@ public struct IPadWideShellView: View {
         }
         .onChange(of: appLock.isLocked) { _, locked in
             if locked {
+                homeStore.stopPolling()
                 clearTransientState()
                 onDockedLeadingInsetChanged(0)
                 onDockedTrailingInsetChanged(0)
@@ -930,6 +1019,7 @@ public struct IPadWideShellView: View {
             onDockedTrailingInsetChanged(0)
         }
         .onDisappear {
+            homeStore.stopPolling()
             onDockedLeadingInsetChanged(0)
             onDockedTrailingInsetChanged(0)
         }

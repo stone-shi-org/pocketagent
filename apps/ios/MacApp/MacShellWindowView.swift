@@ -3497,6 +3497,7 @@ public struct MacShellWindowView: View {
                 handleWindowNetworkDidChange()
             }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+                nativeHomeStore.stopPolling()
                 tabStore.handleSceneDidEnterBackground()
                 if appState.isLocked {
                     browserSheetPresentation = nil
@@ -3819,11 +3820,14 @@ public struct MacShellWindowView: View {
         if online, !appState.isLocked, browserSheetPresentation != nil {
             nativeBrowserStore.handleNetworkPathRecovered()
         }
+        if !online {
+            nativeHomeStore.stopPolling()
+        }
         if isShowingNativeFastPath, let profile = activeProfile, !appState.isLocked {
             tabStore.handleNetworkPathChanged(isOnline: online, profile: profile)
             if online {
                 Task { @MainActor in
-                    await nativeHomeStore.refresh(for: profile)
+                    await nativeHomeStore.refresh(for: profile, silent: true)
                     if AppLockPolicy.allowsUsageNetworkActivity(isLocked: appState.isLocked) {
                         await usageStore.refresh(for: profile, knownHosts: nativeHomeStore.hosts, silent: true)
                     }

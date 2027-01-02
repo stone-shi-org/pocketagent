@@ -2672,6 +2672,7 @@ public struct RootShellView: View {
                 flushCookiesToken &+= 1
                 deferredUnlock.clear()
                 toastPresenter.dismiss()
+                nativeHomeStore.stopPolling()
                 sessionTabStore.handleSceneDidEnterBackground()
                 appLock.lockIfEnabled()
                 if appLock.isLocked {
@@ -2689,6 +2690,7 @@ public struct RootShellView: View {
                 }
             case .inactive:
                 flushCookiesToken &+= 1
+                nativeHomeStore.stopPolling()
             case .active:
                 KeepAwakeManager.shared.setLocked(appLock.isLocked)
                 appLock.refreshAvailability()
@@ -2734,6 +2736,9 @@ public struct RootShellView: View {
         .onReceive(NotificationCenter.default.publisher(for: NetworkPathObserver.networkDidChangeNotification)) { notification in
             let payload = notification.userInfo?[NetworkPathObserver.payloadUserInfoKey] as? NetworkChangeEventPayload
             let isOnline = payload?.online ?? NetworkPathObserver.shared.isOnline
+            if !isOnline {
+                nativeHomeStore.stopPolling()
+            }
             guard !appLock.isLocked, fastPathRouter.shouldShowNativeSurface else {
                 // Record true OS reachability without treating App Lock or WebView
                 // handoff as offline, and strictly perform zero network activity.
@@ -2795,8 +2800,12 @@ public struct RootShellView: View {
             if profile.kind == .unknown {
                 await reconcileUnknownServerKindIfNeeded()
             }
+            guard !appLock.isLocked,
+                  AppLockPolicy.allowsFastPathNetworkActivity(isLocked: appLock.isLocked) else {
+                return
+            }
             let currentProfile = store.profile(id: profile.id) ?? profile
-            await nativeHomeStore.refresh(for: currentProfile)
+            await nativeHomeStore.refresh(for: currentProfile, silent: true)
         }
     }
 

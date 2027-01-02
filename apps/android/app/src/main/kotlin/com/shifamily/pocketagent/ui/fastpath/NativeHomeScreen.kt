@@ -134,6 +134,7 @@ import com.shifamily.pocketagent.core.NativeChromeValidator
 import com.shifamily.pocketagent.core.NativeDocWorkspace
 import com.shifamily.pocketagent.core.NativeDocWorkspacesStore
 import com.shifamily.pocketagent.core.NativeHapticStyle
+import com.shifamily.pocketagent.core.NativeHomeAutoRefreshPolicy
 import com.shifamily.pocketagent.core.NativeHomeStore
 import com.shifamily.pocketagent.core.NativeMissionControlStore
 import com.shifamily.pocketagent.core.NativeNoteEditorStore
@@ -305,7 +306,7 @@ fun NativeHomeScreen(
         (!isDualPane || layoutProfile.isTabletopPosture)
 
     // Initial refresh when unlocked for this server profile.
-    LaunchedEffect(profile.id, isLocked) {
+    LaunchedEffect(profile.id, profile.urlString, isLocked) {
         if (!isLocked) {
             homeStore.refresh(profile = profile)
             usageStore?.refresh(
@@ -314,7 +315,40 @@ fun NativeHomeScreen(
                 silent = true,
             )
         } else {
+            homeStore.stopPolling()
             usageStore?.clearAll()
+        }
+    }
+
+    // PA-462: Lifecycle-aware foreground resume, periodic silent polling, and connectivity recovery.
+    val isHomeListVisible = !isShowingMissionControl && (isDualPane || selectedTarget == null)
+    NativeHomeAutoRefreshEffect(
+        homeStore = homeStore,
+        usageStore = usageStore,
+        profile = profile,
+        isLocked = isLocked,
+        isOnline = isOnline,
+        isHomeListVisible = isHomeListVisible,
+        requiresWebLogin = homeState.requiresWebLogin,
+        isDesktopOrFreeform = isDesktopOrFreeform,
+    )
+
+    // Single-column phone detail-chat return: silently refresh if stale > 5 s so status dots
+    // reflect finished turns immediately (PA-462).
+    var previousSelectedTargetId by remember { mutableStateOf(selectedTarget?.id) }
+    LaunchedEffect(selectedTarget?.id, isDualPane, isLocked, isOnline, homeState.requiresWebLogin) {
+        val returnedToHome = !isDualPane && previousSelectedTargetId != null && selectedTarget == null
+        previousSelectedTargetId = selectedTarget?.id
+        if (returnedToHome &&
+            !isLocked &&
+            AppLockPolicy.allowsFastPathNetworkActivity(isLocked = isLocked) &&
+            isOnline &&
+            !homeState.requiresWebLogin
+        ) {
+            homeStore.refreshIfStale(
+                profile = profile,
+                minAgeMs = NativeHomeAutoRefreshPolicy.DETAIL_RETURN_STALE_THRESHOLD_MS,
+            )
         }
     }
 
