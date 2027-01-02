@@ -39,6 +39,8 @@ public struct MacNativeTerminalView: View {
     public let cwd: String?
     public let isLive: Bool
     public let adopted: Bool
+    public let adoptTargetID: String?
+    public let adoptSessionName: String?
     public let skipPermissionsEnabled: Bool
     public let bridgeController: MacShellWindowBridgeController?
     public let isManagedByTabPool: Bool
@@ -47,6 +49,7 @@ public struct MacNativeTerminalView: View {
     public let onTitleChanged: ((String) -> Void)?
     public let onUserInteracted: (() -> Void)?
     public let onOpenWebFallback: (String) -> Void
+    public let onSessionReattached: ((NativeTerminalSessionInfo) -> Void)?
     public let onToast: (NativeToastPayload) -> Void
 
     @State private var fontSizePt: Int
@@ -73,6 +76,8 @@ public struct MacNativeTerminalView: View {
         cwd: String? = nil,
         isLive: Bool = true,
         adopted: Bool = false,
+        adoptTargetID: String? = nil,
+        adoptSessionName: String? = nil,
         skipPermissionsEnabled: Bool = false,
         bridgeController: MacShellWindowBridgeController? = nil,
         isManagedByTabPool: Bool = false,
@@ -81,6 +86,7 @@ public struct MacNativeTerminalView: View {
         onTitleChanged: ((String) -> Void)? = nil,
         onUserInteracted: (() -> Void)? = nil,
         onOpenWebFallback: @escaping (String) -> Void,
+        onSessionReattached: ((NativeTerminalSessionInfo) -> Void)? = nil,
         onToast: @escaping (NativeToastPayload) -> Void
     ) {
         self.appState = appState
@@ -94,6 +100,8 @@ public struct MacNativeTerminalView: View {
         self.cwd = cwd
         self.isLive = isLive
         self.adopted = adopted
+        self.adoptTargetID = adoptTargetID
+        self.adoptSessionName = adoptSessionName
         self.skipPermissionsEnabled = skipPermissionsEnabled
         self.bridgeController = bridgeController
         self.isManagedByTabPool = isManagedByTabPool
@@ -102,6 +110,7 @@ public struct MacNativeTerminalView: View {
         self.onTitleChanged = onTitleChanged
         self.onUserInteracted = onUserInteracted
         self.onOpenWebFallback = onOpenWebFallback
+        self.onSessionReattached = onSessionReattached
         self.onToast = onToast
         let loaded = NativeTerminalFontPreferenceStore().loadFontSize(isPad: false)
         _fontSizePt = State(initialValue: MacTerminalFontZoom.clamp(loaded))
@@ -292,6 +301,29 @@ public struct MacNativeTerminalView: View {
                 )
             }
         }
+        .alert(
+            "Recreate tmux session",
+            isPresented: Binding(
+                get: { terminalStore.recreatePrompt != nil && !appState.isLocked },
+                set: { if !$0 { terminalStore.dismissRecreatePrompt() } }
+            )
+        ) {
+            Button("Recreate & Attach") {
+                Task { @MainActor in
+                    if let created = await terminalStore.recreateAndAttachAdoptedSession() {
+                        onSessionReattached?(created)
+                    }
+                }
+            }
+            .accessibilityIdentifier("macNativeTerminal.confirmRecreateButton")
+            Button("Cancel", role: .cancel) {
+                terminalStore.dismissRecreatePrompt()
+            }
+        } message: {
+            if let prompt = terminalStore.recreatePrompt {
+                Text("The tmux session \"\(prompt.sessionName)\" is no longer running on this host. Recreate it in \(prompt.displayLocation) and attach?")
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("macNativeTerminal.root")
     }
@@ -385,6 +417,26 @@ public struct MacNativeTerminalView: View {
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(MacTerminalTheme.accent)
             }
+            if !terminalStore.isSessionAlive,
+               let targetID = terminalStore.adoptTargetID,
+               !targetID.isEmpty {
+                Button(terminalStore.isReattaching ? "Re-attaching…" : "Re-attach") {
+                    guard !appState.isLocked,
+                          AppLockPolicy.allowsNativeTerminalNetworkActivity(isLocked: appState.isLocked) else {
+                        return
+                    }
+                    Task { @MainActor in
+                        if let created = await terminalStore.reattachAdoptedSession() {
+                            onSessionReattached?(created)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(MacTerminalTheme.accent)
+                .disabled(appState.isLocked || terminalStore.isReattaching)
+                .accessibilityIdentifier("macNativeTerminal.reattachButton")
+            }
             if terminalStore.fatalMessage != nil {
                 Button("Web Terminal") {
                     onOpenWebFallback(sessionHashRoute)
@@ -437,6 +489,8 @@ public struct MacNativeTerminalView: View {
             cwd: cwd,
             isLive: isLive,
             adopted: adopted,
+            adoptTargetID: adoptTargetID,
+            adoptSessionName: adoptSessionName,
             skipPermissionsEnabled: skipPermissionsEnabled
         )
     }

@@ -931,6 +931,107 @@ class NativeHomeStore(
         }
     }
 
+    /** Outcome of attempting to re-attach an adopted tmux shell session from Home / Sidebar. */
+    sealed class FleetReattachOutcome {
+        data class Attached(val session: FleetReattachSessionResult) : FleetReattachOutcome()
+        data class MissingTarget(val prompt: AdoptedTmuxRecreatePrompt) : FleetReattachOutcome()
+        data class Failed(val message: String) : FleetReattachOutcome()
+        data object Unauthorized : FleetReattachOutcome()
+        data object Blocked : FleetReattachOutcome()
+    }
+
+    suspend fun reattachAdoptedSession(
+        item: FleetSessionItem,
+        profile: ServerProfile?,
+    ): FleetReattachOutcome {
+        val targetId = item.adoptTargetId?.takeIf { it.isNotBlank() } ?: return FleetReattachOutcome.Blocked
+        val startGen = beginInFlight(item.id, profile) ?: return FleetReattachOutcome.Blocked
+        return try {
+            val created = service.reattachAdoptedSession(
+                profile = profile!!,
+                hostId = item.hostId,
+                agent = item.agent.ifBlank { "shell" },
+                cwd = item.cwd,
+                cols = 80,
+                rows = 24,
+                adoptTargetId = targetId,
+            )
+            val hostToRefresh = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return FleetReattachOutcome.Blocked
+                mutationVersion += 1
+                _state.value = cur.copy(inFlightActionIds = cur.inFlightActionIds - item.id)
+                cur.selectedHostId
+            }
+            refresh(profile = profile, hostIdOverride = hostToRefresh)
+            FleetReattachOutcome.Attached(created)
+        } catch (ce: CancellationException) {
+            endInFlight(item.id, startGen)
+            throw ce
+        } catch (err: NativeFleetError.MissingAdoptTarget) {
+            endInFlight(item.id, startGen)
+            val name = AdoptedTmuxSessionHelper.extractSessionName(
+                adoptSessionName = item.adoptSessionName,
+                title = item.displayTitle,
+            )
+            FleetReattachOutcome.MissingTarget(
+                AdoptedTmuxRecreatePrompt(
+                    sessionName = name,
+                    cwd = item.cwd,
+                    cwdLabel = item.workspaceLabel.ifBlank { null },
+                ),
+            )
+        } catch (err: NativeFleetError) {
+            handleMutationError(item.id, startGen, err)
+            if (err == NativeFleetError.Unauthorized) {
+                FleetReattachOutcome.Unauthorized
+            } else {
+                FleetReattachOutcome.Failed(err.userMessage)
+            }
+        } catch (err: Exception) {
+            handleMutationException(item.id, startGen, err)
+            FleetReattachOutcome.Failed(err.message.orEmpty().ifBlank { "Could not re-attach tmux session." })
+        }
+    }
+
+    suspend fun recreateAndAttachAdoptedSession(
+        item: FleetSessionItem,
+        prompt: AdoptedTmuxRecreatePrompt,
+        profile: ServerProfile?,
+    ): FleetReattachOutcome {
+        val startGen = beginInFlight(item.id, profile) ?: return FleetReattachOutcome.Blocked
+        return try {
+            val created = service.recreateAndAttachAdoptedSession(
+                profile = profile!!,
+                hostId = item.hostId,
+                sessionName = prompt.sessionName,
+                cwd = prompt.cwd,
+            )
+            val hostToRefresh = synchronized(lock) {
+                val cur = _state.value
+                if (cur.isLocked || stateGeneration != startGen) return FleetReattachOutcome.Blocked
+                mutationVersion += 1
+                _state.value = cur.copy(inFlightActionIds = cur.inFlightActionIds - item.id)
+                cur.selectedHostId
+            }
+            refresh(profile = profile, hostIdOverride = hostToRefresh)
+            FleetReattachOutcome.Attached(created)
+        } catch (ce: CancellationException) {
+            endInFlight(item.id, startGen)
+            throw ce
+        } catch (err: NativeFleetError) {
+            handleMutationError(item.id, startGen, err)
+            if (err == NativeFleetError.Unauthorized) {
+                FleetReattachOutcome.Unauthorized
+            } else {
+                FleetReattachOutcome.Failed(err.userMessage)
+            }
+        } catch (err: Exception) {
+            handleMutationException(item.id, startGen, err)
+            FleetReattachOutcome.Failed(err.message.orEmpty().ifBlank { "Could not recreate tmux session." })
+        }
+    }
+
     /**
      * Resolves a pending approval strictly on explicit human action (never auto-approving,
      * zero timers, fail-closed on un-enriched / truncated / multi-question rows).

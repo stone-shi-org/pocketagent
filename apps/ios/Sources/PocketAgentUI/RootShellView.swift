@@ -4395,7 +4395,8 @@ public struct RootShellView: View {
             artifactsTotalCount: nativeChatStore.artifactsTotalCount,
             primaryArtifactCount: nativeChatStore.primaryArtifactCount,
             terminalSessionID: nativeTerminalStore.activeSessionID,
-            terminalIsAlive: nativeTerminalStore.isSessionAlive
+            terminalIsAlive: nativeTerminalStore.isSessionAlive,
+            terminalAdopted: nativeTerminalStore.adopted
         )
     }
 

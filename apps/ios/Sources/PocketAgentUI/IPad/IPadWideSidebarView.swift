@@ -67,6 +67,7 @@ public struct IPadWideSidebarView: View {
     public let onStartFlashcardStudy: (String, String, String?, String?) -> Void
     public let onOpenImportTriage: (String, String, String?) -> Void
     public let onRequestStopSession: (FleetSessionItem) -> Void
+    public let onRequestReattachSession: ((FleetSessionItem) -> Void)?
     public let onRequestDiscardNoteDraft: () -> Void
     public let onResumeUnsavedNoteDraft: (String, String?, String, String) -> Void
     public let onRefreshAll: () -> Void
@@ -115,6 +116,7 @@ public struct IPadWideSidebarView: View {
         onStartFlashcardStudy: @escaping (String, String, String?, String?) -> Void,
         onOpenImportTriage: @escaping (String, String, String?) -> Void,
         onRequestStopSession: @escaping (FleetSessionItem) -> Void,
+        onRequestReattachSession: ((FleetSessionItem) -> Void)? = nil,
         onRequestDiscardNoteDraft: @escaping () -> Void,
         onResumeUnsavedNoteDraft: @escaping (String, String?, String, String) -> Void,
         onRefreshAll: @escaping () -> Void
@@ -156,6 +158,7 @@ public struct IPadWideSidebarView: View {
         self.onStartFlashcardStudy = onStartFlashcardStudy
         self.onOpenImportTriage = onOpenImportTriage
         self.onRequestStopSession = onRequestStopSession
+        self.onRequestReattachSession = onRequestReattachSession
         self.onRequestDiscardNoteDraft = onRequestDiscardNoteDraft
         self.onResumeUnsavedNoteDraft = onResumeUnsavedNoteDraft
         self.onRefreshAll = onRefreshAll
@@ -1344,8 +1347,15 @@ public struct IPadWideSidebarView: View {
                 Button(role: .destructive) {
                     onRequestStopSession(shell)
                 } label: {
-                    Label("Stop", systemImage: "stop.circle")
+                    Label(shell.adopted ? "Detach" : "Stop", systemImage: shell.adopted ? "rectangle.portrait.and.arrow.right" : "stop.circle")
                 }
+            } else if let targetID = shell.adoptTargetID, !targetID.isEmpty, let onRequestReattachSession {
+                Button {
+                    onRequestReattachSession(shell)
+                } label: {
+                    Label("Re-attach", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .tint(.accentColor)
             }
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
@@ -1411,7 +1421,13 @@ public struct IPadWideSidebarView: View {
                 Button(role: .destructive) {
                     onRequestStopSession(shell)
                 } label: {
-                    Label("Stop Session…", systemImage: "stop.circle")
+                    Label(shell.adopted ? "Detach…" : "Stop Session…", systemImage: shell.adopted ? "rectangle.portrait.and.arrow.right" : "stop.circle")
+                }
+            } else if let targetID = shell.adoptTargetID, !targetID.isEmpty, let onRequestReattachSession {
+                Button {
+                    onRequestReattachSession(shell)
+                } label: {
+                    Label("Re-attach", systemImage: "arrow.triangle.2.circlepath")
                 }
             }
         }

@@ -148,6 +148,7 @@ import com.shifamily.pocketagent.core.NativeSessionLauncherService
 import com.shifamily.pocketagent.core.NativeTerminalStore
 import com.shifamily.pocketagent.core.NativeBrowserOpenRequest
 import com.shifamily.pocketagent.core.NativeBrowserTreeEntry
+import com.shifamily.pocketagent.core.NativeToastKind
 import com.shifamily.pocketagent.core.NativeToastPayload
 import com.shifamily.pocketagent.core.NativeUsageStore
 import com.shifamily.pocketagent.core.NativeVaultTreeBuilder
@@ -267,6 +268,9 @@ fun NativeHomeScreen(
     val docsState = docsStateState?.value
     val scope = rememberCoroutineScope()
     var confirmingStopSession by remember { mutableStateOf<FleetSessionItem?>(null) }
+    var pendingRecreateShell by remember {
+        mutableStateOf<Pair<FleetSessionItem, com.shifamily.pocketagent.core.AdoptedTmuxRecreatePrompt>?>(null)
+    }
     var editingHostColor by remember { mutableStateOf<FleetHostItem?>(null) }
     var inspectorCollapsedSidebar by remember { mutableStateOf(false) }
     var scheduledChatsExpanded by remember { mutableStateOf(false) }
@@ -497,6 +501,9 @@ fun NativeHomeScreen(
             wrapModifier = modifier.fillMaxSize(),
         ) {
             androidx.compose.runtime.key(termTabId) {
+                val matchingShell = homeState.sessions.firstOrNull {
+                    it.sessionId == selectedTarget.sessionId && it.hostId == selectedTarget.hostId
+                }
                 NativeTerminalScreen(
                     terminalStore = terminalStore,
                     macroStore = macroStore,
@@ -509,6 +516,8 @@ fun NativeHomeScreen(
                     cwd = selectedTarget.cwd,
                     isLive = selectedTarget.isLive,
                     adopted = selectedTarget.adopted,
+                    adoptTargetId = matchingShell?.adoptTargetId,
+                    adoptSessionName = matchingShell?.adoptSessionName,
                     skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
                     layoutProfile = layoutProfile,
                     isLocked = isLocked,
@@ -526,6 +535,21 @@ fun NativeHomeScreen(
                     onSessionStopped = {
                         onSelectTarget(null)
                         scope.launch { homeStore.refresh(profile = profile) }
+                    },
+                    onSessionReattached = { created ->
+                        scope.launch { homeStore.refresh(profile = profile) }
+                        onSelectTarget(
+                            FastPathTargetSelection.TerminalSession(
+                                sessionId = created.id,
+                                hostId = selectedTarget.hostId,
+                                title = created.title.ifBlank { selectedTarget.title },
+                                agentDisplayName = selectedTarget.agentDisplayName,
+                                cwd = created.cwd.ifBlank { selectedTarget.cwd.orEmpty() }.ifBlank { null },
+                                isLive = true,
+                                adopted = created.adopted,
+                                skipPermissionsEnabled = created.skipPermissions,
+                            ),
+                        )
                     },
                     isInspectorOpen = isInspectorOpen,
                     onToggleInspector = toggleWorkspaceInspector,
@@ -1616,6 +1640,40 @@ fun NativeHomeScreen(
                                     onHaptic(NativeHapticStyle.LIGHT)
                                 },
                                 onRequestStop = { confirmingStopSession = shell },
+                                onRequestReattach = if (!shell.isLive && !shell.adoptTargetId.isNullOrBlank()) {
+                                    {
+                                        onHaptic(NativeHapticStyle.SELECTION)
+                                        scope.launch {
+                                            when (val outcome = homeStore.reattachAdoptedSession(shell, profile)) {
+                                                is NativeHomeStore.FleetReattachOutcome.Attached -> {
+                                                    val created = outcome.session
+                                                    onShowToast?.invoke(NativeToastPayload(NativeToastKind.INFO, "Re-attached to \"${created.title}\""))
+                                                    onSelectTarget(
+                                                        FastPathTargetSelection.TerminalSession(
+                                                            sessionId = created.id,
+                                                            hostId = shell.hostId,
+                                                            title = created.title.ifBlank { shell.displayTitle },
+                                                            agentDisplayName = shell.agentDisplayName,
+                                                            cwd = created.cwd.ifBlank { shell.cwd }.ifBlank { null },
+                                                            isLive = true,
+                                                            adopted = created.adopted,
+                                                            skipPermissionsEnabled = created.skipPermissionsEnabled,
+                                                        ),
+                                                    )
+                                                }
+                                                is NativeHomeStore.FleetReattachOutcome.MissingTarget -> {
+                                                    pendingRecreateShell = shell to outcome.prompt
+                                                }
+                                                is NativeHomeStore.FleetReattachOutcome.Failed -> {
+                                                    onShowToast?.invoke(NativeToastPayload(NativeToastKind.INFO, outcome.message))
+                                                }
+                                                else -> Unit
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
                                 onOpenFullWeb = {
                                     onOpenWebViewRoute(shell.hashRoute, WebViewHandoffReason.TERMINAL)
                                 },
@@ -1937,6 +1995,9 @@ fun NativeHomeScreen(
                             wrapModifier = Modifier.fillMaxSize(),
                         ) {
                             androidx.compose.runtime.key(termTabId) {
+                                val matchingShell = homeState.sessions.firstOrNull {
+                                    it.sessionId == selectedTarget.sessionId && it.hostId == selectedTarget.hostId
+                                }
                                 NativeTerminalScreen(
                                     terminalStore = terminalStore,
                                     macroStore = macroStore,
@@ -1949,6 +2010,8 @@ fun NativeHomeScreen(
                                     cwd = selectedTarget.cwd,
                                     isLive = selectedTarget.isLive,
                                     adopted = selectedTarget.adopted,
+                                    adoptTargetId = matchingShell?.adoptTargetId,
+                                    adoptSessionName = matchingShell?.adoptSessionName,
                                     skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
                                     layoutProfile = layoutProfile,
                                     isLocked = isLocked,
@@ -1973,6 +2036,21 @@ fun NativeHomeScreen(
                                     onSessionStopped = {
                                         onSelectTarget(null)
                                         scope.launch { homeStore.refresh(profile = profile) }
+                                    },
+                                    onSessionReattached = { created ->
+                                        scope.launch { homeStore.refresh(profile = profile) }
+                                        onSelectTarget(
+                                            FastPathTargetSelection.TerminalSession(
+                                                sessionId = created.id,
+                                                hostId = selectedTarget.hostId,
+                                                title = created.title.ifBlank { selectedTarget.title },
+                                                agentDisplayName = selectedTarget.agentDisplayName,
+                                                cwd = created.cwd.ifBlank { selectedTarget.cwd.orEmpty() }.ifBlank { null },
+                                                isLive = true,
+                                                adopted = created.adopted,
+                                                skipPermissionsEnabled = created.skipPermissions,
+                                            ),
+                                        )
                                     },
                                     isInspectorOpen = isInspectorOpen,
                                     onToggleInspector = toggleWorkspaceInspector,
@@ -2217,14 +2295,22 @@ fun NativeHomeScreen(
         )
     }
 
-    // Explicit Stop Session confirmation dialog
+    // Explicit Stop/Detach Session confirmation dialog
     val stopTarget = confirmingStopSession
     if (stopTarget != null) {
         AlertDialog(
             onDismissRequest = { confirmingStopSession = null },
-            title = { Text("Stop Session?") },
+            title = {
+                Text(if (stopTarget.adopted) "Detach from tmux session?" else "Stop Session?")
+            },
             text = {
-                Text("Terminate \"${stopTarget.displayTitle}\"? Running commands in this session will stop.")
+                Text(
+                    if (stopTarget.adopted) {
+                        "Detach from \"${stopTarget.displayTitle}\"? The underlying tmux pane will stay alive on the host so you can re-attach later."
+                    } else {
+                        "Terminate \"${stopTarget.displayTitle}\"? Running commands in this session will stop."
+                    },
+                )
             },
             confirmButton = {
                 TextButton(
@@ -2240,11 +2326,68 @@ fun NativeHomeScreen(
                     },
                     modifier = Modifier.testTag("fastpath.home.confirmStopButton"),
                 ) {
-                    Text("Stop Session", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (stopTarget.adopted) "Detach" else "Stop Session",
+                        color = PocketColors.Danger,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmingStopSession = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    val recreateShell = pendingRecreateShell
+    if (recreateShell != null && !isLocked) {
+        val (origItem, prompt) = recreateShell
+        AlertDialog(
+            onDismissRequest = { pendingRecreateShell = null },
+            title = { Text("Recreate tmux session") },
+            text = {
+                Text(
+                    "The tmux session \"${prompt.sessionName}\" is no longer running on this host. Recreate it in ${prompt.displayLocation} and attach?",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingRecreateShell = null
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        scope.launch {
+                            when (val outcome = homeStore.recreateAndAttachAdoptedSession(origItem, prompt, profile)) {
+                                is NativeHomeStore.FleetReattachOutcome.Attached -> {
+                                    val created = outcome.session
+                                    onShowToast?.invoke(NativeToastPayload(NativeToastKind.INFO, "Re-attached to \"${created.title}\""))
+                                    onSelectTarget(
+                                        FastPathTargetSelection.TerminalSession(
+                                            sessionId = created.id,
+                                            hostId = origItem.hostId,
+                                            title = created.title.ifBlank { origItem.displayTitle },
+                                            agentDisplayName = origItem.agentDisplayName,
+                                            cwd = created.cwd.ifBlank { origItem.cwd }.ifBlank { null },
+                                            isLive = true,
+                                            adopted = created.adopted,
+                                            skipPermissionsEnabled = created.skipPermissionsEnabled,
+                                        ),
+                                    )
+                                }
+                                is NativeHomeStore.FleetReattachOutcome.Failed -> {
+                                    onShowToast?.invoke(NativeToastPayload(NativeToastKind.INFO, outcome.message))
+                                }
+                                else -> Unit
+                            }
+                        }
+                    },
+                ) {
+                    Text("Recreate & Attach", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRecreateShell = null }) {
                     Text("Cancel")
                 }
             },
@@ -2477,6 +2620,7 @@ private fun HomeSessionRow(
     onTap: () -> Unit,
     onTogglePin: () -> Unit,
     onRequestStop: () -> Unit,
+    onRequestReattach: (() -> Unit)? = null,
     onOpenFullWeb: () -> Unit,
     onOpenTerminal: () -> Unit,
     onOpenAdjacent: () -> Unit,
@@ -2724,10 +2868,19 @@ private fun HomeSessionRow(
                         if (session.isLive) {
                             DropdownMenuItem(
                                 leadingIcon = { Icon(Icons.Rounded.Stop, contentDescription = null, tint = PocketColors.Danger) },
-                                text = { Text("Stop Session", color = PocketColors.Danger) },
+                                text = { Text(if (session.adopted) "Detach" else "Stop Session", color = PocketColors.Danger) },
                                 onClick = {
                                     menuExpanded = false
                                     onRequestStop()
+                                },
+                            )
+                        } else if (onRequestReattach != null) {
+                            DropdownMenuItem(
+                                leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null, tint = PocketColors.Accent) },
+                                text = { Text("Re-attach", color = PocketColors.Accent) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRequestReattach()
                                 },
                             )
                         }

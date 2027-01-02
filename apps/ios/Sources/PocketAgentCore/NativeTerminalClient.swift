@@ -51,6 +51,7 @@ public enum NativeTerminalError: Error, Equatable, LocalizedError, Sendable {
     case notConfigured
     case unauthorized
     case crossOriginRedirectRefused
+    case missingAdoptTarget(String)
     case protocolMismatch(String)
     case notFound(String)
     case sessionEnded(String)
@@ -68,6 +69,8 @@ public enum NativeTerminalError: Error, Equatable, LocalizedError, Sendable {
             return "Sign in required to attach to this terminal."
         case .crossOriginRedirectRefused:
             return "Refused an unexpected cross-origin redirect from the server."
+        case .missingAdoptTarget(let msg):
+            return msg.isEmpty ? "That tmux session is no longer running on this host." : msg
         case .protocolMismatch(let detail):
             return detail.isEmpty
                 ? "Server protocol version mismatch — use Web Terminal or update the app."
@@ -98,6 +101,7 @@ public struct NativeTerminalSessionInfo: Equatable, Hashable, Sendable {
     public let epoch: String?
     public let adopted: Bool
     public let adoptTargetID: String?
+    public let adoptSessionName: String?
     public let skipPermissions: Bool
 
     public init(
@@ -111,6 +115,7 @@ public struct NativeTerminalSessionInfo: Equatable, Hashable, Sendable {
         epoch: String? = nil,
         adopted: Bool = false,
         adoptTargetID: String? = nil,
+        adoptSessionName: String? = nil,
         skipPermissions: Bool = false
     ) {
         self.id = id
@@ -123,6 +128,7 @@ public struct NativeTerminalSessionInfo: Equatable, Hashable, Sendable {
         self.epoch = epoch
         self.adopted = adopted
         self.adoptTargetID = adoptTargetID
+        self.adoptSessionName = adoptSessionName
         self.skipPermissions = skipPermissions
     }
 
@@ -141,6 +147,7 @@ public struct NativeTerminalSessionInfo: Equatable, Hashable, Sendable {
         let epoch = raw["epoch"] as? String
         let adopted = (raw["adopted"] as? Bool) ?? false
         let adoptTargetID = raw["adoptTargetId"] as? String
+        let adoptSessionName = raw["adoptSessionName"] as? String
         let skipPermissions = (raw["skipPermissions"] as? Bool) ?? false
         return NativeTerminalSessionInfo(
             id: id,
@@ -153,6 +160,7 @@ public struct NativeTerminalSessionInfo: Equatable, Hashable, Sendable {
             epoch: epoch,
             adopted: adopted,
             adoptTargetID: adoptTargetID,
+            adoptSessionName: adoptSessionName,
             skipPermissions: skipPermissions
         )
     }
@@ -433,6 +441,23 @@ public protocol NativeTerminalService: Sendable {
         hostID: String?,
         sessionID: String
     ) async throws
+
+    func reattachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        agent: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        adoptTargetID: String
+    ) async throws -> NativeTerminalSessionInfo
+
+    func recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionName: String,
+        cwd: String
+    ) async throws -> NativeTerminalSessionInfo
 }
 
 /// Origin-scoped, cookie-authenticated native PTY WebSocket client speaking directly
@@ -562,6 +587,89 @@ public final class NativeTerminalClient: NativeTerminalService, @unchecked Senda
         guard (200...299).contains(http.statusCode) || http.statusCode == 404 else {
             let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
             throw NativeTerminalError.serverError(code: "http_\(http.statusCode)", message: msg)
+        }
+    }
+
+    public func reattachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        agent: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        adoptTargetID: String
+    ) async throws -> NativeTerminalSessionInfo {
+        let fleetClient = NativeFleetClient(transport: transport, cookieProvider: cookieProvider)
+        do {
+            let created = try await fleetClient.reattachAdoptedSession(
+                profile: profile,
+                hostID: hostID,
+                agent: agent,
+                cwd: cwd,
+                cols: cols,
+                rows: rows,
+                adoptTargetID: adoptTargetID
+            )
+            return NativeTerminalSessionInfo(
+                id: created.id,
+                title: created.title,
+                agent: created.agent,
+                cwd: created.cwd,
+                status: created.status,
+                cols: created.cols,
+                rows: created.rows,
+                adopted: created.adopted,
+                adoptTargetID: created.adoptTargetID,
+                adoptSessionName: created.adoptSessionName,
+                skipPermissions: created.skipPermissionsEnabled
+            )
+        } catch let err as NativeFleetError {
+            throw Self.mapFleetError(err)
+        }
+    }
+
+    public func recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionName: String,
+        cwd: String
+    ) async throws -> NativeTerminalSessionInfo {
+        let fleetClient = NativeFleetClient(transport: transport, cookieProvider: cookieProvider)
+        do {
+            let created = try await fleetClient.recreateAndAttachAdoptedSession(
+                profile: profile,
+                hostID: hostID,
+                sessionName: sessionName,
+                cwd: cwd
+            )
+            return NativeTerminalSessionInfo(
+                id: created.id,
+                title: created.title,
+                agent: created.agent,
+                cwd: created.cwd,
+                status: created.status,
+                cols: created.cols,
+                rows: created.rows,
+                adopted: created.adopted,
+                adoptTargetID: created.adoptTargetID,
+                adoptSessionName: created.adoptSessionName,
+                skipPermissions: created.skipPermissionsEnabled
+            )
+        } catch let err as NativeFleetError {
+            throw Self.mapFleetError(err)
+        }
+    }
+
+    private static func mapFleetError(_ err: NativeFleetError) -> NativeTerminalError {
+        switch err {
+        case .appLocked: return .appLocked
+        case .notConfigured: return .notConfigured
+        case .unauthorized: return .unauthorized
+        case .crossOriginRedirectRefused: return .crossOriginRedirectRefused
+        case .missingAdoptTarget(let msg): return .missingAdoptTarget(msg)
+        case .serverError(let status, let msg): return .serverError(code: "http_\(status)", message: msg)
+        case .networkError(let msg): return .networkError(msg)
+        case .decodingError(let msg): return .networkError(msg)
         }
     }
 }
@@ -889,6 +997,8 @@ public final class NativeTerminalStore: ObservableObject {
     @Published public private(set) var exitCode: Int?
     @Published public private(set) var exitSignal: Int?
     @Published public private(set) var adopted: Bool = false
+    @Published public private(set) var adoptTargetID: String?
+    @Published public private(set) var adoptSessionName: String?
     @Published public private(set) var takeOverAdoptedSize: Bool = false
     @Published public private(set) var skipPermissionsEnabled: Bool = false
     @Published public private(set) var cols: Int
@@ -899,6 +1009,8 @@ public final class NativeTerminalStore: ObservableObject {
     @Published public private(set) var errorMessage: String?
     @Published public private(set) var fatalMessage: String?
     @Published public private(set) var isStopping: Bool = false
+    @Published public private(set) var isReattaching: Bool = false
+    @Published public private(set) var recreatePrompt: AdoptedTmuxRecreatePrompt?
     @Published public private(set) var isLocked: Bool = false
     @Published public private(set) var bufferRevision: UInt64 = 0
     @Published public private(set) var scrollbackEvictedLines: Int = 0
@@ -987,6 +1099,8 @@ public final class NativeTerminalStore: ObservableObject {
         cwd: String? = nil,
         isLive: Bool = true,
         adopted: Bool = false,
+        adoptTargetID: String? = nil,
+        adoptSessionName: String? = nil,
         skipPermissionsEnabled: Bool = false
     ) {
         guard !isLocked,
@@ -1015,10 +1129,21 @@ public final class NativeTerminalStore: ObservableObject {
         self.cwd = cwd ?? ""
         self.sessionStatus = isLive ? "running" : "exited"
         self.adopted = adopted
+        if let adoptTargetID, !adoptTargetID.isEmpty {
+            self.adoptTargetID = adoptTargetID
+        } else if !isSameSession {
+            self.adoptTargetID = nil
+        }
+        if let adoptSessionName, !adoptSessionName.isEmpty {
+            self.adoptSessionName = adoptSessionName
+        } else if !isSameSession {
+            self.adoptSessionName = nil
+        }
         self.takeOverAdoptedSize = false
         self.skipPermissionsEnabled = skipPermissionsEnabled
         self.errorMessage = nil
         self.fatalMessage = nil
+        self.recreatePrompt = nil
         self.exitCode = nil
         self.exitSignal = nil
         self.hasAttachedOnce = false
@@ -1059,6 +1184,8 @@ public final class NativeTerminalStore: ObservableObject {
         exitCode = nil
         exitSignal = nil
         adopted = false
+        adoptTargetID = nil
+        adoptSessionName = nil
         takeOverAdoptedSize = false
         skipPermissionsEnabled = false
         lastSeq = 0
@@ -1067,6 +1194,8 @@ public final class NativeTerminalStore: ObservableObject {
         errorMessage = nil
         fatalMessage = nil
         isStopping = false
+        isReattaching = false
+        recreatePrompt = nil
         hasAttachedOnce = false
         knowsAdopted = false
         reconnectAttempt = 0
@@ -1268,6 +1397,145 @@ public final class NativeTerminalStore: ObservableObject {
             guard stateGeneration == gen else { return false }
             errorMessage = error.localizedDescription
             return false
+        }
+    }
+
+    public func dismissRecreatePrompt() {
+        recreatePrompt = nil
+    }
+
+    /// Re-attaches to the adopted tmux pane behind the current detached/killed session,
+    /// switching this store seamlessly to the returned session ID on success.
+    /// If the tmux session no longer exists, populates `recreatePrompt` so the UI can
+    /// prompt the user to recreate and attach.
+    @discardableResult
+    public func reattachAdoptedSession() async -> NativeTerminalSessionInfo? {
+        guard !isLocked,
+              AppLockPolicy.allowsNativeTerminalNetworkActivity(isLocked: isLocked),
+              let profile = activeProfile,
+              let targetID = adoptTargetID,
+              !targetID.isEmpty,
+              !isReattaching else {
+            return nil
+        }
+        let gen = stateGeneration
+        let targetHost = activeHostID
+        let targetCwd = cwd
+        let targetTitle = title
+        let targetSessionName = adoptSessionName
+        let targetCols = cols
+        let targetRows = rows
+        isReattaching = true
+        errorMessage = nil
+        defer {
+            if stateGeneration == gen {
+                isReattaching = false
+            }
+        }
+        do {
+            let created = try await service.reattachAdoptedSession(
+                profile: profile,
+                hostID: targetHost,
+                agent: "shell",
+                cwd: targetCwd,
+                cols: targetCols,
+                rows: targetRows,
+                adoptTargetID: targetID
+            )
+            guard !isLocked, stateGeneration == gen else { return nil }
+            isReattaching = false
+            recreatePrompt = nil
+            attach(
+                profile: profile,
+                sessionID: created.id,
+                hostID: targetHost,
+                title: created.title.isEmpty ? targetTitle : created.title,
+                agentDisplayName: agentDisplayName,
+                cwd: created.cwd.isEmpty ? targetCwd : created.cwd,
+                isLive: !created.isTerminalStatus,
+                adopted: created.adopted,
+                adoptTargetID: created.adoptTargetID ?? targetID,
+                adoptSessionName: created.adoptSessionName ?? targetSessionName,
+                skipPermissionsEnabled: created.skipPermissions
+            )
+            return created
+        } catch let err as NativeTerminalError {
+            guard !isLocked, stateGeneration == gen else { return nil }
+            switch err {
+            case .unauthorized:
+                disconnectAndWipe()
+                onUnauthorized?()
+            case .missingAdoptTarget:
+                let name = AdoptedTmuxSessionHelper.extractSessionName(
+                    adoptSessionName: targetSessionName,
+                    title: targetTitle
+                )
+                recreatePrompt = AdoptedTmuxRecreatePrompt(sessionName: name, cwd: targetCwd)
+            default:
+                errorMessage = err.localizedDescription
+            }
+            return nil
+        } catch {
+            guard !isLocked, stateGeneration == gen else { return nil }
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Recreates a vanished adopted tmux session and attaches to it immediately.
+    @discardableResult
+    public func recreateAndAttachAdoptedSession() async -> NativeTerminalSessionInfo? {
+        guard !isLocked,
+              AppLockPolicy.allowsNativeTerminalNetworkActivity(isLocked: isLocked),
+              let profile = activeProfile,
+              let prompt = recreatePrompt,
+              !isReattaching else {
+            return nil
+        }
+        let gen = stateGeneration
+        let targetHost = activeHostID
+        let targetID = adoptTargetID
+        let targetTitle = title
+        isReattaching = true
+        errorMessage = nil
+        defer {
+            if stateGeneration == gen {
+                isReattaching = false
+            }
+        }
+        do {
+            let created = try await service.recreateAndAttachAdoptedSession(
+                profile: profile,
+                hostID: targetHost,
+                sessionName: prompt.sessionName,
+                cwd: prompt.cwd
+            )
+            guard !isLocked, stateGeneration == gen else { return nil }
+            isReattaching = false
+            recreatePrompt = nil
+            attach(
+                profile: profile,
+                sessionID: created.id,
+                hostID: targetHost,
+                title: created.title.isEmpty ? targetTitle : created.title,
+                agentDisplayName: agentDisplayName,
+                cwd: created.cwd.isEmpty ? prompt.cwd : created.cwd,
+                isLive: !created.isTerminalStatus,
+                adopted: created.adopted,
+                adoptTargetID: created.adoptTargetID ?? targetID,
+                adoptSessionName: created.adoptSessionName ?? prompt.sessionName,
+                skipPermissionsEnabled: created.skipPermissions
+            )
+            return created
+        } catch let err as NativeTerminalError where err == .unauthorized {
+            guard !isLocked, stateGeneration == gen else { return nil }
+            disconnectAndWipe()
+            onUnauthorized?()
+            return nil
+        } catch {
+            guard !isLocked, stateGeneration == gen else { return nil }
+            errorMessage = error.localizedDescription
+            return nil
         }
     }
 
@@ -1475,6 +1743,12 @@ public final class NativeTerminalStore: ObservableObject {
             }
             sessionStatus = session.status
             adopted = session.adopted
+            if let nextTarget = session.adoptTargetID, !nextTarget.isEmpty {
+                adoptTargetID = nextTarget
+            }
+            if let nextName = session.adoptSessionName, !nextName.isEmpty {
+                adoptSessionName = nextName
+            }
             skipPermissionsEnabled = session.skipPermissions
 
             if let newEpoch = session.epoch, newEpoch != epoch {
@@ -1522,6 +1796,12 @@ public final class NativeTerminalStore: ObservableObject {
                 if !session.title.isEmpty { title = session.title }
                 if !session.cwd.isEmpty { cwd = session.cwd }
                 adopted = session.adopted
+                if let nextTarget = session.adoptTargetID, !nextTarget.isEmpty {
+                    adoptTargetID = nextTarget
+                }
+                if let nextName = session.adoptSessionName, !nextName.isEmpty {
+                    adoptSessionName = nextName
+                }
                 skipPermissionsEnabled = session.skipPermissions
             }
 
@@ -1627,7 +1907,7 @@ public final class NativeTerminalStore: ObservableObject {
         case .appLocked, .notConfigured:
             connectionState = .disconnected
             errorMessage = error.errorDescription
-        case .notFound, .sessionEnded, .terminated:
+        case .notFound, .sessionEnded, .terminated, .missingAdoptTarget:
             fatalMessage = error.errorDescription
             connectionState = .disconnected
         case .serverError, .networkError:

@@ -581,6 +581,7 @@ object TabletToolbarModel {
         primaryArtifactCount: Int = 0,
         terminalSessionId: String? = null,
         terminalIsAlive: Boolean = false,
+        terminalAdopted: Boolean = false,
     ): TabletToolbarCapabilities {
         if (isLocked || !hasActiveProfile) return TabletToolbarCapabilities.LOCKED
 
@@ -691,12 +692,18 @@ object TabletToolbarModel {
 
             TabletToolbarSurfaceKind.TERMINAL -> {
                 val target = selectedTarget as? FastPathTargetSelection.TerminalSession
+                val matches = target != null && terminalSessionId == target.sessionId
                 val live = if (target != null) {
-                    if (terminalSessionId == target.sessionId) terminalIsAlive else target.isLive
+                    if (matches) terminalIsAlive else target.isLive
                 } else {
                     false
                 }
-                live to "Stop Terminal…"
+                val isAdopted = if (target != null) {
+                    if (matches) (terminalAdopted || target.adopted) else target.adopted
+                } else {
+                    terminalAdopted
+                }
+                live to if (isAdopted) "Detach…" else "Stop Terminal…"
             }
 
             else -> false to "Stop Session…"

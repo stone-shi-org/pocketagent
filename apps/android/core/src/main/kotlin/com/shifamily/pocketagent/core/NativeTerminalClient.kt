@@ -73,6 +73,9 @@ sealed class NativeTerminalError(val userMessage: String) : IOException(userMess
         },
     )
 
+    data class MissingAdoptTarget(val detail: String = "") :
+        NativeTerminalError(detail.ifBlank { "That tmux session is no longer running on this host." })
+
     data class NotFound(val detail: String = "") :
         NativeTerminalError(detail.ifBlank { "This terminal session no longer exists." })
 
@@ -101,6 +104,7 @@ data class NativeTerminalSessionInfo(
     val epoch: String? = null,
     val adopted: Boolean = false,
     val adoptTargetId: String? = null,
+    val adoptSessionName: String? = null,
     val skipPermissions: Boolean = false,
 ) {
     val isTerminalStatus: Boolean
@@ -120,6 +124,7 @@ data class NativeTerminalSessionInfo(
                 epoch = obj.str("epoch"),
                 adopted = obj.bool("adopted") ?: false,
                 adoptTargetId = obj.str("adoptTargetId"),
+                adoptSessionName = obj.str("adoptSessionName"),
                 skipPermissions = obj.bool("skipPermissions") ?: false,
             )
         }
@@ -404,6 +409,23 @@ interface NativeTerminalService {
         hostId: String?,
         sessionId: String,
     )
+
+    suspend fun reattachAdoptedSession(
+        profile: ServerProfile,
+        hostId: String?,
+        agent: String = "shell",
+        cwd: String,
+        cols: Int = 80,
+        rows: Int = 24,
+        adoptTargetId: String,
+    ): NativeTerminalSessionInfo
+
+    suspend fun recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostId: String?,
+        sessionName: String,
+        cwd: String,
+    ): NativeTerminalSessionInfo
 }
 
 /**
@@ -515,6 +537,87 @@ class NativeTerminalClient(
             )
         }
     }
+
+    override suspend fun reattachAdoptedSession(
+        profile: ServerProfile,
+        hostId: String?,
+        agent: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        adoptTargetId: String,
+    ): NativeTerminalSessionInfo {
+        val fleetClient = NativeFleetClient(transport = transport, cookieHeaderProvider = cookieHeaderProvider)
+        val created = try {
+            fleetClient.reattachAdoptedSession(
+                profile = profile,
+                hostId = hostId,
+                agent = agent,
+                cwd = cwd,
+                cols = cols,
+                rows = rows,
+                adoptTargetId = adoptTargetId,
+            )
+        } catch (err: NativeFleetError) {
+            throw mapFleetError(err)
+        }
+        return NativeTerminalSessionInfo(
+            id = created.id,
+            title = created.title,
+            agent = created.agent,
+            cwd = created.cwd,
+            status = created.status,
+            cols = created.cols,
+            rows = created.rows,
+            adopted = created.adopted,
+            adoptTargetId = created.adoptTargetId,
+            adoptSessionName = created.adoptSessionName,
+            skipPermissions = created.skipPermissionsEnabled,
+        )
+    }
+
+    override suspend fun recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostId: String?,
+        sessionName: String,
+        cwd: String,
+    ): NativeTerminalSessionInfo {
+        val fleetClient = NativeFleetClient(transport = transport, cookieHeaderProvider = cookieHeaderProvider)
+        val created = try {
+            fleetClient.recreateAndAttachAdoptedSession(
+                profile = profile,
+                hostId = hostId,
+                sessionName = sessionName,
+                cwd = cwd,
+            )
+        } catch (err: NativeFleetError) {
+            throw mapFleetError(err)
+        }
+        return NativeTerminalSessionInfo(
+            id = created.id,
+            title = created.title,
+            agent = created.agent,
+            cwd = created.cwd,
+            status = created.status,
+            cols = created.cols,
+            rows = created.rows,
+            adopted = created.adopted,
+            adoptTargetId = created.adoptTargetId,
+            adoptSessionName = created.adoptSessionName,
+            skipPermissions = created.skipPermissionsEnabled,
+        )
+    }
+
+    private fun mapFleetError(err: NativeFleetError): NativeTerminalError = when (err) {
+        NativeFleetError.AppLocked -> NativeTerminalError.AppLocked
+        NativeFleetError.NotConfigured -> NativeTerminalError.NotConfigured
+        NativeFleetError.Unauthorized -> NativeTerminalError.Unauthorized
+        NativeFleetError.CrossOriginRedirectRefused -> NativeTerminalError.CrossOriginRedirectRefused
+        is NativeFleetError.MissingAdoptTarget -> NativeTerminalError.MissingAdoptTarget(err.detail)
+        is NativeFleetError.ServerError -> NativeTerminalError.ServerError("http_${err.statusCode}", err.detail)
+        is NativeFleetError.NetworkError -> NativeTerminalError.NetworkError(err.detail)
+        is NativeFleetError.DecodingError -> NativeTerminalError.NetworkError(err.detail)
+    }
 }
 
 // ---- Frozen Selection Snapshot & Font Preference Constants ----
@@ -560,6 +663,8 @@ data class NativeTerminalUiState(
     val exitCode: Int? = null,
     val exitSignal: Int? = null,
     val adopted: Boolean = false,
+    val adoptTargetId: String? = null,
+    val adoptSessionName: String? = null,
     val takeOverAdoptedSize: Boolean = false,
     val skipPermissionsEnabled: Boolean = false,
     val cols: Int = TerminalBufferEngine.DEFAULT_COLS,
@@ -570,6 +675,8 @@ data class NativeTerminalUiState(
     val errorMessage: String? = null,
     val fatalMessage: String? = null,
     val isStopping: Boolean = false,
+    val isReattaching: Boolean = false,
+    val recreatePrompt: AdoptedTmuxRecreatePrompt? = null,
     val isLocked: Boolean = false,
     val bufferRevision: Long = 0L,
     val totalLineCount: Int = TerminalBufferEngine.DEFAULT_ROWS,
@@ -735,6 +842,8 @@ class NativeTerminalStore(
         cwd: String? = null,
         isLive: Boolean = true,
         adopted: Boolean = false,
+        adoptTargetId: String? = null,
+        adoptSessionName: String? = null,
         skipPermissionsEnabled: Boolean = false,
     ) {
         val oldSocketToClose: NativeTerminalSocket?
@@ -775,10 +884,15 @@ class NativeTerminalStore(
                         cwd = cwd.orEmpty(),
                         sessionStatus = if (isLive) "running" else "exited",
                         adopted = adopted,
+                        adoptTargetId = adoptTargetId?.takeIf { it.isNotEmpty() }
+                            ?: if (isSameSession) _state.value.adoptTargetId else null,
+                        adoptSessionName = adoptSessionName?.takeIf { it.isNotEmpty() }
+                            ?: if (isSameSession) _state.value.adoptSessionName else null,
                         takeOverAdoptedSize = false,
                         skipPermissionsEnabled = skipPermissionsEnabled,
                         errorMessage = null,
                         fatalMessage = null,
+                        recreatePrompt = null,
                         exitCode = null,
                         exitSignal = null,
                     )
@@ -1054,6 +1168,228 @@ class NativeTerminalStore(
                 }
             }
             false
+        }
+    }
+
+    fun dismissRecreatePrompt() {
+        synchronized(stateLock) {
+            _state.value = _state.value.copy(recreatePrompt = null)
+        }
+    }
+
+    /**
+     * Re-attaches to the adopted tmux pane behind the current detached/killed session,
+     * switching this store seamlessly to the returned session ID on success.
+     */
+    suspend fun reattachAdoptedSession(): NativeTerminalSessionInfo? {
+        data class ReattachArgs(
+            val profile: ServerProfile,
+            val hostId: String?,
+            val cwd: String,
+            val title: String,
+            val agentDisplayName: String,
+            val adoptTargetId: String,
+            val adoptSessionName: String?,
+            val cols: Int,
+            val rows: Int,
+            val gen: Long,
+        )
+        val args = synchronized(stateLock) {
+            val cur = _state.value
+            val prof = activeProfile
+            val targetId = cur.adoptTargetId
+            if (isLockedInternal ||
+                !AppLockPolicy.allowsNativeTerminalNetworkActivity(isLocked = isLockedInternal) ||
+                prof == null ||
+                targetId.isNullOrBlank() ||
+                cur.isReattaching
+            ) {
+                return null
+            }
+            _state.value = cur.copy(isReattaching = true, errorMessage = null)
+            ReattachArgs(
+                profile = prof,
+                hostId = cur.activeHostId,
+                cwd = cur.cwd,
+                title = cur.title,
+                agentDisplayName = cur.agentDisplayName,
+                adoptTargetId = targetId,
+                adoptSessionName = cur.adoptSessionName,
+                cols = cur.cols,
+                rows = cur.rows,
+                gen = stateGeneration,
+            )
+        }
+
+        return try {
+            val created = service.reattachAdoptedSession(
+                profile = args.profile,
+                hostId = args.hostId,
+                agent = "shell",
+                cwd = args.cwd,
+                cols = args.cols,
+                rows = args.rows,
+                adoptTargetId = args.adoptTargetId,
+            )
+            synchronized(stateLock) {
+                if (isLockedInternal || stateGeneration != args.gen) return null
+                _state.value = _state.value.copy(isReattaching = false, recreatePrompt = null)
+            }
+            attach(
+                profile = args.profile,
+                sessionId = created.id,
+                hostId = args.hostId,
+                title = created.title.ifBlank { args.title },
+                agentDisplayName = args.agentDisplayName,
+                cwd = created.cwd.ifBlank { args.cwd },
+                isLive = !created.isTerminalStatus,
+                adopted = created.adopted,
+                adoptTargetId = created.adoptTargetId ?: args.adoptTargetId,
+                adoptSessionName = created.adoptSessionName ?: args.adoptSessionName,
+                skipPermissionsEnabled = created.skipPermissions,
+            )
+            created
+        } catch (ce: CancellationException) {
+            synchronized(stateLock) {
+                if (stateGeneration == args.gen) {
+                    _state.value = _state.value.copy(isReattaching = false)
+                }
+            }
+            throw ce
+        } catch (err: NativeTerminalError.MissingAdoptTarget) {
+            synchronized(stateLock) {
+                if (stateGeneration == args.gen && !isLockedInternal) {
+                    val name = AdoptedTmuxSessionHelper.extractSessionName(
+                        adoptSessionName = args.adoptSessionName,
+                        title = args.title,
+                    )
+                    _state.value = _state.value.copy(
+                        isReattaching = false,
+                        recreatePrompt = AdoptedTmuxRecreatePrompt(sessionName = name, cwd = args.cwd),
+                    )
+                }
+            }
+            null
+        } catch (err: NativeTerminalError) {
+            if (err == NativeTerminalError.Unauthorized) {
+                val oldSocket = synchronized(stateLock) {
+                    if (stateGeneration == args.gen) wipeLockedInternal() else null
+                }
+                oldSocket?.detachAndClose()
+                onUnauthorized?.invoke()
+            } else {
+                synchronized(stateLock) {
+                    if (stateGeneration == args.gen) {
+                        _state.value = _state.value.copy(isReattaching = false, errorMessage = err.userMessage)
+                    }
+                }
+            }
+            null
+        } catch (err: Exception) {
+            synchronized(stateLock) {
+                if (stateGeneration == args.gen) {
+                    _state.value = _state.value.copy(
+                        isReattaching = false,
+                        errorMessage = err.message.orEmpty().ifBlank { "Could not re-attach tmux session." },
+                    )
+                }
+            }
+            null
+        }
+    }
+
+    /** Recreates a vanished adopted tmux session and attaches to it immediately. */
+    suspend fun recreateAndAttachAdoptedSession(): NativeTerminalSessionInfo? {
+        data class RecreateArgs(
+            val profile: ServerProfile,
+            val hostId: String?,
+            val prompt: AdoptedTmuxRecreatePrompt,
+            val title: String,
+            val agentDisplayName: String,
+            val adoptTargetId: String?,
+            val gen: Long,
+        )
+        val args = synchronized(stateLock) {
+            val cur = _state.value
+            val prof = activeProfile
+            val prompt = cur.recreatePrompt
+            if (isLockedInternal ||
+                !AppLockPolicy.allowsNativeTerminalNetworkActivity(isLocked = isLockedInternal) ||
+                prof == null ||
+                prompt == null ||
+                cur.isReattaching
+            ) {
+                return null
+            }
+            _state.value = cur.copy(isReattaching = true, errorMessage = null)
+            RecreateArgs(
+                profile = prof,
+                hostId = cur.activeHostId,
+                prompt = prompt,
+                title = cur.title,
+                agentDisplayName = cur.agentDisplayName,
+                adoptTargetId = cur.adoptTargetId,
+                gen = stateGeneration,
+            )
+        }
+
+        return try {
+            val created = service.recreateAndAttachAdoptedSession(
+                profile = args.profile,
+                hostId = args.hostId,
+                sessionName = args.prompt.sessionName,
+                cwd = args.prompt.cwd,
+            )
+            synchronized(stateLock) {
+                if (isLockedInternal || stateGeneration != args.gen) return null
+                _state.value = _state.value.copy(isReattaching = false, recreatePrompt = null)
+            }
+            attach(
+                profile = args.profile,
+                sessionId = created.id,
+                hostId = args.hostId,
+                title = created.title.ifBlank { args.title },
+                agentDisplayName = args.agentDisplayName,
+                cwd = created.cwd.ifBlank { args.prompt.cwd },
+                isLive = !created.isTerminalStatus,
+                adopted = created.adopted,
+                adoptTargetId = created.adoptTargetId ?: args.adoptTargetId,
+                adoptSessionName = created.adoptSessionName ?: args.prompt.sessionName,
+                skipPermissionsEnabled = created.skipPermissions,
+            )
+            created
+        } catch (ce: CancellationException) {
+            synchronized(stateLock) {
+                if (stateGeneration == args.gen) {
+                    _state.value = _state.value.copy(isReattaching = false)
+                }
+            }
+            throw ce
+        } catch (err: NativeTerminalError) {
+            if (err == NativeTerminalError.Unauthorized) {
+                val oldSocket = synchronized(stateLock) {
+                    if (stateGeneration == args.gen) wipeLockedInternal() else null
+                }
+                oldSocket?.detachAndClose()
+                onUnauthorized?.invoke()
+            } else {
+                synchronized(stateLock) {
+                    if (stateGeneration == args.gen) {
+                        _state.value = _state.value.copy(isReattaching = false, errorMessage = err.userMessage)
+                    }
+                }
+            }
+            null
+        } catch (err: Exception) {
+            synchronized(stateLock) {
+                if (stateGeneration == args.gen) {
+                    _state.value = _state.value.copy(
+                        isReattaching = false,
+                        errorMessage = err.message.orEmpty().ifBlank { "Could not recreate tmux session." },
+                    )
+                }
+            }
+            null
         }
     }
 
@@ -1444,6 +1780,8 @@ class NativeTerminalStore(
                         cwd = session.cwd.takeIf { it.isNotEmpty() } ?: cur.cwd,
                         sessionStatus = session.status,
                         adopted = session.adopted,
+                        adoptTargetId = session.adoptTargetId?.takeIf { it.isNotEmpty() } ?: cur.adoptTargetId,
+                        adoptSessionName = session.adoptSessionName?.takeIf { it.isNotEmpty() } ?: cur.adoptSessionName,
                         skipPermissionsEnabled = session.skipPermissions,
                         epoch = nextEpoch,
                         lastSeq = nextLastSeq,
@@ -1481,6 +1819,8 @@ class NativeTerminalStore(
                         title = s?.title?.takeIf { it.isNotEmpty() } ?: cur.title,
                         cwd = s?.cwd?.takeIf { it.isNotEmpty() } ?: cur.cwd,
                         adopted = s?.adopted ?: cur.adopted,
+                        adoptTargetId = s?.adoptTargetId?.takeIf { it.isNotEmpty() } ?: cur.adoptTargetId,
+                        adoptSessionName = s?.adoptSessionName?.takeIf { it.isNotEmpty() } ?: cur.adoptSessionName,
                         skipPermissionsEnabled = s?.skipPermissions ?: cur.skipPermissionsEnabled,
                     )
                 }
@@ -1621,6 +1961,7 @@ class NativeTerminalStore(
 
                 is NativeTerminalError.ProtocolMismatch,
                 NativeTerminalError.CrossOriginRedirectRefused,
+                is NativeTerminalError.MissingAdoptTarget,
                 is NativeTerminalError.NotFound,
                 is NativeTerminalError.SessionEnded,
                 is NativeTerminalError.Terminated,

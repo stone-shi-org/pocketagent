@@ -7,6 +7,7 @@ public enum NativeFleetError: Error, Equatable, LocalizedError, Sendable {
     case notConfigured
     case unauthorized
     case crossOriginRedirectRefused
+    case missingAdoptTarget(String)
     case serverError(statusCode: Int, message: String)
     case networkError(String)
     case decodingError(String)
@@ -21,6 +22,8 @@ public enum NativeFleetError: Error, Equatable, LocalizedError, Sendable {
             return "Sign in required to load hosts and sessions."
         case .crossOriginRedirectRefused:
             return "Refused an unexpected cross-origin redirect from the server."
+        case .missingAdoptTarget(let message):
+            return message.isEmpty ? "That tmux session is no longer running on this host." : message
         case .serverError(let statusCode, let message):
             return message.isEmpty ? "Server returned HTTP \(statusCode)." : message
         case .networkError(let message):
@@ -28,6 +31,126 @@ public enum NativeFleetError: Error, Equatable, LocalizedError, Sendable {
         case .decodingError(let message):
             return message.isEmpty ? "Unexpected server response format." : message
         }
+    }
+}
+
+/// Adoptable tmux target returned by `GET /api/adoptable` and `POST /api/adoptable`.
+public struct AdoptedTmuxTargetInfo: Codable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let sessionName: String
+    public let cwd: String
+    public let cols: Int
+    public let rows: Int
+    public let command: String?
+
+    public init(
+        id: String,
+        sessionName: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        command: String? = nil
+    ) {
+        self.id = id
+        self.sessionName = sessionName
+        self.cwd = cwd
+        self.cols = cols
+        self.rows = rows
+        self.command = command
+    }
+}
+
+/// Prompt state when re-attaching an adopted tmux session whose underlying pane vanished.
+public struct AdoptedTmuxRecreatePrompt: Equatable, Hashable, Sendable {
+    public let sessionName: String
+    public let cwd: String
+    public let cwdLabel: String?
+
+    public init(sessionName: String, cwd: String, cwdLabel: String? = nil) {
+        self.sessionName = sessionName
+        self.cwd = cwd
+        self.cwdLabel = cwdLabel
+    }
+
+    public var displayLocation: String {
+        let label = cwdLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return label.isEmpty ? cwd : label
+    }
+}
+
+/// Result of `POST /api/sessions` with `adoptTargetId`.
+public struct FleetReattachSessionResult: Equatable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let agent: String
+    public let cwd: String
+    public let status: String
+    public let cols: Int
+    public let rows: Int
+    public let adopted: Bool
+    public let adoptTargetID: String?
+    public let adoptSessionName: String?
+    public let skipPermissionsEnabled: Bool
+
+    public init(
+        id: String,
+        title: String,
+        agent: String = "shell",
+        cwd: String = "",
+        status: String = "running",
+        cols: Int = 80,
+        rows: Int = 24,
+        adopted: Bool = true,
+        adoptTargetID: String? = nil,
+        adoptSessionName: String? = nil,
+        skipPermissionsEnabled: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.agent = agent
+        self.cwd = cwd
+        self.status = status
+        self.cols = cols
+        self.rows = rows
+        self.adopted = adopted
+        self.adoptTargetID = adoptTargetID
+        self.adoptSessionName = adoptSessionName
+        self.skipPermissionsEnabled = skipPermissionsEnabled
+    }
+}
+
+/// Shared helpers mirroring `apps/web/src/components/RecreateShellDialog.tsx`.
+public enum AdoptedTmuxSessionHelper {
+    /// Derives the tmux session name behind an adopted shell session.
+    /// Prefers explicit `adoptSessionName`, then parses `"<cmd> · <name>"` titles.
+    public static func extractSessionName(adoptSessionName: String?, title: String) -> String {
+        if let explicit = adoptSessionName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        let parts = title.components(separatedBy: " · ")
+        if parts.count > 1 {
+            let name = parts.dropFirst().joined(separator: " · ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty {
+                return name
+            }
+        }
+        return title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// True when `POST /api/sessions` with `adoptTargetId` failed because the pane vanished.
+    public static func isMissingAdoptTargetError(statusCode: Int, code: String?) -> Bool {
+        statusCode == 404 || code == "not_found" || code == "adoption_disabled"
+    }
+
+    /// Parses standard `{ "error": { "code": "...", "message": "..." } }` error JSON.
+    public static func parseAPIError(data: Data) -> (code: String?, message: String?) {
+        guard !data.isEmpty,
+              let envelope = try? JSONDecoder().decode(FleetErrorEnvelopeDTO.self, from: data),
+              let err = envelope.error else {
+            return (nil, nil)
+        }
+        return (err.code, err.message)
     }
 }
 
@@ -237,6 +360,7 @@ public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
     public let adopted: Bool
     public let updatedAtMs: Int64
     public let adoptTargetID: String?
+    public let adoptSessionName: String?
     public let isResuming: Bool
 
     public init(
@@ -263,6 +387,7 @@ public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
         adopted: Bool = false,
         updatedAtMs: Int64 = 0,
         adoptTargetID: String? = nil,
+        adoptSessionName: String? = nil,
         isResuming: Bool = false
     ) {
         self.id = "\(hostID ?? "local"):session:\(sessionID)"
@@ -289,6 +414,7 @@ public struct FleetSessionItem: Identifiable, Equatable, Hashable, Sendable {
         self.adopted = adopted
         self.updatedAtMs = updatedAtMs
         self.adoptTargetID = adoptTargetID
+        self.adoptSessionName = adoptSessionName
         self.isResuming = isResuming
     }
 
@@ -792,6 +918,81 @@ public enum NativeFleetRequestBuilder {
         return req
     }
 
+    public static func reattachSessionRequest(
+        baseURLString: String,
+        hostID: String?,
+        agent: String = "shell",
+        cwd: String,
+        cols: Int = 80,
+        rows: Int = 24,
+        adoptTargetID: String,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let trimmedTarget = adoptTargetID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTarget.isEmpty else { return nil }
+        struct Body: Encodable {
+            let agent: String
+            let cwd: String
+            let cols: Int
+            let rows: Int
+            let transport: String
+            let adoptTargetId: String
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let resolvedAgent = agent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "shell" : agent
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/sessions",
+            body: Body(
+                agent: resolvedAgent,
+                cwd: cwd,
+                cols: max(2, cols),
+                rows: max(2, rows),
+                transport: "terminal",
+                adoptTargetId: trimmedTarget
+            ),
+            cookieHeader: cookieHeader
+        )
+    }
+
+    public static func listAdoptableRequest(
+        baseURLString: String,
+        hostID: String?,
+        all: Bool = true,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let query = all ? "?all=1" : ""
+        return makeGet(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/adoptable\(query)",
+            cookieHeader: cookieHeader
+        )
+    }
+
+    public static func createAdoptableSessionRequest(
+        baseURLString: String,
+        hostID: String?,
+        name: String,
+        cwd: String?,
+        cookieHeader: String
+    ) -> URLRequest? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return nil }
+        struct Body: Encodable {
+            let name: String
+            let cwd: String?
+        }
+        let prefix = CaptureRequestBuilder.hostPrefix(for: hostID)
+        let trimmedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return makeJSONPost(
+            baseURLString: baseURLString,
+            path: "\(prefix)/api/adoptable",
+            body: Body(name: trimmedName, cwd: (trimmedCwd?.isEmpty == false) ? trimmedCwd : nil),
+            cookieHeader: cookieHeader
+        )
+    }
+
     public static func interruptPlannerChatRequest(
         baseURLString: String,
         hostID: String?,
@@ -894,6 +1095,23 @@ public protocol NativeFleetService: Sendable {
         sessionID: String
     ) async throws
 
+    func reattachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        agent: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        adoptTargetID: String
+    ) async throws -> FleetReattachSessionResult
+
+    func recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionName: String,
+        cwd: String
+    ) async throws -> FleetReattachSessionResult
+
     func resolvePendingApproval(
         profile: ServerProfile,
         item: FleetPendingApprovalItem,
@@ -974,6 +1192,7 @@ private struct FleetProjectsResponseDTO: Decodable {
         let cwdLabel: String?
         let adopted: Bool?
         let adoptTargetId: String?
+        let adoptSessionName: String?
         let resuming: Bool?
     }
 
@@ -1254,6 +1473,7 @@ private struct FleetSessionsResponseDTO: Decodable {
         let model: String?
         let adopted: Bool?
         let adoptTargetId: String?
+        let adoptSessionName: String?
         let resuming: Bool?
     }
     let sessions: [SessionDTO]
@@ -1556,6 +1776,7 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                     adopted: row.adopted ?? false,
                     updatedAtMs: updatedAt,
                     adoptTargetID: row.adoptTargetId,
+                    adoptSessionName: row.adoptSessionName,
                     isResuming: row.resuming ?? false
                 )
                 if item.isTerminal {
@@ -1593,6 +1814,7 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
                     adopted: row.adopted ?? false,
                     updatedAtMs: row.updatedAt ?? 0,
                     adoptTargetID: row.adoptTargetId,
+                    adoptSessionName: row.adoptSessionName,
                     isResuming: row.resuming ?? false
                 ))
             }
@@ -1772,6 +1994,165 @@ public final class NativeFleetClient: NativeFleetService, @unchecked Sendable {
             throw NativeFleetError.notConfigured
         }
         _ = try await perform(req, originGuard: originGuard)
+    }
+
+    public func reattachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        agent: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        adoptTargetID: String
+    ) async throws -> FleetReattachSessionResult {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        guard let req = NativeFleetRequestBuilder.reattachSessionRequest(
+            baseURLString: normalized,
+            hostID: hostID,
+            agent: agent,
+            cwd: cwd,
+            cols: cols,
+            rows: rows,
+            adoptTargetID: adoptTargetID,
+            cookieHeader: cookieHeader
+        ) else {
+            throw NativeFleetError.notConfigured
+        }
+        let (data, http): (Data, HTTPURLResponse)
+        do {
+            (data, http) = try await transport.data(for: req, originGuard: originGuard)
+        } catch let err as HeadlessClientError {
+            switch err {
+            case .appLocked: throw NativeFleetError.appLocked
+            case .signedOut: throw NativeFleetError.unauthorized
+            case .crossOriginRedirectRefused: throw NativeFleetError.crossOriginRedirectRefused
+            case .notConfigured, .invalidServerURL: throw NativeFleetError.notConfigured
+            default: throw NativeFleetError.networkError(err.localizedDescription)
+            }
+        } catch {
+            throw NativeFleetError.networkError(error.localizedDescription)
+        }
+        if http.statusCode == 401 { throw NativeFleetError.unauthorized }
+        if !(200...299).contains(http.statusCode) {
+            let parsed = AdoptedTmuxSessionHelper.parseAPIError(data: data)
+            let msg = parsed.message ?? "HTTP \(http.statusCode)"
+            if AdoptedTmuxSessionHelper.isMissingAdoptTargetError(statusCode: http.statusCode, code: parsed.code) {
+                throw NativeFleetError.missingAdoptTarget(msg)
+            }
+            throw NativeFleetError.serverError(statusCode: http.statusCode, message: msg)
+        }
+        return try Self.decodeReattachResult(from: data)
+    }
+
+    public func recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionName: String,
+        cwd: String
+    ) async throws -> FleetReattachSessionResult {
+        let (normalized, originGuard, cookieHeader) = try await authenticatedContext(for: profile)
+        let trimmedName = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            throw NativeFleetError.serverError(statusCode: 400, message: "Missing tmux session name.")
+        }
+
+        func findTarget() async throws -> AdoptedTmuxTargetInfo? {
+            guard let listReq = NativeFleetRequestBuilder.listAdoptableRequest(
+                baseURLString: normalized,
+                hostID: hostID,
+                all: true,
+                cookieHeader: cookieHeader
+            ) else {
+                throw NativeFleetError.notConfigured
+            }
+            let (data, _) = try await perform(listReq, originGuard: originGuard)
+            struct ListDTO: Decodable { let targets: [AdoptedTmuxTargetInfo] }
+            let list = try JSONDecoder().decode(ListDTO.self, from: data)
+            return list.targets.first(where: { $0.sessionName == trimmedName })
+        }
+
+        var target = try await findTarget()
+        if target == nil {
+            guard let createReq = NativeFleetRequestBuilder.createAdoptableSessionRequest(
+                baseURLString: normalized,
+                hostID: hostID,
+                name: trimmedName,
+                cwd: cwd,
+                cookieHeader: cookieHeader
+            ) else {
+                throw NativeFleetError.notConfigured
+            }
+            let (data, http): (Data, HTTPURLResponse)
+            do {
+                (data, http) = try await transport.data(for: createReq, originGuard: originGuard)
+            } catch let err as HeadlessClientError {
+                switch err {
+                case .appLocked: throw NativeFleetError.appLocked
+                case .signedOut: throw NativeFleetError.unauthorized
+                case .crossOriginRedirectRefused: throw NativeFleetError.crossOriginRedirectRefused
+                case .notConfigured, .invalidServerURL: throw NativeFleetError.notConfigured
+                default: throw NativeFleetError.networkError(err.localizedDescription)
+                }
+            } catch {
+                throw NativeFleetError.networkError(error.localizedDescription)
+            }
+            if http.statusCode == 401 { throw NativeFleetError.unauthorized }
+            if http.statusCode == 409 {
+                target = try await findTarget()
+            } else if !(200...299).contains(http.statusCode) {
+                let parsed = AdoptedTmuxSessionHelper.parseAPIError(data: data)
+                throw NativeFleetError.serverError(statusCode: http.statusCode, message: parsed.message ?? "Could not recreate tmux session.")
+            } else {
+                target = try JSONDecoder().decode(AdoptedTmuxTargetInfo.self, from: data)
+            }
+        }
+        guard let resolved = target else {
+            throw NativeFleetError.missingAdoptTarget("Could not recreate tmux session \"\(trimmedName)\".")
+        }
+        return try await reattachAdoptedSession(
+            profile: profile,
+            hostID: hostID,
+            agent: "shell",
+            cwd: resolved.cwd,
+            cols: resolved.cols,
+            rows: resolved.rows,
+            adoptTargetID: resolved.id
+        )
+    }
+
+    private static func decodeReattachResult(from data: Data) throws -> FleetReattachSessionResult {
+        struct CreatedDTO: Decodable {
+            let id: String
+            let title: String?
+            let agent: String?
+            let cwd: String?
+            let status: String?
+            let cols: Int?
+            let rows: Int?
+            let adopted: Bool?
+            let adoptTargetId: String?
+            let adoptSessionName: String?
+            let skipPermissions: Bool?
+            let skipPermissionsEnabled: Bool?
+        }
+        do {
+            let dto = try JSONDecoder().decode(CreatedDTO.self, from: data)
+            return FleetReattachSessionResult(
+                id: dto.id,
+                title: dto.title ?? "Shell",
+                agent: dto.agent ?? "shell",
+                cwd: dto.cwd ?? "",
+                status: dto.status ?? "running",
+                cols: dto.cols ?? 80,
+                rows: dto.rows ?? 24,
+                adopted: dto.adopted ?? true,
+                adoptTargetID: dto.adoptTargetId,
+                adoptSessionName: dto.adoptSessionName,
+                skipPermissionsEnabled: dto.skipPermissionsEnabled ?? dto.skipPermissions ?? false
+            )
+        } catch {
+            throw NativeFleetError.decodingError("Could not parse re-attached session response.")
+        }
     }
 
     public func resolvePendingApproval(

@@ -110,6 +110,8 @@ public struct NativeTerminalView: View {
     public let cwd: String?
     public let isLive: Bool
     public let adopted: Bool
+    public let adoptTargetID: String?
+    public let adoptSessionName: String?
     public let skipPermissionsEnabled: Bool
     public let onBack: (() -> Void)?
     public let onOpenWebFallback: (String) -> Void
@@ -119,6 +121,7 @@ public struct NativeTerminalView: View {
     public let onSummarizeTerminalLog: ((String) -> Void)?
     public let onShowToast: (NativeToastPayload) -> Void
     public let onSessionStopped: () -> Void
+    public let onSessionReattached: ((NativeTerminalSessionInfo) -> Void)?
     public let onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)?
     public let isInspectorOpen: Bool
     public let onToggleInspector: (() -> Void)?
@@ -161,6 +164,8 @@ public struct NativeTerminalView: View {
         cwd: String? = nil,
         isLive: Bool = true,
         adopted: Bool = false,
+        adoptTargetID: String? = nil,
+        adoptSessionName: String? = nil,
         skipPermissionsEnabled: Bool = false,
         onBack: (() -> Void)? = nil,
         onOpenWebFallback: @escaping (String) -> Void,
@@ -170,6 +175,7 @@ public struct NativeTerminalView: View {
         onSummarizeTerminalLog: ((String) -> Void)? = nil,
         onShowToast: @escaping (NativeToastPayload) -> Void,
         onSessionStopped: @escaping () -> Void = {},
+        onSessionReattached: ((NativeTerminalSessionInfo) -> Void)? = nil,
         onShareRouteQR: ((RouteHandoffQRPayload, String, HostColorBadgeInfo?) -> Void)? = nil,
         isInspectorOpen: Bool = false,
         onToggleInspector: (() -> Void)? = nil,
@@ -192,6 +198,8 @@ public struct NativeTerminalView: View {
         self.cwd = cwd
         self.isLive = isLive
         self.adopted = adopted
+        self.adoptTargetID = adoptTargetID
+        self.adoptSessionName = adoptSessionName
         self.skipPermissionsEnabled = skipPermissionsEnabled
         self.onBack = onBack
         self.onOpenWebFallback = onOpenWebFallback
@@ -201,6 +209,7 @@ public struct NativeTerminalView: View {
         self.onSummarizeTerminalLog = onSummarizeTerminalLog
         self.onShowToast = onShowToast
         self.onSessionStopped = onSessionStopped
+        self.onSessionReattached = onSessionReattached
         self.onShareRouteQR = onShareRouteQR
         self.isInspectorOpen = isInspectorOpen
         self.onToggleInspector = onToggleInspector
@@ -537,11 +546,13 @@ public struct NativeTerminalView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nativeTerminal.root")
         .confirmationDialog(
-            "Stop terminal \"\(terminalStore.title)\"?",
+            terminalStore.adopted
+                ? "Detach from tmux session \"\(terminalStore.title)\"?"
+                : "Stop terminal \"\(terminalStore.title)\"?",
             isPresented: $confirmingStop,
             titleVisibility: .visible
         ) {
-            Button("Stop Session", role: .destructive) {
+            Button(terminalStore.adopted ? "Detach" : "Stop Session", role: .destructive) {
                 HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
                 Task {
                     let stopped = await terminalStore.stopActiveSession()
@@ -553,7 +564,35 @@ public struct NativeTerminalView: View {
             .accessibilityIdentifier("nativeTerminal.confirmStopButton")
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The running shell process will be terminated. Conversation history stays saved.")
+            Text(
+                terminalStore.adopted
+                    ? "The underlying tmux pane will stay alive on the host so you can re-attach later."
+                    : "The running shell process will be terminated. Conversation history stays saved."
+            )
+        }
+        .alert(
+            "Recreate tmux session",
+            isPresented: Binding(
+                get: { terminalStore.recreatePrompt != nil && !appLock.isLocked },
+                set: { if !$0 { terminalStore.dismissRecreatePrompt() } }
+            )
+        ) {
+            Button("Recreate & Attach") {
+                HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                Task {
+                    if let created = await terminalStore.recreateAndAttachAdoptedSession() {
+                        onSessionReattached?(created)
+                    }
+                }
+            }
+            .accessibilityIdentifier("nativeTerminal.confirmRecreateButton")
+            Button("Cancel", role: .cancel) {
+                terminalStore.dismissRecreatePrompt()
+            }
+        } message: {
+            if let prompt = terminalStore.recreatePrompt {
+                Text("The tmux session \"\(prompt.sessionName)\" is no longer running on this host. Recreate it in \(prompt.displayLocation) and attach?")
+            }
         }
         .onAppear {
             attachIfUnlocked()
@@ -659,12 +698,12 @@ public struct NativeTerminalView: View {
                 .padding(.horizontal, 10)
                 .frame(height: 36)
 
-                // Row 2: All 6 primary action pills fit cleanly on 402pt iPhone & 500pt iPad Portrait
+                // Row 2: All primary action pills fit cleanly on 390–402pt iPhone & 500pt iPad Portrait
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: isTightPhone ? 5 : 6) {
+                    HStack(spacing: isTightPhone ? 4 : 6) {
                         primaryToolbarActionButtons(compactPadding: isTightPhone)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, isTightPhone ? 8 : 10)
                 }
                 .frame(height: 36)
             } else {
@@ -850,22 +889,22 @@ public struct NativeTerminalView: View {
             onOpenWebFallback(sessionHashRoute)
         }
 
-        // Stop (explicit confirm dialog)
+        // Detach (adopted tmux) / Stop (explicit confirm dialog) or Re-attach (dead adopted tmux)
         if terminalStore.isSessionAlive {
             Button {
                 guard !appLock.isLocked else { return }
                 HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
                 confirmingStop = true
             } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("Stop")
-                        .font(.system(size: 11, weight: .semibold))
+                HStack(spacing: compactPadding ? 2.5 : 3) {
+                    Image(systemName: terminalStore.adopted ? "rectangle.portrait.and.arrow.right" : "stop.circle.fill")
+                        .font(.system(size: compactPadding ? 10 : 11, weight: .semibold))
+                    Text(terminalStore.adopted ? "Detach" : "Stop")
+                        .font(.system(size: compactPadding ? 10.5 : 11, weight: .semibold))
                         .lineLimit(1)
                 }
                 .foregroundStyle(Color(red: 0xFF / 255.0, green: 0x7B / 255.0, blue: 0x72 / 255.0))
-                .padding(.horizontal, compactPadding ? 7 : 9)
+                .padding(.horizontal, compactPadding ? 6 : 9)
                 .padding(.vertical, 5)
                 .background(Color(red: 0xFF / 255.0, green: 0x7B / 255.0, blue: 0x72 / 255.0).opacity(0.16), in: Capsule())
                 .overlay(
@@ -876,8 +915,33 @@ public struct NativeTerminalView: View {
             .buttonStyle(.plain)
             .disabled(appLock.isLocked || terminalStore.isStopping)
             .pocketPointerEffect(.highlight, in: Capsule())
-            .accessibilityLabel("Stop terminal session")
+            .accessibilityLabel(terminalStore.adopted ? "Detach from tmux session" : "Stop terminal session")
             .accessibilityIdentifier("nativeTerminal.stopButton")
+        } else if let targetID = terminalStore.adoptTargetID, !targetID.isEmpty {
+            Button {
+                triggerReattach()
+            } label: {
+                HStack(spacing: compactPadding ? 2.5 : 3) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: compactPadding ? 10 : 11, weight: .semibold))
+                    Text(terminalStore.isReattaching ? "Re-attaching…" : "Re-attach")
+                        .font(.system(size: compactPadding ? 10.5 : 11, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Color(red: 0x79 / 255.0, green: 0xC0 / 255.0, blue: 0xFF / 255.0))
+                .padding(.horizontal, compactPadding ? 6 : 9)
+                .padding(.vertical, 5)
+                .background(Color(red: 0x58 / 255.0, green: 0xA6 / 255.0, blue: 0xFF / 255.0).opacity(0.18), in: Capsule())
+                .overlay(
+                    Capsule().stroke(Color(red: 0x58 / 255.0, green: 0xA6 / 255.0, blue: 0xFF / 255.0).opacity(0.45), lineWidth: 0.5)
+                )
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .buttonStyle(.plain)
+            .disabled(appLock.isLocked || terminalStore.isReattaching)
+            .pocketPointerEffect(.highlight, in: Capsule())
+            .accessibilityLabel("Re-attach to tmux session")
+            .accessibilityIdentifier("nativeTerminal.reattachButton")
         }
     }
 
@@ -891,15 +955,15 @@ public struct NativeTerminalView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 3) {
+            HStack(spacing: compactPadding ? 2.5 : 3) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: compactPadding ? 10 : 11, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: compactPadding ? 10.5 : 11, weight: .semibold))
                     .lineLimit(1)
             }
             .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.88))
-            .padding(.horizontal, compactPadding ? 7 : 9)
+            .padding(.horizontal, compactPadding ? 6 : 9)
             .padding(.vertical, 5)
             .background(
                 isActive ? tint.opacity(0.85) : Color.white.opacity(0.10),
@@ -1000,6 +1064,20 @@ public struct NativeTerminalView: View {
                 .contentShape(Rectangle())
                 .accessibilityIdentifier("nativeTerminal.reconnectButton")
             }
+            if !terminalStore.isSessionAlive,
+               let targetID = terminalStore.adoptTargetID,
+               !targetID.isEmpty {
+                Button(terminalStore.isReattaching ? "Re-attaching…" : "Re-attach") {
+                    triggerReattach()
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Color(red: 0x58 / 255.0, green: 0xA6 / 255.0, blue: 0xFF / 255.0))
+                .disabled(appLock.isLocked || terminalStore.isReattaching)
+                .padding(.horizontal, 6)
+                .frame(minHeight: isEmbeddedInWideFrame ? 32 : 20)
+                .contentShape(Rectangle())
+                .accessibilityIdentifier("nativeTerminal.noticeReattachButton")
+            }
             if terminalStore.fatalMessage != nil {
                 Button("Web Terminal") {
                     onOpenWebFallback(sessionHashRoute)
@@ -1044,8 +1122,23 @@ public struct NativeTerminalView: View {
             cwd: cwd,
             isLive: isLive,
             adopted: adopted,
+            adoptTargetID: adoptTargetID,
+            adoptSessionName: adoptSessionName,
             skipPermissionsEnabled: skipPermissionsEnabled
         )
+    }
+
+    private func triggerReattach() {
+        guard !appLock.isLocked,
+              AppLockPolicy.allowsNativeTerminalNetworkActivity(isLocked: appLock.isLocked) else {
+            return
+        }
+        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+        Task {
+            if let created = await terminalStore.reattachAdoptedSession() {
+                onSessionReattached?(created)
+            }
+        }
     }
 
     private func releaseWakeLease() {
@@ -1768,6 +1861,8 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
     private var cursorBlinkOn: Bool = true
     private var lastCursorBlinkTimestamp: CFTimeInterval = 0
     private var needsRedraw: Bool = true
+    private var keyboardOverlapBottom: CGFloat = 0
+    private var lastReportedKeyboardScreenFrame: CGRect = .null
 
     private var pinchQuantizer = TerminalPinchQuantizer()
     private var trackpadQuantizer = TerminalTrackpadQuantizer()
@@ -1874,6 +1969,23 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
         addGestureRecognizer(longPressGesture)
 
         rebuildFontMetrics()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardFrameChange(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleKeyboardWillHide(_:)),
+            name: UIResponder.keyboardWillHideNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     required init?(coder: NSCoder) {
@@ -1884,6 +1996,7 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
         super.didMoveToWindow()
         if window != nil {
             startDisplayLink()
+            updateKeyboardOverlap(animated: false)
             recomputeGridIfNeeded()
         } else {
             stopDisplayLink()
@@ -1894,9 +2007,65 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
         super.layoutSubviews()
         scrollView.frame = bounds
         syncCanvasFrameToViewport()
+        updateKeyboardOverlap(animated: false)
         recomputeGridIfNeeded()
         updateScrollContentSize(keepBottomIfPinned: true)
         needsRedraw = true
+    }
+
+    @objc private func handleKeyboardFrameChange(_ notification: Notification) {
+        guard let endFrame = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+            return
+        }
+        lastReportedKeyboardScreenFrame = endFrame
+        updateKeyboardOverlap(animated: true)
+    }
+
+    @objc private func handleKeyboardWillHide(_ notification: Notification) {
+        lastReportedKeyboardScreenFrame = .null
+        updateKeyboardOverlap(animated: true)
+    }
+
+    /// Computes the exact vertical overlap (in points) between `scrollView` and the
+    /// software keyboard + `inputAccessoryView` in window coordinates so the bottom
+    /// terminal row (e.g. tmux status bar) never clips behind the macro/key bar.
+    /// When SwiftUI has already shrunk the container above the keyboard, the intersection
+    /// is `0`, avoiding any double-insetting.
+    private func updateKeyboardOverlap(animated: Bool) {
+        let nextOverlap: CGFloat
+        if let window, !lastReportedKeyboardScreenFrame.isNull, !lastReportedKeyboardScreenFrame.isEmpty {
+            let keyboardInWindow = window.convert(lastReportedKeyboardScreenFrame, from: window.screen.coordinateSpace)
+            let scrollInWindow = scrollView.convert(scrollView.bounds, to: window)
+            let intersection = scrollInWindow.intersection(keyboardInWindow)
+            if !intersection.isNull && intersection.height > 0.5 && intersection.maxY >= scrollInWindow.maxY - 1 {
+                nextOverlap = ceil(intersection.height)
+            } else {
+                nextOverlap = 0
+            }
+        } else {
+            nextOverlap = 0
+        }
+
+        guard abs(nextOverlap - keyboardOverlapBottom) > 0.5 else { return }
+        keyboardOverlapBottom = nextOverlap
+        scrollView.contentInset.bottom = nextOverlap
+        scrollView.verticalScrollIndicatorInsets.bottom = nextOverlap
+        recomputeGridIfNeeded()
+        updateScrollContentSize(keepBottomIfPinned: true)
+        if animated && isPinnedToBottom {
+            let maxOffsetY = computeMaxOffsetY(contentHeight: scrollView.contentSize.height)
+            scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: maxOffsetY), animated: false)
+        }
+        syncCanvasFrameToViewport()
+        needsRedraw = true
+    }
+
+    private func effectiveViewportHeight() -> CGFloat {
+        max(0, scrollView.bounds.height - keyboardOverlapBottom)
+    }
+
+    private func computeMaxOffsetY(contentHeight: CGFloat) -> CGFloat {
+        max(0, contentHeight + scrollView.contentInset.bottom - scrollView.bounds.height)
     }
 
     func applyConfiguration(
@@ -1965,8 +2134,10 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
     func scrollToBottom(animated: Bool) {
         isPinnedToBottom = true
         onScrolledUpChanged?(false)
-        let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
-        scrollView.setContentOffset(CGPoint(x: 0, y: maxOffsetY), animated: animated)
+        let maxOffsetY = computeMaxOffsetY(contentHeight: scrollView.contentSize.height)
+        let maxOffsetX = max(0, scrollView.contentSize.width - scrollView.bounds.width)
+        let clampedX = min(max(0, scrollView.contentOffset.x), maxOffsetX)
+        scrollView.setContentOffset(CGPoint(x: clampedX, y: maxOffsetY), animated: animated)
         syncCanvasFrameToViewport()
         needsRedraw = true
     }
@@ -2016,6 +2187,7 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
         syncCanvasFrameToViewport()
         canvasView.renderState = CoreTextTerminalRenderState(
             engine: store.engine,
+            scrollOffsetX: scrollView.contentOffset.x,
             scrollOffsetY: scrollView.contentOffset.y,
             cellWidth: cellWidth,
             cellHeight: cellHeight,
@@ -2060,10 +2232,11 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
     }
 
     private func recomputeGridIfNeeded() {
-        guard bounds.width > 16, bounds.height > 16 else { return }
+        let visibleHeight = max(bounds.height - keyboardOverlapBottom, 0)
+        guard bounds.width > 16, visibleHeight > 16 else { return }
         guard let computed = TerminalGridCalculator.calculate(
             viewportWidth: Double(bounds.width),
-            viewportHeight: Double(bounds.height),
+            viewportHeight: Double(visibleHeight),
             cellWidth: Double(cellWidth),
             cellHeight: Double(cellHeight),
             horizontalInset: Double(horizontalInset),
@@ -2081,28 +2254,41 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
 
     private func updateScrollContentSize(keepBottomIfPinned: Bool) {
         let totalLines = max(store.engine.rows, store.engine.totalLineCount)
+        let visibleHeight = effectiveViewportHeight()
         let contentHeight = max(
-            scrollView.bounds.height,
+            visibleHeight,
             CGFloat(totalLines) * cellHeight + verticalInset * 2.0
         )
+        let lineContentWidth = CGFloat(max(store.engine.cols, 1)) * cellWidth + horizontalInset * 2.0
+        let needsHorizontalScroll = lineContentWidth > scrollView.bounds.width + 1.0
+        let contentWidth = needsHorizontalScroll ? ceil(lineContentWidth) : scrollView.bounds.width
+        if scrollView.showsHorizontalScrollIndicator != needsHorizontalScroll {
+            scrollView.showsHorizontalScrollIndicator = needsHorizontalScroll
+        }
+
         let currentEvicted = store.engine.scrollback.totalEvictedLines
         let evictedDelta = max(0, currentEvicted - lastEvictedLines)
         lastEvictedLines = currentEvicted
 
         let oldHeight = scrollView.contentSize.height
-        if abs(oldHeight - contentHeight) > 0.5 || abs(scrollView.contentSize.width - scrollView.bounds.width) > 0.5 {
-            scrollView.contentSize = CGSize(width: scrollView.bounds.width, height: contentHeight)
+        let oldWidth = scrollView.contentSize.width
+        if abs(oldHeight - contentHeight) > 0.5 || abs(oldWidth - contentWidth) > 0.5 {
+            scrollView.contentSize = CGSize(width: contentWidth, height: contentHeight)
         }
 
-        let maxOffsetY = max(0, contentHeight - scrollView.bounds.height)
+        let maxOffsetX = max(0, contentWidth - scrollView.bounds.width)
+        let clampedX = min(max(0, scrollView.contentOffset.x), maxOffsetX)
+        let maxOffsetY = computeMaxOffsetY(contentHeight: contentHeight)
         if keepBottomIfPinned && isPinnedToBottom {
-            if abs(scrollView.contentOffset.y - maxOffsetY) > 0.5 {
-                scrollView.contentOffset = CGPoint(x: 0, y: maxOffsetY)
+            if abs(scrollView.contentOffset.y - maxOffsetY) > 0.5 || abs(scrollView.contentOffset.x - clampedX) > 0.5 {
+                scrollView.contentOffset = CGPoint(x: clampedX, y: maxOffsetY)
             }
         } else if !isPinnedToBottom && evictedDelta > 0 {
             // Keep the user's scroll position visually anchored when older lines evict at 5,000 cap.
             let adjustedY = max(0, scrollView.contentOffset.y - CGFloat(evictedDelta) * cellHeight)
-            scrollView.contentOffset = CGPoint(x: 0, y: adjustedY)
+            scrollView.contentOffset = CGPoint(x: clampedX, y: adjustedY)
+        } else if abs(scrollView.contentOffset.x - clampedX) > 0.5 {
+            scrollView.contentOffset = CGPoint(x: clampedX, y: scrollView.contentOffset.y)
         }
     }
 
@@ -2117,7 +2303,7 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         syncCanvasFrameToViewport()
-        let maxOffsetY = max(0, scrollView.contentSize.height - scrollView.bounds.height)
+        let maxOffsetY = computeMaxOffsetY(contentHeight: scrollView.contentSize.height)
         let distanceFromBottom = maxOffsetY - scrollView.contentOffset.y
         let pinned = distanceFromBottom <= max(cellHeight * 1.5, 24)
         if pinned != isPinnedToBottom {
@@ -2226,6 +2412,7 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
 
 private struct CoreTextTerminalRenderState {
     let engine: TerminalBufferEngine
+    let scrollOffsetX: CGFloat
     let scrollOffsetY: CGFloat
     let cellWidth: CGFloat
     let cellHeight: CGFloat
@@ -2321,7 +2508,7 @@ private final class CoreTextTerminalCanvasView: UIView {
                     }
                     col += 1
                 }
-                let runX = state.horizontalInset + CGFloat(startCol) * state.cellWidth
+                let runX = state.horizontalInset + CGFloat(startCol) * state.cellWidth - state.scrollOffsetX
                 let runW = CGFloat(col - startCol) * state.cellWidth
                 ctx.setFillColor(NativeTerminalTheme.uiColor(from: runBg).cgColor)
                 ctx.fill(CGRect(x: runX, y: rowY, width: ceil(runW + 0.5), height: ceil(state.cellHeight + 0.5)))
@@ -2329,7 +2516,7 @@ private final class CoreTextTerminalCanvasView: UIView {
 
             // Cursor block / outline
             if engine.cursorVisible && absRow == cursorAbsoluteRow {
-                let cursorX = state.horizontalInset + CGFloat(engine.cursorCol) * state.cellWidth
+                let cursorX = state.horizontalInset + CGFloat(engine.cursorCol) * state.cellWidth - state.scrollOffsetX
                 let cursorRect = CGRect(
                     x: cursorX,
                     y: rowY,
@@ -2406,7 +2593,7 @@ private final class CoreTextTerminalCanvasView: UIView {
                         }
                         col += 1
                     }
-                    let originX = state.horizontalInset + CGFloat(startCol) * state.cellWidth
+                    let originX = state.horizontalInset + CGFloat(startCol) * state.cellWidth - state.scrollOffsetX
                     drawCTRun(
                         text: text,
                         attributes: runAttrs,
@@ -2417,7 +2604,7 @@ private final class CoreTextTerminalCanvasView: UIView {
                     )
                 } else {
                     // Non-ASCII / wide / combining / cursor-inverted cell drawn at exact grid column.
-                    let originX = state.horizontalInset + CGFloat(col) * state.cellWidth
+                    let originX = state.horizontalInset + CGFloat(col) * state.cellWidth - state.scrollOffsetX
                     drawCTRun(
                         text: cell.displayString,
                         attributes: cell.attributes,
@@ -2502,14 +2689,16 @@ private final class TerminalKeyInputView: UIView, UIKeyInput, UITextInputTraits 
         )
         self.accessoryContainerView = UIInputView(
             frame: CGRect(x: 0, y: 0, width: 320, height: 76),
-            inputViewStyle: .keyboard
+            inputViewStyle: .default
         )
         super.init(frame: .zero)
 
-        accessoryContainerView.allowsSelfSizing = false
-        accessoryContainerView.autoresizingMask = [.flexibleWidth]
+        accessoryContainerView.allowsSelfSizing = true
+        accessoryContainerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        accessoryContainerView.isOpaque = true
         accessoryContainerView.backgroundColor = NativeTerminalTheme.backgroundUIColor
-        accessoryHost.sizingOptions = []
+        accessoryHost.sizingOptions = [.intrinsicContentSize]
+        accessoryHost.view.isOpaque = true
         accessoryHost.view.backgroundColor = NativeTerminalTheme.backgroundUIColor
         accessoryHost.view.translatesAutoresizingMaskIntoConstraints = false
         accessoryContainerView.addSubview(accessoryHost.view)
@@ -2518,7 +2707,9 @@ private final class TerminalKeyInputView: UIView, UIKeyInput, UITextInputTraits 
             accessoryHost.view.trailingAnchor.constraint(equalTo: accessoryContainerView.trailingAnchor),
             accessoryHost.view.topAnchor.constraint(equalTo: accessoryContainerView.topAnchor),
             accessoryHost.view.bottomAnchor.constraint(equalTo: accessoryContainerView.bottomAnchor),
+            accessoryHost.view.heightAnchor.constraint(greaterThanOrEqualToConstant: 76),
         ])
+        accessoryContainerView.invalidateIntrinsicContentSize()
 
         // Suppress iPad floating shortcut assistant strip so our accessory bar sits flush.
         inputAssistantItem.leadingBarButtonGroups = []

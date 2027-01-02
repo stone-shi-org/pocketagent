@@ -2035,7 +2035,8 @@ public struct MacShellWindowView: View {
             artifactsTotalCount: nativeChatStore.artifactsTotalCount,
             primaryArtifactCount: nativeChatStore.primaryArtifactCount,
             terminalSessionID: nativeTerminalStore.activeSessionID,
-            terminalIsAlive: nativeTerminalStore.isSessionAlive
+            terminalIsAlive: nativeTerminalStore.isSessionAlive,
+            terminalAdopted: nativeTerminalStore.adopted
         )
     }
 
@@ -2737,7 +2738,9 @@ public struct MacShellWindowView: View {
         }
         .alert(
             activeToolbarSurface == .terminal
-                ? "Stop terminal \"\(nativeTerminalStore.title)\"?"
+                ? (nativeTerminalStore.adopted
+                    ? "Detach from tmux session \"\(nativeTerminalStore.title)\"?"
+                    : "Stop terminal \"\(nativeTerminalStore.title)\"?")
                 : "Terminate this session?",
             isPresented: Binding(
                 get: { showingStopSessionConfirmation && !appState.isLocked },
@@ -2745,7 +2748,9 @@ public struct MacShellWindowView: View {
             )
         ) {
             Button(
-                activeToolbarSurface == .terminal ? "Stop Session" : "Terminate",
+                activeToolbarSurface == .terminal
+                    ? (nativeTerminalStore.adopted ? "Detach" : "Stop Session")
+                    : "Terminate",
                 role: .destructive
             ) {
                 showingStopSessionConfirmation = false
@@ -2758,7 +2763,9 @@ public struct MacShellWindowView: View {
         } message: {
             Text(
                 activeToolbarSurface == .terminal
-                    ? "The running shell process will be terminated. Conversation history stays saved."
+                    ? (nativeTerminalStore.adopted
+                        ? "The underlying tmux pane will stay alive on the host so you can re-attach later."
+                        : "The running shell process will be terminated. Conversation history stays saved.")
                     : "The agent will be stopped."
             )
         }

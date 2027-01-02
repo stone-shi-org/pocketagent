@@ -111,6 +111,7 @@ public struct IPadWideShellView: View {
     @State private var isDocWorkspacesExpanded = true
 
     @State private var sessionPendingStop: FleetSessionItem?
+    @State private var pendingRecreateShell: (item: FleetSessionItem, prompt: AdoptedTmuxRecreatePrompt)?
     @State private var confirmingStopActiveSession = false
     @State private var showingDiscardNoteDraftAlert = false
     @State private var pendingTabClosePrompt: MacPendingTabClosePrompt?
@@ -413,7 +414,8 @@ public struct IPadWideShellView: View {
             artifactsTotalCount: chatStore.artifactsTotalCount,
             primaryArtifactCount: chatStore.primaryArtifactCount,
             terminalSessionID: terminalStore.activeSessionID,
-            terminalIsAlive: terminalStore.isSessionAlive
+            terminalIsAlive: terminalStore.isSessionAlive,
+            terminalAdopted: terminalStore.adopted
         )
     }
 
@@ -701,6 +703,9 @@ public struct IPadWideShellView: View {
                         onRequestStopSession: { session in
                             sessionPendingStop = session
                         },
+                        onRequestReattachSession: { shell in
+                            triggerSidebarShellReattach(shell)
+                        },
                         onRequestDiscardNoteDraft: {
                             showingDiscardNoteDraftAlert = true
                         },
@@ -822,7 +827,9 @@ public struct IPadWideShellView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ipadWide.shell")
         .confirmationDialog(
-            "Stop session \"\(sessionPendingStop?.displayTitle ?? "")\"?",
+            sessionPendingStop?.adopted == true
+                ? "Detach from tmux session \"\(sessionPendingStop?.displayTitle ?? "")\"?"
+                : "Stop session \"\(sessionPendingStop?.displayTitle ?? "")\"?",
             isPresented: Binding(
                 get: { sessionPendingStop != nil && !appLock.isLocked },
                 set: { if !$0 { sessionPendingStop = nil } }
@@ -830,13 +837,18 @@ public struct IPadWideShellView: View {
             titleVisibility: .visible
         ) {
             if let target = sessionPendingStop {
-                Button("Stop Session", role: .destructive) {
+                Button(target.adopted ? "Detach" : "Stop Session", role: .destructive) {
                     sessionPendingStop = nil
                     HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
                     Task {
                         let stopped = await homeStore.stopSession(target, profile: profile)
                         if stopped {
-                            onShowToast(NativeToastPayload(kind: .info, message: "Stopped \"\(target.displayTitle)\""))
+                            onShowToast(NativeToastPayload(
+                                kind: .info,
+                                message: target.adopted
+                                    ? "Detached from \"\(target.displayTitle)\""
+                                    : "Stopped \"\(target.displayTitle)\""
+                            ))
                         }
                     }
                 }
@@ -845,7 +857,40 @@ public struct IPadWideShellView: View {
                 sessionPendingStop = nil
             }
         } message: {
-            Text("The running process will be terminated. Conversation history stays saved.")
+            Text(
+                sessionPendingStop?.adopted == true
+                    ? "The underlying tmux pane will stay alive on the host so you can re-attach later."
+                    : "The running process will be terminated. Conversation history stays saved."
+            )
+        }
+        .alert(
+            "Recreate tmux session",
+            isPresented: Binding(
+                get: { pendingRecreateShell != nil && !appLock.isLocked },
+                set: { if !$0 { pendingRecreateShell = nil } }
+            )
+        ) {
+            if let pending = pendingRecreateShell {
+                Button("Recreate & Attach") {
+                    pendingRecreateShell = nil
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    Task {
+                        let outcome = await homeStore.recreateAndAttachAdoptedSession(
+                            pending.item,
+                            prompt: pending.prompt,
+                            profile: profile
+                        )
+                        handleSidebarReattachOutcome(outcome, original: pending.item)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRecreateShell = nil
+            }
+        } message: {
+            if let pending = pendingRecreateShell {
+                Text("The tmux session \"\(pending.prompt.sessionName)\" is no longer running on this host. Recreate it in \(pending.prompt.displayLocation) and attach?")
+            }
         }
         .confirmationDialog(
             "\(toolbarCapabilities.stopSessionLabel.replacingOccurrences(of: "…", with: ""))?",
@@ -856,7 +901,9 @@ public struct IPadWideShellView: View {
             titleVisibility: .visible
         ) {
             Button(
-                activeToolbarSurface == .terminal ? "Stop Terminal" : "Stop Session",
+                activeToolbarSurface == .terminal
+                    ? (terminalStore.adopted ? "Detach" : "Stop Terminal")
+                    : "Stop Session",
                 role: .destructive
             ) {
                 confirmingStopActiveSession = false
@@ -866,7 +913,11 @@ public struct IPadWideShellView: View {
                 confirmingStopActiveSession = false
             }
         } message: {
-            Text("The running process will be terminated. Conversation history stays saved.")
+            Text(
+                activeToolbarSurface == .terminal && terminalStore.adopted
+                    ? "The underlying tmux pane will stay alive on the host so you can re-attach later."
+                    : "The running process will be terminated. Conversation history stays saved."
+            )
         }
         .alert(
             "Discard Unsaved Note Draft?",
@@ -1338,6 +1389,9 @@ public struct IPadWideShellView: View {
                 let skipPermissionsEnabled
             ):
                 let tabID = target.id
+                let matchingFleetShell = homeStore.sessions.first {
+                    $0.sessionID == sessionID && $0.hostID == hostID
+                }
                 NativeTerminalView(
                     terminalStore: tabStore.terminalStore(for: tabID),
                     macroStore: macroStore,
@@ -1350,6 +1404,8 @@ public struct IPadWideShellView: View {
                     cwd: cwd,
                     isLive: isLive,
                     adopted: adopted,
+                    adoptTargetID: matchingFleetShell?.adoptTargetID,
+                    adoptSessionName: matchingFleetShell?.adoptSessionName,
                     skipPermissionsEnabled: skipPermissionsEnabled,
                     onBack: nil,
                     onOpenWebFallback: { hashRoute in
@@ -1368,6 +1424,22 @@ public struct IPadWideShellView: View {
                         Task {
                             await homeStore.refresh(for: profile)
                         }
+                    },
+                    onSessionReattached: { created in
+                        Task {
+                            await homeStore.refresh(for: profile)
+                        }
+                        let newTarget = FastPathTargetSelection.terminalSession(
+                            sessionID: created.id,
+                            hostID: hostID,
+                            title: created.title.isEmpty ? title : created.title,
+                            agentDisplayName: agentDisplayName,
+                            cwd: created.cwd.isEmpty ? cwd : created.cwd,
+                            isLive: true,
+                            adopted: created.adopted,
+                            skipPermissionsEnabled: created.skipPermissions
+                        )
+                        openPermanentTarget(newTarget)
                     },
                     onShareRouteQR: onShareRouteQR,
                     isInspectorOpen: inspectorStore.isInspectorOpen,
@@ -2271,6 +2343,39 @@ public struct IPadWideShellView: View {
                 hostLabel: homeStore.selectedHostLabel
             )
             await attentionInboxStore.refresh(for: profile, activeHostID: homeStore.selectedHostID)
+        }
+    }
+
+    private func triggerSidebarShellReattach(_ shell: FleetSessionItem) {
+        guard !appLock.isLocked else { return }
+        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+        Task {
+            let outcome = await homeStore.reattachAdoptedSession(shell, profile: profile)
+            handleSidebarReattachOutcome(outcome, original: shell)
+        }
+    }
+
+    private func handleSidebarReattachOutcome(_ outcome: NativeHomeStore.FleetReattachOutcome, original: FleetSessionItem) {
+        switch outcome {
+        case .attached(let created):
+            onShowToast(NativeToastPayload(kind: .info, message: "Re-attached to \"\(created.title)\""))
+            let target = FastPathTargetSelection.terminalSession(
+                sessionID: created.id,
+                hostID: original.hostID,
+                title: created.title.isEmpty ? original.displayTitle : created.title,
+                agentDisplayName: original.agentDisplayName,
+                cwd: created.cwd.isEmpty ? (original.cwd.isEmpty ? nil : original.cwd) : created.cwd,
+                isLive: true,
+                adopted: created.adopted,
+                skipPermissionsEnabled: created.skipPermissionsEnabled
+            )
+            openPermanentTarget(target)
+        case .missingTarget(let prompt):
+            pendingRecreateShell = (original, prompt)
+        case .failed(let msg):
+            onShowToast(NativeToastPayload(kind: .info, message: msg))
+        case .unauthorized, .blocked:
+            break
         }
     }
 

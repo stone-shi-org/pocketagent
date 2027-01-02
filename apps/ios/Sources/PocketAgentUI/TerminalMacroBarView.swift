@@ -230,7 +230,7 @@ public struct TerminalMacroBarView: View {
             .padding(.vertical, 5)
         }
         .frame(height: 38)
-        .background(Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0).opacity(0.94))
+        .background(Color(red: 0x0B / 255.0, green: 0x0E / 255.0, blue: 0x13 / 255.0))
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(Color.white.opacity(0.12))

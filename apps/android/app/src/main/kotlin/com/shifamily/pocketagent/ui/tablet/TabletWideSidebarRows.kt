@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material.icons.rounded.StopCircle
@@ -548,12 +549,21 @@ internal fun TabletSidebarTerminalRow(
                 callbacks.onHaptic(NativeHapticStyle.SELECTION)
                 callbacks.onTogglePinSession(shell)
             },
-            endLabel = if (shell.isLive) "Stop" else "Web",
+            endLabel = if (shell.isLive) {
+                if (shell.adopted) "Detach" else "Stop"
+            } else if (!shell.adoptTargetId.isNullOrBlank() && callbacks.onRequestReattachSession != null) {
+                "Re-attach"
+            } else {
+                "Web"
+            },
             endTint = if (shell.isLive) colors.Danger else colors.Accent,
             onSwipeEndToStart = {
                 if (shell.isLive) {
                     callbacks.onHaptic(NativeHapticStyle.WARNING)
                     callbacks.onRequestStopSession(shell)
+                } else if (!shell.adoptTargetId.isNullOrBlank() && callbacks.onRequestReattachSession != null) {
+                    callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                    callbacks.onRequestReattachSession.invoke(shell)
                 } else {
                     callbacks.onHaptic(NativeHapticStyle.LIGHT)
                     callbacks.onOpenWebRoute(shell.hashRoute, WebViewHandoffReason.TERMINAL)
@@ -668,8 +678,14 @@ internal fun TabletSidebarTerminalRow(
             if (shell.isLive) {
                 DropdownMenuItem(
                     leadingIcon = { Icon(Icons.Rounded.StopCircle, contentDescription = null, tint = colors.Danger) },
-                    text = { Text("Stop Session…", color = colors.Danger) },
+                    text = { Text(if (shell.adopted) "Detach…" else "Stop Session…", color = colors.Danger) },
                     onClick = { showMenu = false; callbacks.onRequestStopSession(shell) },
+                )
+            } else if (!shell.adoptTargetId.isNullOrBlank() && callbacks.onRequestReattachSession != null) {
+                DropdownMenuItem(
+                    leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null, tint = colors.Accent) },
+                    text = { Text("Re-attach", color = colors.Accent) },
+                    onClick = { showMenu = false; callbacks.onRequestReattachSession.invoke(shell) },
                 )
             }
         }

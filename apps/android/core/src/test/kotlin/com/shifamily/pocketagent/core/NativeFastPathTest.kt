@@ -1597,6 +1597,23 @@ class NativeFastPathTest {
 
         override suspend fun stopSession(profile: ServerProfile, hostId: String?, sessionId: String) = Unit
 
+        override suspend fun reattachAdoptedSession(
+            profile: ServerProfile,
+            hostId: String?,
+            agent: String,
+            cwd: String,
+            cols: Int,
+            rows: Int,
+            adoptTargetId: String,
+        ): FleetReattachSessionResult = throw NativeFleetError.NotConfigured
+
+        override suspend fun recreateAndAttachAdoptedSession(
+            profile: ServerProfile,
+            hostId: String?,
+            sessionName: String,
+            cwd: String,
+        ): FleetReattachSessionResult = throw NativeFleetError.NotConfigured
+
         override suspend fun resolvePendingApproval(
             profile: ServerProfile,
             item: FleetPendingApprovalItem,
@@ -1641,6 +1658,23 @@ class NativeFastPathTest {
         ): Boolean = pinned
 
         override suspend fun stopSession(profile: ServerProfile, hostId: String?, sessionId: String) = Unit
+
+        override suspend fun reattachAdoptedSession(
+            profile: ServerProfile,
+            hostId: String?,
+            agent: String,
+            cwd: String,
+            cols: Int,
+            rows: Int,
+            adoptTargetId: String,
+        ): FleetReattachSessionResult = throw NativeFleetError.NotConfigured
+
+        override suspend fun recreateAndAttachAdoptedSession(
+            profile: ServerProfile,
+            hostId: String?,
+            sessionName: String,
+            cwd: String,
+        ): FleetReattachSessionResult = throw NativeFleetError.NotConfigured
 
         override suspend fun resolvePendingApproval(
             profile: ServerProfile,

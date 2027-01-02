@@ -840,6 +840,117 @@ public final class NativeHomeStore: ObservableObject {
         }
     }
 
+    /// Outcome of attempting to re-attach an adopted tmux shell session from Home / Sidebar.
+    public enum FleetReattachOutcome: Equatable, Sendable {
+        case attached(FleetReattachSessionResult)
+        case missingTarget(AdoptedTmuxRecreatePrompt)
+        case failed(String)
+        case unauthorized
+        case blocked
+    }
+
+    public func reattachAdoptedSession(
+        _ item: FleetSessionItem,
+        profile: ServerProfile?
+    ) async -> FleetReattachOutcome {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile,
+              let targetID = item.adoptTargetID,
+              !targetID.isEmpty else {
+            return .blocked
+        }
+        guard !inFlightActionIDs.contains(item.id) else { return .blocked }
+
+        let startGeneration = stateGeneration
+        inFlightActionIDs.insert(item.id)
+        defer { inFlightActionIDs.remove(item.id) }
+
+        do {
+            let created = try await service.reattachAdoptedSession(
+                profile: profile,
+                hostID: item.hostID,
+                agent: item.agent.isEmpty ? "shell" : item.agent,
+                cwd: item.cwd,
+                cols: 80,
+                rows: 24,
+                adoptTargetID: targetID
+            )
+            guard !isLocked, stateGeneration == startGeneration else { return .blocked }
+            mutationVersion &+= 1
+            await refresh(for: profile, hostIDOverride: selectedHostID)
+            return .attached(created)
+        } catch let err as NativeFleetError {
+            guard !isLocked, stateGeneration == startGeneration else { return .blocked }
+            switch err {
+            case .unauthorized:
+                clearAll()
+                requiresWebLogin = true
+                onUnauthorized?()
+                return .unauthorized
+            case .missingAdoptTarget:
+                let name = AdoptedTmuxSessionHelper.extractSessionName(
+                    adoptSessionName: item.adoptSessionName,
+                    title: item.displayTitle
+                )
+                return .missingTarget(
+                    AdoptedTmuxRecreatePrompt(
+                        sessionName: name,
+                        cwd: item.cwd,
+                        cwdLabel: item.workspaceLabel.isEmpty ? nil : item.workspaceLabel
+                    )
+                )
+            default:
+                errorMessage = err.localizedDescription
+                return .failed(err.localizedDescription)
+            }
+        } catch {
+            guard !isLocked, stateGeneration == startGeneration else { return .blocked }
+            errorMessage = error.localizedDescription
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    public func recreateAndAttachAdoptedSession(
+        _ item: FleetSessionItem,
+        prompt: AdoptedTmuxRecreatePrompt,
+        profile: ServerProfile?
+    ) async -> FleetReattachOutcome {
+        guard !isLocked,
+              AppLockPolicy.allowsFastPathNetworkActivity(isLocked: isLocked),
+              let profile else {
+            return .blocked
+        }
+        guard !inFlightActionIDs.contains(item.id) else { return .blocked }
+
+        let startGeneration = stateGeneration
+        inFlightActionIDs.insert(item.id)
+        defer { inFlightActionIDs.remove(item.id) }
+
+        do {
+            let created = try await service.recreateAndAttachAdoptedSession(
+                profile: profile,
+                hostID: item.hostID,
+                sessionName: prompt.sessionName,
+                cwd: prompt.cwd
+            )
+            guard !isLocked, stateGeneration == startGeneration else { return .blocked }
+            mutationVersion &+= 1
+            await refresh(for: profile, hostIDOverride: selectedHostID)
+            return .attached(created)
+        } catch let err as NativeFleetError where err == .unauthorized {
+            guard !isLocked, stateGeneration == startGeneration else { return .blocked }
+            clearAll()
+            requiresWebLogin = true
+            onUnauthorized?()
+            return .unauthorized
+        } catch {
+            guard !isLocked, stateGeneration == startGeneration else { return .blocked }
+            errorMessage = error.localizedDescription
+            return .failed(error.localizedDescription)
+        }
+    }
+
     /// Resolves a pending approval strictly on explicit human action (never auto-approving).
     @discardableResult
     public func resolveApproval(

@@ -100,6 +100,12 @@ private final class MockNativeTerminalService: NativeTerminalService, @unchecked
     var closedCallbacks: [@Sendable (NativeTerminalError?) -> Void] = []
     var connectError: Error?
     var stopError: Error?
+    var reattachResult: NativeTerminalSessionInfo?
+    var reattachError: NativeTerminalError?
+    var recreateResult: NativeTerminalSessionInfo?
+    var recreateError: NativeTerminalError?
+    var reattachCalls: [(agent: String, cwd: String, cols: Int, rows: Int, adoptTargetID: String, hostID: String?)] = []
+    var recreateCalls: [(sessionName: String, cwd: String, hostID: String?)] = []
 
     func connectTerminalSession(
         profile: ServerProfile,
@@ -141,6 +147,67 @@ private final class MockNativeTerminalService: NativeTerminalService, @unchecked
         lock.withLock {
             stopCalls.append((sessionID, hostID))
         }
+    }
+
+    func setReattachResult(_ result: NativeTerminalSessionInfo?, error: NativeTerminalError? = nil) {
+        lock.withLock {
+            reattachResult = result
+            reattachError = error
+        }
+    }
+
+    func setRecreateResult(_ result: NativeTerminalSessionInfo?, error: NativeTerminalError? = nil) {
+        lock.withLock {
+            recreateResult = result
+            recreateError = error
+        }
+    }
+
+    func recordedReattachCalls() -> [(agent: String, cwd: String, cols: Int, rows: Int, adoptTargetID: String, hostID: String?)] {
+        lock.withLock { reattachCalls }
+    }
+
+    func recordedRecreateCalls() -> [(sessionName: String, cwd: String, hostID: String?)] {
+        lock.withLock { recreateCalls }
+    }
+
+    func reattachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        agent: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        adoptTargetID: String
+    ) async throws -> NativeTerminalSessionInfo {
+        lock.withLock {
+            reattachCalls.append((agent, cwd, cols, rows, adoptTargetID, hostID))
+        }
+        if let err = lock.withLock({ reattachError }) {
+            throw err
+        }
+        if let res = lock.withLock({ reattachResult }) {
+            return res
+        }
+        throw NativeTerminalError.notConfigured
+    }
+
+    func recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionName: String,
+        cwd: String
+    ) async throws -> NativeTerminalSessionInfo {
+        lock.withLock {
+            recreateCalls.append((sessionName, cwd, hostID))
+        }
+        if let err = lock.withLock({ recreateError }) {
+            throw err
+        }
+        if let res = lock.withLock({ recreateResult }) {
+            return res
+        }
+        throw NativeTerminalError.notConfigured
     }
 
     func emitFrame(_ frame: NativeTerminalWSFrame, connectionIndex: Int? = nil) {
@@ -1097,5 +1164,184 @@ final class NativeTerminalTests: XCTestCase {
         XCTAssertEqual(store.connectionState, .disconnected)
         XCTAssertEqual(store.engine.visiblePlainText.trimmingCharacters(in: .whitespacesAndNewlines), "")
         XCTAssertEqual(socketB.snapshot().detaches, 1)
+    }
+
+    // MARK: - PA-467 Adopted tmux Re-attach, Recreate & Detach Tests
+
+    func testAdoptedTmuxRequestBuildersAndHelpers() throws {
+        XCTAssertEqual(
+            AdoptedTmuxSessionHelper.extractSessionName(adoptSessionName: "feature-infra", title: "zsh · other"),
+            "feature-infra"
+        )
+        XCTAssertEqual(
+            AdoptedTmuxSessionHelper.extractSessionName(adoptSessionName: nil, title: "zsh · git-work"),
+            "git-work"
+        )
+        XCTAssertEqual(
+            AdoptedTmuxSessionHelper.extractSessionName(adoptSessionName: "  ", title: "plain-name"),
+            "plain-name"
+        )
+        XCTAssertTrue(AdoptedTmuxSessionHelper.isMissingAdoptTargetError(statusCode: 404, code: nil))
+        XCTAssertTrue(AdoptedTmuxSessionHelper.isMissingAdoptTargetError(statusCode: 400, code: "adoption_disabled"))
+        XCTAssertTrue(AdoptedTmuxSessionHelper.isMissingAdoptTargetError(statusCode: 500, code: "not_found"))
+        XCTAssertFalse(AdoptedTmuxSessionHelper.isMissingAdoptTargetError(statusCode: 500, code: "internal"))
+
+        let req = try XCTUnwrap(NativeFleetRequestBuilder.reattachSessionRequest(
+            baseURLString: "https://hub.example.com",
+            hostID: "host-1",
+            agent: "shell",
+            cwd: "/srv/repo",
+            cols: 90,
+            rows: 30,
+            adoptTargetID: "pane-42",
+            cookieHeader: "pa_session=abc"
+        ))
+        XCTAssertEqual(req.httpMethod, "POST")
+        XCTAssertEqual(req.url?.absoluteString, "https://hub.example.com/h/host-1/api/sessions")
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(req.httpBody)) as? [String: Any])
+        XCTAssertEqual(body["transport"] as? String, "terminal")
+        XCTAssertEqual(body["adoptTargetId"] as? String, "pane-42")
+        XCTAssertEqual(body["cwd"] as? String, "/srv/repo")
+        XCTAssertEqual(body["cols"] as? Int, 90)
+        XCTAssertEqual(body["rows"] as? Int, 30)
+
+        let listReq = try XCTUnwrap(NativeFleetRequestBuilder.listAdoptableRequest(
+            baseURLString: "https://hub.example.com",
+            hostID: "host-1",
+            all: true,
+            cookieHeader: "pa_session=abc"
+        ))
+        XCTAssertEqual(listReq.url?.absoluteString, "https://hub.example.com/h/host-1/api/adoptable?all=1")
+
+        let createReq = try XCTUnwrap(NativeFleetRequestBuilder.createAdoptableSessionRequest(
+            baseURLString: "https://hub.example.com",
+            hostID: nil,
+            name: "shell-dev",
+            cwd: "/srv/repo",
+            cookieHeader: "pa_session=abc"
+        ))
+        XCTAssertEqual(createReq.url?.absoluteString, "https://hub.example.com/api/adoptable")
+    }
+
+    @MainActor
+    func testTerminalStoreReattachRecreateAndAppLockGating() async throws {
+        let service = MockNativeTerminalService()
+        let store = NativeTerminalStore(service: service)
+
+        store.attach(
+            profile: sampleProfile,
+            sessionID: "old-shell",
+            hostID: "host-1",
+            title: "zsh · git-work",
+            cwd: "/srv/repo",
+            isLive: false,
+            adopted: true,
+            adoptTargetID: "pane-7"
+        )
+        XCTAssertEqual(store.adoptTargetID, "pane-7")
+        XCTAssertFalse(store.isSessionAlive)
+
+        // 1. Missing target error populates recreatePrompt instead of failing silently
+        service.setReattachResult(nil, error: .missingAdoptTarget("gone"))
+        let missingOutcome = await store.reattachAdoptedSession()
+        XCTAssertNil(missingOutcome)
+        XCTAssertEqual(store.recreatePrompt?.sessionName, "git-work")
+        XCTAssertEqual(store.recreatePrompt?.cwd, "/srv/repo")
+
+        // 2. Recreate succeeds and seamlessly switches store to the new session ID
+        let recreated = NativeTerminalSessionInfo(
+            id: "recreated-shell",
+            title: "zsh · git-work",
+            cwd: "/srv/repo",
+            status: "running",
+            cols: 80,
+            rows: 24,
+            adopted: true,
+            adoptTargetID: "pane-8",
+            adoptSessionName: "git-work"
+        )
+        service.setRecreateResult(recreated)
+        let recreatedOut = await store.recreateAndAttachAdoptedSession()
+        XCTAssertEqual(recreatedOut?.id, "recreated-shell")
+        XCTAssertEqual(store.activeSessionID, "recreated-shell")
+        XCTAssertNil(store.recreatePrompt)
+        XCTAssertEqual(store.adoptTargetID, "pane-8")
+        XCTAssertEqual(store.adoptSessionName, "git-work")
+
+        // 3. Direct re-attach succeeds
+        service.setReattachResult(
+            NativeTerminalSessionInfo(
+                id: "reattached-shell",
+                title: "zsh · git-work",
+                cwd: "/srv/repo",
+                status: "running",
+                cols: 80,
+                rows: 24,
+                adopted: true,
+                adoptTargetID: "pane-8"
+            )
+        )
+        let reattached = await store.reattachAdoptedSession()
+        XCTAssertEqual(reattached?.id, "reattached-shell")
+        XCTAssertEqual(store.activeSessionID, "reattached-shell")
+
+        // 4. App Lock blocks re-attach and wipes adopted metadata
+        store.setLocked(true)
+        XCTAssertNil(store.adoptTargetID)
+        let lockedOut = await store.reattachAdoptedSession()
+        XCTAssertNil(lockedOut)
+        XCTAssertEqual(service.recordedReattachCalls().count, 2)
+    }
+
+    func testToolbarModelShowsDetachForAdoptedTerminal() {
+        let adoptedTarget = FastPathTargetSelection.terminalSession(
+            sessionID: "s-adopted",
+            hostID: nil,
+            title: "zsh · shell",
+            agentDisplayName: "Shell",
+            cwd: "/tmp",
+            isLive: true,
+            adopted: true,
+            skipPermissionsEnabled: false
+        )
+        let adoptedCaps = MacToolbarModel.resolveCapabilities(
+            isLocked: false,
+            hasActiveProfile: true,
+            isFastPathEnabled: true,
+            isShowingNativeFastPath: true,
+            canReturnToNativeHome: false,
+            isShowingMissionControl: false,
+            selectedTarget: adoptedTarget,
+            effectiveInspectorURL: nil,
+            terminalSessionID: "s-adopted",
+            terminalIsAlive: true,
+            terminalAdopted: true
+        )
+        XCTAssertEqual(adoptedCaps.stopSessionLabel, "Detach…")
+
+        let plainTarget = FastPathTargetSelection.terminalSession(
+            sessionID: "s-plain",
+            hostID: nil,
+            title: "zsh",
+            agentDisplayName: "Shell",
+            cwd: "/tmp",
+            isLive: true,
+            adopted: false,
+            skipPermissionsEnabled: false
+        )
+        let plainCaps = MacToolbarModel.resolveCapabilities(
+            isLocked: false,
+            hasActiveProfile: true,
+            isFastPathEnabled: true,
+            isShowingNativeFastPath: true,
+            canReturnToNativeHome: false,
+            isShowingMissionControl: false,
+            selectedTarget: plainTarget,
+            effectiveInspectorURL: nil,
+            terminalSessionID: "s-plain",
+            terminalIsAlive: true,
+            terminalAdopted: false
+        )
+        XCTAssertEqual(plainCaps.stopSessionLabel, "Stop Terminal…")
     }
 }

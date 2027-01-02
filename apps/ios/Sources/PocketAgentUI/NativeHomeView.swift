@@ -71,6 +71,7 @@ public struct NativeHomeView: View {
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var sessionPendingStop: FleetSessionItem?
+    @State private var pendingRecreateShell: (item: FleetSessionItem, prompt: AdoptedTmuxRecreatePrompt)?
     @State private var expandedProjectIDs: Set<String> = []
     @State private var expandedApprovalIDs: Set<String> = []
     @State private var isScheduledChatsExpanded = false
@@ -260,7 +261,9 @@ public struct NativeHomeView: View {
         .tint(PocketTheme.accent)
         .preferredColorScheme(.light)
         .confirmationDialog(
-            "Stop session \"\(sessionPendingStop?.displayTitle ?? "")\"?",
+            sessionPendingStop?.adopted == true
+                ? "Detach from tmux session \"\(sessionPendingStop?.displayTitle ?? "")\"?"
+                : "Stop session \"\(sessionPendingStop?.displayTitle ?? "")\"?",
             isPresented: Binding(
                 get: { sessionPendingStop != nil && !appLock.isLocked },
                 set: { if !$0 { sessionPendingStop = nil } }
@@ -268,7 +271,7 @@ public struct NativeHomeView: View {
             titleVisibility: .visible
         ) {
             if let target = sessionPendingStop {
-                Button("Stop Session", role: .destructive) {
+                Button(target.adopted ? "Detach" : "Stop Session", role: .destructive) {
                     sessionPendingStop = nil
                     HapticsManager.shared.trigger(.warning, isLocked: appLock.isLocked)
                     Task {
@@ -280,7 +283,40 @@ public struct NativeHomeView: View {
                 sessionPendingStop = nil
             }
         } message: {
-            Text("The running process will be terminated. Conversation history stays saved.")
+            Text(
+                sessionPendingStop?.adopted == true
+                    ? "The underlying tmux pane will stay alive on the host so you can re-attach later."
+                    : "The running process will be terminated. Conversation history stays saved."
+            )
+        }
+        .alert(
+            "Recreate tmux session",
+            isPresented: Binding(
+                get: { pendingRecreateShell != nil && !appLock.isLocked },
+                set: { if !$0 { pendingRecreateShell = nil } }
+            )
+        ) {
+            if let pending = pendingRecreateShell {
+                Button("Recreate & Attach") {
+                    pendingRecreateShell = nil
+                    HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+                    Task {
+                        let outcome = await homeStore.recreateAndAttachAdoptedSession(
+                            pending.item,
+                            prompt: pending.prompt,
+                            profile: profile
+                        )
+                        handleReattachOutcome(outcome, original: pending.item)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRecreateShell = nil
+            }
+        } message: {
+            if let pending = pendingRecreateShell {
+                Text("The tmux session \"\(pending.prompt.sessionName)\" is no longer running on this host. Recreate it in \(pending.prompt.displayLocation) and attach?")
+            }
         }
         .alert(
             "Discard Unsaved Note Draft?",
@@ -1547,8 +1583,15 @@ public struct NativeHomeView: View {
                 Button(role: .destructive) {
                     sessionPendingStop = shell
                 } label: {
-                    Label("Stop", systemImage: "stop.circle")
+                    Label(shell.adopted ? "Detach" : "Stop", systemImage: shell.adopted ? "rectangle.portrait.and.arrow.right" : "stop.circle")
                 }
+            } else if let targetID = shell.adoptTargetID, !targetID.isEmpty {
+                Button {
+                    triggerShellReattach(shell)
+                } label: {
+                    Label("Re-attach", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .tint(PocketTheme.accent)
             }
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
@@ -1601,11 +1644,50 @@ public struct NativeHomeView: View {
                 Button(role: .destructive) {
                     sessionPendingStop = shell
                 } label: {
-                    Label("Stop Session…", systemImage: "stop.circle")
+                    Label(shell.adopted ? "Detach…" : "Stop Session…", systemImage: shell.adopted ? "rectangle.portrait.and.arrow.right" : "stop.circle")
+                }
+            } else if let targetID = shell.adoptTargetID, !targetID.isEmpty {
+                Button {
+                    triggerShellReattach(shell)
+                } label: {
+                    Label("Re-attach", systemImage: "arrow.triangle.2.circlepath")
                 }
             }
         }
         .accessibilityIdentifier("nativeHome.terminal.\(shell.sessionID)")
+    }
+
+    private func triggerShellReattach(_ shell: FleetSessionItem) {
+        guard !appLock.isLocked else { return }
+        HapticsManager.shared.trigger(.selection, isLocked: appLock.isLocked)
+        Task {
+            let outcome = await homeStore.reattachAdoptedSession(shell, profile: profile)
+            handleReattachOutcome(outcome, original: shell)
+        }
+    }
+
+    private func handleReattachOutcome(_ outcome: NativeHomeStore.FleetReattachOutcome, original: FleetSessionItem) {
+        switch outcome {
+        case .attached(let created):
+            onShowToast(NativeToastPayload(kind: .info, message: "Re-attached to \"\(created.title)\""))
+            let target = FastPathTargetSelection.terminalSession(
+                sessionID: created.id,
+                hostID: original.hostID,
+                title: created.title.isEmpty ? original.displayTitle : created.title,
+                agentDisplayName: original.agentDisplayName,
+                cwd: created.cwd.isEmpty ? (original.cwd.isEmpty ? nil : original.cwd) : created.cwd,
+                isLive: true,
+                adopted: created.adopted,
+                skipPermissionsEnabled: created.skipPermissionsEnabled
+            )
+            router.selectNativeTarget(target)
+        case .missingTarget(let prompt):
+            pendingRecreateShell = (original, prompt)
+        case .failed(let msg):
+            onShowToast(NativeToastPayload(kind: .info, message: msg))
+        case .unauthorized, .blocked:
+            break
+        }
     }
 
     private var pocketAgentsSection: some View {
@@ -2367,6 +2449,9 @@ public struct NativeHomeView: View {
                         }
                     }
                 ) {
+                    let matchingFleetShell = homeStore.sessions.first {
+                        $0.sessionID == sessionID && $0.hostID == hostID
+                    }
                     NativeTerminalView(
                         terminalStore: terminalStore,
                         macroStore: macroStore,
@@ -2379,6 +2464,8 @@ public struct NativeHomeView: View {
                         cwd: cwd,
                         isLive: isLive,
                         adopted: adopted,
+                        adoptTargetID: matchingFleetShell?.adoptTargetID,
+                        adoptSessionName: matchingFleetShell?.adoptSessionName,
                         skipPermissionsEnabled: skipPermissionsEnabled,
                         onBack: horizontalSizeClass == .compact ? {
                             router.selectNativeTarget(nil)
@@ -2408,11 +2495,27 @@ public struct NativeHomeView: View {
                                 await homeStore.refresh(for: profile)
                             }
                         },
-                        onShareRouteQR: onShareRouteQR,
-                        isInspectorOpen: inspectorStore.isInspectorOpen,
-                        onToggleInspector: {
-                            inspectorStore.toggleInspector(isLocked: appLock.isLocked)
+                        onSessionReattached: { created in
+                            Task {
+                                await homeStore.refresh(for: profile)
+                            }
+                            let newTarget = FastPathTargetSelection.terminalSession(
+                                sessionID: created.id,
+                                hostID: hostID,
+                                title: created.title.isEmpty ? title : created.title,
+                                agentDisplayName: agentDisplayName,
+                                cwd: created.cwd.isEmpty ? cwd : created.cwd,
+                                isLive: true,
+                                adopted: created.adopted,
+                                skipPermissionsEnabled: created.skipPermissions
+                            )
+                            router.selectNativeTarget(newTarget)
                         },
+                        onShareRouteQR: onShareRouteQR,
+                        isInspectorOpen: horizontalSizeClass == .regular && inspectorStore.isInspectorOpen,
+                        onToggleInspector: horizontalSizeClass == .regular ? {
+                            inspectorStore.toggleInspector(isLocked: appLock.isLocked)
+                        } : nil,
                         shouldKeepConnectionOnDisappear: {
                             shouldKeepTerminalConnectionOnDisappear?(target.id) ?? false
                         }

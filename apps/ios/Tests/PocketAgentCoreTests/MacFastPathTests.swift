@@ -126,6 +126,27 @@ private final class StubMacFleetService: NativeFleetService, @unchecked Sendable
 
     func stopSession(profile: ServerProfile, hostID: String?, sessionID: String) async throws {}
 
+    func reattachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        agent: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        adoptTargetID: String
+    ) async throws -> FleetReattachSessionResult {
+        throw NativeFleetError.notConfigured
+    }
+
+    func recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionName: String,
+        cwd: String
+    ) async throws -> FleetReattachSessionResult {
+        throw NativeFleetError.notConfigured
+    }
+
     func resolvePendingApproval(
         profile: ServerProfile,
         item: FleetPendingApprovalItem,

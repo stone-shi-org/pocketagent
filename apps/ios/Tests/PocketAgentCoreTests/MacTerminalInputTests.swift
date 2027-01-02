@@ -93,6 +93,27 @@ private final class StubMacTerminalService: NativeTerminalService, @unchecked Se
 
     func stopSession(profile: ServerProfile, hostID: String?, sessionID: String) async throws {}
 
+    func reattachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        agent: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        adoptTargetID: String
+    ) async throws -> NativeTerminalSessionInfo {
+        throw NativeTerminalError.notConfigured
+    }
+
+    func recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostID: String?,
+        sessionName: String,
+        cwd: String
+    ) async throws -> NativeTerminalSessionInfo {
+        throw NativeTerminalError.notConfigured
+    }
+
     func emit(_ frame: NativeTerminalWSFrame) {
         let cb = lock.withLock { _onFrame }
         cb?(frame)

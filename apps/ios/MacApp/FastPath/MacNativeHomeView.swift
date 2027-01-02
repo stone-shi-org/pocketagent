@@ -78,6 +78,7 @@ public struct MacNativeHomeView: View {
 
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var sessionPendingStop: FleetSessionItem?
+    @State private var pendingRecreateShell: (item: FleetSessionItem, prompt: AdoptedTmuxRecreatePrompt)?
     @State private var collapsedProjectIDs: Set<String> = []
     @State private var showAllChatsProjectIDs: Set<String> = []
     @State private var showsAllProjects = false
@@ -331,7 +332,9 @@ public struct MacNativeHomeView: View {
             }
         }
         .confirmationDialog(
-            "Stop session \"\(sessionPendingStop?.displayTitle ?? "")\"?",
+            sessionPendingStop?.adopted == true
+                ? "Detach from tmux session \"\(sessionPendingStop?.displayTitle ?? "")\"?"
+                : "Stop session \"\(sessionPendingStop?.displayTitle ?? "")\"?",
             isPresented: Binding(
                 get: { sessionPendingStop != nil && !appState.isLocked },
                 set: { if !$0 { sessionPendingStop = nil } }
@@ -339,12 +342,17 @@ public struct MacNativeHomeView: View {
             titleVisibility: .visible
         ) {
             if let target = sessionPendingStop {
-                Button("Stop Session", role: .destructive) {
+                Button(target.adopted ? "Detach" : "Stop Session", role: .destructive) {
                     sessionPendingStop = nil
                     Task { @MainActor in
                         let stopped = await homeStore.stopSession(target, profile: profile)
                         if stopped {
-                            onToast(NativeToastPayload(kind: .info, message: "Stopped \"\(target.displayTitle)\""))
+                            onToast(NativeToastPayload(
+                                kind: .info,
+                                message: target.adopted
+                                    ? "Detached from \"\(target.displayTitle)\""
+                                    : "Stopped \"\(target.displayTitle)\""
+                            ))
                             await appState.refreshAll()
                         }
                     }
@@ -354,7 +362,39 @@ public struct MacNativeHomeView: View {
                 sessionPendingStop = nil
             }
         } message: {
-            Text("The running process will be terminated. Conversation history stays saved.")
+            Text(
+                sessionPendingStop?.adopted == true
+                    ? "The underlying tmux pane will stay alive on the host so you can re-attach later."
+                    : "The running process will be terminated. Conversation history stays saved."
+            )
+        }
+        .alert(
+            "Recreate tmux session",
+            isPresented: Binding(
+                get: { pendingRecreateShell != nil && !appState.isLocked },
+                set: { if !$0 { pendingRecreateShell = nil } }
+            )
+        ) {
+            if let pending = pendingRecreateShell {
+                Button("Recreate & Attach") {
+                    pendingRecreateShell = nil
+                    Task { @MainActor in
+                        let outcome = await homeStore.recreateAndAttachAdoptedSession(
+                            pending.item,
+                            prompt: pending.prompt,
+                            profile: profile
+                        )
+                        handleReattachOutcome(outcome, original: pending.item)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingRecreateShell = nil
+            }
+        } message: {
+            if let pending = pendingRecreateShell {
+                Text("The tmux session \"\(pending.prompt.sessionName)\" is no longer running on this host. Recreate it in \(pending.prompt.displayLocation) and attach?")
+            }
         }
         .task(id: "\(profile.id.uuidString):\(profile.urlString):\(appState.isLocked)") {
             guard AppLockPolicy.allowsFastPathPresentation(isLocked: appState.isLocked) else {
@@ -1513,8 +1553,15 @@ public struct MacNativeHomeView: View {
                 Button(role: .destructive) {
                     sessionPendingStop = shell
                 } label: {
-                    Label("Stop", systemImage: "stop.circle")
+                    Label(shell.adopted ? "Detach" : "Stop", systemImage: shell.adopted ? "rectangle.portrait.and.arrow.right" : "stop.circle")
                 }
+            } else if let targetID = shell.adoptTargetID, !targetID.isEmpty {
+                Button {
+                    triggerShellReattach(shell)
+                } label: {
+                    Label("Re-attach", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .tint(.accentColor)
             }
             Button {
                 onOpenWebRoute(shell.hashRoute, .terminal)
@@ -1567,12 +1614,50 @@ public struct MacNativeHomeView: View {
                 Button(role: .destructive) {
                     sessionPendingStop = shell
                 } label: {
-                    Label("Stop Session…", systemImage: "stop.circle")
+                    Label(shell.adopted ? "Detach…" : "Stop Session…", systemImage: shell.adopted ? "rectangle.portrait.and.arrow.right" : "stop.circle")
+                }
+            } else if let targetID = shell.adoptTargetID, !targetID.isEmpty {
+                Button {
+                    triggerShellReattach(shell)
+                } label: {
+                    Label("Re-attach", systemImage: "arrow.triangle.2.circlepath")
                 }
             }
         }
         .help(MacSidebarRowFormatter.sessionTooltip(for: shell, nowMs: nowMs))
         .accessibilityIdentifier("macNativeHome.terminal.\(shell.sessionID)")
+    }
+
+    private func triggerShellReattach(_ shell: FleetSessionItem) {
+        guard !appState.isLocked else { return }
+        Task { @MainActor in
+            let outcome = await homeStore.reattachAdoptedSession(shell, profile: profile)
+            handleReattachOutcome(outcome, original: shell)
+        }
+    }
+
+    private func handleReattachOutcome(_ outcome: NativeHomeStore.FleetReattachOutcome, original: FleetSessionItem) {
+        switch outcome {
+        case .attached(let created):
+            onToast(NativeToastPayload(kind: .info, message: "Re-attached to \"\(created.title)\""))
+            let target = FastPathTargetSelection.terminalSession(
+                sessionID: created.id,
+                hostID: original.hostID,
+                title: created.title.isEmpty ? original.displayTitle : created.title,
+                agentDisplayName: original.agentDisplayName,
+                cwd: created.cwd.isEmpty ? (original.cwd.isEmpty ? nil : original.cwd) : created.cwd,
+                isLive: true,
+                adopted: created.adopted,
+                skipPermissionsEnabled: created.skipPermissionsEnabled
+            )
+            onOpenPermanentTarget(target)
+        case .missingTarget(let prompt):
+            pendingRecreateShell = (original, prompt)
+        case .failed(let msg):
+            onToast(NativeToastPayload(kind: .info, message: msg))
+        case .unauthorized, .blocked:
+            break
+        }
     }
 
     // MARK: - Notes & Document Workspaces
@@ -2202,6 +2287,9 @@ public struct MacNativeHomeView: View {
             let adopted,
             let skipPermissionsEnabled
         ):
+            let matchingFleetShell = homeStore.sessions.first {
+                $0.sessionID == sessionID && $0.hostID == hostID
+            }
             MacNativeTerminalView(
                 appState: appState,
                 terminalStore: tabStore.terminalStore(for: tabID),
@@ -2214,6 +2302,8 @@ public struct MacNativeHomeView: View {
                 cwd: cwd,
                 isLive: isLive,
                 adopted: adopted,
+                adoptTargetID: matchingFleetShell?.adoptTargetID,
+                adoptSessionName: matchingFleetShell?.adoptSessionName,
                 skipPermissionsEnabled: skipPermissionsEnabled,
                 bridgeController: bridgeController,
                 isManagedByTabPool: true,
@@ -2229,6 +2319,22 @@ public struct MacNativeHomeView: View {
                 },
                 onOpenWebFallback: { hashRoute in
                     onOpenWebRoute(hashRoute, .terminal)
+                },
+                onSessionReattached: { created in
+                    Task { @MainActor in
+                        await homeStore.refresh(for: profile)
+                    }
+                    let newTarget = FastPathTargetSelection.terminalSession(
+                        sessionID: created.id,
+                        hostID: hostID,
+                        title: created.title.isEmpty ? title : created.title,
+                        agentDisplayName: agentDisplayName,
+                        cwd: created.cwd.isEmpty ? cwd : created.cwd,
+                        isLive: true,
+                        adopted: created.adopted,
+                        skipPermissionsEnabled: created.skipPermissions
+                    )
+                    onOpenPermanentTarget(newTarget)
                 },
                 onToast: onToast
             )

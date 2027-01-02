@@ -306,6 +306,9 @@ fun TabletWideShellScreen(
     var isDocWorkspacesExpanded by remember { mutableStateOf(true) }
 
     var sessionPendingStop by remember { mutableStateOf<FleetSessionItem?>(null) }
+    var pendingRecreateShell by remember {
+        mutableStateOf<Pair<FleetSessionItem, com.shifamily.pocketagent.core.AdoptedTmuxRecreatePrompt>?>(null)
+    }
     var confirmingStopActiveSession by remember { mutableStateOf(false) }
     var showingDiscardNoteDraftDialog by remember { mutableStateOf(false) }
     var pendingTabClosePrompt by remember { mutableStateOf<PendingTabClosePrompt?>(null) }
@@ -881,6 +884,7 @@ fun TabletWideShellScreen(
             primaryArtifactCount = chatState.artifactsTotalCount,
             terminalSessionId = terminalState.activeSessionId,
             terminalIsAlive = terminalState.isSessionAlive,
+            terminalAdopted = terminalState.adopted,
         )
     }
 
@@ -1504,6 +1508,37 @@ fun TabletWideShellScreen(
                 scope.launch { stores.homeStore.togglePinPlannerChat(item, profile) }
             },
             onRequestStopSession = { session -> sessionPendingStop = session },
+            onRequestReattachSession = { shell ->
+                scope.launch {
+                    when (val outcome = stores.homeStore.reattachAdoptedSession(shell, profile)) {
+                        is com.shifamily.pocketagent.core.NativeHomeStore.FleetReattachOutcome.Attached -> {
+                            val created = outcome.session
+                            callbacks.onShowToast(
+                                NativeToastPayload(NativeToastKind.INFO, "Re-attached to \"${created.title}\""),
+                            )
+                            callbacks.onSelectTarget(
+                                FastPathTargetSelection.TerminalSession(
+                                    sessionId = created.id,
+                                    hostId = shell.hostId,
+                                    title = created.title.ifBlank { shell.displayTitle },
+                                    agentDisplayName = shell.agentDisplayName,
+                                    cwd = created.cwd.ifBlank { shell.cwd }.ifBlank { null },
+                                    isLive = true,
+                                    adopted = created.adopted,
+                                    skipPermissionsEnabled = created.skipPermissionsEnabled,
+                                ),
+                            )
+                        }
+                        is com.shifamily.pocketagent.core.NativeHomeStore.FleetReattachOutcome.MissingTarget -> {
+                            pendingRecreateShell = shell to outcome.prompt
+                        }
+                        is com.shifamily.pocketagent.core.NativeHomeStore.FleetReattachOutcome.Failed -> {
+                            callbacks.onShowToast(NativeToastPayload(NativeToastKind.INFO, outcome.message))
+                        }
+                        else -> Unit
+                    }
+                }
+            },
             onRequestDiscardNoteDraft = { showingDiscardNoteDraftDialog = true },
             onResumeUnsavedNoteDraft = { vId, hId, vName, notePath ->
                 val target = FastPathTargetSelection.NotesVault(
@@ -1871,21 +1906,29 @@ fun TabletWideShellScreen(
         }
     }
 
-    // Explicit Stop Session confirmation from sidebar swipe / context menu
+    // Explicit Stop/Detach Session confirmation from sidebar swipe / context menu
     val stopTarget = sessionPendingStop
     if (stopTarget != null && !isLocked) {
         AlertDialog(
             onDismissRequest = { sessionPendingStop = null },
             title = {
                 Text(
-                    text = "Stop \"${stopTarget.displayTitle}\"?",
+                    text = if (stopTarget.adopted) {
+                        "Detach from \"${stopTarget.displayTitle}\"?"
+                    } else {
+                        "Stop \"${stopTarget.displayTitle}\"?"
+                    },
                     color = colors.Text,
                     fontWeight = FontWeight.SemiBold,
                 )
             },
             text = {
                 Text(
-                    text = "This terminates the running session on the host.",
+                    text = if (stopTarget.adopted) {
+                        "The underlying tmux pane will stay alive on the host so you can re-attach later."
+                    } else {
+                        "This terminates the running session on the host."
+                    },
                     color = colors.TextDim,
                 )
             },
@@ -1900,14 +1943,22 @@ fun TabletWideShellScreen(
                                 callbacks.onShowToast(
                                     NativeToastPayload(
                                         NativeToastKind.INFO,
-                                        "Stopped \"${stopTarget.displayTitle}\"",
+                                        if (stopTarget.adopted) {
+                                            "Detached from \"${stopTarget.displayTitle}\""
+                                        } else {
+                                            "Stopped \"${stopTarget.displayTitle}\""
+                                        },
                                     ),
                                 )
                             }
                         }
                     },
                 ) {
-                    Text("Stop Session", color = colors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (stopTarget.adopted) "Detach" else "Stop Session",
+                        color = colors.Danger,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             },
             dismissButton = {
@@ -1918,21 +1969,86 @@ fun TabletWideShellScreen(
         )
     }
 
-    // Explicit Stop Active Session confirmation from toolbar More menu
+    val recreateShell = pendingRecreateShell
+    if (recreateShell != null && !isLocked) {
+        val (origItem, prompt) = recreateShell
+        AlertDialog(
+            onDismissRequest = { pendingRecreateShell = null },
+            title = { Text("Recreate tmux session", color = colors.Text, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Text(
+                    text = "The tmux session \"${prompt.sessionName}\" is no longer running on this host. Recreate it in ${prompt.displayLocation} and attach?",
+                    color = colors.TextDim,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingRecreateShell = null
+                        callbacks.onHaptic(NativeHapticStyle.SELECTION)
+                        scope.launch {
+                            when (val outcome = stores.homeStore.recreateAndAttachAdoptedSession(origItem, prompt, profile)) {
+                                is com.shifamily.pocketagent.core.NativeHomeStore.FleetReattachOutcome.Attached -> {
+                                    val created = outcome.session
+                                    callbacks.onShowToast(
+                                        NativeToastPayload(NativeToastKind.INFO, "Re-attached to \"${created.title}\""),
+                                    )
+                                    callbacks.onSelectTarget(
+                                        FastPathTargetSelection.TerminalSession(
+                                            sessionId = created.id,
+                                            hostId = origItem.hostId,
+                                            title = created.title.ifBlank { origItem.displayTitle },
+                                            agentDisplayName = origItem.agentDisplayName,
+                                            cwd = created.cwd.ifBlank { origItem.cwd }.ifBlank { null },
+                                            isLive = true,
+                                            adopted = created.adopted,
+                                            skipPermissionsEnabled = created.skipPermissionsEnabled,
+                                        ),
+                                    )
+                                }
+                                is com.shifamily.pocketagent.core.NativeHomeStore.FleetReattachOutcome.Failed -> {
+                                    callbacks.onShowToast(NativeToastPayload(NativeToastKind.INFO, outcome.message))
+                                }
+                                else -> Unit
+                            }
+                        }
+                    },
+                ) {
+                    Text("Recreate & Attach", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRecreateShell = null }) {
+                    Text("Cancel", color = colors.TextDim)
+                }
+            },
+        )
+    }
+
+    // Explicit Stop/Detach Active Session confirmation from toolbar More menu
     if (confirmingStopActiveSession && !isLocked) {
         val isTerminalTarget = selectedTarget is FastPathTargetSelection.TerminalSession
+        val isAdoptedTerminal = isTerminalTarget && activeTerminalStore.currentState.adopted
         AlertDialog(
             onDismissRequest = { confirmingStopActiveSession = false },
             title = {
                 Text(
-                    text = if (isTerminalTarget) "Stop terminal session?" else "Stop coding session?",
+                    text = when {
+                        isAdoptedTerminal -> "Detach from tmux session?"
+                        isTerminalTarget -> "Stop terminal session?"
+                        else -> "Stop coding session?"
+                    },
                     color = colors.Text,
                     fontWeight = FontWeight.SemiBold,
                 )
             },
             text = {
                 Text(
-                    text = "This terminates the active process on the host.",
+                    text = if (isAdoptedTerminal) {
+                        "The underlying tmux pane will stay alive on the host so you can re-attach later."
+                    } else {
+                        "This terminates the active process on the host."
+                    },
                     color = colors.TextDim,
                 )
             },
@@ -1954,7 +2070,11 @@ fun TabletWideShellScreen(
                     },
                 ) {
                     Text(
-                        text = if (isTerminalTarget) "Stop Terminal" else "Stop Session",
+                        text = when {
+                            isAdoptedTerminal -> "Detach"
+                            isTerminalTarget -> "Stop Terminal"
+                            else -> "Stop Session"
+                        },
                         color = colors.Danger,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -2265,6 +2385,9 @@ private fun TabletWideDetailSurface(
         is FastPathTargetSelection.TerminalSession -> {
             val tabId = selectedTarget.id
             key(tabId) {
+                val matchingShell = stores.homeStore.state.value.sessions.firstOrNull {
+                    it.sessionId == selectedTarget.sessionId && it.hostId == selectedTarget.hostId
+                }
                 NativeTerminalScreen(
                     terminalStore = stores.tabStore.terminalStore(tabId),
                     macroStore = stores.macroStore,
@@ -2277,6 +2400,8 @@ private fun TabletWideDetailSurface(
                     cwd = selectedTarget.cwd,
                     isLive = selectedTarget.isLive,
                     adopted = selectedTarget.adopted,
+                    adoptTargetId = matchingShell?.adoptTargetId,
+                    adoptSessionName = matchingShell?.adoptSessionName,
                     skipPermissionsEnabled = selectedTarget.skipPermissionsEnabled,
                     layoutProfile = layoutProfile,
                     isLocked = isLocked,
@@ -2304,6 +2429,21 @@ private fun TabletWideDetailSurface(
                     onSummarizeTerminalLog = callbacks.onSummarizeTerminalLog,
                     onShowToast = callbacks.onShowToast,
                     onSessionStopped = onRefreshAfterSessionStopped,
+                    onSessionReattached = { created ->
+                        onRefreshAfterSessionStopped()
+                        callbacks.onSelectTarget(
+                            FastPathTargetSelection.TerminalSession(
+                                sessionId = created.id,
+                                hostId = selectedTarget.hostId,
+                                title = created.title.ifBlank { selectedTarget.title },
+                                agentDisplayName = selectedTarget.agentDisplayName,
+                                cwd = created.cwd.ifBlank { selectedTarget.cwd.orEmpty() }.ifBlank { null },
+                                isLive = true,
+                                adopted = created.adopted,
+                                skipPermissionsEnabled = created.skipPermissions,
+                            ),
+                        )
+                    },
                     isInspectorOpen = isInspectorOpen,
                     onToggleInspector = {
                         if (!isLocked) stores.workspaceInspectorHandle.inspectorStore.toggleInspector()

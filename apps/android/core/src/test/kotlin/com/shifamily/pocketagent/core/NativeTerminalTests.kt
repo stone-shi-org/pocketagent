@@ -103,6 +103,12 @@ class NativeTerminalTests {
         val stoppedSessions: MutableList<Pair<String?, String>> = Collections.synchronizedList(mutableListOf())
         var nextConnectError: Throwable? = null
         var nextStopError: Throwable? = null
+        var nextReattachResult: NativeTerminalSessionInfo? = null
+        var nextReattachError: NativeTerminalError? = null
+        var nextRecreateResult: NativeTerminalSessionInfo? = null
+        var nextRecreateError: NativeTerminalError? = null
+        val reattachCalls: MutableList<Pair<String?, String>> = Collections.synchronizedList(mutableListOf())
+        val recreateCalls: MutableList<Pair<String, String>> = Collections.synchronizedList(mutableListOf())
 
         override suspend fun connectTerminalSession(
             profile: ServerProfile,
@@ -145,6 +151,37 @@ class NativeTerminalTests {
                 throw it
             }
             stoppedSessions.add(hostId to sessionId)
+        }
+
+        override suspend fun reattachAdoptedSession(
+            profile: ServerProfile,
+            hostId: String?,
+            agent: String,
+            cwd: String,
+            cols: Int,
+            rows: Int,
+            adoptTargetId: String,
+        ): NativeTerminalSessionInfo {
+            reattachCalls.add(hostId to adoptTargetId)
+            nextReattachError?.let {
+                nextReattachError = null
+                throw it
+            }
+            return nextReattachResult ?: throw NativeTerminalError.NotConfigured
+        }
+
+        override suspend fun recreateAndAttachAdoptedSession(
+            profile: ServerProfile,
+            hostId: String?,
+            sessionName: String,
+            cwd: String,
+        ): NativeTerminalSessionInfo {
+            recreateCalls.add(sessionName to cwd)
+            nextRecreateError?.let {
+                nextRecreateError = null
+                throw it
+            }
+            return nextRecreateResult ?: throw NativeTerminalError.NotConfigured
         }
     }
 
@@ -1083,5 +1120,178 @@ class NativeTerminalTests {
         assertEquals(13, engine.scrollback.count)
         assertEquals("line-0", engine.scrollback.lineAt(0)?.plainText)
         assertEquals("line-12", engine.scrollback.lineAt(12)?.plainText)
+    }
+
+    // ---- PA-467 Adopted tmux Re-attach, Recreate & Detach Tests ----
+
+    @Test
+    fun testAdoptedTmuxRequestBuildersAndHelpers() {
+        assertEquals(
+            "feature-infra",
+            AdoptedTmuxSessionHelper.extractSessionName(adoptSessionName = "feature-infra", title = "zsh · other"),
+        )
+        assertEquals(
+            "git-work",
+            AdoptedTmuxSessionHelper.extractSessionName(adoptSessionName = null, title = "zsh · git-work"),
+        )
+        assertEquals(
+            "plain-name",
+            AdoptedTmuxSessionHelper.extractSessionName(adoptSessionName = "  ", title = "plain-name"),
+        )
+        assertTrue(AdoptedTmuxSessionHelper.isMissingAdoptTargetError(statusCode = 404, code = null))
+        assertTrue(AdoptedTmuxSessionHelper.isMissingAdoptTargetError(statusCode = 400, code = "adoption_disabled"))
+        assertTrue(AdoptedTmuxSessionHelper.isMissingAdoptTargetError(statusCode = 500, code = "not_found"))
+        assertFalse(AdoptedTmuxSessionHelper.isMissingAdoptTargetError(statusCode = 500, code = "internal"))
+
+        val req = NativeFleetRequestBuilder.reattachSessionRequest(
+            baseUrlString = "https://hub.example.com",
+            hostId = "host-1",
+            agent = "shell",
+            cwd = "/srv/repo",
+            cols = 90,
+            rows = 30,
+            adoptTargetId = "pane-42",
+            cookieHeader = "pa_session=abc",
+        )!!
+        assertEquals("POST", req.method)
+        assertEquals("https://hub.example.com/h/host-1/api/sessions", req.url)
+        val bodyText = req.body?.toString(Charsets.UTF_8).orEmpty()
+        assertTrue(bodyText.contains("\"adoptTargetId\":\"pane-42\""))
+        assertTrue(bodyText.contains("\"transport\":\"terminal\""))
+
+        val listReq = NativeFleetRequestBuilder.listAdoptableRequest(
+            baseUrlString = "https://hub.example.com",
+            hostId = "host-1",
+            all = true,
+            cookieHeader = "pa_session=abc",
+        )!!
+        assertEquals("https://hub.example.com/h/host-1/api/adoptable?all=1", listReq.url)
+
+        val createReq = NativeFleetRequestBuilder.createAdoptableSessionRequest(
+            baseUrlString = "https://hub.example.com",
+            hostId = null,
+            name = "shell-dev",
+            cwd = "/srv/repo",
+            cookieHeader = "pa_session=abc",
+        )!!
+        assertEquals("https://hub.example.com/api/adoptable", createReq.url)
+    }
+
+    @Test
+    fun testTerminalStoreReattachRecreateAndAppLockGating() = runTest {
+        val service = FakeTerminalService()
+        val store = NativeTerminalStore(service = service, scope = this)
+        val profile = testProfile()
+
+        store.attach(
+            profile = profile,
+            sessionId = "old-shell",
+            hostId = "host-1",
+            title = "zsh · git-work",
+            cwd = "/srv/repo",
+            isLive = false,
+            adopted = true,
+            adoptTargetId = "pane-7",
+        )
+        assertEquals("pane-7", store.currentState.adoptTargetId)
+        assertFalse(store.currentState.isSessionAlive)
+
+        // 1. Missing target populates recreatePrompt
+        service.nextReattachError = NativeTerminalError.MissingAdoptTarget("gone")
+        assertNull(store.reattachAdoptedSession())
+        assertEquals("git-work", store.currentState.recreatePrompt?.sessionName)
+        assertEquals("/srv/repo", store.currentState.recreatePrompt?.cwd)
+
+        // 2. Recreate succeeds and switches store seamlessly to new session ID
+        service.nextRecreateResult = NativeTerminalSessionInfo(
+            id = "recreated-shell",
+            title = "zsh · git-work",
+            cwd = "/srv/repo",
+            status = "running",
+            cols = 80,
+            rows = 24,
+            adopted = true,
+            adoptTargetId = "pane-8",
+            adoptSessionName = "git-work",
+        )
+        val recreated = store.recreateAndAttachAdoptedSession()
+        assertEquals("recreated-shell", recreated?.id)
+        assertEquals("recreated-shell", store.currentState.activeSessionId)
+        assertNull(store.currentState.recreatePrompt)
+        assertEquals("pane-8", store.currentState.adoptTargetId)
+        assertEquals("git-work", store.currentState.adoptSessionName)
+
+        // 3. Direct re-attach succeeds
+        service.nextReattachResult = NativeTerminalSessionInfo(
+            id = "reattached-shell",
+            title = "zsh · git-work",
+            cwd = "/srv/repo",
+            status = "running",
+            cols = 80,
+            rows = 24,
+            adopted = true,
+            adoptTargetId = "pane-8",
+        )
+        val reattached = store.reattachAdoptedSession()
+        assertEquals("reattached-shell", reattached?.id)
+        assertEquals("reattached-shell", store.currentState.activeSessionId)
+
+        // 4. App Lock blocks re-attach and wipes adopted metadata
+        store.setLocked(true)
+        assertNull(store.currentState.adoptTargetId)
+        assertNull(store.reattachAdoptedSession())
+        assertEquals(2, service.reattachCalls.size)
+        store.disconnectAndWipe()
+    }
+
+    @Test
+    fun testTabletToolbarShowsDetachForAdoptedTerminal() {
+        val adoptedTarget = FastPathTargetSelection.TerminalSession(
+            sessionId = "s-adopted",
+            hostId = null,
+            title = "zsh · shell",
+            agentDisplayName = "Shell",
+            cwd = "/tmp",
+            isLive = true,
+            adopted = true,
+            skipPermissionsEnabled = false,
+        )
+        val adoptedCaps = TabletToolbarModel.resolveCapabilities(
+            isLocked = false,
+            hasActiveProfile = true,
+            isFastPathEnabled = true,
+            isShowingNativeFastPath = true,
+            canReturnToNativeHome = false,
+            isShowingMissionControl = false,
+            selectedTarget = adoptedTarget,
+            terminalSessionId = "s-adopted",
+            terminalIsAlive = true,
+            terminalAdopted = true,
+        )
+        assertEquals("Detach…", adoptedCaps.stopSessionLabel)
+
+        val plainTarget = FastPathTargetSelection.TerminalSession(
+            sessionId = "s-plain",
+            hostId = null,
+            title = "zsh",
+            agentDisplayName = "Shell",
+            cwd = "/tmp",
+            isLive = true,
+            adopted = false,
+            skipPermissionsEnabled = false,
+        )
+        val plainCaps = TabletToolbarModel.resolveCapabilities(
+            isLocked = false,
+            hasActiveProfile = true,
+            isFastPathEnabled = true,
+            isShowingNativeFastPath = true,
+            canReturnToNativeHome = false,
+            isShowingMissionControl = false,
+            selectedTarget = plainTarget,
+            terminalSessionId = "s-plain",
+            terminalIsAlive = true,
+            terminalAdopted = false,
+        )
+        assertEquals("Stop Terminal…", plainCaps.stopSessionLabel)
     }
 }

@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Splitscreen
@@ -161,6 +162,8 @@ fun NativeTerminalScreen(
     cwd: String? = null,
     isLive: Boolean = true,
     adopted: Boolean = false,
+    adoptTargetId: String? = null,
+    adoptSessionName: String? = null,
     skipPermissionsEnabled: Boolean = false,
     layoutProfile: DeviceLayoutProfile,
     isLocked: Boolean,
@@ -176,6 +179,7 @@ fun NativeTerminalScreen(
     onSummarizeTerminalLog: ((String) -> Unit)? = null,
     onShowToast: (NativeToastPayload) -> Unit,
     onSessionStopped: () -> Unit = {},
+    onSessionReattached: ((com.shifamily.pocketagent.core.NativeTerminalSessionInfo) -> Unit)? = null,
     isEmbeddedInInspector: Boolean = false,
     embeddedInWideShell: Boolean = false,
     toggleSelectToken: Int = 0,
@@ -367,6 +371,8 @@ fun NativeTerminalScreen(
                 cwd = cwd,
                 isLive = isLive,
                 adopted = adopted,
+                adoptTargetId = adoptTargetId,
+                adoptSessionName = adoptSessionName,
                 skipPermissionsEnabled = skipPermissionsEnabled,
             )
         }
@@ -561,6 +567,17 @@ fun NativeTerminalScreen(
                             confirmingStop = true
                         }
                     },
+                    onRequestReattach = {
+                        if (!isLocked && AppLockPolicy.allowsNativeTerminalNetworkActivity(isLocked = isLocked)) {
+                            onHaptic(NativeHapticStyle.SELECTION)
+                            scope.launch {
+                                val created = terminalStore.reattachAdoptedSession()
+                                if (created != null) {
+                                    onSessionReattached?.invoke(created)
+                                }
+                            }
+                        }
+                    },
                     onShareQr = {
                         if (AppLockPolicy.allowsRouteHandoffQR(isLocked = isLocked)) {
                             onHaptic(NativeHapticStyle.LIGHT)
@@ -687,6 +704,27 @@ fun NativeTerminalScreen(
                                     .clickable { terminalStore.reconnectNow() }
                                     .padding(horizontal = 8.dp, vertical = 2.dp)
                                     .testTag("nativeTerminal.reconnectButton"),
+                            )
+                        }
+                        if (!uiState.isSessionAlive && !uiState.adoptTargetId.isNullOrBlank()) {
+                            Text(
+                                text = if (uiState.isReattaching) "Re-attaching…" else "Re-attach",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = NativeTerminalTheme.CursorBlue,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable(enabled = !isLocked && !uiState.isReattaching) {
+                                        onHaptic(NativeHapticStyle.SELECTION)
+                                        scope.launch {
+                                            val created = terminalStore.reattachAdoptedSession()
+                                            if (created != null) {
+                                                onSessionReattached?.invoke(created)
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                                    .testTag("nativeTerminal.noticeReattachButton"),
                             )
                         }
                         if (uiState.fatalMessage != null) {
@@ -996,9 +1034,23 @@ fun NativeTerminalScreen(
     if (confirmingStop && !isLocked) {
         AlertDialog(
             onDismissRequest = { confirmingStop = false },
-            title = { Text("Stop terminal \"${uiState.title}\"?") },
+            title = {
+                Text(
+                    if (uiState.adopted) {
+                        "Detach from tmux session \"${uiState.title}\"?"
+                    } else {
+                        "Stop terminal \"${uiState.title}\"?"
+                    },
+                )
+            },
             text = {
-                Text("The running shell process will be terminated. Conversation history stays saved.")
+                Text(
+                    if (uiState.adopted) {
+                        "The underlying tmux pane will stay alive on the host so you can re-attach later."
+                    } else {
+                        "The running shell process will be terminated. Conversation history stays saved."
+                    },
+                )
             },
             confirmButton = {
                 TextButton(
@@ -1014,11 +1066,49 @@ fun NativeTerminalScreen(
                     },
                     modifier = Modifier.testTag("nativeTerminal.confirmStopButton"),
                 ) {
-                    Text("Stop Session", color = PocketColors.Danger, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (uiState.adopted) "Detach" else "Stop Session",
+                        color = PocketColors.Danger,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             },
             dismissButton = {
                 TextButton(onClick = { confirmingStop = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    val recreatePrompt = uiState.recreatePrompt
+    if (recreatePrompt != null && !isLocked) {
+        AlertDialog(
+            onDismissRequest = { terminalStore.dismissRecreatePrompt() },
+            title = { Text("Recreate tmux session") },
+            text = {
+                Text(
+                    "The tmux session \"${recreatePrompt.sessionName}\" is no longer running on this host. Recreate it in ${recreatePrompt.displayLocation} and attach?",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onHaptic(NativeHapticStyle.SELECTION)
+                        scope.launch {
+                            val created = terminalStore.recreateAndAttachAdoptedSession()
+                            if (created != null) {
+                                onSessionReattached?.invoke(created)
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("nativeTerminal.confirmRecreateButton"),
+                ) {
+                    Text("Recreate & Attach", fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { terminalStore.dismissRecreatePrompt() }) {
                     Text("Cancel")
                 }
             },
@@ -1052,6 +1142,7 @@ private fun NativeTerminalTopToolbar(
     onRestoreTabletop: () -> Unit,
     onOpenWebFallback: () -> Unit,
     onRequestStop: () -> Unit,
+    onRequestReattach: () -> Unit = {},
     onShareQr: () -> Unit,
     onSummarize: () -> Unit,
     onToggleInspector: () -> Unit = {},
@@ -1185,6 +1276,9 @@ private fun NativeTerminalTopToolbar(
                         isTrackpadEnabled = isTrackpadEnabled,
                         isWakeLeaseActive = isWakeLeaseActive,
                         isSessionAlive = uiState.isSessionAlive,
+                        isAdopted = uiState.adopted,
+                        adoptTargetId = uiState.adoptTargetId,
+                        isReattaching = uiState.isReattaching,
                         isStopping = uiState.isStopping,
                         canRestoreTabletop = canRestoreTabletop,
                         hasFiles = hasFiles,
@@ -1202,6 +1296,7 @@ private fun NativeTerminalTopToolbar(
                         onSummarize = onSummarize,
                         onOpenWebFallback = onOpenWebFallback,
                         onRequestStop = onRequestStop,
+                        onRequestReattach = onRequestReattach,
                         onToggleInspector = onToggleInspector,
                     )
                 }
@@ -1265,6 +1360,9 @@ private fun NativeTerminalTopToolbar(
                             isTrackpadEnabled = isTrackpadEnabled,
                             isWakeLeaseActive = isWakeLeaseActive,
                             isSessionAlive = uiState.isSessionAlive,
+                            isAdopted = uiState.adopted,
+                            adoptTargetId = uiState.adoptTargetId,
+                            isReattaching = uiState.isReattaching,
                             isStopping = uiState.isStopping,
                             canRestoreTabletop = canRestoreTabletop,
                             hasFiles = hasFiles,
@@ -1282,6 +1380,7 @@ private fun NativeTerminalTopToolbar(
                             onSummarize = onSummarize,
                             onOpenWebFallback = onOpenWebFallback,
                             onRequestStop = onRequestStop,
+                            onRequestReattach = onRequestReattach,
                             onToggleInspector = onToggleInspector,
                         )
                         if (hasShareQr && !isLocked) {
@@ -1320,6 +1419,9 @@ private fun ToolbarActionPills(
     isTrackpadEnabled: Boolean,
     isWakeLeaseActive: Boolean,
     isSessionAlive: Boolean,
+    isAdopted: Boolean = false,
+    adoptTargetId: String? = null,
+    isReattaching: Boolean = false,
     isStopping: Boolean,
     canRestoreTabletop: Boolean,
     hasFiles: Boolean,
@@ -1337,6 +1439,7 @@ private fun ToolbarActionPills(
     onSummarize: () -> Unit,
     onOpenWebFallback: () -> Unit,
     onRequestStop: () -> Unit,
+    onRequestReattach: () -> Unit = {},
     onToggleInspector: () -> Unit = {},
 ) {
     TerminalToolbarPill(
@@ -1437,7 +1540,9 @@ private fun ToolbarActionPills(
                 .clip(CircleShape)
                 .clickable(enabled = !isLocked && !isStopping, onClick = onRequestStop)
                 .testTag("nativeTerminal.stopButton")
-                .semantics { contentDescription = "Stop terminal session" },
+                .semantics {
+                    contentDescription = if (isAdopted) "Detach from tmux session" else "Stop terminal session"
+                },
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
@@ -1451,10 +1556,41 @@ private fun ToolbarActionPills(
                     modifier = Modifier.size(12.dp),
                 )
                 Text(
-                    text = "Stop",
+                    text = if (isAdopted) "Detach" else "Stop",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = NativeTerminalTheme.StatusRed,
+                    maxLines = 1,
+                )
+            }
+        }
+    } else if (!adoptTargetId.isNullOrBlank()) {
+        Surface(
+            shape = CircleShape,
+            color = NativeTerminalTheme.CursorBlue.copy(alpha = 0.18f),
+            border = BorderStroke(0.5.dp, NativeTerminalTheme.CursorBlue.copy(alpha = 0.45f)),
+            modifier = Modifier
+                .clip(CircleShape)
+                .clickable(enabled = !isLocked && !isReattaching, onClick = onRequestReattach)
+                .testTag("nativeTerminal.reattachButton")
+                .semantics { contentDescription = "Re-attach to tmux session" },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    tint = NativeTerminalTheme.CursorBlue,
+                    modifier = Modifier.size(12.dp),
+                )
+                Text(
+                    text = if (isReattaching) "Re-attaching…" else "Re-attach",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = NativeTerminalTheme.CursorBlue,
                     maxLines = 1,
                 )
             }

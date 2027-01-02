@@ -1182,7 +1182,8 @@ public enum MacToolbarModel {
         artifactsTotalCount: Int = 0,
         primaryArtifactCount: Int = 0,
         terminalSessionID: String? = nil,
-        terminalIsAlive: Bool = false
+        terminalIsAlive: Bool = false,
+        terminalAdopted: Bool = false
     ) -> MacToolbarCapabilities {
         guard !isLocked, hasActiveProfile else { return .locked }
 
@@ -1271,12 +1272,16 @@ public enum MacToolbarModel {
             }
             stopLabel = "Stop Session…"
         case .terminal:
-            if case .terminalSession(let sid, _, _, _, _, let fallbackLive, _, _) = selectedTarget {
-                canStop = (terminalSessionID == sid) ? terminalIsAlive : fallbackLive
+            let isAdopted: Bool
+            if case .terminalSession(let sid, _, _, _, _, let fallbackLive, let fallbackAdopted, _) = selectedTarget {
+                let matches = (terminalSessionID == sid)
+                canStop = matches ? terminalIsAlive : fallbackLive
+                isAdopted = matches ? (terminalAdopted || fallbackAdopted) : fallbackAdopted
             } else {
                 canStop = false
+                isAdopted = terminalAdopted
             }
-            stopLabel = "Stop Terminal…"
+            stopLabel = isAdopted ? "Detach…" : "Stop Terminal…"
         default:
             canStop = false
             stopLabel = "Stop Session…"

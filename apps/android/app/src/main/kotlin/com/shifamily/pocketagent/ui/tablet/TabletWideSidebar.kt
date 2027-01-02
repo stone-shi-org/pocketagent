@@ -161,6 +161,7 @@ data class TabletWideSidebarCallbacks(
     val onTogglePinSession: (FleetSessionItem) -> Unit,
     val onTogglePinPlannerChat: (FleetPlannerChatItem) -> Unit,
     val onRequestStopSession: (FleetSessionItem) -> Unit,
+    val onRequestReattachSession: ((FleetSessionItem) -> Unit)? = null,
     val onRequestDiscardNoteDraft: () -> Unit,
     val onResumeUnsavedNoteDraft: (String, String?, String, String) -> Unit,
     val onSetHostColorTag: (String, HostColorTag?) -> Unit,

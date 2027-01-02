@@ -27,6 +27,9 @@ sealed class NativeFleetError(val userMessage: String) : IOException(userMessage
     data class ServerError(val statusCode: Int, val detail: String = "") :
         NativeFleetError(detail.ifBlank { "Server returned HTTP $statusCode." })
 
+    data class MissingAdoptTarget(val detail: String = "") :
+        NativeFleetError(detail.ifBlank { "That tmux session is no longer running on this host." })
+
     data class NetworkError(val detail: String = "") :
         NativeFleetError(detail.ifBlank { "Could not reach your PocketAgent server." })
 
@@ -41,6 +44,81 @@ enum class FleetSessionTransport(val wireValue: String) {
     companion object {
         fun fromWire(raw: String?): FleetSessionTransport? =
             entries.firstOrNull { it.wireValue == raw }
+    }
+}
+
+/** Adoptable tmux target returned by `GET /api/adoptable` and `POST /api/adoptable`. */
+@Serializable
+data class AdoptedTmuxTargetInfo(
+    val id: String,
+    val sessionName: String,
+    val cwd: String,
+    val cols: Int = 80,
+    val rows: Int = 24,
+    val command: String? = null,
+)
+
+/** Prompt state shown when re-attaching an adopted tmux session whose underlying pane vanished. */
+data class AdoptedTmuxRecreatePrompt(
+    val sessionName: String,
+    val cwd: String,
+    val cwdLabel: String? = null,
+) {
+    val displayLocation: String
+        get() = cwdLabel?.trim()?.takeIf { it.isNotEmpty() } ?: cwd
+}
+
+/** Result of `POST /api/sessions` with `adoptTargetId`. */
+data class FleetReattachSessionResult(
+    val id: String,
+    val title: String,
+    val agent: String = "shell",
+    val cwd: String = "",
+    val status: String = "running",
+    val cols: Int = 80,
+    val rows: Int = 24,
+    val adopted: Boolean = true,
+    val adoptTargetId: String? = null,
+    val adoptSessionName: String? = null,
+    val skipPermissionsEnabled: Boolean = false,
+)
+
+/** Shared helpers mirroring `apps/web/src/components/RecreateShellDialog.tsx`. */
+object AdoptedTmuxSessionHelper {
+    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    /**
+     * Derives the tmux session name behind an adopted shell session.
+     * Prefers explicit [adoptSessionName], then parses `"<cmd> · <name>"` titles.
+     */
+    fun extractSessionName(adoptSessionName: String?, title: String): String {
+        val explicit = adoptSessionName?.trim().orEmpty()
+        if (explicit.isNotEmpty()) return explicit
+        val parts = title.split(" · ")
+        if (parts.size > 1) {
+            val name = parts.drop(1).joinToString(" · ").trim()
+            if (name.isNotEmpty()) return name
+        }
+        return title.trim()
+    }
+
+    /** True when `POST /api/sessions` with `adoptTargetId` failed because the pane vanished. */
+    fun isMissingAdoptTargetError(statusCode: Int, code: String?): Boolean =
+        statusCode == 404 || code == "not_found" || code == "adoption_disabled"
+
+    /** Parses `{ "error": { "code": "...", "message": "..." } }` JSON responses. */
+    fun parseApiError(body: ByteArray): Pair<String?, String?> {
+        if (body.isEmpty()) return null to null
+        return try {
+            @Serializable
+            data class ErrorBody(val code: String? = null, val message: String? = null)
+            @Serializable
+            data class ErrorEnvelope(val error: ErrorBody? = null)
+            val env = json.decodeFromString<ErrorEnvelope>(body.toString(Charsets.UTF_8))
+            env.error?.code to env.error?.message
+        } catch (_: Exception) {
+            null to null
+        }
     }
 }
 
@@ -210,6 +288,7 @@ data class FleetSessionItem(
     val adopted: Boolean = false,
     val updatedAtMs: Long = 0L,
     val adoptTargetId: String? = null,
+    val adoptSessionName: String? = null,
     val isResuming: Boolean = false,
 ) {
     val id: String = "${hostId ?: "local"}:session:$sessionId"
@@ -545,6 +624,71 @@ object NativeFleetRequestBuilder {
         )
     }
 
+    fun reattachSessionRequest(
+        baseUrlString: String,
+        hostId: String?,
+        agent: String = "shell",
+        cwd: String,
+        cols: Int = 80,
+        rows: Int = 24,
+        adoptTargetId: String,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val trimmedTarget = adoptTargetId.trim()
+        if (trimmedTarget.isEmpty()) return null
+        val resolvedAgent = agent.trim().ifEmpty { "shell" }
+        val body = buildJsonObject {
+            put("agent", resolvedAgent)
+            put("cwd", cwd)
+            put("cols", maxOf(2, cols))
+            put("rows", maxOf(2, rows))
+            put("transport", "terminal")
+            put("adoptTargetId", trimmedTarget)
+        }
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/sessions",
+            bodyJson = Json.encodeToString(body),
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun listAdoptableRequest(
+        baseUrlString: String,
+        hostId: String?,
+        all: Boolean = true,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val query = if (all) "?all=1" else ""
+        return makeGet(
+            baseUrlString = baseUrlString,
+            path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/adoptable$query",
+            cookieHeader = cookieHeader,
+        )
+    }
+
+    fun createAdoptableSessionRequest(
+        baseUrlString: String,
+        hostId: String?,
+        name: String,
+        cwd: String?,
+        cookieHeader: String,
+    ): HttpRequest? {
+        val trimmedName = name.trim()
+        if (trimmedName.isEmpty()) return null
+        val trimmedCwd = cwd?.trim()?.takeIf { it.isNotEmpty() }
+        val body = buildJsonObject {
+            put("name", trimmedName)
+            if (trimmedCwd != null) put("cwd", trimmedCwd)
+        }
+        return makeJsonPost(
+            baseUrlString = baseUrlString,
+            path = "${FastPathRouteBuilder.hostPrefix(hostId)}/api/adoptable",
+            bodyJson = Json.encodeToString(body),
+            cookieHeader = cookieHeader,
+        )
+    }
+
     fun interruptPlannerChatRequest(
         baseUrlString: String,
         hostId: String?,
@@ -647,6 +791,23 @@ interface NativeFleetService {
         hostId: String?,
         sessionId: String,
     )
+
+    suspend fun reattachAdoptedSession(
+        profile: ServerProfile,
+        hostId: String?,
+        agent: String = "shell",
+        cwd: String,
+        cols: Int = 80,
+        rows: Int = 24,
+        adoptTargetId: String,
+    ): FleetReattachSessionResult
+
+    suspend fun recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostId: String?,
+        sessionName: String,
+        cwd: String,
+    ): FleetReattachSessionResult
 
     suspend fun resolvePendingApproval(
         profile: ServerProfile,
@@ -757,6 +918,7 @@ private data class FleetProjectsResponseDto(
         val cwdLabel: String? = null,
         val adopted: Boolean? = null,
         val adoptTargetId: String? = null,
+        val adoptSessionName: String? = null,
         val resuming: Boolean? = null,
     )
 
@@ -803,6 +965,7 @@ private data class FleetSessionsResponseDto(
         val model: String? = null,
         val adopted: Boolean? = null,
         val adoptTargetId: String? = null,
+        val adoptSessionName: String? = null,
         val resuming: Boolean? = null,
     )
 }
@@ -1231,6 +1394,7 @@ class NativeFleetClient(
                 adopted = row.adopted ?: false,
                 updatedAtMs = updatedAt,
                 adoptTargetId = row.adoptTargetId,
+                adoptSessionName = row.adoptSessionName,
                 isResuming = row.resuming ?: false,
             )
             if (item.isTerminal) {
@@ -1266,6 +1430,7 @@ class NativeFleetClient(
                     adopted = row.adopted ?: false,
                     updatedAtMs = row.updatedAt ?: 0L,
                     adoptTargetId = row.adoptTargetId,
+                    adoptSessionName = row.adoptSessionName,
                     isResuming = row.resuming ?: false,
                 ),
             )
@@ -1440,6 +1605,164 @@ class NativeFleetClient(
             cookieHeader = cookieHeader,
         ) ?: throw NativeFleetError.NotConfigured
         perform(req, originGuard)
+    }
+
+    override suspend fun reattachAdoptedSession(
+        profile: ServerProfile,
+        hostId: String?,
+        agent: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+        adoptTargetId: String,
+    ): FleetReattachSessionResult {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val req = NativeFleetRequestBuilder.reattachSessionRequest(
+            baseUrlString = normalized,
+            hostId = hostId,
+            agent = agent,
+            cwd = cwd,
+            cols = cols,
+            rows = rows,
+            adoptTargetId = adoptTargetId,
+            cookieHeader = cookieHeader,
+        ) ?: throw NativeFleetError.NotConfigured
+        val resp = try {
+            transport.execute(req, originGuard)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: SameOriginRedirectException) {
+            throw NativeFleetError.CrossOriginRedirectRefused
+        } catch (err: HeadlessClientError) {
+            throw mapHeadlessError(err)
+        } catch (err: Exception) {
+            throw NativeFleetError.NetworkError(err.message.orEmpty())
+        }
+        if (resp.statusCode == 401) throw NativeFleetError.Unauthorized
+        if (resp.statusCode !in 200..299) {
+            val (code, msg) = AdoptedTmuxSessionHelper.parseApiError(resp.body)
+            val detail = msg ?: "HTTP ${resp.statusCode}"
+            if (AdoptedTmuxSessionHelper.isMissingAdoptTargetError(resp.statusCode, code)) {
+                throw NativeFleetError.MissingAdoptTarget(detail)
+            }
+            throw NativeFleetError.ServerError(resp.statusCode, detail)
+        }
+        return decodeReattachResult(resp.body)
+    }
+
+    override suspend fun recreateAndAttachAdoptedSession(
+        profile: ServerProfile,
+        hostId: String?,
+        sessionName: String,
+        cwd: String,
+    ): FleetReattachSessionResult {
+        val (normalized, originGuard, cookieHeader) = authenticatedContext(profile)
+        val trimmedName = sessionName.trim()
+        if (trimmedName.isEmpty()) {
+            throw NativeFleetError.ServerError(400, "Missing tmux session name.")
+        }
+
+        suspend fun findTarget(): AdoptedTmuxTargetInfo? {
+            val listReq = NativeFleetRequestBuilder.listAdoptableRequest(
+                baseUrlString = normalized,
+                hostId = hostId,
+                all = true,
+                cookieHeader = cookieHeader,
+            ) ?: throw NativeFleetError.NotConfigured
+            val resp = perform(listReq, originGuard)
+            @Serializable
+            data class ListDto(val targets: List<AdoptedTmuxTargetInfo> = emptyList())
+            val dto = json.decodeFromString<ListDto>(resp.body.toString(Charsets.UTF_8))
+            return dto.targets.firstOrNull { it.sessionName == trimmedName }
+        }
+
+        var target = findTarget()
+        if (target == null) {
+            val createReq = NativeFleetRequestBuilder.createAdoptableSessionRequest(
+                baseUrlString = normalized,
+                hostId = hostId,
+                name = trimmedName,
+                cwd = cwd,
+                cookieHeader = cookieHeader,
+            ) ?: throw NativeFleetError.NotConfigured
+            val resp = try {
+                transport.execute(createReq, originGuard)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: SameOriginRedirectException) {
+                throw NativeFleetError.CrossOriginRedirectRefused
+            } catch (err: HeadlessClientError) {
+                throw mapHeadlessError(err)
+            } catch (err: Exception) {
+                throw NativeFleetError.NetworkError(err.message.orEmpty())
+            }
+            when {
+                resp.statusCode == 401 -> throw NativeFleetError.Unauthorized
+                resp.statusCode == 409 -> target = findTarget()
+                resp.statusCode !in 200..299 -> {
+                    val (_, msg) = AdoptedTmuxSessionHelper.parseApiError(resp.body)
+                    throw NativeFleetError.ServerError(resp.statusCode, msg ?: "Could not recreate tmux session.")
+                }
+                else -> target = json.decodeFromString<AdoptedTmuxTargetInfo>(resp.body.toString(Charsets.UTF_8))
+            }
+        }
+        val resolved = target
+            ?: throw NativeFleetError.MissingAdoptTarget("Could not recreate tmux session \"$trimmedName\".")
+        return reattachAdoptedSession(
+            profile = profile,
+            hostId = hostId,
+            agent = "shell",
+            cwd = resolved.cwd,
+            cols = resolved.cols,
+            rows = resolved.rows,
+            adoptTargetId = resolved.id,
+        )
+    }
+
+    private fun decodeReattachResult(body: ByteArray): FleetReattachSessionResult {
+        @Serializable
+        data class CreatedDto(
+            val id: String,
+            val title: String? = null,
+            val agent: String? = null,
+            val cwd: String? = null,
+            val status: String? = null,
+            val cols: Int? = null,
+            val rows: Int? = null,
+            val adopted: Boolean? = null,
+            val adoptTargetId: String? = null,
+            val adoptSessionName: String? = null,
+            val skipPermissions: Boolean? = null,
+            val skipPermissionsEnabled: Boolean? = null,
+        )
+        return try {
+            val dto = json.decodeFromString<CreatedDto>(body.toString(Charsets.UTF_8))
+            FleetReattachSessionResult(
+                id = dto.id,
+                title = dto.title ?: "Shell",
+                agent = dto.agent ?: "shell",
+                cwd = dto.cwd.orEmpty(),
+                status = dto.status ?: "running",
+                cols = dto.cols ?: 80,
+                rows = dto.rows ?: 24,
+                adopted = dto.adopted ?: true,
+                adoptTargetId = dto.adoptTargetId,
+                adoptSessionName = dto.adoptSessionName,
+                skipPermissionsEnabled = dto.skipPermissionsEnabled ?: dto.skipPermissions ?: false,
+            )
+        } catch (_: Exception) {
+            throw NativeFleetError.DecodingError("Could not parse re-attached session response.")
+        }
+    }
+
+    private fun mapHeadlessError(err: HeadlessClientError): NativeFleetError = when (err) {
+        HeadlessClientError.AppLocked -> NativeFleetError.AppLocked
+        HeadlessClientError.SignedOut -> NativeFleetError.Unauthorized
+        HeadlessClientError.CrossOriginRedirectRefused -> NativeFleetError.CrossOriginRedirectRefused
+        HeadlessClientError.NotConfigured,
+        HeadlessClientError.InvalidServerUrl,
+        -> NativeFleetError.NotConfigured
+        else -> NativeFleetError.NetworkError(err.userMessage)
     }
 
     override suspend fun resolvePendingApproval(
