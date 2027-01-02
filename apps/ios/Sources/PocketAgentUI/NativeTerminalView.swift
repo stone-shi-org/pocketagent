@@ -59,6 +59,85 @@ public enum NativeTerminalTheme {
     }
 }
 
+// MARK: - Bundled Nerd Font Provider (JetBrainsMono Nerd Font Mono)
+
+enum NativeTerminalFontProvider {
+    private static let fontFileNames = [
+        "JetBrainsMonoNerdFontMono-Regular",
+        "JetBrainsMonoNerdFontMono-Bold",
+        "JetBrainsMonoNerdFontMono-Italic",
+        "JetBrainsMonoNerdFontMono-BoldItalic",
+    ]
+
+    private static let regularPostScriptName = "JetBrainsMonoNFM-Regular"
+    private static let boldPostScriptName = "JetBrainsMonoNFM-Bold"
+    private static let italicPostScriptName = "JetBrainsMonoNFM-Italic"
+    private static let boldItalicPostScriptName = "JetBrainsMonoNFM-BoldItalic"
+
+    private static let registrationDone: Void = {
+        var bundles: [Bundle] = []
+        #if SWIFT_PACKAGE
+        bundles.append(Bundle.module)
+        #endif
+        bundles.append(Bundle.main)
+
+        for name in fontFileNames {
+            var fontURL: URL?
+            for bundle in bundles {
+                if let url = bundle.url(forResource: name, withExtension: "ttf", subdirectory: "TerminalFonts")
+                    ?? bundle.url(forResource: name, withExtension: "ttf") {
+                    fontURL = url
+                    break
+                }
+            }
+            if let fontURL {
+                CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil)
+            }
+        }
+    }()
+
+    static var isUsingBundledFont: Bool {
+        _ = registrationDone
+        return UIFont(name: regularPostScriptName, size: 13) != nil
+    }
+
+    static func regular(size: CGFloat) -> UIFont {
+        _ = registrationDone
+        return UIFont(name: regularPostScriptName, size: size)
+            ?? .monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    static func bold(size: CGFloat) -> UIFont {
+        _ = registrationDone
+        return UIFont(name: boldPostScriptName, size: size)
+            ?? .monospacedSystemFont(ofSize: size, weight: .bold)
+    }
+
+    static func italic(size: CGFloat) -> UIFont {
+        _ = registrationDone
+        if let font = UIFont(name: italicPostScriptName, size: size) {
+            return font
+        }
+        let base = regular(size: size)
+        if let desc = base.fontDescriptor.withSymbolicTraits(.traitItalic) {
+            return UIFont(descriptor: desc, size: size)
+        }
+        return base
+    }
+
+    static func boldItalic(size: CGFloat) -> UIFont {
+        _ = registrationDone
+        if let font = UIFont(name: boldItalicPostScriptName, size: size) {
+            return font
+        }
+        let base = bold(size: size)
+        if let desc = base.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]) {
+            return UIFont(descriptor: desc, size: size)
+        }
+        return base
+    }
+}
+
 private struct NativeTerminalChromeModifier: ViewModifier {
     let isEmbeddedInInspector: Bool
     let isEmbeddedInWideFrame: Bool
@@ -1483,10 +1562,12 @@ private struct SelectableTerminalTextView: UIViewRepresentable {
     }
 
     private func buildAttributedText() -> NSAttributedString {
-        let regularFont = UIFont.monospacedSystemFont(ofSize: CGFloat(fontSizePt), weight: .regular)
-        let boldFont = UIFont.monospacedSystemFont(ofSize: CGFloat(fontSizePt), weight: .bold)
+        let regularFont = NativeTerminalFontProvider.regular(size: CGFloat(fontSizePt))
+        let boldFont = NativeTerminalFontProvider.bold(size: CGFloat(fontSizePt))
+        let italicFont = NativeTerminalFontProvider.italic(size: CGFloat(fontSizePt))
+        let boldItalicFont = NativeTerminalFontProvider.boldItalic(size: CGFloat(fontSizePt))
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineHeightMultiple = 1.15
+        paragraph.lineHeightMultiple = NativeTerminalFontProvider.isUsingBundledFont ? 1.06 : 1.15
         paragraph.lineBreakMode = .byCharWrapping
 
         let result = NSMutableAttributedString()
@@ -1533,8 +1614,15 @@ private struct SelectableTerminalTextView: UIViewRepresentable {
                 }
                 let resolved = attrs.resolvedColors()
                 let fgAlpha: CGFloat = attrs.isDim ? 0.62 : 1.0
+                let font: UIFont
+                switch (attrs.isBold, attrs.isItalic) {
+                case (true, true): font = boldItalicFont
+                case (true, false): font = boldFont
+                case (false, true): font = italicFont
+                case (false, false): font = regularFont
+                }
                 var nsAttrs: [NSAttributedString.Key: Any] = [
-                    .font: attrs.isBold ? boldFont : regularFont,
+                    .font: font,
                     .foregroundColor: NativeTerminalTheme.uiColor(from: resolved.foreground, alpha: fgAlpha),
                     .paragraphStyle: paragraph,
                 ]
@@ -2209,7 +2297,7 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
     // MARK: - Font Metrics & Grid Sizing
 
     private func rebuildFontMetrics() {
-        let font = UIFont.monospacedSystemFont(ofSize: CGFloat(fontSizePt), weight: .regular)
+        let font = NativeTerminalFontProvider.regular(size: CGFloat(fontSizePt))
         let ctFont = font as CTFont
         var glyph: CGGlyph = 0
         var char: UniChar = 0x4D // 'M'
@@ -2221,7 +2309,8 @@ private final class CoreTextTerminalContainerView: UIView, UIScrollViewDelegate,
         let ascent = CTFontGetAscent(ctFont)
         let descent = CTFontGetDescent(ctFont)
         let leading = CTFontGetLeading(ctFont)
-        let measuredHeight = max(8.0, ceil((ascent + descent + leading) * 1.18))
+        let lineScale: CGFloat = NativeTerminalFontProvider.isUsingBundledFont ? 1.06 : 1.18
+        let measuredHeight = max(8.0, ceil((ascent + descent + leading) * lineScale))
 
         cellWidth = measuredWidth
         cellHeight = measuredHeight
@@ -2427,10 +2516,10 @@ private struct CoreTextTerminalRenderState {
 private final class CoreTextTerminalCanvasView: UIView {
     var renderState: CoreTextTerminalRenderState?
 
-    private var regularFont: UIFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
-    private var boldFont: UIFont = .monospacedSystemFont(ofSize: 13, weight: .bold)
-    private var italicFont: UIFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
-    private var boldItalicFont: UIFont = .monospacedSystemFont(ofSize: 13, weight: .bold)
+    private var regularFont: UIFont = NativeTerminalFontProvider.regular(size: 13)
+    private var boldFont: UIFont = NativeTerminalFontProvider.bold(size: 13)
+    private var italicFont: UIFont = NativeTerminalFontProvider.italic(size: 13)
+    private var boldItalicFont: UIFont = NativeTerminalFontProvider.boldItalic(size: 13)
     private var fontAscent: CGFloat = 11
     private var fontDescent: CGFloat = 3
 
@@ -2445,20 +2534,12 @@ private final class CoreTextTerminalCanvasView: UIView {
     }
 
     func updateFonts(fontSizePt: CGFloat) {
-        let regular = UIFont.monospacedSystemFont(ofSize: fontSizePt, weight: .regular)
-        let bold = UIFont.monospacedSystemFont(ofSize: fontSizePt, weight: .bold)
+        let regular = NativeTerminalFontProvider.regular(size: fontSizePt)
+        let bold = NativeTerminalFontProvider.bold(size: fontSizePt)
         self.regularFont = regular
         self.boldFont = bold
-        if let italicDesc = regular.fontDescriptor.withSymbolicTraits(.traitItalic) {
-            self.italicFont = UIFont(descriptor: italicDesc, size: fontSizePt)
-        } else {
-            self.italicFont = regular
-        }
-        if let boldItalicDesc = bold.fontDescriptor.withSymbolicTraits([.traitBold, .traitItalic]) {
-            self.boldItalicFont = UIFont(descriptor: boldItalicDesc, size: fontSizePt)
-        } else {
-            self.boldItalicFont = bold
-        }
+        self.italicFont = NativeTerminalFontProvider.italic(size: fontSizePt)
+        self.boldItalicFont = NativeTerminalFontProvider.boldItalic(size: fontSizePt)
         let ctFont = regular as CTFont
         fontAscent = CTFontGetAscent(ctFont)
         fontDescent = CTFontGetDescent(ctFont)

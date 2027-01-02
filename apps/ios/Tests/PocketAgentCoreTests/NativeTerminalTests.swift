@@ -1,6 +1,11 @@
 import Foundation
 import XCTest
 @testable import PocketAgentCore
+#if canImport(UIKit)
+import CoreText
+import UIKit
+@testable import PocketAgentUI
+#endif
 
 // MARK: - Test Doubles
 
@@ -1344,4 +1349,44 @@ final class NativeTerminalTests: XCTestCase {
         )
         XCTAssertEqual(plainCaps.stopSessionLabel, "Stop Terminal…")
     }
+
+    #if canImport(UIKit)
+    func testBundledNerdFontLoadsAndProvidesPowerlineGlyphs() {
+        XCTAssertTrue(NativeTerminalFontProvider.isUsingBundledFont, "Expected JetBrainsMono Nerd Font Mono to register from bundle")
+
+        let regular = NativeTerminalFontProvider.regular(size: 13)
+        let bold = NativeTerminalFontProvider.bold(size: 13)
+        let italic = NativeTerminalFontProvider.italic(size: 13)
+        let boldItalic = NativeTerminalFontProvider.boldItalic(size: 13)
+
+        XCTAssertEqual(regular.fontName, "JetBrainsMonoNFM-Regular")
+        XCTAssertEqual(bold.fontName, "JetBrainsMonoNFM-Bold")
+        XCTAssertEqual(italic.fontName, "JetBrainsMonoNFM-Italic")
+        XCTAssertEqual(boldItalic.fontName, "JetBrainsMonoNFM-BoldItalic")
+
+        let ctFont = regular as CTFont
+        var mChar: UniChar = 0x4D // 'M'
+        var mGlyph: CGGlyph = 0
+        XCTAssertTrue(CTFontGetGlyphsForCharacters(ctFont, &mChar, &mGlyph, 1))
+        var mAdvance = CGSize.zero
+        CTFontGetAdvancesForGlyphs(ctFont, .horizontal, &mGlyph, &mAdvance, 1)
+
+        for codePoint: UniChar in [0xE0A0, 0xE0B0, 0xE0B2, 0xE0B4, 0xE0B6, 0xF07B, 0xF113] {
+            var ch = codePoint
+            var glyph: CGGlyph = 0
+            XCTAssertTrue(
+                CTFontGetGlyphsForCharacters(ctFont, &ch, &glyph, 1) && glyph != 0,
+                "Missing zsh/Nerd Font glyph U+\(String(codePoint, radix: 16, uppercase: true))"
+            )
+            var adv = CGSize.zero
+            CTFontGetAdvancesForGlyphs(ctFont, .horizontal, &glyph, &adv, 1)
+            XCTAssertEqual(
+                adv.width,
+                mAdvance.width,
+                accuracy: 0.01,
+                "Glyph U+\(String(codePoint, radix: 16, uppercase: true)) width should match monospace cell width"
+            )
+        }
+    }
+    #endif
 }

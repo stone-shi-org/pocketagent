@@ -11,7 +11,7 @@ import android.text.Spanned
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.StrikethroughSpan
-import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import android.util.TypedValue
 import android.view.GestureDetector
@@ -69,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.shifamily.pocketagent.R
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.NativeHapticStyle
 import com.shifamily.pocketagent.core.NativeTerminalSelectionSnapshot
@@ -175,10 +176,11 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
     private var lastObservedTotalLines: Int = 0
     private var lastObservedAlternate: Boolean = false
 
-    private val regularTypeface: Typeface = Typeface.MONOSPACE
-    private val boldTypeface: Typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-    private val italicTypeface: Typeface = Typeface.create(Typeface.MONOSPACE, Typeface.ITALIC)
-    private val boldItalicTypeface: Typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD_ITALIC)
+    private val terminalTypefaces: TerminalTypefaces = loadTerminalTypefaces(context)
+    private val regularTypeface: Typeface = terminalTypefaces.regular
+    private val boldTypeface: Typeface = terminalTypefaces.bold
+    private val italicTypeface: Typeface = terminalTypefaces.italic
+    private val boldItalicTypeface: Typeface = terminalTypefaces.boldItalic
 
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
         typeface = regularTypeface
@@ -423,7 +425,8 @@ internal class NativeTerminalCanvasView(context: Context) : View(context) {
         cellWidthPx = textPaint.measureText("M").coerceAtLeast(1f)
         val fm = textPaint.fontMetrics
         val glyphHeight = (fm.descent - fm.ascent + fm.leading).coerceAtLeast(1f)
-        lineHeightPx = ceil(glyphHeight * 1.15f).coerceAtLeast(1f)
+        val lineScale = if (terminalTypefaces.usesBundledFont) 1.06f else 1.15f
+        lineHeightPx = ceil(glyphHeight * lineScale).coerceAtLeast(1f)
         baselineOffsetPx = -fm.ascent + (lineHeightPx - (fm.descent - fm.ascent)) * 0.5f
     }
 
@@ -992,7 +995,11 @@ internal fun NativeTerminalSelectionOverlay(
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val spannedText = remember(snapshot) { buildColoredTerminalSpannable(snapshot.lines) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val terminalTypefaces = remember(context) { loadTerminalTypefaces(context) }
+    val spannedText = remember(snapshot, terminalTypefaces) {
+        buildColoredTerminalSpannable(snapshot.lines, terminalTypefaces)
+    }
     BackHandler(enabled = !isLocked) {
         onDone()
     }
@@ -1147,9 +1154,9 @@ internal fun NativeTerminalSelectionOverlay(
                     setBackgroundColor(NativeTerminalTheme.BACKGROUND_ARGB)
                     setTextColor(NativeTerminalTheme.FOREGROUND_ARGB)
                     highlightColor = 0xFF264F78.toInt()
-                    typeface = Typeface.MONOSPACE
+                    typeface = terminalTypefaces.regular
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizePt.toFloat())
-                    setLineSpacing(0f, 1.15f)
+                    setLineSpacing(0f, if (terminalTypefaces.usesBundledFont) 1.06f else 1.15f)
                     setPadding(padH, padV, padH, padV * 2)
                     setTextIsSelectable(true)
                     text = spannedText
@@ -1181,7 +1188,10 @@ internal fun NativeTerminalSelectionOverlay(
 private fun compactUrl(raw: String): String =
     if (raw.length <= 34) raw else raw.take(33) + "…"
 
-private fun buildColoredTerminalSpannable(lines: List<TerminalLine>): SpannableStringBuilder {
+private fun buildColoredTerminalSpannable(
+    lines: List<TerminalLine>,
+    typefaces: TerminalTypefaces,
+): SpannableStringBuilder {
     val result = SpannableStringBuilder()
     val spanBuf = StringBuilder()
 
@@ -1239,14 +1249,14 @@ private fun buildColoredTerminalSpannable(lines: List<TerminalLine>): SpannableS
             if (resolved.hasNonDefaultBackground) {
                 result.setSpan(BackgroundColorSpan(resolved.background.argbInt), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
-            val style = when {
-                attrs.isBold && attrs.isItalic -> Typeface.BOLD_ITALIC
-                attrs.isBold -> Typeface.BOLD
-                attrs.isItalic -> Typeface.ITALIC
-                else -> Typeface.NORMAL
+            val spanTypeface = when {
+                attrs.isBold && attrs.isItalic -> typefaces.boldItalic
+                attrs.isBold -> typefaces.bold
+                attrs.isItalic -> typefaces.italic
+                else -> null
             }
-            if (style != Typeface.NORMAL) {
-                result.setSpan(StyleSpan(style), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (spanTypeface != null) {
+                result.setSpan(TypefaceSpan(spanTypeface), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             if (attrs.isUnderline) {
                 result.setSpan(UnderlineSpan(), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1257,4 +1267,36 @@ private fun buildColoredTerminalSpannable(lines: List<TerminalLine>): SpannableS
         }
     }
     return result
+}
+
+private data class TerminalTypefaces(
+    val regular: Typeface,
+    val bold: Typeface,
+    val italic: Typeface,
+    val boldItalic: Typeface,
+    val usesBundledFont: Boolean,
+)
+
+private fun loadTerminalTypefaces(context: Context): TerminalTypefaces {
+    return try {
+        val regular = context.resources.getFont(R.font.jetbrains_mono_nerd_font_mono_regular)
+        val bold = context.resources.getFont(R.font.jetbrains_mono_nerd_font_mono_bold)
+        val italic = context.resources.getFont(R.font.jetbrains_mono_nerd_font_mono_italic)
+        val boldItalic = context.resources.getFont(R.font.jetbrains_mono_nerd_font_mono_bolditalic)
+        TerminalTypefaces(
+            regular = regular,
+            bold = bold,
+            italic = italic,
+            boldItalic = boldItalic,
+            usesBundledFont = true,
+        )
+    } catch (_: Exception) {
+        TerminalTypefaces(
+            regular = Typeface.MONOSPACE,
+            bold = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD),
+            italic = Typeface.create(Typeface.MONOSPACE, Typeface.ITALIC),
+            boldItalic = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD_ITALIC),
+            usesBundledFont = false,
+        )
+    }
 }

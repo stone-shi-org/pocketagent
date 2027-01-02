@@ -81,6 +81,8 @@ targets:
           - Resources/BridgeScript.js
           - Resources/RichRenderers
           - Resources/RichRenderers/**
+          - Resources/TerminalFonts
+          - Resources/TerminalFonts/**
     dependencies:
       - target: PocketAgentCore
     settings:
@@ -103,6 +105,9 @@ targets:
       - path: Sources/PocketAgentCore/Resources/english-words.txt
         buildPhase: resources
       - path: Sources/PocketAgentUI/Resources/RichRenderers
+        type: folder
+        buildPhase: resources
+      - path: Sources/PocketAgentUI/Resources/TerminalFonts
         type: folder
         buildPhase: resources
     dependencies:
@@ -329,6 +334,9 @@ targets:
       - path: Sources/PocketAgentUI/Resources/RichRenderers
         type: folder
         buildPhase: resources
+      - path: Sources/PocketAgentUI/Resources/TerminalFonts
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: PocketAgentUI
       - target: PocketAgentCore
@@ -409,6 +417,9 @@ targets:
       - path: Sources/PocketAgentUI/SharedChat
       - path: Sources/PocketAgentUI/SharedNotes
       - path: Sources/PocketAgentUI/Resources/RichRenderers
+        type: folder
+        buildPhase: resources
+      - path: Sources/PocketAgentUI/Resources/TerminalFonts
         type: folder
         buildPhase: resources
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift
@@ -589,6 +600,9 @@ targets:
       - path: Sources/PocketAgentUI/SharedChat
       - path: Sources/PocketAgentUI/SharedNotes
       - path: Sources/PocketAgentUI/Resources/RichRenderers
+        type: folder
+        buildPhase: resources
+      - path: Sources/PocketAgentUI/Resources/TerminalFonts
         type: folder
         buildPhase: resources
       - path: Sources/PocketAgentUI/SharedSessionKeychain.swift

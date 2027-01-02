@@ -7,6 +7,73 @@ import PocketAgentCore
 import QuartzCore
 import SwiftUI
 
+// MARK: - Bundled Nerd Font Provider (JetBrainsMono Nerd Font Mono)
+
+private enum MacTerminalFontProvider {
+    private static let fontFileNames = [
+        "JetBrainsMonoNerdFontMono-Regular",
+        "JetBrainsMonoNerdFontMono-Bold",
+        "JetBrainsMonoNerdFontMono-Italic",
+        "JetBrainsMonoNerdFontMono-BoldItalic",
+    ]
+
+    private static let regularPostScriptName = "JetBrainsMonoNFM-Regular"
+    private static let boldPostScriptName = "JetBrainsMonoNFM-Bold"
+    private static let italicPostScriptName = "JetBrainsMonoNFM-Italic"
+    private static let boldItalicPostScriptName = "JetBrainsMonoNFM-BoldItalic"
+
+    private static let registrationDone: Void = {
+        var bundles: [Bundle] = []
+        #if SWIFT_PACKAGE
+        bundles.append(Bundle.module)
+        #endif
+        bundles.append(Bundle.main)
+
+        for name in fontFileNames {
+            var fontURL: URL?
+            for bundle in bundles {
+                if let url = bundle.url(forResource: name, withExtension: "ttf", subdirectory: "TerminalFonts")
+                    ?? bundle.url(forResource: name, withExtension: "ttf") {
+                    fontURL = url
+                    break
+                }
+            }
+            if let fontURL {
+                CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil)
+            }
+        }
+    }()
+
+    static var isUsingBundledFont: Bool {
+        _ = registrationDone
+        return NSFont(name: regularPostScriptName, size: 13) != nil
+    }
+
+    static func regular(size: CGFloat) -> NSFont {
+        _ = registrationDone
+        return NSFont(name: regularPostScriptName, size: size)
+            ?? .monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    static func bold(size: CGFloat) -> NSFont {
+        _ = registrationDone
+        return NSFont(name: boldPostScriptName, size: size)
+            ?? .monospacedSystemFont(ofSize: size, weight: .bold)
+    }
+
+    static func italic(size: CGFloat) -> NSFont {
+        _ = registrationDone
+        return NSFont(name: italicPostScriptName, size: size)
+            ?? NSFontManager.shared.convert(regular(size: size), toHaveTrait: .italicFontMask)
+    }
+
+    static func boldItalic(size: CGFloat) -> NSFont {
+        _ = registrationDone
+        return NSFont(name: boldItalicPostScriptName, size: size)
+            ?? NSFontManager.shared.convert(bold(size: size), toHaveTrait: .italicFontMask)
+    }
+}
+
 // MARK: - Dark `#0b0e13` Terminal Theme (Matches `TerminalPalette` & iOS PA-394)
 
 public enum MacTerminalTheme {
@@ -602,7 +669,7 @@ final class MacCoreTextTerminalContainerView: NSView {
     // MARK: - Font Metrics, Grid Sizing & Scroll Anchoring
 
     private func rebuildFontMetrics() {
-        let font = NSFont.monospacedSystemFont(ofSize: CGFloat(fontSizePt), weight: .regular)
+        let font = MacTerminalFontProvider.regular(size: CGFloat(fontSizePt))
         let ctFont = font as CTFont
         var glyph: CGGlyph = 0
         var char: UniChar = 0x4D // 'M'
@@ -614,7 +681,8 @@ final class MacCoreTextTerminalContainerView: NSView {
         let ascent = CTFontGetAscent(ctFont)
         let descent = CTFontGetDescent(ctFont)
         let leading = CTFontGetLeading(ctFont)
-        cellHeight = max(9.0, ceil((ascent + descent + leading) * 1.2))
+        let lineScale: CGFloat = MacTerminalFontProvider.isUsingBundledFont ? 1.06 : 1.2
+        cellHeight = max(9.0, ceil((ascent + descent + leading) * lineScale))
 
         canvasView.updateFonts(fontSizePt: CGFloat(fontSizePt))
         recomputeGridIfNeeded()
@@ -756,10 +824,10 @@ private final class MacTerminalCanvasView: NSView, @preconcurrency NSTextInputCl
     var optionAsMeta: Bool = false
     private(set) var isLocked: Bool = false
 
-    private var regularFont: NSFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
-    private var boldFont: NSFont = .monospacedSystemFont(ofSize: 13, weight: .bold)
-    private var italicFont: NSFont = .monospacedSystemFont(ofSize: 13, weight: .regular)
-    private var boldItalicFont: NSFont = .monospacedSystemFont(ofSize: 13, weight: .bold)
+    private var regularFont: NSFont = MacTerminalFontProvider.regular(size: 13)
+    private var boldFont: NSFont = MacTerminalFontProvider.bold(size: 13)
+    private var italicFont: NSFont = MacTerminalFontProvider.italic(size: 13)
+    private var boldItalicFont: NSFont = MacTerminalFontProvider.boldItalic(size: 13)
     private var fontAscent: CGFloat = 11
     private var fontDescent: CGFloat = 3
 
@@ -910,13 +978,12 @@ private final class MacTerminalCanvasView: NSView, @preconcurrency NSTextInputCl
     }
 
     func updateFonts(fontSizePt: CGFloat) {
-        let regular = NSFont.monospacedSystemFont(ofSize: fontSizePt, weight: .regular)
-        let bold = NSFont.monospacedSystemFont(ofSize: fontSizePt, weight: .bold)
+        let regular = MacTerminalFontProvider.regular(size: fontSizePt)
+        let bold = MacTerminalFontProvider.bold(size: fontSizePt)
         self.regularFont = regular
         self.boldFont = bold
-        self.italicFont = NSFontManager.shared.convert(regular, toHaveTrait: .italicFontMask)
-        let boldItalic = NSFontManager.shared.convert(bold, toHaveTrait: .italicFontMask)
-        self.boldItalicFont = boldItalic
+        self.italicFont = MacTerminalFontProvider.italic(size: fontSizePt)
+        self.boldItalicFont = MacTerminalFontProvider.boldItalic(size: fontSizePt)
 
         let ctFont = regular as CTFont
         fontAscent = CTFontGetAscent(ctFont)

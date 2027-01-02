@@ -32,6 +32,7 @@ let package = Package(
             resources: [
                 .copy("Resources/BridgeScript.js"),
                 .copy("Resources/RichRenderers"),
+                .copy("Resources/TerminalFonts"),
             ]
         ),
         .target(
