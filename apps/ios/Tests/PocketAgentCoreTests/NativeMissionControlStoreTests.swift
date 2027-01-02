@@ -773,4 +773,54 @@ final class NativeMissionControlStoreTests: XCTestCase {
         XCTAssertEqual(cardsByID["s-resuming"]?.pinned, false)
         XCTAssertTrue(board.cards.allSatisfy { !$0.awaitingApproval })
     }
+
+    func testMissionControlExcludesScheduledTasksAndTheirSubagentsAndSessions() async throws {
+        let profile = try Self.makeProfile(kind: .standalone)
+        let transport = MockMissionHTTPTransport()
+        transport.handler = { request, _ in
+            let url = try XCTUnwrap(request.url)
+            let json: String
+            switch url.path {
+            case "/api/sessions":
+                json = """
+                {
+                  "sessions": [
+                    {"id":"s-regular","title":"Regular Coding","agent":"claude","status":"running","transport":"structured","busy":true,"lastActivityAt":2000},
+                    {"id":"s-cron-direct","title":"Nightly Lint","agent":"claude","status":"running","transport":"structured","busy":true,"cronJobId":"cron-1","lastActivityAt":2500},
+                    {"id":"s-cron-from-pa","title":"Cron Worker","agent":"claude","status":"running","transport":"structured","busy":true,"plannerChatId":"p-cron","lastActivityAt":2600},
+                    {"id":"s-cron-from-sub","title":"Cron Sub Worker","agent":"claude","status":"running","transport":"structured","busy":true,"plannerChatId":"p-cron-sub","lastActivityAt":2700},
+                    {"id":"s-empty-cron","title":"Empty Cron","agent":"claude","status":"running","transport":"structured","busy":true,"cronJobId":"","lastActivityAt":2100}
+                  ]
+                }
+                """
+            case "/api/planner/chats":
+                json = """
+                {
+                  "chats": [
+                    {"id":"p-regular","title":"User PA Chat","busy":false,"unread":true,"lastActivityAt":3000},
+                    {"id":"p-cron","title":"Daily Digest","cronJobId":"cron-1","busy":true,"awaitingApproval":true,"pendingApprovalId":"ap-1","lastActivityAt":3100},
+                    {"id":"p-cron-sub","title":"Digest Helper","parentChatId":"p-cron","busy":true,"unread":true,"lastActivityAt":3200},
+                    {"id":"p-cycle-a","title":"Cycle A","parentChatId":"p-cycle-b","unread":true,"lastActivityAt":3300},
+                    {"id":"p-cycle-b","title":"Cycle B","parentChatId":"p-cycle-a","unread":true,"lastActivityAt":3400}
+                  ]
+                }
+                """
+            case "/api/projects":
+                json = #"{"projects":[]}"#
+            default:
+                return (Data("{}".utf8), Self.makeHTTP(url: url, status: 404))
+            }
+            return (Data(json.utf8), Self.makeHTTP(url: url, status: 200))
+        }
+
+        let missionClient = NativeMissionControlClient(
+            transport: transport,
+            cookieProvider: MockMissionCookieProvider(header: "pocketagent_sid=ok")
+        )
+        let board = try await missionClient.fetchBoardSnapshot(profile: profile)
+        XCTAssertEqual(
+            Set(board.cards.map(\.itemID)),
+            Set(["s-regular", "s-empty-cron", "p-regular", "p-cycle-a", "p-cycle-b"])
+        )
+    }
 }

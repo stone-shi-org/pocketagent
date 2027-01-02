@@ -559,4 +559,52 @@ class NativeMissionControlStoreTest {
         assertEquals(false, cardsById["s-resuming"]?.pinned)
         assertTrue(board.cards.none { it.awaitingApproval })
     }
+
+    @Test
+    fun missionControlExcludesScheduledTasksAndTheirSubagentsAndSessions() = runTest {
+        val sessionsJson = """
+            {
+              "sessions": [
+                {"id":"s-regular","title":"Regular Coding","agent":"claude","status":"running","transport":"structured","busy":true,"lastActivityAt":2000},
+                {"id":"s-cron-direct","title":"Nightly Lint","agent":"claude","status":"running","transport":"structured","busy":true,"cronJobId":"cron-1","lastActivityAt":2500},
+                {"id":"s-cron-from-pa","title":"Cron Worker","agent":"claude","status":"running","transport":"structured","busy":true,"plannerChatId":"p-cron","lastActivityAt":2600},
+                {"id":"s-cron-from-sub","title":"Cron Sub Worker","agent":"claude","status":"running","transport":"structured","busy":true,"plannerChatId":"p-cron-sub","lastActivityAt":2700},
+                {"id":"s-empty-cron","title":"Empty Cron","agent":"claude","status":"running","transport":"structured","busy":true,"cronJobId":"","lastActivityAt":2100}
+              ]
+            }
+        """.trimIndent()
+        val chatsJson = """
+            {
+              "chats": [
+                {"id":"p-regular","title":"User PA Chat","busy":false,"unread":true,"lastActivityAt":3000},
+                {"id":"p-cron","title":"Daily Digest","cronJobId":"cron-1","busy":true,"awaitingApproval":true,"pendingApprovalId":"ap-1","lastActivityAt":3100},
+                {"id":"p-cron-sub","title":"Digest Helper","parentChatId":"p-cron","busy":true,"unread":true,"lastActivityAt":3200},
+                {"id":"p-cycle-a","title":"Cycle A","parentChatId":"p-cycle-b","unread":true,"lastActivityAt":3300},
+                {"id":"p-cycle-b","title":"Cycle B","parentChatId":"p-cycle-a","unread":true,"lastActivityAt":3400}
+              ]
+            }
+        """.trimIndent()
+        val transport = object : HeadlessHttpTransport {
+            override suspend fun execute(request: HttpRequest, originGuard: OriginGuard): HttpResponse = when {
+                request.url.endsWith("/api/sessions") -> HttpResponse(200, sessionsJson.toByteArray())
+                request.url.endsWith("/api/planner/chats") -> HttpResponse(200, chatsJson.toByteArray())
+                request.url.endsWith("/api/projects") -> HttpResponse(200, """{"projects":[]}""".toByteArray())
+                else -> HttpResponse(404, ByteArray(0))
+            }
+
+            override suspend fun streamSse(
+                request: HttpRequest,
+                originGuard: OriginGuard,
+                maxBytes: Int,
+                onLine: (String) -> Boolean,
+            ): Int = 200
+        }
+
+        val missionClient = NativeMissionControlClient(transport = transport, cookieHeaderProvider = { "pocketagent_sid=ok" })
+        val board = missionClient.fetchBoardSnapshot(profile)
+        assertEquals(
+            setOf("s-regular", "s-empty-cron", "p-regular", "p-cycle-a", "p-cycle-b"),
+            board.cards.map { it.itemId }.toSet(),
+        )
+    }
 }

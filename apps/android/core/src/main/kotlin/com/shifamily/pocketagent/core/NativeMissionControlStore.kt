@@ -506,6 +506,8 @@ private data class MissionSessionsDto(val sessions: List<SessionDto> = emptyList
         val adopted: Boolean? = null,
         val adoptTargetId: String? = null,
         val gitBranch: String? = null,
+        val cronJobId: String? = null,
+        val plannerChatId: String? = null,
     )
 }
 
@@ -514,6 +516,8 @@ private data class MissionPlannerChatsDto(val chats: List<ChatDto> = emptyList()
     @Serializable
     data class ChatDto(
         val id: String,
+        val parentChatId: String? = null,
+        val cronJobId: String? = null,
         val workspaceId: String? = null,
         val workspaceName: String? = null,
         val title: String? = null,
@@ -862,9 +866,30 @@ class NativeMissionControlClient(
             },
         )
 
+        val plannerChats = chats?.chats.orEmpty()
+        val plannerChatById = plannerChats.associateBy { it.id }
+        val scheduledPlannerChatIds = plannerChats.mapNotNull { chat ->
+            var cur: MissionPlannerChatsDto.ChatDto? = chat
+            val seen = mutableSetOf<String>()
+            var isScheduled = false
+            while (cur != null) {
+                if (!cur.cronJobId.isNullOrBlank()) {
+                    isScheduled = true
+                    break
+                }
+                if (!seen.add(cur.id)) break
+                val parentId = cur.parentChatId
+                cur = if (!parentId.isNullOrEmpty()) plannerChatById[parentId] else null
+            }
+            if (isScheduled) chat.id else null
+        }.toSet()
+
         val cards = mutableListOf<MissionControlCard>()
 
         representativeSessions.forEach { (row, isPinned) ->
+            if (!row.cronJobId.isNullOrBlank()) return@forEach
+            if (row.plannerChatId != null && row.plannerChatId in scheduledPlannerChatIds) return@forEach
+
             val status = row.status ?: "running"
             val isLive = status == "running" || status == "starting"
             val isResuming = row.resuming ?: false
@@ -910,7 +935,9 @@ class NativeMissionControlClient(
             )
         }
 
-        chats?.chats.orEmpty().forEach { row ->
+        plannerChats.forEach { row ->
+            if (row.id in scheduledPlannerChatIds) return@forEach
+
             val awaiting = row.awaitingApproval ?: false
             val busy = row.busy ?: false
             val unread = row.unread ?: false

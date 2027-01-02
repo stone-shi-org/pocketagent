@@ -648,6 +648,8 @@ private struct MissionSessionsDTO: Decodable {
         let adopted: Bool?
         let adoptTargetId: String?
         let gitBranch: String?
+        let cronJobId: String?
+        let plannerChatId: String?
     }
     let sessions: [SessionDTO]
 }
@@ -655,6 +657,8 @@ private struct MissionSessionsDTO: Decodable {
 private struct MissionPlannerChatsDTO: Decodable {
     struct ChatDTO: Decodable {
         let id: String
+        let parentChatId: String?
+        let cronJobId: String?
         let workspaceId: String?
         let workspaceName: String?
         let title: String?
@@ -1015,9 +1019,39 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
             }
         )
 
+        let plannerChats = chats?.chats ?? []
+        let plannerChatByID = Dictionary(
+            uniqueKeysWithValues: plannerChats.map { ($0.id, $0) }
+        )
+        let scheduledPlannerChatIDs: Set<String> = Set(
+            plannerChats.compactMap { chat in
+                var cur: MissionPlannerChatsDTO.ChatDTO? = chat
+                var seen = Set<String>()
+                while let node = cur {
+                    if let cron = node.cronJobId, !cron.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return chat.id
+                    }
+                    guard seen.insert(node.id).inserted,
+                          let parentID = node.parentChatId,
+                          !parentID.isEmpty else {
+                        break
+                    }
+                    cur = plannerChatByID[parentID]
+                }
+                return nil
+            }
+        )
+
         var cards: [MissionControlCard] = []
 
         for (row, isPinned) in representativeSessions {
+            if let cron = row.cronJobId, !cron.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                continue
+            }
+            if let plannerID = row.plannerChatId, scheduledPlannerChatIDs.contains(plannerID) {
+                continue
+            }
+
             let status = row.status ?? "running"
             let isLive = status == "running" || status == "starting"
             let isResuming = row.resuming ?? false
@@ -1064,7 +1098,11 @@ public final class NativeMissionControlClient: NativeMissionControlService, @unc
             ))
         }
 
-        for row in chats?.chats ?? [] {
+        for row in plannerChats {
+            if scheduledPlannerChatIDs.contains(row.id) {
+                continue
+            }
+
             let awaiting = row.awaitingApproval ?? false
             let busy = row.busy ?? false
             let unread = row.unread ?? false
