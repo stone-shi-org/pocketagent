@@ -440,17 +440,34 @@ class DiagnosticsSnapshotTest {
 
     @Test
     fun sanitizeVersionPreservesFormattedBuildVersionAndRejectsProse() {
-        val formatted = "0.1.0 (c658852 · 2027-01-01 15:44 UTC)"
-        assertEquals(formatted, DiagnosticsSanitizer.sanitizeVersion(formatted))
-        assertEquals("0.1.0 (dev)", DiagnosticsSanitizer.sanitizeVersion("0.1.0 (dev)"))
-        assertEquals("1.2.3-rc.1+42", DiagnosticsSanitizer.sanitizeVersion("1.2.3-rc.1+42"))
+        val validSamples = listOf(
+            "0.1.0 (c658852 · 2027-01-01 15:44 UTC)",
+            "0.1.0 (c658852 · 2027-01-01 07:44 PST)",
+            "0.1.0 (c658852 · 2027-07-01 08:44 PDT)",
+            "0.1.0 (c658852 · 2027-01-02 00:44 JST)",
+            "0.1.0 (c658852 · 2027-01-02 00:44 GMT+9)",
+            "0.1.0 (c658852 · 2027-01-01 21:14 GMT+5:30)",
+            "0.1.0 (c658852 · 2027-01-01 07:44 GMT-08:00)",
+            "0.1.0 (c658852 · 2027-01-01 07:44 -08:00)",
+            "0.1.0 (dev)",
+            "1.2.3-rc.1+42",
+        )
+        for (sample in validSamples) {
+            assertEquals(
+                "Expected formatted build version '$sample' to be preserved",
+                sample,
+                DiagnosticsSanitizer.sanitizeVersion(sample),
+            )
+        }
 
         // Prose, filesystem paths, and credentials must remain rejected.
         assertNull(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (User prompt: secret)"))
         assertNull(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (pah_0123456789abcdef)"))
         assertNull(DiagnosticsSanitizer.sanitizeVersion("User prompt: hello"))
         assertNull(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (c658852 · /etc/passwd)"))
+        assertNull(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (c658852 · 2027-01-01 07:44 Bearer secret)"))
 
+        val formatted = "0.1.0 (c658852 · 2027-01-01 07:44 PST)"
         val snapshot = DiagnosticsSnapshot(
             connectivity = DiagnosticsConnectivitySnapshot(
                 serverOrigin = "https://pa.example.com",

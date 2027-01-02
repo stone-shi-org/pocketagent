@@ -455,17 +455,34 @@ final class DiagnosticsSnapshotTests: XCTestCase {
     }
 
     func testSanitizeVersionPreservesFormattedBuildVersionAndRejectsProse() {
-        let formatted = "0.1.0 (c658852 · 2027-01-01 15:44 UTC)"
-        XCTAssertEqual(DiagnosticsSanitizer.sanitizeVersion(formatted), formatted)
-        XCTAssertEqual(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (dev)"), "0.1.0 (dev)")
-        XCTAssertEqual(DiagnosticsSanitizer.sanitizeVersion("1.2.3-rc.1+42"), "1.2.3-rc.1+42")
+        let validSamples = [
+            "0.1.0 (c658852 · 2027-01-01 15:44 UTC)",
+            "0.1.0 (c658852 · 2027-01-01 07:44 PST)",
+            "0.1.0 (c658852 · 2027-07-01 08:44 PDT)",
+            "0.1.0 (c658852 · 2027-01-02 00:44 JST)",
+            "0.1.0 (c658852 · 2027-01-02 00:44 GMT+9)",
+            "0.1.0 (c658852 · 2027-01-01 21:14 GMT+5:30)",
+            "0.1.0 (c658852 · 2027-01-01 07:44 GMT-08:00)",
+            "0.1.0 (c658852 · 2027-01-01 07:44 -08:00)",
+            "0.1.0 (dev)",
+            "1.2.3-rc.1+42",
+        ]
+        for sample in validSamples {
+            XCTAssertEqual(
+                DiagnosticsSanitizer.sanitizeVersion(sample),
+                sample,
+                "Expected formatted build version '\(sample)' to be preserved"
+            )
+        }
 
         // Prose, paths, and credentials must remain rejected.
         XCTAssertNil(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (User prompt: secret)"))
         XCTAssertNil(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (pah_0123456789abcdef)"))
         XCTAssertNil(DiagnosticsSanitizer.sanitizeVersion("User prompt: hello"))
         XCTAssertNil(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (c658852 · /etc/passwd)"))
+        XCTAssertNil(DiagnosticsSanitizer.sanitizeVersion("0.1.0 (c658852 · 2027-01-01 07:44 Bearer secret)"))
 
+        let formatted = "0.1.0 (c658852 · 2027-01-01 07:44 PST)"
         let snapshot = DiagnosticsSnapshot(
             connectivity: DiagnosticsConnectivitySnapshot(
                 serverOrigin: "https://pa.example.com",

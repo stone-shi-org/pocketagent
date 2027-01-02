@@ -73,6 +73,7 @@ import androidx.webkit.WebViewCompat
 import com.shifamily.pocketagent.BuildConfig
 import com.shifamily.pocketagent.cache.WebCacheManager
 import com.shifamily.pocketagent.capture.CaptureQueueCoordinator
+import com.shifamily.pocketagent.core.AppBuildVersionFormatter
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.AssetCacheConfig
 import com.shifamily.pocketagent.core.DeviceLayoutProfile
@@ -284,7 +285,11 @@ fun DiagnosticsScreen(
             lastHealthCheckedAtEpochMs = healthRecord?.checkedAtEpochMs,
             lastHealthStatus = effectiveHealthStatus,
             serverVersion = effectiveServerVersion,
-            appVersion = BuildConfig.DISPLAY_VERSION,
+            appVersion = AppBuildVersionFormatter.formatDisplayVersion(
+                shortVersion = BuildConfig.VERSION_NAME,
+                gitSha = BuildConfig.GIT_SHA,
+                buildTime = BuildConfig.BUILD_TIME,
+            ),
             networkState = DiagnosticsNetworkState.from(
                 isOnline = connectivityUi.isOnline,
                 interfaceType = connectivityUi.interfaceType,

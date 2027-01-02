@@ -82,6 +82,7 @@ import android.os.Build
 import com.shifamily.pocketagent.BuildConfig
 import com.shifamily.pocketagent.ai.OnDeviceSummaryUiState
 import com.shifamily.pocketagent.audio.SpokenCueUiState
+import com.shifamily.pocketagent.core.AppBuildVersionFormatter
 import com.shifamily.pocketagent.core.AppLockPolicy
 import com.shifamily.pocketagent.core.HostColorBadgeInfo
 import com.shifamily.pocketagent.core.LiveConnectionStatus
@@ -1868,8 +1869,13 @@ fun ServerSwitcherSheet(
                 }
             }
 
+            val displayVersion = AppBuildVersionFormatter.formatDisplayVersion(
+                shortVersion = BuildConfig.VERSION_NAME,
+                gitSha = BuildConfig.GIT_SHA,
+                buildTime = BuildConfig.BUILD_TIME,
+            )
             Text(
-                text = "PocketAgent Android v${BuildConfig.DISPLAY_VERSION}",
+                text = "PocketAgent Android v$displayVersion",
                 style = MaterialTheme.typography.labelSmall,
                 color = LocalPocketColors.current.TextDim,
                 textAlign = TextAlign.Center,

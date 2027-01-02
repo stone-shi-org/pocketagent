@@ -548,7 +548,7 @@ public enum DiagnosticsSanitizer {
         }
     }
 
-    /// Accepts `<semver> (<sha>)` and `<semver> (<sha> · <YYYY-MM-DD HH:mm UTC>)`
+    /// Accepts `<semver> (<sha>)` and `<semver> (<sha> · <YYYY-MM-DD HH:mm <TZ>>)`
     /// without allowing arbitrary free-form prose, paths, or credential pairs.
     private static func isFormattedBuildVersion(_ value: String) -> Bool {
         guard value.hasSuffix(")"),
@@ -582,38 +582,92 @@ public enum DiagnosticsSanitizer {
 
         if parts.count == 2 {
             let stamp = parts[1]
-            guard isUtcBuildTimestamp(stamp) else { return false }
+            guard isValidBuildTimestamp(stamp) else { return false }
         }
         return true
     }
 
-    /// Matches `YYYY-MM-DD HH:mm UTC` or `YYYY-MM-DDTHH:mm:ssZ`.
-    private static func isUtcBuildTimestamp(_ value: String) -> Bool {
+    /// Matches `YYYY-MM-DD HH:mm <TZ>` (device local timezone or UTC) or `YYYY-MM-DDTHH:mm:ssZ`.
+    private static func isValidBuildTimestamp(_ value: String) -> Bool {
         let bytes = Array(value.utf8)
-        guard bytes.count == 20 else { return false }
-        // `YYYY-MM-DD HH:mm UTC` (20 ASCII bytes)
+        // `YYYY-MM-DDTHH:mm:ssZ` (20 ASCII bytes)
+        if bytes.count == 20 {
+            let isoDigits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            if isoDigits.allSatisfy({ bytes[$0] >= 0x30 && bytes[$0] <= 0x39 })
+                && bytes[4] == 0x2d // '-'
+                && bytes[7] == 0x2d // '-'
+                && bytes[10] == 0x54 // 'T'
+                && bytes[13] == 0x3a // ':'
+                && bytes[16] == 0x3a // ':'
+                && bytes[19] == 0x5a // 'Z'
+            {
+                return true
+            }
+        }
+        // `YYYY-MM-DD HH:mm <TZ>` (17-byte prefix + 1..12-byte ASCII TZ suffix)
+        guard bytes.count >= 18, bytes.count <= 29 else { return false }
         let spacedDigits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
-        if spacedDigits.allSatisfy({ bytes[$0] >= 0x30 && bytes[$0] <= 0x39 })
+        guard spacedDigits.allSatisfy({ bytes[$0] >= 0x30 && bytes[$0] <= 0x39 })
             && bytes[4] == 0x2d // '-'
             && bytes[7] == 0x2d // '-'
             && bytes[10] == 0x20 // ' '
             && bytes[13] == 0x3a // ':'
             && bytes[16] == 0x20 // ' '
-            && bytes[17] == 0x55 // 'U'
-            && bytes[18] == 0x54 // 'T'
-            && bytes[19] == 0x43 // 'C'
-        {
+        else {
+            return false
+        }
+        let tzSuffix = String(decoding: bytes[17...], as: UTF8.self)
+        return isValidTimeZoneSuffix(tzSuffix)
+    }
+
+    /// Validates a compact ASCII timezone label (`PST`, `UTC`, `GMT+9`, `GMT+5:30`,
+    /// `GMT-08:00`, `-08:00`, `+0530`, `Z`) with no spaces or prose.
+    public static func isValidTimeZoneSuffix(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard !bytes.isEmpty, bytes.count <= 12 else { return false }
+        if value == "Z" { return true }
+
+        // Short abbreviation (`UTC`, `PST`, `PDT`, `JST`, `ChST`, `AEST`)
+        if (2...5).contains(bytes.count),
+           bytes[0] >= 0x41 && bytes[0] <= 0x5a,
+           bytes.dropFirst().allSatisfy({ ($0 >= 0x41 && $0 <= 0x5a) || ($0 >= 0x61 && $0 <= 0x7a) }) {
             return true
         }
-        // `YYYY-MM-DDTHH:mm:ssZ` (20 ASCII bytes)
-        let isoDigits = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
-        return isoDigits.allSatisfy({ bytes[$0] >= 0x30 && bytes[$0] <= 0x39 })
-            && bytes[4] == 0x2d // '-'
-            && bytes[7] == 0x2d // '-'
-            && bytes[10] == 0x54 // 'T'
-            && bytes[13] == 0x3a // ':'
-            && bytes[16] == 0x3a // ':'
-            && bytes[19] == 0x5a // 'Z'
+
+        // Offset-qualified `GMT+H[:MM]` / `GMT-HH:MM` / `UTC+H[:MM]`
+        if value.hasPrefix("GMT") || value.hasPrefix("UTC") {
+            let offsetBytes = Array(bytes.dropFirst(3))
+            return isSignedHourMinuteOffset(offsetBytes, allowSingleHourDigit: true)
+        }
+
+        // Numeric offset (`+05:30`, `-08:00`, `+0800`)
+        return isSignedHourMinuteOffset(bytes, allowSingleHourDigit: false)
+    }
+
+    private static func isSignedHourMinuteOffset(_ bytes: [UInt8], allowSingleHourDigit: Bool) -> Bool {
+        guard let first = bytes.first, first == 0x2b || first == 0x2d else { return false } // '+' or '-'
+        let rest = Array(bytes.dropFirst())
+        let isDigit: (UInt8) -> Bool = { $0 >= 0x30 && $0 <= 0x39 }
+
+        // `H` or `HH` (only when `GMT`/`UTC` prefixed)
+        if allowSingleHourDigit && (rest.count == 1 || rest.count == 2) && rest.allSatisfy(isDigit) {
+            return true
+        }
+        // `H:MM`
+        if allowSingleHourDigit && rest.count == 4
+            && isDigit(rest[0]) && rest[1] == 0x3a && isDigit(rest[2]) && isDigit(rest[3]) {
+            return true
+        }
+        // `HH:MM`
+        if rest.count == 5
+            && isDigit(rest[0]) && isDigit(rest[1]) && rest[2] == 0x3a && isDigit(rest[3]) && isDigit(rest[4]) {
+            return true
+        }
+        // `HHMM`
+        if rest.count == 4 && rest.allSatisfy(isDigit) {
+            return true
+        }
+        return false
     }
 
     /// Sanitizes a short diagnostic status/error label, replacing any sensitive

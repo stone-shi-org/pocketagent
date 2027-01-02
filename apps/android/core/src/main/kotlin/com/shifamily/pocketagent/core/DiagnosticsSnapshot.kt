@@ -660,7 +660,7 @@ object DiagnosticsSanitizer {
 
     /**
      * Validates a short semver/WebView/OS version string (`134.0.6998.135`, `0.1.0-rc.1`)
-     * or a formatted native build version (`0.1.0 (c658852 · 2027-01-01 15:44 UTC)`, `0.1.0 (dev)`).
+     * or a formatted native build version (`0.1.0 (c658852 · 2027-01-01 07:44 PST)`, `0.1.0 (dev)`).
      */
     fun sanitizeVersion(raw: String?): String? {
         if (raw == null) return null
@@ -674,9 +674,15 @@ object DiagnosticsSanitizer {
     }
 
     private val bareVersionTokenRegex = Regex("^[0-9A-Za-z._+-]{1,40}$")
-    private val formattedBuildVersionRegex = Regex(
-        "^[0-9A-Za-z._+-]{1,24} \\([0-9A-Za-z._-]{1,16}(?: · (?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} UTC|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z))?\\)$",
+    private val timeZoneSuffixRegex = Regex(
+        "^(?:Z|[A-Z][A-Za-z]{1,4}|(?:GMT|UTC)[+-][0-9]{1,2}(?::[0-9]{2})?|[+-][0-9]{2}:?[0-9]{2})$",
     )
+    private val formattedBuildVersionRegex = Regex(
+        "^[0-9A-Za-z._+-]{1,24} \\([0-9A-Za-z._-]{1,16}(?: · (?:[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2} (?:Z|[A-Z][A-Za-z]{1,4}|(?:GMT|UTC)[+-][0-9]{1,2}(?::[0-9]{2})?|[+-][0-9]{2}:?[0-9]{2})|[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z))?\\)$",
+    )
+
+    fun isValidTimeZoneSuffix(value: String): Boolean =
+        value.length in 1..12 && timeZoneSuffixRegex.matches(value)
 
     private fun isBareVersionToken(value: String): Boolean =
         bareVersionTokenRegex.matches(value)

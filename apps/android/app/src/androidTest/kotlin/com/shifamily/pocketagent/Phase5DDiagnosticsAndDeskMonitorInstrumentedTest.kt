@@ -21,6 +21,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.hasTestTag
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.shifamily.pocketagent.core.AppBuildVersionFormatter
 import com.shifamily.pocketagent.core.DeskMonitorDisplayMode
 import com.shifamily.pocketagent.core.DeskMonitorThemePreference
 import com.shifamily.pocketagent.core.DeskMonitorWidgetModel
@@ -114,10 +115,15 @@ class Phase5DDiagnosticsAndDeskMonitorInstrumentedTest {
             }
         }
 
+        val expectedDisplayVersion = AppBuildVersionFormatter.formatDisplayVersion(
+            shortVersion = BuildConfig.VERSION_NAME,
+            gitSha = BuildConfig.GIT_SHA,
+            buildTime = BuildConfig.BUILD_TIME,
+        )
         composeRule.onNodeWithTag("diagnostics.screen").assertIsDisplayed()
         composeRule.onNodeWithTag("diagnostics.serverOrigin").assertTextContains("https://hub.example.com:8788")
         composeRule.onNodeWithTag("diagnostics.serverMode").assertTextContains("PocketAgent Hub")
-        composeRule.onNodeWithTag("diagnostics.appVersion").assertTextContains(BuildConfig.DISPLAY_VERSION, substring = true)
+        composeRule.onNodeWithTag("diagnostics.appVersion").assertTextContains(expectedDisplayVersion, substring = true)
         composeRule.onNodeWithTag("diagnostics.networkState").assertIsDisplayed()
         composeRule.onNodeWithTag("diagnostics.reconnectCount").assertIsDisplayed()
 
@@ -144,7 +150,7 @@ class Phase5DDiagnosticsAndDeskMonitorInstrumentedTest {
         assertNotNull("Expected clipboard to contain redacted diagnostics report", copied)
         assertTrue(copied!!.contains("PocketAgent Diagnostics (Redacted)"))
         assertTrue(copied.contains("Server Origin: https://hub.example.com:8788"))
-        assertTrue(copied.contains("App Version: ${BuildConfig.DISPLAY_VERSION}"))
+        assertTrue(copied.contains("App Version: $expectedDisplayVersion"))
         assertTrue(copied.contains("Android Version: API ${Build.VERSION.SDK_INT}"))
         assertTrue(copied.contains("Chromium WebView:"))
         assertFalse(DiagnosticsSanitizer.containsSensitivePattern(copied))
